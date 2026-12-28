@@ -119,7 +119,7 @@ final class CameraSampler: NSObject, AVCapturePhotoCaptureDelegate {
         timer?.cancel()
         let interval = max(5, Int(periodicIntervalSecs.rounded()))
         let t = DispatchSource.makeTimerSource(queue: self.queue)
-        t.schedule(deadline: .now() + min(3, interval), repeating: .seconds(interval))
+        t.schedule(deadline: .now() + .seconds(min(3, interval)), repeating: .seconds(interval))
         t.setEventHandler { [weak self] in self?.shoot(trigger: "periodic") }
         t.resume()
         self.timer = t
