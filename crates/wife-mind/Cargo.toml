@@ -1,0 +1,23 @@
+[package]
+name = "wife-mind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wife-core = { path = "../wife-core" }
+wife-i18n = { path = "../wife-i18n" }
+wife-infer = { path = "../wife-infer" }
+
+[dev-dependencies]
+wife-core = { path = "../wife-core", features = ["test-workspace"] }

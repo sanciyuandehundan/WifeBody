@@ -1,0 +1,1760 @@
+//! `.w4m` v2 container structs, mmap reader, 41-layer mask union planner,
+//! and exact `uint64` PLE 2-gram / 3-gram 16-head hashing.
+//!
+//! Byte-for-byte aligned with `WifeBrain/tools/qwen4_engine/w4m_format.py`.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use bytemuck::{Pod, Zeroable};
+use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
+
+pub const W4M_MAGIC: [u8; 4] = *b"W4M\0";
+pub const W4LORA_MAGIC: [u8; 4] = *b"W4L\0";
+pub const W4CV_MAGIC: [u8; 4] = *b"W4C\0";
+pub const W4M_FORMAT_VERSION: u32 = 2;
+pub const ARCH_ID_QWEN4_35B_A3B: u32 = 1;
+
+pub const FLAG_HAS_VISION: u32 = 1 << 0;
+pub const FLAG_HAS_MTP: u32 = 1 << 1;
+pub const FLAG_INLINE_PLE: u32 = 1 << 2;
+
+pub const TENSOR_FLAG_NORM_FOLDED_PLUS_ONE: u32 = 1 << 0;
+pub const TENSOR_FLAG_VISION_SECTION: u32 = 1 << 1;
+
+pub const LORA_FLAG_FP32_WEIGHTS: u32 = 1 << 0;
+
+pub const PAGE_ALIGN: u64 = 4096;
+pub const SLAB_STRIDE_ALIGN: u32 = 256;
+pub const QUANT_GUARD_BYTES: usize = 16;
+pub const GROUP_SIZE: usize = 128;
+
+pub const HUFF_MAX_LEN: usize = 7;
+pub const HUFF_LUT_SIZE: usize = 1 << HUFF_MAX_LEN; // 128B
+
+/// Reference defaults used only when external schemas/tests do not supply an opened `W4mHeader`.
+/// Production runtime paths resolve exact layer counts, expert counts, and token IDs dynamically
+/// from `W4mHeader` and `config_json`.
+pub const NUM_TRUNK_LAYERS: usize = 40;
+pub const NUM_TOTAL_MOE_LAYERS: usize = 41; // 40 trunk + blk.40 MTP
+pub const DEFAULT_NUM_EXPERTS: usize = 256;
+pub const DEFAULT_TOP_K: usize = 8;
+pub const DEFAULT_HIDDEN_SIZE: usize = 2048;
+pub const DEFAULT_MOE_INTERMEDIATE: usize = 512;
+pub const DEFAULT_VOCAB_SIZE: usize = 248_320;
+pub const DEFAULT_PLE_EOS_TOKEN_ID: u32 = 248_044;
+pub const DEFAULT_IMAGE_TOKEN_ID: u32 = 248_056;
+pub const DEFAULT_PLE_NGRAM_SIZE: usize = 3;
+pub const DEFAULT_PLE_HEADS_PER_NGRAM: usize = 8;
+pub const DEFAULT_PLE_HEADS: usize = (DEFAULT_PLE_NGRAM_SIZE - 1) * DEFAULT_PLE_HEADS_PER_NGRAM; // 16
+pub const DEFAULT_TOTAL_L1_CAP: f32 = 7.5;
+
+#[inline]
+pub fn align_up_u64(value: u64, alignment: u64) -> u64 {
+    debug_assert!(alignment.is_power_of_two());
+    (value + alignment - 1) & !(alignment - 1)
+}
+
+#[inline]
+pub fn align_up_usize(value: usize, alignment: usize) -> usize {
+    debug_assert!(alignment.is_power_of_two());
+    (value + alignment - 1) & !(alignment - 1)
+}
+
+/// Exact `WeightCodec` enum matching `w4m_format.py`.
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WeightCodec {
+    Fp16 = 1,
+    Bf16 = 2,
+    Fp32 = 3,
+    Q8_0 = 10,
+    Q6K = 11,
+    MarlinW4 = 20,
+    MarlinW5 = 21,
+    HuffQ4 = 30,
+    HuffQ5MagSign = 31,
+}
+
+impl WeightCodec {
+    pub(crate) fn dense_block(self) -> Option<(usize, usize)> {
+        use crate::codec::{Q6_K_BLOCK_BYTES, Q6_K_BLOCK_SIZE, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_SIZE};
+        match self {
+            Self::Fp16 | Self::Bf16 => Some((1, 2)),
+            Self::Fp32 => Some((1, 4)),
+            Self::Q6K => Some((Q6_K_BLOCK_SIZE, Q6_K_BLOCK_BYTES)),
+            Self::Q8_0 => Some((Q8_0_BLOCK_SIZE, Q8_0_BLOCK_BYTES)),
+            _ => None,
+        }
+    }
+
+    pub fn from_u16(v: u16) -> Result<Self> {
+        match v {
+            1 => Ok(Self::Fp16),
+            2 => Ok(Self::Bf16),
+            3 => Ok(Self::Fp32),
+            10 => Ok(Self::Q8_0),
+            11 => Ok(Self::Q6K),
+            20 => Ok(Self::MarlinW4),
+            21 => Ok(Self::MarlinW5),
+            30 => Ok(Self::HuffQ4),
+            31 => Ok(Self::HuffQ5MagSign),
+            other => bail!("unknown WeightCodec id: {other}"),
+        }
+    }
+}
+
+/// Exact 512-byte `.w4m` v2 header (`<4s13I3Q16Q16Q11Q32s56s`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct W4mHeader {
+    pub magic: [u8; 4],
+    pub format_version: u32,
+    pub arch_id: u32,
+    pub flags: u32,
+    pub num_layers: u32,
+    pub num_total_moe_layers: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
+    pub hidden_size: u32,
+    pub moe_intermediate: u32,
+    pub vocab_size: u32,
+    pub ple_eos_token_id: u32,
+    pub image_token_id: u32,
+    pub _pad0: u32,
+    pub ple_multipliers: [u64; 3],
+    pub ple_head_offsets: [u64; 16],
+    pub ple_head_vocab_sizes: [u64; 16],
+    pub config_offset: u64,
+    pub config_bytes: u64,
+    pub tensor_dir_offset: u64,
+    pub tensor_dir_count: u64,
+    pub expert_index_offset: u64,
+    pub layer_max_slab_offset: u64,
+    pub codebook_offset: u64,
+    pub codebook_bytes: u64,
+    pub ple_offset: u64,
+    pub ple_bytes: u64,
+    pub total_file_bytes: u64,
+    pub header_blake3: [u8; 32],
+    pub _reserved: [u8; 56],
+}
+
+/// Exact 144-byte tensor directory entry (`<96sQQ4IHHIII`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TensorDesc {
+    pub name: [u8; 96],
+    pub file_offset: u64,
+    pub byte_len: u64,
+    pub shape: [u32; 4],
+    pub codec: u16,
+    pub ndim: u16,
+    pub flags: u32,
+    pub crc32: u32,
+    pub _pad: u32,
+}
+
+impl TensorDesc {
+    pub fn name_str(&self) -> Result<&str> {
+        let nul = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        std::str::from_utf8(&self.name[..nul]).context("invalid UTF-8 in TensorDesc.name")
+    }
+
+    pub fn dims(&self) -> &[u32] {
+        let n = (self.ndim as usize).min(4);
+        &self.shape[..n]
+    }
+}
+
+/// Exact 24-byte routed expert slab index entry (`<HHHHQII`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ExpertSlabEntry {
+    pub layer: u16,
+    pub expert_id: u16,
+    pub codec: u16,
+    pub codebook_id: u16,
+    pub file_offset: u64,
+    pub byte_len: u32,
+    pub slab_crc32: u32,
+}
+
+/// Exact 64-byte micro-header at the start of every `ExpertSlab` (`<10IHH5I`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct ExpertSlabHeader {
+    pub gate_up_scales_off: u32,
+    pub gate_up_tile_offs_off: u32,
+    pub gate_up_huff_off: u32,
+    pub gate_up_sign_off: u32,
+    pub down_scales_off: u32,
+    pub down_tile_offs_off: u32,
+    pub down_huff_off: u32,
+    pub down_sign_off: u32,
+    pub gate_up_words: u32,
+    pub down_words: u32,
+    pub codebook_id: u16,
+    pub codec: u16,
+    pub _reserved: [u32; 5],
+}
+
+/// Exact 128-byte `.w4lora` header (`<4s5Iff32sQQQ40s`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct W4LoraHeader {
+    pub magic: [u8; 4],
+    pub format_version: u32,
+    pub arch_id: u32,
+    pub flags: u32,
+    pub num_targets: u32,
+    pub max_rank: u32,
+    pub default_alpha: f32,
+    pub default_scale: f32,
+    pub base_model_blake3: [u8; 32],
+    pub index_offset: u64,
+    pub data_offset: u64,
+    pub total_file_bytes: u64,
+    pub _reserved: [u8; 40],
+}
+
+/// Exact 128-byte `.w4lora` target descriptor (`<96sQQIIHHf`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct W4LoraTargetDesc {
+    pub name: [u8; 96],
+    pub a_offset: u64,
+    pub b_offset: u64,
+    pub in_dim: u32,
+    pub out_dim: u32,
+    pub rank: u16,
+    pub dtype: u16,
+    pub scale: f32,
+}
+
+impl W4LoraTargetDesc {
+    pub fn name_str(&self) -> Result<&str> {
+        let nul = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
+        std::str::from_utf8(&self.name[..nul]).context("invalid UTF-8 in W4LoraTargetDesc.name")
+    }
+}
+
+/// Exact 128-byte `.w4cv` header (`<4s8IHHf32s5Q12s`).
+///
+/// NOTE: Python `struct.pack("<4s8IHHf32s5Q12s")` places the 5 `u64` fields at
+/// byte offset `76` (NOT 8-byte aligned!). We decode/encode with explicit
+/// little-endian byte helpers to guarantee 0 hidden padding and 0 UB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct W4CvHeader {
+    pub magic: [u8; 4],
+    pub format_version: u32,
+    pub arch_id: u32,
+    pub flags: u32,
+    pub layer_start: u32,
+    pub layer_end_inclusive: u32,
+    pub num_layers: u32,
+    pub num_emotions: u32,
+    pub hidden_size: u32,
+    pub dtype: u16,
+    pub _pad0: u16,
+    pub default_total_l1_cap: f32,
+    pub base_model_blake3: [u8; 32],
+    pub names_offset: u64,
+    pub names_bytes: u64,
+    pub data_offset: u64,
+    pub data_bytes: u64,
+    pub total_file_bytes: u64,
+    pub _reserved: [u8; 12],
+}
+
+impl W4CvHeader {
+    pub const SIZE: usize = 128;
+
+    pub fn from_le_bytes(buf: &[u8]) -> Result<Self> {
+        if buf.len() < Self::SIZE {
+            bail!("W4CvHeader needs {} bytes, got {}", Self::SIZE, buf.len());
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+        let u16_at = |o: usize| u16::from_le_bytes(buf[o..o + 2].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+        let f32_at = |o: usize| f32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+
+        let magic: [u8; 4] = buf[0..4].try_into().unwrap();
+        if u32_at(4) != W4M_FORMAT_VERSION || u32_at(8) != ARCH_ID_QWEN4_35B_A3B { bail!("unsupported .w4cv version or architecture"); }
+        if magic != W4CV_MAGIC {
+            bail!("invalid W4CvHeader magic: {magic:?}");
+        }
+        let base_model_blake3: [u8; 32] = buf[44..76].try_into().unwrap();
+        let _reserved: [u8; 12] = buf[116..128].try_into().unwrap();
+        Ok(Self {
+            magic,
+            format_version: u32_at(4),
+            arch_id: u32_at(8),
+            flags: u32_at(12),
+            layer_start: u32_at(16),
+            layer_end_inclusive: u32_at(20),
+            num_layers: u32_at(24),
+            num_emotions: u32_at(28),
+            hidden_size: u32_at(32),
+            dtype: u16_at(36),
+            _pad0: u16_at(38),
+            default_total_l1_cap: f32_at(40),
+            base_model_blake3,
+            names_offset: u64_at(76),
+            names_bytes: u64_at(84),
+            data_offset: u64_at(92),
+            data_bytes: u64_at(100),
+            total_file_bytes: u64_at(108),
+            _reserved,
+        })
+    }
+
+    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..4].copy_from_slice(&self.magic);
+        b[4..8].copy_from_slice(&self.format_version.to_le_bytes());
+        b[8..12].copy_from_slice(&self.arch_id.to_le_bytes());
+        b[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        b[16..20].copy_from_slice(&self.layer_start.to_le_bytes());
+        b[20..24].copy_from_slice(&self.layer_end_inclusive.to_le_bytes());
+        b[24..28].copy_from_slice(&self.num_layers.to_le_bytes());
+        b[28..32].copy_from_slice(&self.num_emotions.to_le_bytes());
+        b[32..36].copy_from_slice(&self.hidden_size.to_le_bytes());
+        b[36..38].copy_from_slice(&self.dtype.to_le_bytes());
+        b[38..40].copy_from_slice(&self._pad0.to_le_bytes());
+        b[40..44].copy_from_slice(&self.default_total_l1_cap.to_le_bytes());
+        b[44..76].copy_from_slice(&self.base_model_blake3);
+        b[76..84].copy_from_slice(&self.names_offset.to_le_bytes());
+        b[84..92].copy_from_slice(&self.names_bytes.to_le_bytes());
+        b[92..100].copy_from_slice(&self.data_offset.to_le_bytes());
+        b[100..108].copy_from_slice(&self.data_bytes.to_le_bytes());
+        b[108..116].copy_from_slice(&self.total_file_bytes.to_le_bytes());
+        b[116..128].copy_from_slice(&self._reserved);
+        b
+    }
+}
+
+// Compile-time binary layout parity assertions against w4m_format.py
+const _: () = assert!(std::mem::size_of::<W4mHeader>() == 512);
+const _: () = assert!(std::mem::size_of::<TensorDesc>() == 144);
+const _: () = assert!(std::mem::size_of::<ExpertSlabEntry>() == 24);
+const _: () = assert!(std::mem::size_of::<ExpertSlabHeader>() == 64);
+const _: () = assert!(std::mem::size_of::<W4LoraHeader>() == 128);
+const _: () = assert!(std::mem::size_of::<W4LoraTargetDesc>() == 128);
+const _: () = assert!(W4CvHeader::SIZE == 128);
+
+// All fields are integer/byte arrays with zero hidden padding in #[repr(C)].
+unsafe impl Zeroable for W4mHeader {}
+unsafe impl Pod for W4mHeader {}
+unsafe impl Zeroable for TensorDesc {}
+unsafe impl Pod for TensorDesc {}
+// The 128-byte C layouts contain only byte arrays, integers and IEEE
+// floats. Their field widths sum to the exact struct sizes asserted above.
+unsafe impl Zeroable for W4LoraHeader {}
+unsafe impl Pod for W4LoraHeader {}
+unsafe impl Zeroable for W4LoraTargetDesc {}
+unsafe impl Pod for W4LoraTargetDesc {}
+
+// ---------------------------------------------------------------------------
+// W4mFile reader (mmap metadata + coalesced 4KB expert slab reader)
+// ---------------------------------------------------------------------------
+
+pub struct W4mFile {
+    #[cfg(not(cpu_only))]
+    pub(crate) source_path: std::path::PathBuf,
+    file: parking_lot::Mutex<File>,
+    mmap: Mmap,
+    pub header: W4mHeader,
+    pub config_json: serde_json::Value,
+    pub tensors: Vec<TensorDesc>,
+    tensor_map: HashMap<String, usize>,
+    pub expert_index: Vec<ExpertSlabEntry>,
+    pub layer_max_slab_bytes: [u32; NUM_TOTAL_MOE_LAYERS],
+}
+
+impl W4mFile {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path_ref = path.as_ref();
+        let file = File::open(path_ref)
+            .with_context(|| format!("failed to open .w4m file: {}", path_ref.display()))?;
+        let meta = file.metadata()?;
+        let mmap = unsafe { Mmap::map(&file)? };
+        if mmap.len() < 512 {
+            bail!(".w4m file too small: {} bytes", mmap.len());
+        }
+        let header: W4mHeader = *bytemuck::from_bytes(&mmap[0..512]);
+        if header.magic != W4M_MAGIC {
+            bail!("invalid .w4m magic: {:?}", header.magic);
+        }
+        if header.format_version != W4M_FORMAT_VERSION {
+            bail!(
+                "unsupported .w4m format_version: {} (expected {})",
+                header.format_version,
+                W4M_FORMAT_VERSION
+            );
+        }
+        if header.total_file_bytes != meta.len() {
+            bail!(
+                ".w4m file size mismatch: header={}, disk={}",
+                header.total_file_bytes,
+                meta.len()
+            );
+        }
+
+        let layers = u64::from(header.num_total_moe_layers);
+        let experts = u64::from(header.num_experts);
+        if header.arch_id != ARCH_ID_QWEN4_35B_A3B || !(1..=41).contains(&layers)
+            || !(1..=256).contains(&experts) || header.codebook_bytes != layers * HUFF_LUT_SIZE as u64 {
+            bail!("invalid W4M architecture or directory dimensions");
+        }
+        if header.ple_bytes != 0 || header.ple_multipliers != [0;3] || header.ple_head_offsets != [0;16] || header.ple_head_vocab_sizes != [0;16] {
+            for (&off, &size) in header.ple_head_offsets.iter().zip(&header.ple_head_vocab_sizes) {
+                validate_ple_extent(off, size)?;
+            }
+        }
+        let mut cursor = PAGE_ALIGN;
+        let mut section = |offset: u64, bytes: u64| -> Result<()> {
+            if offset != cursor || offset.checked_add(bytes).is_none_or(|end| end > meta.len()) {
+                bail!("invalid W4M section at {offset}, expected {cursor}, size {bytes}");
+            }
+            cursor = align_up_u64(offset + bytes, PAGE_ALIGN);
+            Ok(())
+        };
+        section(header.config_offset,header.config_bytes)?;
+        section(header.tensor_dir_offset,header.tensor_dir_count.checked_mul(144).context("tensor directory overflow")?)?;
+        section(header.expert_index_offset,layers*experts*24)?;
+        section(header.layer_max_slab_offset,layers*4)?;
+        section(header.codebook_offset,header.codebook_bytes)?;
+        // Parse config JSON
+        let cfg_start = header.config_offset as usize;
+        let cfg_end = cfg_start + header.config_bytes as usize;
+        if cfg_end > mmap.len() {
+            bail!("config section out of bounds");
+        }
+        let config_json: serde_json::Value = if header.config_bytes > 0 {
+            serde_json::from_slice(&mmap[cfg_start..cfg_end])
+                .context("failed to parse ModelConfigJson in .w4m")?
+        } else {
+            serde_json::Value::Object(Default::default())
+        };
+
+        // Parse tensor directory
+        let td_start = header.tensor_dir_offset as usize;
+        let td_count = header.tensor_dir_count as usize;
+        let td_bytes = td_count * std::mem::size_of::<TensorDesc>();
+        if td_start + td_bytes > mmap.len() {
+            bail!("tensor directory out of bounds");
+        }
+        let mut tensors = Vec::with_capacity(td_count);
+        let mut tensor_map = HashMap::with_capacity(td_count);
+        for i in 0..td_count {
+            let off = td_start + i * std::mem::size_of::<TensorDesc>();
+            let desc: TensorDesc =
+                bytemuck::pod_read_unaligned(&mmap[off..off + std::mem::size_of::<TensorDesc>()]);
+            let name = desc.name_str()?.to_string();
+            if desc.ndim > 4 || desc.byte_len == 0 || name.is_empty() || tensor_map.insert(name, i).is_some() {
+                bail!("invalid or duplicate tensor at index {i}");
+            }
+            let n=desc.dims().iter().try_fold(1u64, |n,&d| n.checked_mul(d.into())).context("tensor shape overflow")?;
+            let expected = WeightCodec::from_u16(desc.codec)?.dense_block().and_then(|(width, bytes)| {
+                let width = width as u64;
+                (n % width == 0).then_some(n / width)?.checked_mul(bytes as u64)
+            });
+            if desc.ndim==0 || expected!=Some(desc.byte_len) { bail!("tensor shape/byte length mismatch at {i}"); }
+            section(desc.file_offset, desc.byte_len)?;
+            tensors.push(desc);
+        }
+
+        // Parse expert index (num_total_moe_layers * num_experts)
+        let n_entries = (header.num_total_moe_layers as usize) * (header.num_experts as usize);
+        let ex_start = header.expert_index_offset as usize;
+        let ex_bytes = n_entries * std::mem::size_of::<ExpertSlabEntry>();
+        if ex_start + ex_bytes > mmap.len() {
+            bail!("expert index out of bounds");
+        }
+        let mut expert_index = Vec::with_capacity(n_entries);
+        for i in 0..n_entries {
+            let off = ex_start + i * std::mem::size_of::<ExpertSlabEntry>();
+            let entry: ExpertSlabEntry = bytemuck::pod_read_unaligned(
+                &mmap[off..off + std::mem::size_of::<ExpertSlabEntry>()],
+            );
+            if (entry.layer as usize, entry.expert_id as usize) != (i / experts as usize, i % experts as usize)
+                || entry.byte_len < 80 || entry.byte_len % 16 != 0 || u64::from(entry.codebook_id) >= layers
+                || !matches!(WeightCodec::from_u16(entry.codec)?,WeightCodec::HuffQ4|WeightCodec::HuffQ5MagSign|WeightCodec::MarlinW4|WeightCodec::MarlinW5) {
+                bail!("invalid expert index entry {i}");
+            }
+            section(entry.file_offset, entry.byte_len.into())?;
+            expert_index.push(entry);
+        }
+
+        // Parse layer_max_slab_bytes[41]
+        let mut layer_max_slab_bytes = [0u32; NUM_TOTAL_MOE_LAYERS];
+        let lms_start = header.layer_max_slab_offset as usize;
+        for (l, dst) in layer_max_slab_bytes.iter_mut().take(layers as usize).enumerate() {
+            let off = lms_start + l * 4;
+            *dst = u32::from_le_bytes(mmap[off..off + 4].try_into().unwrap());
+        }
+        for e in &expert_index {
+            let stride = layer_max_slab_bytes[e.layer as usize];
+            if stride % SLAB_STRIDE_ALIGN != 0 || stride < e.byte_len {
+                bail!("invalid layer {} slab stride",e.layer);
+            }
+        }
+        if header.flags & FLAG_INLINE_PLE != 0 {
+            if header.ple_bytes == 0 { bail!("empty inline PLE"); }
+            section(header.ple_offset,header.ple_bytes)?;
+        } else if header.ple_offset != 0 { bail!("unexpected inline PLE offset"); }
+        if cursor != meta.len() { bail!("invalid W4M padded size"); }
+        Ok(Self {
+            #[cfg(not(cpu_only))]
+            source_path: path_ref.to_owned(),
+            file: parking_lot::Mutex::new(file),
+            mmap,
+            header,
+            config_json,
+            tensors,
+            tensor_map,
+            expert_index,
+            layer_max_slab_bytes,
+        })
+    }
+
+    pub fn tensor_desc(&self, name: &str) -> Option<&TensorDesc> {
+        self.tensor_map.get(name).map(|&i| &self.tensors[i])
+    }
+
+    pub fn tensor_bytes(&self, desc: &TensorDesc) -> Result<&[u8]> {
+        let start = desc.file_offset as usize;
+        let end = start.checked_add(desc.byte_len as usize).context("section overflow")?;
+        if end > self.mmap.len() {
+            bail!("tensor out of bounds: {start}..{end} > {}", self.mmap.len());
+        }
+        Ok(&self.mmap[start..end])
+    }
+
+    pub fn codebooks_bytes(&self) -> Result<&[u8]> {
+        let start = self.header.codebook_offset as usize;
+        let end = start.checked_add(self.header.codebook_bytes as usize).context("section overflow")?;
+        if end > self.mmap.len() {
+            bail!("codebook section out of bounds");
+        }
+        Ok(&self.mmap[start..end])
+    }
+
+    pub fn expert_entry(&self, layer: usize, expert_id: usize) -> Option<&ExpertSlabEntry> {
+        let stride = self.header.num_experts as usize;
+        if expert_id >= stride || layer >= self.header.num_total_moe_layers as usize { return None; }
+        let idx = layer * stride + expert_id;
+        self.expert_index.get(idx)
+    }
+
+    pub fn expert_slab_bytes(&self, entry: &ExpertSlabEntry) -> Result<&[u8]> {
+        let start = entry.file_offset as usize;
+        let end = start.checked_add(entry.byte_len as usize).context("section overflow")?;
+        if end > self.mmap.len() {
+            bail!(
+                "expert slab ({}, {}) out of bounds: {start}..{end} > {}",
+                entry.layer,
+                entry.expert_id,
+                self.mmap.len()
+            );
+        }
+        Ok(&self.mmap[start..end])
+    }
+
+    /// Coalesced 4096B-aligned batch reader for expert slabs (merges adjacent ranges
+    /// separated by <= `gap_merge_bytes` to maximize NVMe sequential bandwidth).
+    pub fn read_expert_slabs_coalesced(
+        &self,
+        requests: &[(u16, u16)],
+        gap_merge_bytes: u64,
+    ) -> Result<Vec<Vec<u8>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut items: Vec<(usize, u64, u64)> = requests
+            .iter()
+            .enumerate()
+            .map(|(i, &(l, e))| {
+                let entry = self
+                    .expert_entry(l as usize, e as usize)
+                    .with_context(|| format!("missing expert ({l}, {e})"))?;
+                Ok((i, entry.file_offset, entry.byte_len as u64))
+            })
+            .collect::<Result<_>>()?;
+        items.sort_by_key(|x| x.1);
+
+        // Build merged 4096B-aligned read spans
+        struct Span {
+            start: u64,
+            end: u64,
+            members: Vec<(usize, u64, u64)>,
+        }
+        let mut spans: Vec<Span> = Vec::new();
+        for (orig_idx, off, len) in items {
+            let aligned_end = align_up_u64(off + len, PAGE_ALIGN);
+            if let Some(last) = spans.last_mut() {
+                if off <= last.end.saturating_add(gap_merge_bytes) {
+                    last.end = last.end.max(aligned_end);
+                    last.members.push((orig_idx, off, len));
+                    continue;
+                }
+            }
+            spans.push(Span {
+                start: off,
+                end: aligned_end,
+                members: vec![(orig_idx, off, len)],
+            });
+        }
+
+        let mut file = self.file.lock();
+        let file_len = file.metadata()?.len();
+        let mut results: Vec<Vec<u8>> = vec![Vec::new(); requests.len()];
+        let mut scratch = Vec::new();
+
+        for span in spans {
+            for &(orig_idx, off, len) in &span.members {
+                let mem_end = off
+                    .checked_add(len)
+                    .with_context(|| format!("expert slab request #{orig_idx} range overflow"))?;
+                if mem_end > file_len {
+                    bail!(
+                        "expert slab request #{orig_idx} out of bounds: {off}..{mem_end} > file_len {file_len}"
+                    );
+                }
+            }
+            if span.start > file_len {
+                bail!("coalesced span start {} > file_len {file_len}", span.start);
+            }
+            let read_end = span.end.min(file_len);
+            let read_len_u64 = read_end
+                .checked_sub(span.start)
+                .context("coalesced span read range underflow")?;
+            let read_len = usize::try_from(read_len_u64).context("coalesced span size overflow")?;
+            scratch.resize(read_len, 0);
+            file.seek(SeekFrom::Start(span.start))?;
+            file.read_exact(&mut scratch)?;
+            for (orig_idx, off, len) in span.members {
+                let rel_u64 = off
+                    .checked_sub(span.start)
+                    .context("coalesced member offset before span start")?;
+                let rel = usize::try_from(rel_u64).context("coalesced member rel overflow")?;
+                let len_u = usize::try_from(len).context("coalesced member len overflow")?;
+                let rel_end = rel
+                    .checked_add(len_u)
+                    .context("coalesced member end overflow")?;
+                let slice = scratch.get(rel..rel_end).with_context(|| {
+                    format!(
+                        "coalesced read buffer too short for request #{orig_idx}: {rel}..{rel_end} > {}",
+                        scratch.len()
+                    )
+                })?;
+                results[orig_idx] = slice.to_vec();
+            }
+        }
+        Ok(results)
+    }
+
+    /// Compute BLAKE3 digest matching `pack_w4m.py`: covers byte range
+    /// `[0 .. align_up(codebook_offset + codebook_bytes, PAGE_ALIGN))` with
+    /// `W4mHeader.header_blake3` zeroed.
+    pub fn verify_header_blake3(&self) -> Result<()> {
+        let mut h = self.header;
+        h.header_blake3 = [0u8; 32];
+        let meta_end = align_up_u64(
+            self.header.codebook_offset + self.header.codebook_bytes,
+            PAGE_ALIGN,
+        ) as usize;
+        if meta_end > self.mmap.len() || meta_end < 512 {
+            bail!("metadata region out of bounds for BLAKE3 check: {meta_end} > {}", self.mmap.len());
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(bytemuck::bytes_of(&h));
+        hasher.update(&self.mmap[512..meta_end]);
+        let got = *hasher.finalize().as_bytes();
+        if got != self.header.header_blake3 {
+            bail!("W4mHeader BLAKE3 mismatch");
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TaskMaskTable (schema_version = 2) & ActiveUnionPlan
+// ---------------------------------------------------------------------------
+
+/// Strongly typed 3-family decoupling for `(her_lang, his_lang)` mask selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TaskFamily {
+    /// Family A: `speech` / `vision` / `act` / `profile` / `reflect` / `episodic_bridge`.
+    /// Bound to `(her_lang, his_lang)` via `think_{her}_in_{his}.mask.json`.
+    Think,
+    /// Family B: `listen` / `calculator`.
+    /// Bound ONLY to `his_lang` via `listen_his_{his}.mask.json` (retained across `her_lang` switch!).
+    Listen,
+    /// Family C: `subtitle`.
+    /// Loaded ONLY when `her_lang != his_lang` via `subtitle_{her}_to_{his}.mask.json`.
+    Subtitle,
+}
+
+impl TaskFamily {
+    pub fn from_task_name(name: &str) -> Self {
+        let t = name.trim();
+        if t == "subtitle" || t.starts_with("subtitle_") {
+            Self::Subtitle
+        } else if matches!(t, "listen" | "calculator") || t.starts_with("listen_his_") {
+            Self::Listen
+        } else {
+            Self::Think
+        }
+    }
+
+    pub fn is_structured_think(task_name: &str) -> bool {
+        matches!(
+            task_name.trim(),
+            "act" | "profile" | "profile_single_pass" | "reflect" | "episodic_bridge"
+        )
+    }
+
+    pub fn is_speech(task_name: &str) -> bool {
+        let t = task_name.trim();
+        t == "speech" || t.starts_with("speech_")
+    }
+
+    pub fn is_vision(task_name: &str) -> bool {
+        let t = task_name.trim();
+        t == "vision" || t.starts_with("vision_")
+    }
+
+    /// Foreground dialogue channels: `speech` and `vision` emit `{inner_thought, voice, body}` and share the persona LoRA.
+    pub fn is_dialogue(task_name: &str) -> bool {
+        Self::is_speech(task_name) || Self::is_vision(task_name) || matches!(task_name.trim(), "blind" | "blind_zh" | "blind_ja" | "blind_en")
+    }
+}
+
+/// Strongly typed LoRA adapter family for hard isolation in `ActiveLoraSlots[4]`.
+/// Replaces ambiguous string matching (and completely forbids `binding == "all"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoraFamily {
+    /// Unified `Think` family adapter (`think_{her}_in_{his}`).
+    /// Allowed on ALL Family A tasks (`speech`/`vision`/`act`/`profile`/`reflect`/`episodic_bridge`),
+    /// HARD-BLOCKED from `Listen` and `Subtitle`!
+    Think,
+    /// Pure conversational persona/style adapter (e.g. `lpfchan_ja`).
+    /// Allowed ONLY on dialogue tasks (`speech`/`speech_*` and `vision`/`vision_*`).
+    /// HARD-BLOCKED from `Subtitle`, `Listen`, and structured `Think` tasks!
+    SpeechPersona,
+    /// Structured JSON/tool adapter for `Think` family (`act`/`profile`/`profile_single_pass`/`reflect`/`episodic_bridge`).
+    /// HARD-BLOCKED from `Subtitle` and `Listen`!
+    ThinkStructured,
+    /// `his_lang`-only comprehension adapter (`listen`/`calculator`).
+    /// HARD-BLOCKED from `Think` and `Subtitle`!
+    ListenHis,
+    /// Route B translation adapter (`subtitle`).
+    /// HARD-BLOCKED from `Think` and `Listen`!
+    Subtitle,
+}
+
+impl LoraFamily {
+    pub fn allows_task(self, task_id: &str) -> bool {
+        let fam = TaskFamily::from_task_name(task_id);
+        match self {
+            Self::Think => fam == TaskFamily::Think,
+            Self::SpeechPersona => fam == TaskFamily::Think && TaskFamily::is_dialogue(task_id),
+            Self::ThinkStructured => {
+                fam == TaskFamily::Think && TaskFamily::is_structured_think(task_id)
+            }
+            Self::ListenHis => fam == TaskFamily::Listen,
+            Self::Subtitle => fam == TaskFamily::Subtitle,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TaskId(pub String);
+
+impl TaskId {
+    /// Routing depends on the current visual input, never on natural-language content.
+    pub fn dialogue(her: &str, visual_requested: bool, visual_seen: bool) -> Self {
+        Self(if visual_seen {
+            "vision".into()
+        } else if visual_requested {
+            "blind".into()
+        } else {
+            format!("speech_{her}")
+        })
+    }
+
+    pub fn family(&self) -> TaskFamily {
+        TaskFamily::from_task_name(&self.0)
+    }
+
+    pub fn default_weight(&self) -> f32 {
+        let s = self.0.as_str();
+        if s.starts_with("speech_") || s.starts_with("think_") {
+            0.75
+        } else if s == "listen" || s.starts_with("listen_his_") {
+            0.05
+        } else if s == "act" {
+            0.05
+        } else if s == "subtitle" || s.starts_with("subtitle_") {
+            0.08
+        } else {
+            0.07 / 6.0
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LayerMaskJson {
+    pub layer: usize,
+    pub keep_experts: Vec<u16>,
+    #[serde(default)]
+    pub expert_mass: Vec<f32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TaskMaskFileJson {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub base_model_blake3: String,
+    pub language: String,
+    pub task_id: String,
+    pub layers: Vec<LayerMaskJson>,
+    /// Optional KL-distilled per-layer router bias (40x256 or 41x256 FP32 -> stored as FP16 on GPU).
+    #[serde(default)]
+    pub router_bias: Option<Vec<Vec<f32>>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TaskMaskTable {
+    pub language: String,
+    pub task_id: TaskId,
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub bitmasks: Vec<[u64; 4]>,
+    pub masses: Vec<Vec<(u16, f32)>>,
+    pub router_bias: Option<Vec<Vec<u16>>>,
+}
+
+impl TaskMaskTable {
+    pub fn from_json(parsed: TaskMaskFileJson) -> Result<Self> {
+        let inferred_layers = parsed.layers.len();
+        let inferred_trunk = inferred_layers.saturating_sub(1).max(1);
+        Self::from_json_with_shape(parsed, inferred_trunk, inferred_layers, DEFAULT_NUM_EXPERTS)
+    }
+
+    pub fn from_json_for_header(parsed: TaskMaskFileJson, header: &W4mHeader) -> Result<Self> {
+        Self::from_json_with_shape(
+            parsed,
+            header.num_layers as usize,
+            header.num_total_moe_layers as usize,
+            header.num_experts as usize,
+        )
+    }
+
+    pub fn from_json_with_shape(
+        parsed: TaskMaskFileJson,
+        num_trunk_layers: usize,
+        num_total_moe_layers: usize,
+        num_experts: usize,
+    ) -> Result<Self> {
+        if parsed.schema_version != 2 {
+            bail!(
+                "unsupported mask schema_version {} (expected 2)",
+                parsed.schema_version
+            );
+        }
+        if num_total_moe_layers == 0 || num_experts == 0 || num_experts > 256 {
+            bail!(
+                "invalid mask shape: layers={num_total_moe_layers}, experts={num_experts}"
+            );
+        }
+        if parsed.layers.len() != num_total_moe_layers {
+            bail!(
+                "mask {} must contain exactly {} layers, got {}",
+                parsed.task_id,
+                num_total_moe_layers,
+                parsed.layers.len()
+            );
+        }
+        let mut bitmasks = vec![[0u64; 4]; num_total_moe_layers];
+        let mut masses: Vec<Vec<(u16, f32)>> = vec![Vec::new(); num_total_moe_layers];
+
+        let mut seen = vec![false; num_total_moe_layers];
+        for lm in parsed.layers {
+            if lm.layer >= num_total_moe_layers {
+                bail!("invalid layer index {} in mask {}", lm.layer, parsed.task_id);
+            }
+            if std::mem::replace(&mut seen[lm.layer], true) || lm.keep_experts.is_empty() {
+                bail!("duplicate or empty mask layer {}", lm.layer);
+            }
+            if lm.expert_mass.len() != lm.keep_experts.len() {
+                bail!(
+                    "layer {} expert_mass len ({}) != keep_experts len ({})",
+                    lm.layer,
+                    lm.expert_mass.len(),
+                    lm.keep_experts.len()
+                );
+            }
+            for (i, &eid) in lm.keep_experts.iter().enumerate() {
+                if eid as usize >= num_experts {
+                    bail!("expert_id {eid} out of range 0..{}", num_experts - 1);
+                }
+                let word = &mut bitmasks[lm.layer][(eid as usize) >> 6];
+                let bit = 1u64 << (eid & 63);
+                let mass = lm.expert_mass[i];
+                if *word & bit != 0 || !mass.is_finite() || mass < 0.0 {
+                    bail!("duplicate expert or invalid mass at layer {} expert {eid}", lm.layer);
+                }
+                *word |= bit;
+                masses[lm.layer].push((eid, mass));
+            }
+        }
+        let router_bias = if let Some(rows) = parsed.router_bias {
+            if rows.len() != num_trunk_layers && rows.len() != num_total_moe_layers {
+                bail!(
+                    "mask {} router_bias must have {} or {} layers, got {}",
+                    parsed.task_id,
+                    num_trunk_layers,
+                    num_total_moe_layers,
+                    rows.len()
+                );
+            }
+            let mut tbl = vec![vec![0u16; num_experts]; num_total_moe_layers];
+            for (l, row) in rows.iter().enumerate() {
+                if row.len() != num_experts {
+                    bail!(
+                        "mask {} router_bias layer {l} len {} != {}",
+                        parsed.task_id,
+                        row.len(),
+                        num_experts
+                    );
+                }
+                for (e, &v) in row.iter().enumerate() {
+                    if !v.is_finite() {
+                        bail!("mask {} router_bias non-finite value at ({l}, {e})", parsed.task_id);
+                    }
+                    let h = crate::codec::f32_to_f16(v);
+                    if (h & 0x7c00) == 0x7c00 {
+                        bail!(
+                            "mask {} router_bias overflows FP16 at layer {l} expert {e}: {v}",
+                            parsed.task_id
+                        );
+                    }
+                    tbl[l][e] = h;
+                }
+            }
+            Some(tbl)
+        } else {
+            None
+        };
+        Ok(Self {
+            language: parsed.language,
+            task_id: TaskId(parsed.task_id),
+            num_layers: num_total_moe_layers,
+            num_experts,
+            bitmasks,
+            masses,
+            router_bias,
+        })
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let raw = std::fs::read_to_string(path.as_ref())
+            .with_context(|| format!("failed to read mask file {}", path.as_ref().display()))?;
+        let parsed: TaskMaskFileJson = serde_json::from_str(&raw)?;
+        Self::from_json(parsed)
+    }
+
+    pub fn load_for_header(path: impl AsRef<Path>, header: &W4mHeader) -> Result<Self> {
+        let raw = std::fs::read_to_string(path.as_ref())
+            .with_context(|| format!("failed to read mask file {}", path.as_ref().display()))?;
+        let parsed: TaskMaskFileJson = serde_json::from_str(&raw)?;
+        Self::from_json_for_header(parsed, header)
+    }
+
+    /// Build a full-expert identity mask for arbitrary model layer/expert dimensions.
+    pub fn full_identity_with_shape(
+        language: &str,
+        task_id: &str,
+        num_layers: usize,
+        num_experts: usize,
+    ) -> Self {
+        let mut mask_row = [0u64; 4];
+        for e in 0..num_experts.min(256) {
+            mask_row[e >> 6] |= 1u64 << (e & 63);
+        }
+        let bitmasks = vec![mask_row; num_layers];
+        let uniform = if num_experts > 0 { 1.0f32 / num_experts as f32 } else { 0.0 };
+        let masses = (0..num_layers)
+            .map(|_| (0..num_experts as u16).map(|e| (e, uniform)).collect())
+            .collect();
+        Self {
+            language: language.to_string(),
+            task_id: TaskId(task_id.to_string()),
+            num_layers,
+            num_experts,
+            bitmasks,
+            masses,
+            router_bias: None,
+        }
+    }
+
+    /// Build a full-expert identity mask using default Qwen4-35B dimensions (for tests & golden checks).
+    pub fn full_identity(language: &str, task_id: &str) -> Self {
+        Self::full_identity_with_shape(language, task_id, NUM_TOTAL_MOE_LAYERS, DEFAULT_NUM_EXPERTS)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UnionDiff {
+    pub evict: Vec<(u16, u16)>,
+    pub load: Vec<(u16, u16)>,
+    pub kept_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveUnionPlan {
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub layer_union_experts: Vec<Vec<u16>>,
+    pub global_to_pool_slot: Vec<Vec<i16>>,
+    pub task_bitmasks: HashMap<TaskId, Vec<[u64; 4]>>,
+    pub task_router_bias: HashMap<TaskId, Vec<Vec<u16>>>,
+    pub layer_weighted_mass: Vec<Vec<(u16, f32)>>,
+}
+
+impl ActiveUnionPlan {
+    pub fn build(
+        tables: &[TaskMaskTable],
+        task_weights: Option<&HashMap<TaskId, f32>>,
+    ) -> Result<Self> {
+        let num_layers = tables.first().map(|t| t.num_layers).unwrap_or(NUM_TOTAL_MOE_LAYERS);
+        let num_experts = tables.first().map(|t| t.num_experts).unwrap_or(DEFAULT_NUM_EXPERTS);
+        let mut active_lang: Option<&str> = None;
+        let mut seen_tasks: HashSet<&TaskId> = HashSet::with_capacity(tables.len());
+        for t in tables {
+            if t.num_layers != num_layers || t.num_experts != num_experts {
+                bail!(
+                    "ActiveUnionPlan::build mismatched shapes: ({}, {}) vs ({}, {}) for task '{}'",
+                    num_layers,
+                    num_experts,
+                    t.num_layers,
+                    t.num_experts,
+                    t.task_id.0
+                );
+            }
+            let lang = t.language.trim();
+            match active_lang {
+                None => active_lang = Some(lang),
+                Some(prev) if !prev.eq_ignore_ascii_case(lang) => {
+                    bail!(
+                        "ActiveUnionPlan::build mixed languages: '{prev}' vs '{lang}' (task '{}')",
+                        t.task_id.0
+                    );
+                }
+                _ => {}
+            }
+            if !seen_tasks.insert(&t.task_id) {
+                bail!(
+                    "ActiveUnionPlan::build duplicate task_id '{}' in language '{lang}'",
+                    t.task_id.0
+                );
+            }
+        }
+
+        let mut layer_union_experts: Vec<Vec<u16>> = vec![Vec::new(); num_layers];
+        let mut global_to_pool_slot = vec![vec![-1i16; num_experts]; num_layers];
+        let mut task_bitmasks = HashMap::new();
+        let mut task_router_bias = HashMap::new();
+        let mut layer_weighted_mass: Vec<Vec<(u16, f32)>> = vec![Vec::new(); num_layers];
+
+        let mut score_acc = vec![vec![0.0f32; num_experts]; num_layers];
+        let mut present = vec![vec![false; num_experts]; num_layers];
+
+        for t in tables {
+            task_bitmasks.insert(t.task_id.clone(), t.bitmasks.clone());
+            if let Some(ref bias) = t.router_bias {
+                task_router_bias.insert(t.task_id.clone(), bias.clone());
+            }
+            let w = task_weights
+                .and_then(|m| m.get(&t.task_id).copied())
+                .unwrap_or_else(|| t.task_id.default_weight());
+            for l in 0..num_layers {
+                for &(eid, mass) in &t.masses[l] {
+                    present[l][eid as usize] = true;
+                    score_acc[l][eid as usize] += w * mass;
+                }
+            }
+        }
+
+        for l in 0..num_layers {
+            let mut union = Vec::new();
+            let mut weighted = Vec::new();
+            for e in 0..num_experts {
+                if present[l][e] {
+                    let slot = union.len() as i16;
+                    global_to_pool_slot[l][e] = slot;
+                    union.push(e as u16);
+                    weighted.push((e as u16, score_acc[l][e]));
+                }
+            }
+            weighted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            layer_union_experts[l] = union;
+            layer_weighted_mass[l] = weighted;
+        }
+
+        Ok(Self {
+            num_layers,
+            num_experts,
+            layer_union_experts,
+            global_to_pool_slot,
+            task_bitmasks,
+            task_router_bias,
+            layer_weighted_mass,
+        })
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    pub fn num_experts(&self) -> usize {
+        self.num_experts
+    }
+
+    pub fn total_union_experts(&self) -> usize {
+        self.layer_union_experts.iter().map(|v| v.len()).sum()
+    }
+
+    /// Compute exact `(diff_evict, diff_load)` for atomic language hot-switch (`zh <-> ja`).
+    pub fn diff_against(&self, new_plan: &ActiveUnionPlan) -> UnionDiff {
+        let mut evict = Vec::new();
+        let mut load = Vec::new();
+        let mut kept_count = 0usize;
+        let max_layers = self.layer_union_experts.len().max(new_plan.layer_union_experts.len());
+        for l in 0..max_layers {
+            let old_l = self.layer_union_experts.get(l).map(Vec::as_slice).unwrap_or(&[]);
+            let new_l = new_plan.layer_union_experts.get(l).map(Vec::as_slice).unwrap_or(&[]);
+            let old_set: HashSet<u16> = old_l.iter().copied().collect();
+            let new_set: HashSet<u16> = new_l.iter().copied().collect();
+            for &e in old_l {
+                if new_set.contains(&e) {
+                    kept_count += 1;
+                } else {
+                    evict.push((l as u16, e));
+                }
+            }
+            for &e in new_l {
+                if !old_set.contains(&e) {
+                    load.push((l as u16, e));
+                }
+            }
+        }
+        UnionDiff {
+            evict,
+            load,
+            kept_count,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact uint64 PLE 2-gram / 3-gram 16-head hashing (matches w4m_format.py)
+// ---------------------------------------------------------------------------
+
+fn validate_ple_extent(offset: u64, size: u64) -> Result<()> {
+    if size == 0 || offset.checked_add(size).is_none_or(|end| end > 1u64 << 63) {
+        bail!("PLE head outside int64 row range");
+    }
+    Ok(())
+}
+
+pub fn compute_ple_ngram_rows_step(
+    current_token: i64,
+    prev_tokens: &[i64],
+    ple_multipliers: &[u64],
+    ple_head_offsets: &[u64],
+    ple_head_vocab_sizes: &[u64],
+    eos_token_id: u32,
+    ngram_size: usize,
+    heads_per_ngram: usize,
+) -> Result<Vec<u64>> {
+    let mut ids = Vec::new();
+    append_ple_ngram_rows(
+        &mut ids, current_token, prev_tokens, ple_multipliers, ple_head_offsets,
+        ple_head_vocab_sizes, eos_token_id, ngram_size, heads_per_ngram,
+    )?;
+    Ok(ids)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_ple_ngram_rows(
+    ids: &mut Vec<u64>,
+    current_token: i64,
+    prev_tokens: &[i64],
+    ple_multipliers: &[u64],
+    ple_head_offsets: &[u64],
+    ple_head_vocab_sizes: &[u64],
+    eos_token_id: u32,
+    ngram_size: usize,
+    heads_per_ngram: usize,
+) -> Result<()> {
+    let n_prev = ngram_size.saturating_sub(1);
+    if current_token < 0 || ngram_size < 2 || heads_per_ngram == 0 { bail!("invalid PLE token or dimensions"); }
+    let n_heads = n_prev.checked_mul(heads_per_ngram).context("PLE head count overflow")?;
+    if prev_tokens.len() != n_prev {
+        bail!("expected {n_prev} prev_tokens, got {}", prev_tokens.len());
+    }
+    if ple_multipliers.len() < ngram_size {
+        bail!("expected >= {ngram_size} ple_multipliers");
+    }
+    if ple_head_offsets.len() < n_heads || ple_head_vocab_sizes.len() < n_heads {
+        bail!("expected >= {n_heads} head offsets/vocab_sizes");
+    }
+
+    for h in 0..n_heads { validate_ple_extent(ple_head_offsets[h], ple_head_vocab_sizes[h])?; }
+    ids.try_reserve(n_heads)?;
+    let eos = eos_token_id as i64;
+    let mut mixed = (current_token as u64).wrapping_mul(ple_multipliers[0]);
+    let mut cut = false;
+    for back in 1..ngram_size {
+        let t = prev_tokens[n_prev - back];
+        cut |= t < 0 || t == eos;
+        let token = if cut { eos as u64 } else { t as u64 };
+        mixed ^= token.wrapping_mul(ple_multipliers[back]);
+        let base = (back - 1) * heads_per_ngram;
+        for h in base..base + heads_per_ngram {
+            ids.push(mixed % ple_head_vocab_sizes[h] + ple_head_offsets[h]);
+        }
+    }
+    Ok(())
+}
+
+pub fn compute_ple_ngram_rows(
+    tokens: &[i64],
+    is_image: Option<&[bool]>,
+    ple_multipliers: &[u64],
+    ple_head_offsets: &[u64],
+    ple_head_vocab_sizes: &[u64],
+    eos_token_id: u32,
+    image_token_id: u32,
+    ngram_size: usize,
+    heads_per_ngram: usize,
+) -> Result<Vec<Vec<u64>>> {
+    if let Some(mask) = is_image {
+        if mask.len() != tokens.len() {
+            bail!("is_image length must match tokens length");
+        }
+    }
+    let n_prev = ngram_size.saturating_sub(1);
+    if ngram_size < 2 || ngram_size > ple_multipliers.len() || heads_per_ngram == 0 { bail!("invalid PLE dimensions"); }
+    let eff: Vec<i64> = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, &tok)| {
+            if is_image.is_some_and(|m| m[i]) {
+                image_token_id as i64
+            } else {
+                tok
+            }
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(eff.len());
+    let mut prev = vec![-1i64; n_prev];
+    for i in 0..eff.len() {
+        for k in 0..n_prev {
+            let idx = i as isize - n_prev as isize + k as isize;
+            prev[k] = if idx >= 0 { eff[idx as usize] } else { -1 };
+        }
+        out.push(compute_ple_ngram_rows_step(
+            eff[i],
+            &prev,
+            ple_multipliers,
+            ple_head_offsets,
+            ple_head_vocab_sizes,
+            eos_token_id,
+            ngram_size,
+            heads_per_ngram,
+        )?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) fn find_python_with_imports(modules: &[&str]) -> Option<String> {
+    let check_stmt = format!("import {}", modules.join(", "));
+    let candidates: Vec<String> = std::env::var("WIFE_TEST_PYTHON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .into_iter()
+        .chain(std::iter::once("python".to_string()))
+        .collect();
+    for py in candidates {
+        let ok = std::process::Command::new(&py)
+            .arg("-c")
+            .arg(&check_stmt)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            return Some(py);
+        }
+    }
+    eprintln!(
+        "[skip] no Python interpreter with required modules ({})",
+        modules.join(", ")
+    );
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brain_tools_dir() -> Option<String> {
+        if let Some(p) = std::env::var_os("WIFE_BRAIN_TOOLS_DIR") {
+            let path = std::path::PathBuf::from(p);
+            if path.is_dir() {
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+        let mut bases = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            bases.push(cwd);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                bases.push(dir.to_path_buf());
+            }
+        }
+        for base in bases {
+            for ancestor in base.ancestors().take(6) {
+                let candidate = ancestor.join("WifeBrain").join("tools");
+                if candidate.is_dir() {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    fn protocol_contract_path() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/protocol_contract.json")
+    }
+
+    #[test]
+    fn w4cv_header_roundtrip_unaligned_u64_offset_76() {
+        let hdr = W4CvHeader {
+            magic: W4CV_MAGIC,
+            format_version: 2,
+            arch_id: ARCH_ID_QWEN4_35B_A3B,
+            flags: 3,
+            layer_start: 12,
+            layer_end_inclusive: 28,
+            num_layers: 17,
+            num_emotions: 16,
+            hidden_size: 2048,
+            dtype: WeightCodec::Fp16 as u16,
+            _pad0: 0,
+            default_total_l1_cap: DEFAULT_TOTAL_L1_CAP,
+            base_model_blake3: [0xAB; 32],
+            names_offset: 128,
+            names_bytes: 256,
+            data_offset: 4096,
+            data_bytes: 1_114_112,
+            total_file_bytes: 1_118_208,
+            _reserved: [0; 12],
+        };
+        let raw = hdr.to_le_bytes();
+        assert_eq!(raw.len(), 128);
+        assert_eq!(u64::from_le_bytes(raw[76..84].try_into().unwrap()), 128);
+        let back = W4CvHeader::from_le_bytes(&raw).unwrap();
+        assert_eq!(back, hdr);
+    }
+
+    #[test]
+    fn ple_hash_eos_truncation_and_image_token_cross_python() {
+        let mults = [0x1a2b_3c4d_5e6f_7081u64, 0x2233_4455_6677_8899u64, 0x0f1e_2d3c_4b5a_6978u64];
+        let offs: Vec<u64> = (0..16).map(|i| i * 1000).collect();
+        let vocs: Vec<u64> = (0..16).map(|i| 997 + i).collect();
+        let tokens = [101i64, 202, 303, DEFAULT_PLE_EOS_TOKEN_ID as i64, 404, 505];
+        let is_img = [false, false, false, false, true, false];
+
+        let rows = compute_ple_ngram_rows(
+            &tokens,
+            Some(&is_img),
+            &mults,
+            &offs,
+            &vocs,
+            DEFAULT_PLE_EOS_TOKEN_ID,
+            DEFAULT_IMAGE_TOKEN_ID,
+            3,
+            8,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), tokens.len());
+        // Current token being EOS must NOT truncate its own predecessors
+        let eos_step = &rows[3];
+        let manual_ctx = [DEFAULT_PLE_EOS_TOKEN_ID as u64, 303u64, 202u64];
+        let mixed2 = manual_ctx[0].wrapping_mul(mults[0]) ^ manual_ctx[1].wrapping_mul(mults[1]);
+        assert_eq!(eos_step[0], (mixed2 % vocs[0]) + offs[0]);
+        let mixed3 = mixed2 ^ manual_ctx[2].wrapping_mul(mults[2]);
+        assert_eq!(eos_step[8], (mixed3 % vocs[8]) + offs[8]);
+
+        // Token right after EOS must have both predecessors replaced with EOS
+        let after_eos = &rows[4];
+        let img_ctx = [
+            DEFAULT_IMAGE_TOKEN_ID as u64,
+            DEFAULT_PLE_EOS_TOKEN_ID as u64,
+            DEFAULT_PLE_EOS_TOKEN_ID as u64,
+        ];
+        let m2 = img_ctx[0].wrapping_mul(mults[0]) ^ img_ctx[1].wrapping_mul(mults[1]);
+        let m3 = m2 ^ img_ctx[2].wrapping_mul(mults[2]);
+        assert_eq!(after_eos[0], (m2 % vocs[0]) + offs[0]);
+        assert_eq!(after_eos[8], (m3 % vocs[8]) + offs[8]);
+
+        let Some(tools_dir) = brain_tools_dir() else { return; };
+        // Cross-verify against Python w4m_format.py if a compatible interpreter is available
+        if let Some(py) = find_python_with_imports(&["numpy"]) {
+            let script = format!(
+                "import sys, json; sys.path.insert(0, r'{tools_dir}'); \
+                 from qwen4_engine.w4m_format import compute_ple_ngram_rows; \
+                 out = compute_ple_ngram_rows({tokens:?}, {mults:?}, {offs:?}, {vocs:?}, \
+                 is_image=[False,False,False,False,True,False]).tolist(); print(json.dumps(out))"
+            );
+            let out = std::process::Command::new(py)
+                .env("WIFE_PROTOCOL_CONTRACT_JSON", protocol_contract_path())
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .expect("python ple cross check failed to launch");
+            assert!(out.status.success(), "python failed: {}", String::from_utf8_lossy(&out.stderr));
+            let py_rows: Vec<Vec<u64>> = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(rows, py_rows, "Rust PLE hash diverged from Python w4m_format.py");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_ple_ranges_and_cv_version() {
+        let step = |t,off,size| compute_ple_ngram_rows_step(t,&[0],&[1,2],&[off],&[size],0,2,1);
+        assert!(step(-1,0,1).is_err());
+        assert!(step(0,u64::MAX,1).is_err());
+        assert!(step(1,i64::MAX as u64,1).is_ok());
+        assert!(step(1,i64::MAX as u64,2).is_err());
+        let mut cv = [0u8;128];
+        cv[..4].copy_from_slice(&W4CV_MAGIC);
+        assert!(W4CvHeader::from_le_bytes(&cv).is_err());
+    }
+
+    #[test]
+    fn active_union_plan_dedup_and_diff() {
+        let make = |lang: &str, task: &str, exps: &[u16], masses: &[f32]| {
+            let layers = (0..NUM_TOTAL_MOE_LAYERS)
+                .map(|l| LayerMaskJson {
+                    layer: l,
+                    keep_experts: exps.to_vec(),
+                    expert_mass: masses.to_vec(),
+                })
+                .collect();
+            TaskMaskTable::from_json(TaskMaskFileJson {
+                schema_version: 2,
+                base_model_blake3: String::new(),
+                language: lang.to_string(),
+                task_id: task.to_string(),
+                layers,
+                router_bias: None,
+            })
+            .unwrap()
+        };
+        let ja_speech = make("ja", "speech_ja", &[1, 3, 5], &[0.5, 0.3, 0.2]);
+        let ja_act = make("ja", "act", &[3, 7], &[0.6, 0.4]);
+        let old_plan = ActiveUnionPlan::build(&[ja_speech, ja_act], None).unwrap();
+        assert_eq!(old_plan.layer_union_experts[0], vec![1, 3, 5, 7]);
+        assert_eq!(old_plan.global_to_pool_slot[0][3], 1);
+        assert_eq!(old_plan.global_to_pool_slot[0][2], -1);
+        // Expert 3 has highest weighted mass: 0.75*0.3 + 0.05*0.6 = 0.255 vs expert 1: 0.375
+        assert_eq!(old_plan.layer_weighted_mass[0][0].0, 1);
+
+        let ja_speech_next = make("ja", "speech_ja", &[3, 5, 9], &[0.4, 0.4, 0.2]);
+        let new_plan = ActiveUnionPlan::build(&[ja_speech_next], None).unwrap();
+        let diff = old_plan.diff_against(&new_plan);
+        assert_eq!(diff.kept_count, 2 * NUM_TOTAL_MOE_LAYERS);
+        assert_eq!(diff.evict.len(), 2 * NUM_TOTAL_MOE_LAYERS);
+        assert_eq!(diff.load.len(), NUM_TOTAL_MOE_LAYERS);
+    }
+
+    #[test]
+    fn cross_verify_python_struct_packing_and_synthetic_w4m() {
+        let Some(tools_dir) = brain_tools_dir() else { return; };
+        let Some(py) = find_python_with_imports(&["numpy"]) else { return; };
+        let script = r#"
+import sys, json, struct
+sys.path.insert(0, sys.argv[1])
+from qwen4_engine import w4m_format as wf
+hdr = wf.W4mHeader(
+    ple_multipliers=(111, 222, 333),
+    ple_head_offsets=tuple(range(16)),
+    ple_head_vocab_sizes=tuple(100 + i for i in range(16)),
+    config_offset=4096,
+    config_bytes=123,
+    tensor_dir_offset=8192,
+    tensor_dir_count=2,
+    expert_index_offset=12288,
+    layer_max_slab_offset=16384,
+    codebook_offset=20480,
+    codebook_bytes=256,
+    ple_offset=0,
+    ple_bytes=0,
+    total_file_bytes=40960,
+    header_blake3=bytes(range(32)),
+)
+td = wf.TensorDesc(name="model.test.w", file_offset=4096, byte_len=512, shape=(16, 32), codec=wf.WeightCodec.Q6_K, flags=1, crc32=0x12345678)
+es = wf.ExpertSlabEntry(layer=40, expert_id=7, codec=wf.WeightCodec.HUFF_Q5_MAG_SIGN, codebook_id=2, file_offset=8192, byte_len=4096, slab_crc32=0xDEADBEEF)
+sh = wf.ExpertSlabHeader(64, 128, 256, 512, 1024, 1280, 1536, 1792, 64, 32, 2, wf.WeightCodec.HUFF_Q5_MAG_SIGN)
+cv = wf.W4CvHeader(base_model_blake3=bytes([0x5A]*32), names_offset=128, names_bytes=64, data_offset=4096, data_bytes=8192, total_file_bytes=12288)
+print(json.dumps({
+    "hdr": hdr.pack().hex(),
+    "td": td.pack().hex(),
+    "es": es.pack().hex(),
+    "sh": sh.pack().hex(),
+    "cv": cv.pack().hex(),
+}))
+"#;
+        let out = std::process::Command::new(py)
+            .env("WIFE_PROTOCOL_CONTRACT_JSON", protocol_contract_path())
+            .arg("-c")
+            .arg(script)
+            .arg(&tools_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let unhex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+
+        let hdr_b = unhex(v["hdr"].as_str().unwrap());
+        let hdr: W4mHeader = *bytemuck::from_bytes(&hdr_b);
+        assert_eq!(hdr.magic, W4M_MAGIC);
+        assert_eq!(hdr.ple_multipliers, [111, 222, 333]);
+        assert_eq!(hdr.ple_head_vocab_sizes[15], 115);
+        assert_eq!(hdr.total_file_bytes, 40960);
+        assert_eq!(hdr.header_blake3[31], 31);
+
+        let td_b = unhex(v["td"].as_str().unwrap());
+        let td: TensorDesc = *bytemuck::from_bytes(&td_b);
+        assert_eq!(td.name_str().unwrap(), "model.test.w");
+        assert_eq!(td.dims(), &[16, 32]);
+        assert_eq!(td.codec, WeightCodec::Q6K as u16);
+        assert_eq!(td.crc32, 0x12345678);
+
+        let es_b = unhex(v["es"].as_str().unwrap());
+        let es: ExpertSlabEntry = *bytemuck::from_bytes(&es_b);
+        assert_eq!(es.layer, 40);
+        assert_eq!(es.expert_id, 7);
+        assert_eq!(es.codec, WeightCodec::HuffQ5MagSign as u16);
+        assert_eq!(es.slab_crc32, 0xDEADBEEF);
+
+        let sh_b = unhex(v["sh"].as_str().unwrap());
+        let sh: ExpertSlabHeader = *bytemuck::from_bytes(&sh_b);
+        assert_eq!(sh.gate_up_scales_off, 64);
+        assert_eq!(sh.down_sign_off, 1792);
+        assert_eq!(sh.codec, WeightCodec::HuffQ5MagSign as u16);
+
+        let cv_b = unhex(v["cv"].as_str().unwrap());
+        let cv = W4CvHeader::from_le_bytes(&cv_b).unwrap();
+        assert_eq!(cv.names_offset, 128);
+        assert_eq!(cv.data_offset, 4096);
+        assert_eq!(cv.total_file_bytes, 12288);
+        assert_eq!(cv.base_model_blake3, [0x5A; 32]);
+    }
+
+    #[test]
+    fn open_synthetic_w4m_verify_blake3_and_coalesced_read() {
+        let Some(tools_dir) = brain_tools_dir() else { return; };
+        let Some(py) = find_python_with_imports(&["numpy", "blake3"]) else { return; };
+        let tmp_dir = std::env::temp_dir().join("wife_infer_synth_w4m_test");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let w4m_path = tmp_dir.join("synth.w4m");
+        let script = format!(
+            r#"
+import sys, json, struct, zlib, numpy as np
+sys.path.insert(0, r'{tools_dir}')
+from qwen4_engine import w4m_format as wf
+out = r"{}"
+cfg = json.dumps({{"model_type": "qwen4_moe_test"}}).encode("utf-8")
+cfg_off = 4096
+cfg_sec = cfg + b"\x00" * (wf.align_up(len(cfg), 4096) - len(cfg))
+td_off = cfg_off + len(cfg_sec)
+td = wf.TensorDesc("model.test.w", 24576, 210, (1, 256), wf.WeightCodec.Q6_K, 0, 123)
+td_raw = td.pack()
+td_sec = td_raw + b"\x00" * (4096 - len(td_raw))
+ex_off = td_off + len(td_sec)
+# 2 layers x 2 experts = 4 slabs at 4096B offsets
+slab0 = b"\x11" * 128 + b"\x00" * 16
+slab1 = b"\x22" * 128 + b"\x00" * 16
+slab2 = b"\x33" * 128 + b"\x00" * 16
+slab3 = b"\x44" * 128 + b"\x00" * 16
+entries = [
+    wf.ExpertSlabEntry(0, 0, wf.WeightCodec.HUFF_Q4, 0, 28672, len(slab0), zlib.crc32(slab0)),
+    wf.ExpertSlabEntry(0, 1, wf.WeightCodec.HUFF_Q4, 0, 32768, len(slab1), zlib.crc32(slab1)),
+    wf.ExpertSlabEntry(1, 0, wf.WeightCodec.HUFF_Q5_MAG_SIGN, 1, 36864, len(slab2), zlib.crc32(slab2)),
+    wf.ExpertSlabEntry(1, 1, wf.WeightCodec.HUFF_Q5_MAG_SIGN, 1, 40960, len(slab3), zlib.crc32(slab3)),
+]
+ex_raw = b"".join(e.pack() for e in entries)
+ex_sec = ex_raw + b"\x00" * (4096 - len(ex_raw))
+lms_off = ex_off + len(ex_sec)
+lms_raw = struct.pack("<2I", 256, 256)
+lms_sec = lms_raw + b"\x00" * (4096 - len(lms_raw))
+cb_off = lms_off + len(lms_sec)
+cb_raw = bytes([0x10] * 256)
+cb_sec = cb_raw + b"\x00" * (4096 - len(cb_raw))
+total_bytes = 45056
+hdr = wf.W4mHeader(
+    num_layers=1, num_total_moe_layers=2, num_experts=2, top_k=1,
+    config_offset=cfg_off, config_bytes=len(cfg),
+    tensor_dir_offset=td_off, tensor_dir_count=1,
+    expert_index_offset=ex_off, layer_max_slab_offset=lms_off,
+    codebook_offset=cb_off, codebook_bytes=len(cb_raw),
+    total_file_bytes=total_bytes,
+)
+hpad = b"\x00" * (4096 - wf.W4M_HEADER_SIZE)
+blake_in = hdr.pack(zero_blake3=True) + hpad + cfg_sec + td_sec + ex_sec + lms_sec + cb_sec
+hdr.header_blake3 = wf.blake3_digest(blake_in)
+with open(out, "wb") as f:
+    f.write(hdr.pack() + hpad + cfg_sec + td_sec + ex_sec + lms_sec + cb_sec)
+    f.write(b"\xAA" * 210 + b"\x00" * (4096 - 210))
+    for s in (slab0, slab1, slab2, slab3):
+        f.write(s + b"\x00" * (4096 - len(s)))
+"#,
+            w4m_path.display()
+        );
+        let out = std::process::Command::new(py)
+            .env("WIFE_PROTOCOL_CONTRACT_JSON", protocol_contract_path())
+            .arg("-c")
+            .arg(script)
+            .arg(&tools_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        let wf = W4mFile::open(&w4m_path).unwrap();
+        wf.verify_header_blake3().unwrap();
+        assert!(wf.expert_entry(0,2).is_none());
+        assert!(wf.expert_entry(usize::MAX,0).is_none());
+        assert_eq!(wf.layer_max_slab_bytes[0], 256);
+        assert_eq!(wf.layer_max_slab_bytes[1], 256);
+        let blobs = wf.read_expert_slabs_coalesced(&[(0, 0), (1, 1), (0, 1)], 8192).unwrap();
+        assert_eq!(blobs[0][0], 0x11);
+        assert_eq!(blobs[1][0], 0x44);
+        assert_eq!(blobs[2][0], 0x22);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn task_family_lora_family_and_router_bias_validation() {
+        assert_eq!(TaskFamily::from_task_name("speech_ja"), TaskFamily::Think);
+        assert_eq!(TaskFamily::from_task_name("vision_ja"), TaskFamily::Think);
+        assert_eq!(TaskFamily::from_task_name("think_ja_in_zh"), TaskFamily::Think);
+        assert_eq!(TaskFamily::from_task_name("listen"), TaskFamily::Listen);
+        assert_eq!(TaskFamily::from_task_name("calculator"), TaskFamily::Listen);
+        assert_eq!(TaskFamily::from_task_name("listen_his_zh"), TaskFamily::Listen);
+        assert_eq!(TaskFamily::from_task_name("subtitle"), TaskFamily::Subtitle);
+        assert_eq!(TaskFamily::from_task_name("subtitle_ja_to_zh"), TaskFamily::Subtitle);
+
+        assert_eq!(serde_json::from_str::<LoraFamily>("\"think\"").unwrap(), LoraFamily::Think);
+        assert!(LoraFamily::Think.allows_task("speech"));
+        assert!(LoraFamily::Think.allows_task("speech_ja"));
+        assert!(LoraFamily::Think.allows_task("vision"));
+        assert!(LoraFamily::Think.allows_task("vision_ja"));
+        assert!(LoraFamily::Think.allows_task("act"));
+        assert!(LoraFamily::Think.allows_task("profile"));
+        assert!(LoraFamily::Think.allows_task("reflect"));
+        assert!(LoraFamily::Think.allows_task("episodic_bridge"));
+        assert!(!LoraFamily::Think.allows_task("listen"));
+        assert!(!LoraFamily::Think.allows_task("calculator"));
+        assert!(!LoraFamily::Think.allows_task("subtitle"));
+        assert!(!LoraFamily::Think.allows_task("subtitle_ja_to_zh"));
+        assert!(LoraFamily::SpeechPersona.allows_task("speech_ja"));
+        assert!(LoraFamily::SpeechPersona.allows_task("vision"));
+        assert!(LoraFamily::SpeechPersona.allows_task("vision_ja"));
+        assert!(!LoraFamily::SpeechPersona.allows_task("subtitle"));
+        assert!(!LoraFamily::SpeechPersona.allows_task("listen"));
+        assert!(!LoraFamily::SpeechPersona.allows_task("calculator"));
+        assert!(!LoraFamily::SpeechPersona.allows_task("act"));
+        assert!(LoraFamily::ThinkStructured.allows_task("act"));
+        assert!(!LoraFamily::ThinkStructured.allows_task("vision"));
+        assert!(!LoraFamily::ThinkStructured.allows_task("vision_ja"));
+        assert!(!LoraFamily::ThinkStructured.allows_task("speech_ja"));
+        assert!(!LoraFamily::ThinkStructured.allows_task("subtitle"));
+        assert!(!LoraFamily::ThinkStructured.allows_task("listen"));
+        assert!(LoraFamily::ListenHis.allows_task("listen"));
+        assert!(LoraFamily::ListenHis.allows_task("calculator"));
+        assert!(!LoraFamily::ListenHis.allows_task("speech_ja"));
+        assert!(LoraFamily::Subtitle.allows_task("subtitle"));
+        assert!(!LoraFamily::Subtitle.allows_task("speech_ja"));
+
+        let layers: Vec<LayerMaskJson> = (0..NUM_TOTAL_MOE_LAYERS)
+            .map(|l| LayerMaskJson {
+                layer: l,
+                keep_experts: (0..8u16).collect(),
+                expert_mass: vec![0.125; 8],
+            })
+            .collect();
+        let ok40 = TaskMaskTable::from_json(TaskMaskFileJson {
+            schema_version: 2,
+            base_model_blake3: String::new(),
+            language: "ja".into(),
+            task_id: "think_ja_in_zh".into(),
+            layers: layers.clone(),
+            router_bias: Some(vec![vec![0.25f32; DEFAULT_NUM_EXPERTS]; NUM_TRUNK_LAYERS]),
+        })
+        .unwrap();
+        let b40 = ok40.router_bias.unwrap();
+        assert_eq!(b40[0][0], crate::codec::f32_to_f16(0.25));
+        assert_eq!(b40[40][0], 0u16);
+
+        let bad_len = TaskMaskTable::from_json(TaskMaskFileJson {
+            schema_version: 2,
+            base_model_blake3: String::new(),
+            language: "ja".into(),
+            task_id: "think_ja_in_zh".into(),
+            layers: layers.clone(),
+            router_bias: Some(vec![vec![0.0f32; 128]; NUM_TRUNK_LAYERS]),
+        });
+        assert!(bad_len.is_err());
+
+        let bad_nan = TaskMaskTable::from_json(TaskMaskFileJson {
+            schema_version: 2,
+            base_model_blake3: String::new(),
+            language: "ja".into(),
+            task_id: "think_ja_in_zh".into(),
+            layers,
+            router_bias: Some(vec![vec![f32::NAN; DEFAULT_NUM_EXPERTS]; NUM_TRUNK_LAYERS]),
+        });
+        assert!(bad_nan.is_err());
+    }
+
+    #[test]
+    fn audit_p1_5_lora_family_routing_profile_single_pass_and_vision() {
+        assert!(TaskFamily::is_structured_think("profile_single_pass"));
+        assert!(LoraFamily::ThinkStructured.allows_task("profile_single_pass"));
+        assert!(LoraFamily::Think.allows_task("profile_single_pass"));
+        assert!(!LoraFamily::SpeechPersona.allows_task("profile_single_pass"));
+        assert!(!TaskFamily::is_structured_think("vision"));
+        assert!(LoraFamily::SpeechPersona.allows_task("vision_zh"));
+        assert!(LoraFamily::SpeechPersona.allows_task("vision"));
+        assert!(LoraFamily::SpeechPersona.allows_task("speech_ja"));
+    }
+}

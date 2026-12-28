@@ -1,0 +1,15 @@
+{
+  "chat": {
+    "role_id": "../角色/α",
+    "role_name": "角色甲",
+    "role_key": "d5cbd0ab2c84c636",
+    "from_her": "先说一句",
+    "from_him": "收到"
+  },
+  "vectors": {
+    "beacon_name": "家",
+    "say_json": "{\"type\":\"say\",\"text\":\"你好\"}",
+    "say_text": "你好",
+    "long_unit": "她记得的事。"
+  }
+}

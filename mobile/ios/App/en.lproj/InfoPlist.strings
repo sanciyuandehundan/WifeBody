@@ -1,0 +1,10 @@
+"NSMicrophoneUsageDescription" = "Used during calls and voice messages to send your voice to her on your computer.";
+"NSCameraUsageDescription" = "Used to scan the pairing code on your computer, take photos, and let her see what is in front of you when enabled.";
+"NSLocalNetworkUsageDescription" = "Used to connect directly to her on your computer at home.";
+"NSBluetoothAlwaysUsageDescription" = "Used to connect directly to your paired computer over Bluetooth for chat messages and audio relay.";
+"NSMotionUsageDescription" = "Used to orient spatial audio with your headphones and detect walking, nods, and head shakes when motion sensing is enabled.";
+"NSHealthShareUsageDescription" = "Used when enabled to read heart rate, sleep schedule, steps and activity, workouts, and headphone audio exposure so she can notice changes in your state.";
+"NSHealthUpdateUsageDescription" = "Briefly starts a workout session to wake the Bluetooth headphone optical heart rate sensor, then discards it without saving a workout.";
+"NSFocusStatusUsageDescription" = "Used when device state sensing is enabled to read Focus or Do Not Disturb status so she avoids interrupting you.";
+"NSLocationWhenInUseUsageDescription" = "Used when location sensing is enabled to read your real city and coordinates for local weather and arriving or leaving home. Sent encrypted only to your home computer and never shared with third parties.";
+"NSLocationAlwaysAndWhenInUseUsageDescription" = "Used when location sensing is enabled to notice city changes and returning home with low power. Updates only on significant changes and sends encrypted data only to your home computer.";

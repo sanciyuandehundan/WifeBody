@@ -1,0 +1,262 @@
+/* 外観 */
+"appearance.system" = "システムに従う";
+"appearance.light" = "ライト";
+"appearance.dark" = "ダーク";
+
+/* 共通 */
+"common.back" = "戻る";
+"common.cancel" = "キャンセル";
+"her.default_name" = "彼女";
+"core.accessibility_label" = "Wife";
+"glyph_seconds" = "″";
+
+/* 音声3状態 */
+"voice.mode.always" = "常時";
+"voice.mode.hold" = "長押し";
+"voice.mode.off" = "オフ";
+"voice.status.always" = "常時リスニング";
+"voice.status.hold" = "長押しで話す";
+"voice.status.off" = "ミュート";
+
+/* クイックアクション */
+"shortcut.action.wake" = "起こす";
+"shortcut.action.hold" = "長押しで話す";
+"shortcut.action.type" = "すぐに入力";
+"shortcut.action.photo" = "クイック写真";
+"shortcut.action.mute" = "ミュート";
+
+/* ペアリング */
+"pair.welcome_title" = "パソコンと接続";
+"pair.welcome_body" = "同じ Wi-Fi に接続し、パソコンのペアリング QR コードを読み取ってください。";
+"pair.scan_button" = "QR でペアリング";
+"pair.paste_button" = "コードを貼り付け";
+"pair.clipboard_missing" = "クリップボードにペアリングコードがありません";
+"pair.unrecognized_qr" = "認識できない QR コードです。パソコンのペアリングまたはアドレス QR を読み取ってください。";
+"pair.in_progress" = "パソコンとペアリング中…";
+"pair.repaired" = "パソコンとペアリングしました。";
+"pair.unpaired" = "パソコンとのペアリングを解除しました。";
+"pair.error.not_code" = "これはペアリングコードではありません";
+"pair.error.unreachable" = "パソコンから応答がありません。同じ Wi-Fi に接続し、ペアリングコードが表示中か確認してね。";
+"pair.error.invalid" = "ペアリングコードが違うか、期限切れです";
+
+/* スキャナー */
+"scanner.hint" = "パソコンの QR コードに合わせてね";
+"scanner.camera_denied" = "カメラ権限がありません。iPhone の設定で Wife のカメラをオンにしてね。";
+"scanner.no_camera" = "この端末に使えるカメラがありません";
+"scanner.init_failed" = "カメラを初期化できませんでした。もう一度試してね。";
+"scanner.not_wife_qr" = "これは Wife の QR コードではありません";
+
+/* 接続と状態 */
+"conn.connected" = "接続済み";
+"conn.connecting" = "接続中";
+"conn.disconnected" = "未接続";
+"conn.lan_direct" = "自宅ダイレクト";
+"conn.away_reconnect" = "外出先自動再接続";
+"conn.manual" = "手動接続";
+"conn.unpaired" = "未ペアリング";
+"conn.check_pc" = "自宅のパソコンが起動しているか確認して、もう一度試してね。";
+"via.join" = "・";
+"presence.searching" = "パソコンの彼女を探しています…";
+"presence.waiting" = "戻りを待っています";
+"presence.resting" = "パソコンの彼女は休憩中";
+"presence.speaking" = "話し中…";
+"presence.sleeping" = "おやすみ音声中";
+"presence.with_you" = "そばにいるよ";
+"presence.waking" = "起きるのを待っています";
+
+/* 通話 */
+"call.near_pc" = "PC のそば";
+"call.unmute" = "ミュート解除";
+"call.mute" = "ミュート";
+"call.speaker" = "スピーカー";
+"call.hang_up" = "終了";
+"call.need_wifi" = "Wi-Fi 接続でリアルタイム音声が使えます。今はボイスメッセージを送れます。";
+"call.need_pc" = "まだパソコンにつながっていません";
+"call.stop_relay_first" = "リアルタイム音声の前に USB イヤホン中継をオフにしてね";
+"call.stop_sleep_first" = "おやすみ音声を止めてからリアルタイム音声を始めてください";
+"call.mic_denied" = "音声にはマイク権限が必要です";
+
+/* チャットとカメラ */
+"chat.shortcut.settings" = "設定";
+"chat.welcome" = "いつでも話しかけてね。";
+"chat.composing_voice" = "言葉を考え中…";
+"chat.quick.type" = "入力";
+"chat.input_placeholder" = "彼女に話しかける…";
+"chat.dismiss_keyboard" = "キーボードを閉じる";
+"chat.back_to_latest" = "最新へ戻る";
+"chat.hold_listening" = "聴いているよ、離すと送信…";
+"chat.send" = "送信";
+"chat.take_photo" = "写真";
+"chat.bubble.open_link" = "開いてみる";
+"chat.bubble.unrecognized_voice" = "声をうまく聞き取れませんでした";
+"chat.record.release_cancel" = "離してキャンセル";
+"chat.record.mic_failed" = "マイクを開けませんでした。もう一度試してね。";
+"chat.record.mic_denied" = "マイク権限がありません。iPhone の設定で Wife のマイクをオンにしてね。";
+"chat.record.too_short" = "少し短すぎました。長押ししてもう一度どうぞ。";
+"camera.sheet_title" = "彼女に見せる";
+"camera.sheet_hint" = "目の前の景色を撮るか、アルバムから選んでね";
+"camera.pick_album" = "アルバムから";
+
+/* イヤホン中継と空間オーディオ */
+"relay.toggle_usb" = "PC 音声をイヤホンへ中継（USB）";
+"posture.desk" = "座る";
+"posture.bed" = "横になる";
+"relay.via.bluetooth" = "Bluetooth";
+"relay.via.wireless" = "Wi-Fi";
+"relay.via.usb" = "USB";
+"relay.activity.sleep" = " · おやすみ音声";
+"relay.activity.playing" = " · イヤホンで再生中";
+"relay.status.interrupted" = "システムにより一時停止";
+"relay.status.off" = "オフ";
+"relay.status.preparing" = "USB イヤホン中継を準備中";
+"relay.status.turn_head" = "イヤホンを付けて軽く頭を動かしてからもう一度試してね";
+"relay.status.room_aligned" = "部屋の向きを合わせました";
+"relay.status.calibrate_first" = "先に正面方向を設定してね";
+"relay.status.move_phone_away" = "スマホを少し離してもう一度合わせてね";
+"relay.status.recording_paused" = "録音中・離すと中継を再開します";
+"relay.status.paused" = "音声中継を一時停止中";
+"relay.status.headphone_changed" = "イヤホンが変わったため一時停止しました";
+"relay.status.open_failed" = "イヤホン音声を開けませんでした";
+"relay.status.ready_preparing" = "イヤホン準備完了、PC 音声を待機中";
+"relay.status.open_failed_reconnect" = "イヤホン音声を開けませんでした。再接続してね。";
+"relay.status.usb_ready" = "USB 接続済み。PC 音声中継をオンにできます。";
+"relay.status.pc_interrupted" = "PC 音声が途切れたため一時停止しました";
+"relay.wait_headphones" = "イヤホン接続後に自動で始まります";
+"relay.headphones_disconnected" = "イヤホンが切断されました";
+
+/* 音声とセンサー */
+"mic.format_failed" = "非対応のマイク形式です（%@）";
+"audio.in_use" = "別の機能が音声を使用中です";
+"audio.builtin_mic_failed" = "iPhone 内蔵マイクへ切り替えられませんでした";
+"health.motion_denied" = "モーションとフィットネス権限がありません。iPhone の設定で Wife をオンにしてね。";
+"location.denied" = "位置情報権限がありません。iPhone の設定でオンにしてね。";
+"location.prefix" = "現在地：%@";
+"location.coords" = "現在地：%.4f, %.4f";
+
+/* シンターミナル設定（厳格5グループ） */
+"settings.title" = "設定";
+"settings.close" = "設定を閉じる";
+"settings.host_disabled" = "PC 側で未有効";
+"settings.banner.host_home" = "自宅のパソコン";
+"settings.banner.host_unpaired" = "未ペアリング";
+"settings.banner.pc_owner_note" = "プロフィールと記憶はパソコン側で管理されます。";
+
+"settings.group.desktop" = "パソコン接続";
+"settings.group.audio" = "音声とイヤホン";
+"settings.group.shortcuts" = "クイック起動";
+"settings.group.vitals" = "スマホ感知同期";
+"settings.group.appearance" = "端末の外観";
+
+"settings.connection.status" = "現在の状態";
+"settings.connection.paired_pc" = "ペアリング済み PC";
+"settings.connection.pc_fallback" = "マイパソコン";
+"settings.connection.via" = "接続経路";
+"settings.connection.latency" = "遅延";
+"settings.connection.latency_ms" = "%d ms";
+"settings.connection.lan_direct" = "自宅ダイレクト";
+"settings.connection.away_reconnect" = "外出先自動再接続";
+"settings.connection.rescan_qr" = "QR で再ペアリング";
+"settings.connection.unpair" = "ペアリング解除";
+"settings.connection.unpair_confirm_title" = "このパソコンとのペアリングを解除しますか？";
+"settings.hotspot.toggle" = "テザリング中の PC 通信を遮断";
+
+"settings.mail.heading" = "外出先の自動アドレス取得";
+"settings.mail.synced_label" = "同期済みメール";
+"settings.mail.checking" = "確認中…";
+"settings.mail.check_now" = "今すぐ新しいアドレスを確認";
+"settings.mail.edit" = "メールを編集";
+"settings.mail.address_placeholder" = "メールアドレス";
+"settings.mail.password_placeholder" = "アプリパスワード";
+"settings.mail.imap_host" = "IMAP ホスト";
+"settings.mail.tls_port" = "TLS ポート";
+"settings.mail.save" = "保存";
+
+"settings.audio.summary_format" = "%@ · %@";
+"settings.audio.output_section" = "出力デバイス";
+"settings.audio.output_headphones" = "Bluetooth / 有線イヤホン";
+"settings.audio.output_earpiece" = "スマホ受話口";
+"settings.audio.output_speaker" = "スピーカー";
+"settings.audio.short_headphones" = "イヤホン";
+"settings.audio.short_earpiece" = "受話口";
+"settings.audio.short_speaker" = "スピーカー";
+"settings.audio.listening_section" = "イヤホンとフィードバック";
+"settings.audio.head_gestures" = "イヤホンのうなずき / 首振り応答";
+"settings.audio.spatial" = "空間オーディオ";
+"settings.audio.haptics" = "触覚フィードバック";
+"settings.appearance.voice_replies" = "音声で返事する";
+"settings.audio.default_voice_section" = "音声ボタンの初期状態";
+
+"settings.shortcuts.action_button" = "アクションボタン";
+"settings.shortcuts.lock_buttons" = "ロック画面下部のクイックボタン";
+"settings.shortcuts.lock_left" = "左下ボタン";
+"settings.shortcuts.lock_right" = "右下ボタン";
+"settings.shortcuts.back_tap" = "背面タップ";
+"settings.shortcuts.dynamic_island" = "Dynamic Island";
+"settings.shortcuts.lock_live_activity" = "ロック画面ライブアクティビティ";
+"settings.shortcuts.standby" = "スタンバイ（ベッドサイド）";
+
+"settings.vitals.count_summary" = "%d 項目オン";
+"settings.vitals.sleep" = "睡眠とリズム";
+"settings.vitals.heart_rate" = "心拍数";
+"settings.vitals.steps" = "歩数と動き";
+"settings.vitals.battery_screen" = "バッテリーと画面";
+"settings.vitals.location" = "外出時の位置共有";
+"settings.vitals.footer" = "オンにした項目だけを自宅のパソコンへ同期します。いつでもオフにできます。";
+
+"settings.appearance.theme_section" = "テーマ";
+"settings.appearance.icon_section" = "2D アプリアイコン";
+"settings.appearance.icon_auto" = "自動";
+"settings.appearance.icon_dark" = "ダーク";
+"settings.appearance.icon_light" = "ライト";
+
+/* 通知・送受信状態 */
+"note.headphone_sleep_stopped" = "イヤホンが外れたためおやすみ音声を止めました";
+"note.clear_chat_failed" = "チャット履歴を消去できませんでした";
+"input.wait_stt" = "PC で音声を認識中です。復旧後に自動再試行します。";
+"input.wait_text" = "PC に届きました。復旧後に自動再試行します。";
+"input.rejected" = "PC がこのメッセージを受け取れませんでした";
+"heard.empty" = "よく聞き取れませんでした。もう一度話してね。";
+"notify.share_link" = "これ見てね：%@";
+"note.message_too_long" = "メッセージが 8000 文字を超えています。分けて送ってね。";
+"note.camera_denied" = "カメラ権限がありません。iPhone の設定で Wife のカメラをオンにしてね。";
+"note.connect_first_name" = "まず PC につないで、彼女の名前が出てから送ってね";
+"note.save_failed" = "メッセージを保存できませんでした。空き容量を確認してね。";
+"note.connect_first" = "先にパソコンの彼女につないでね";
+"note.sleep_unavailable" = "今はおやすみ音声を開始できません";
+"note.audio_open_failed" = "音声を開けませんでした。もう一度試してね。";
+"mail.save_failed" = "保存に失敗しました。もう一度試してね。";
+"mail.cleared" = "この端末のメール設定を消去しました。";
+"mail.synced" = "PC のメール設定を自動同期しました。";
+"mail.saved" = "メール設定を保存しました。";
+"mail.checking" = "メールボックスを確認中…";
+"mail.not_found" = "使えるアドレスが見つかりませんでした。メール設定と PC 同期を確認してね。";
+"address.repairing" = "ペアリングコードを認識しました。再ペアリング中…";
+"address.pair_first" = "先にパソコンのペアリングコードを読み取ってね。";
+"address.invalid" = "このアドレスコードは現在のペアリングと一致しないか期限切れです。";
+"address.updated" = "アドレスを更新しました。";
+
+/* ショートカットとウィジェット */
+"intent.wake.title" = "起こす";
+"intent.wake.description" = "常時リスニングで Wife を開きます。";
+"intent.wake.short" = "起こす";
+"intent.hold.title" = "長押しで話す";
+"intent.hold.description" = "長押し通話モードで Wife を開きます。";
+"intent.type.title" = "すぐに入力";
+"intent.type.description" = "キーボードを開いた状態で Wife を起動します。";
+"intent.type.short" = "入力";
+"intent.photo.title" = "クイック写真";
+"intent.photo.description" = "カメラを開いて彼女に見せます。";
+"intent.photo.short" = "写真";
+"intent.mute.title" = "ミュート";
+"intent.mute.description" = "Wife の音声をミュートに切り替えます。";
+"intent.mute.short" = "ミュート";
+"intent.toggle_voice.title" = "音声を切り替え";
+"intent.toggle_voice.description" = "リスニングとミュートを切り替えます。";
+"widget.standby.title" = "Wife";
+"widget.standby.description" = "スタンバイ時の静かなベッドサイド表示。";
+"widget.lock_left.title" = "Wife 起こす";
+"widget.lock_left.description" = "ロック画面やコントロールセンターからすぐ声をかけます。";
+"widget.lock_right.title" = "Wife 写真";
+"widget.lock_right.description" = "ロック画面からすぐ撮って彼女に見せます。";
+"widget.voice.title" = "Wife 入力";
+"widget.voice.description" = "すぐに入力画面を開いて話しかけます。";

@@ -1,0 +1,8 @@
+# Wife Code and Asset Licensing Notice
+
+See [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md) for the active runtime stack, model catalog, audio resources, and third-party attributions. Historical adapter and package attributions are retained below for provenance. Releases do not bundle main-brain weights, historical chat/decision adapters, or legacy Python speech wheels.
+
+- **Source Code**: Wife's own source code is licensed under **AGPL-3.0-only** (full text in [LICENSE](LICENSE)). The optional helper `native_audio/process_loopback_capture.exe` (when built via `scripts/build_process_loopback.ps1`) is compiled from `native_audio/process_loopback_capture.cpp` under the same license.
+- **Historical Self-Trained LoRAs**: Legacy chat/mind adapters (`models/brain-lora/`) and task adapters (`models/decision/laya-wife/`) were released under **Apache-2.0** (full text in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt)), trained on Apache-2.0 base models (`Qwen2.5-7B-Instruct` and `laya-multilingual`) using open-platform synthetic data whose terms permitted downstream training.
+- **Icons and Default Avatar**: `wife_icon.png`, `wife_icon.ico`, `resources/icons/wife_icon_*`, and `resources/characters/default_wife/avatar.png` are AI-generated assets.
+- **Third-Party Components**: Retained upstream license texts live in [licenses/](licenses/README.md) and component directories. Active downloads and attributions are listed in [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md). All upstream source code, model weights, audio recordings, images, and datasets remain governed by their respective licenses.

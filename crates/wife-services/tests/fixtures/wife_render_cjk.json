@@ -1,0 +1,522 @@
+{
+  "kv_req1": {
+    "her_lang": "ja",
+    "his_lang": "zh",
+    "at": "2026-12-23T21:00:00+08:00",
+    "role": {
+      "name": "Wife",
+      "initial_address": "あなた",
+      "intimate_address": "あなた",
+      "profile": {
+        "schema_version": 6,
+        "her_lang": "ja",
+        "runtime_persona": {
+          "character_name": "Wife",
+          "tags": {
+            "personality": [
+              "温柔"
+            ],
+            "speech": [
+              "简短"
+            ]
+          },
+          "self": [
+            "喜欢炼金工房"
+          ]
+        }
+      }
+    },
+    "capabilities": [
+      "screen_vision",
+      "spatial_companion",
+      "notebook_plans"
+    ],
+    "structured_slots": [
+      {
+        "slot": "fg_window",
+        "value": {
+          "fg_window": {
+            "app": "VS Code",
+            "title": "main.rs"
+          }
+        }
+      }
+    ],
+    "recalled_memories_v5": [
+      {
+        "id": 42,
+        "text": "他上周说过想喝冰美式"
+      }
+    ],
+    "user_text": "好累啊",
+    "needs_full_snapshot": true
+  },
+  "kv_assistant1": "{\"inner_thought\":\"疲れたみたい。\",\"voice\":\"少し休もうか。\"}",
+  "kv_req2": {
+    "her_lang": "ja",
+    "his_lang": "zh",
+    "at": "2026-12-23T21:01:00+08:00",
+    "role": {
+      "name": "Wife",
+      "initial_address": "あなた",
+      "intimate_address": "あなた",
+      "profile": {
+        "schema_version": 6,
+        "her_lang": "ja",
+        "runtime_persona": {
+          "character_name": "Wife",
+          "tags": {
+            "personality": [
+              "温柔"
+            ],
+            "speech": [
+              "简短"
+            ]
+          },
+          "self": [
+            "喜欢炼金工房"
+          ]
+        }
+      }
+    },
+    "capabilities": [
+      "screen_vision",
+      "spatial_companion",
+      "notebook_plans"
+    ],
+    "history": [
+      {
+        "ts": 1798030800.0,
+        "user_msg_content": "",
+        "assistant_raw_json": "",
+        "memory_ids": [
+          42
+        ],
+        "is_epoch_head": true
+      }
+    ],
+    "structured_slots": [
+      {
+        "slot": "fg_window",
+        "value": {
+          "fg_window": {
+            "app": "VS Code",
+            "title": "main.rs"
+          }
+        }
+      }
+    ],
+    "recalled_memories_v5": [
+      {
+        "id": 42,
+        "text": "他上周说过想喝冰美式"
+      }
+    ],
+    "injected_memory_ids": [
+      42
+    ],
+    "user_text": "点杯冰的",
+    "needs_full_snapshot": false
+  },
+  "kv_not_in_turn2": "冰美式",
+  "kv_in_turn2": "点杯冰的",
+  "ja_req": {
+    "her_lang": "ja",
+    "his_lang": "zh",
+    "at": "2026-12-23T21:00:00+08:00",
+    "role": {
+      "name": "ハナ",
+      "initial_address": "あなた",
+      "intimate_address": "あなた",
+      "profile": {
+        "schema_version": 6,
+        "her_lang": "ja",
+        "runtime_persona": {
+          "character_name": "ハナ",
+          "tags": {
+            "personality": [
+              "明るい",
+              "ゲーム好き"
+            ],
+            "speech": [
+              "素直"
+            ]
+          },
+          "self": [
+            "RPGが大好きです"
+          ]
+        }
+      }
+    },
+    "capabilities": [
+      "screen_vision",
+      "ambient_audio",
+      "spatial_companion",
+      "notebook_plans"
+    ],
+    "episodic_bridge": "さっきまで一緒にRPGのボス戦を話していた。",
+    "structured_slots": [
+      {
+        "slot": "fg_window",
+        "value": {
+          "fg_window": {
+            "app": "Steam",
+            "title": "RPG"
+          }
+        }
+      },
+      {
+        "slot": "ambient_sound",
+        "value": {
+          "ambient_sounds": [
+            "rain"
+          ]
+        }
+      }
+    ],
+    "recalled_memories_v5": [
+      {
+        "id": 7,
+        "text": "あなたは前にRPGが好きだと言っていた。"
+      }
+    ],
+    "user_text": "XYZ_HIS_RAW_INPUT",
+    "needs_full_snapshot": true
+  },
+  "ja_zh_leaks": [
+    "你是",
+    "他刚说",
+    "此刻的感受",
+    "角色卡",
+    "关于他",
+    "生效中的要求",
+    "相处阶段",
+    "今天早些时候",
+    "此刻想起来的事",
+    "当地时间",
+    "刚发生的事",
+    "你能看见",
+    "星期",
+    "刚刚的变化"
+  ],
+  "no_screen_req": {
+    "her_lang": "ja",
+    "sees_screen": false,
+    "user_text": "在吗"
+  },
+  "addr_req": {
+    "her_lang": "ja",
+    "relationship": {
+      "stage": 3
+    },
+    "role": {
+      "name": "ハナ",
+      "profile": {
+        "her_lang": "ja",
+        "runtime_persona": {
+          "initial_address": "あなた",
+          "intimate_address": "あなた"
+        }
+      }
+    },
+    "user_text": "ただいま"
+  },
+  "addr_expected": "address: あなた",
+  "aux_cases": [
+    {
+      "kind": "listen",
+      "payload": {
+        "his_utterance": "停下"
+      },
+      "valid_target": "{\"intent\":\"cancel_bedtime\",\"note_kind\":\"none\",\"action_need\":\"none\"}"
+    },
+    {
+      "kind": "act",
+      "payload": {
+        "request": "算一下 1+2"
+      },
+      "valid_target": "{\"action\":\"calculate\",\"args\":{\"expression\":\"1+2\"}}"
+    },
+    {
+      "kind": "calculator",
+      "payload": {
+        "trigger": "20*30",
+        "second": true
+      },
+      "valid_target": "{\"action\":\"calculate\",\"args\":{\"expression\":\"20*30\"}}"
+    },
+    {
+      "kind": "reflect",
+      "payload": {
+        "prompt": "[E1] him: 喜欢喝冰美式"
+      },
+      "valid_target": "{\"items\":[],\"impression\":\"彼はアイスアメリカーノが好きなんだなと思った。\"}"
+    },
+    {
+      "kind": "profile_single_pass",
+      "payload": {
+        "prompt": "[E1] him: 我怕冷"
+      },
+      "valid_target": "{\"ops\":[]}"
+    },
+    {
+      "kind": "episodic_bridge",
+      "payload": {
+        "slice_text": "刚才聊到明天看电影。"
+      },
+      "valid_target": "{\"bridge\":\"刚才约好明天一起看电影。\",\"entities\":[\"电影\"],\"open_threads\":[]}"
+    },
+    {
+      "kind": "subtitle",
+      "payload": {
+        "role_name": "ハナ",
+        "role_address": "あなた",
+        "voice_text": "おかえりなさい、あなた！"
+      },
+      "valid_target": "{\"subtitle\":\"欢迎回来，亲爱的！\"}"
+    }
+  ],
+  "zh_only_markers": [
+    "这",
+    "没",
+    "说",
+    "话",
+    "样",
+    "欢",
+    "戏",
+    "们",
+    "发",
+    "对",
+    "关",
+    "开",
+    "轻",
+    "软",
+    "脸",
+    "红",
+    "热",
+    "紧",
+    "贴",
+    "离",
+    "护",
+    "机",
+    "创",
+    "觉",
+    "职",
+    "责",
+    "复",
+    "阶",
+    "认",
+    "难",
+    "弃",
+    "哄",
+    "逗",
+    "夸",
+    "娇",
+    "赖",
+    "嘟",
+    "囔",
+    "嗔",
+    "躲",
+    "甜",
+    "黏",
+    "摸",
+    "记",
+    "问",
+    "听",
+    "读",
+    "买",
+    "卖",
+    "吃",
+    "喝",
+    "躺",
+    "闹",
+    "给",
+    "让",
+    "从",
+    "跟",
+    "却",
+    "为",
+    "则",
+    "还",
+    "仅",
+    "很",
+    "坏",
+    "长",
+    "亮",
+    "凉",
+    "强",
+    "远",
+    "头",
+    "嘴",
+    "颈",
+    "腿",
+    "个",
+    "那",
+    "些",
+    "过",
+    "时",
+    "实",
+    "动",
+    "响",
+    "师",
+    "爱",
+    "丽",
+    "丝",
+    "凯",
+    "废",
+    "变",
+    "战",
+    "闪",
+    "绿",
+    "阳",
+    "缤",
+    "纷",
+    "视",
+    "频",
+    "险",
+    "观",
+    "种",
+    "伙",
+    "选",
+    "择",
+    "错",
+    "啦",
+    "嘛",
+    "呢",
+    "唔",
+    "吗",
+    "呀",
+    "吧",
+    "哦"
+  ],
+  "bundled_cards": [
+    {
+      "path": "resources/characters/default_wife/character_profile.json",
+      "lang": "ja"
+    }
+  ],
+  "user_ja_home": "ただいま",
+  "user_zh_home": "回来啦",
+  "t4c_single_cases": [
+    {
+      "lang": "zh",
+      "user_text": "好累啊",
+      "raw_ok_marker": "以 { 开头的纯 JSON 对象",
+      "body_head_marker": "body 对象内的键："
+    },
+    {
+      "lang": "ja",
+      "user_text": "疲れた",
+      "raw_ok_marker": "{ から始まる生の JSON オブジェクトのみ出力する",
+      "body_head_marker": "body オブジェクト内のキー："
+    },
+    {
+      "lang": "en",
+      "user_text": "so tired",
+      "raw_ok_marker": "raw JSON object starting with {",
+      "body_head_marker": "Keys inside body object:"
+    }
+  ],
+  "t4c_ja_identity": "彼がどんな言葉で話しかけてきても普段通りそのまま自然に意味が通じ",
+  "t4c_double_cases": [
+    {
+      "lang": "zh",
+      "speech_key": "reply",
+      "valid_double": "{\"reply\":\"等等！\",\"follow_beat\":{\"pause_ms\":900,\"reply\":\"我来啦\"},\"inner_thought\":\"他叫我呢，先应一声再过去。\"}"
+    },
+    {
+      "lang": "ja",
+      "speech_key": "voice",
+      "valid_double": "{\"voice\":\"えっ、待って！\",\"follow_beat\":{\"pause_ms\":900,\"voice\":\"今すぐ行くね\"},\"inner_thought\":\"彼が呼んでる、すぐ返事しなきゃ。\"}"
+    }
+  ],
+  "t4c_user_come": "过来",
+  "t4c_pursue_ok": {
+    "her_lang": "ja",
+    "beat_mode": "single",
+    "user_text": "我去倒水",
+    "validate_target": "{\"inner_thought\":\"水を汲みに行ったから、ここで待っていよう。\",\"body\":{\"pursue\":\"stay\"},\"voice\":\"うん、待ってるね。\"}"
+  },
+  "t4c_follow_bad": {
+    "her_lang": "ja",
+    "beat_mode": "single",
+    "user_text": "我去倒水",
+    "validate_target": "{\"inner_thought\":\"水を汲みに行ったから、ここで待っていよう。\",\"body\":{\"follow\":\"stay\"},\"voice\":\"うん、待ってるね。\"}"
+  },
+  "audio_user_closer": "过来点",
+  "aux_sub_payload": {
+    "voice_text": "こんにちは"
+  },
+  "aux_sub_expect": "ja から自然な zh",
+  "aux_act_payload": {
+    "request": "算一下 1+2",
+    "state": {
+      "allow_screen": true
+    },
+    "recent_lines": [
+      "他：在吗"
+    ]
+  },
+  "aux_act_task": "[task] 算一下 1+2",
+  "aux_refl_payload": {
+    "prompt": "[E1] him: 明天见"
+  },
+  "aux_listen_payload": {
+    "his_utterance": "明早叫我"
+  },
+  "l1_limits_cases": [
+    {
+      "lang": "zh",
+      "parts": [
+        "你此刻能看到、听到的只限于",
+        "reply（2–6 字极短应声）",
+        "800–1600"
+      ]
+    },
+    {
+      "lang": "ja",
+      "parts": [
+        "今あなたに見えていること・聞こえていることは",
+        "voice（2〜14 文字の短い相づち）",
+        "800〜1600"
+      ]
+    },
+    {
+      "lang": "en",
+      "parts": [
+        "What you can see and hear right now is limited to",
+        "voice as a 2–14 character brief opening reaction",
+        "between 800 and 1600"
+      ]
+    }
+  ],
+  "audit_silent_req": {
+    "her_lang": "zh",
+    "beat_mode": "silent",
+    "user_text": "先别说话",
+    "validate_target": "{\"interpretation\":\"他想安静一会儿，我先不打扰。\",\"inner_thought\":\"先陪他安静待着。\"}"
+  },
+  "v59_ja_single_kana_req": {
+    "her_lang": "ja",
+    "his_lang": "zh",
+    "beat_mode": "single",
+    "user_text": "いつ届く？",
+    "validate_target": "{\"inner_thought\":\"日付と容量を読み間違えないようにかなを添えておこう。\",\"body\":{\"tone\":\"breathy\",\"mood\":\"warm\",\"pace\":\"slow\",\"whisper_tail\":true},\"voice\":\"十一月十八日に16GB届くよ。\",\"voice_kana\":\"じゅういちがつじゅうはちにちにじゅうろくぎがばいととどくよ。\"}"
+  },
+  "v59_ja_double_kana_req": {
+    "her_lang": "ja",
+    "his_lang": "zh",
+    "beat_mode": "double",
+    "user_text": "月極の駐車場はいつ？",
+    "validate_target": "{\"voice\":\"十一月十八日からだよ！\",\"voice_kana\":\"じゅういちがつじゅうはちにちからだよ！\",\"follow_beat\":{\"pause_ms\":950,\"voice\":\"月極の契約も済んでるよ。\",\"voice_kana\":\"つきぎめのけいやくもすんでるよ。\"},\"body\":{\"mood\":\"playful\"},\"inner_thought\":\"すぐ伝えてあげよう。\"}"
+  },
+  "audit_sub_req": {
+    "her_lang": "ja",
+    "his_lang": "zh",
+    "aux_kind": "subtitle",
+    "aux_payload": {
+      "voice_text": "おはよう"
+    }
+  },
+  "act_calc_req": "算一下 27*2.54"
+}

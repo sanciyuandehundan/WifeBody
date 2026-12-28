@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="channel_her_messages">彼女のメッセージ</string>
+    <string name="channel_link_connected">パソコン接続</string>
+    <string name="qs_tile_label">音声コンパニオン</string>
+    <string name="status_in_call">%1$s と音声接続中</string>
+    <string name="status_sleeping">おやすみ音声中</string>
+    <string name="status_connected_her">%1$s に接続済み</string>
+    <string name="status_offline_retry">オフライン、再接続中…</string>
+    <string name="default_her_name">彼女</string>
+    <string name="status_connected">接続済み</string>
+    <string name="status_connecting">接続中…</string>
+    <string name="status_disconnected">未接続</string>
+    <string name="conn_lan_direct">自宅ダイレクト</string>
+    <string name="conn_away_reconnect">外出先自動再接続</string>
+    <string name="conn_manual">手動接続</string>
+    <string name="conn_unpaired">未ペアリング</string>
+
+    <string name="voice_mode_always">常時</string>
+    <string name="voice_mode_hold">長押し</string>
+    <string name="voice_mode_off">オフ</string>
+    <string name="voice_status_always">常時リスニング</string>
+    <string name="voice_status_hold">長押しで話す</string>
+    <string name="voice_status_off">ミュート</string>
+
+    <string name="appearance_system">システムに従う</string>
+    <string name="appearance_light">ライト</string>
+    <string name="appearance_dark">ダーク</string>
+
+    <string name="chat_welcome">いつでも話しかけてね。</string>
+    <string name="chat_back_to_latest">最新へ戻る</string>
+    <string name="chat_hold_listening">聴いているよ、離すと送信…</string>
+    <string name="hold_release_cancel">離してキャンセル</string>
+    <string name="input_placeholder">彼女に話しかける…</string>
+    <string name="camera_sheet_title">彼女に見せる</string>
+    <string name="camera_sheet_hint">目の前の景色を撮るか、アルバムから選んでね</string>
+    <string name="camera_pick_album">アルバムから</string>
+
+    <string name="note_headset_disconnected">イヤホンが切断されました</string>
+    <string name="note_wait_her_return">彼女がオンラインに戻るのを待っています</string>
+    <string name="note_chat_io_failed">メッセージの送受信に失敗しました</string>
+    <string name="input_wait_speech">あなたの声を聴いています…</string>
+    <string name="input_wait_text">送信中…</string>
+    <string name="input_error_default">入力を処理できませんでした。もう一度試してね</string>
+    <string name="heard_empty_retry">よく聞き取れませんでした。もう一度話してね</string>
+    <string name="notify_link_prefix">[リンク] %1$s</string>
+    <string name="note_message_too_long">メッセージが長すぎます</string>
+    <string name="note_role_switched_photo">相手が切り替わりました。写真をもう一度送ってね</string>
+    <string name="note_photo_unreadable">選んだ写真を読み込めませんでした</string>
+    <string name="note_role_switched_message">相手が切り替わりました。もう一度送ってね</string>
+    <string name="note_connect_before_send">先にパソコンと接続してから送ってね</string>
+    <string name="note_message_save_failed">メッセージを端末に保存できませんでした</string>
+    <string name="note_stop_sleep_before_call">おやすみ音声を止めてからリアルタイム音声を始めてください</string>
+    <string name="note_connect_before_call">先にパソコンと接続してね</string>
+    <string name="note_unpaired">パソコンとのペアリングを解除しました</string>
+    <string name="pair_invalid_qr">無効なペアリング QR コードです</string>
+    <string name="pair_no_response">パソコンから応答がありません。同じ Wi-Fi か確認してね</string>
+    <string name="pair_rejected">ペアリングが拒否されたか期限切れです</string>
+    <string name="note_updating_address">接続先アドレスを更新中…</string>
+    <string name="note_pairing">パソコンとペアリング中…</string>
+    <string name="note_here_code_invalid">無効なアドレスコードです</string>
+    <string name="note_mic_permission">音声にはマイク権限が必要です</string>
+    <string name="scan_prompt">パソコンの画面に表示された QR コードに合わせてね</string>
+    <string name="voice_not_recognized">声をうまく聞き取れませんでした</string>
+    <string name="open_link">リンクを開く</string>
+    <string name="cd_photo">写真</string>
+    <string name="cd_living_core">Wife</string>
+
+    <string name="settings_title">設定</string>
+    <string name="settings_banner_host_home">自宅のパソコン</string>
+    <string name="settings_banner_host_unpaired">未ペアリング</string>
+    <string name="settings_banner_pc_owner_note">プロフィールと記憶はパソコン側で管理されます。</string>
+
+    <string name="settings_group_desktop">パソコン接続</string>
+    <string name="settings_group_audio">音声とイヤホン</string>
+    <string name="settings_group_shortcuts">クイック起動</string>
+    <string name="settings_group_vitals">スマホ感知同期</string>
+    <string name="settings_group_appearance">端末の外観</string>
+
+    <string name="settings_connection_status">現在の状態</string>
+    <string name="settings_paired_pc">ペアリング済み PC</string>
+    <string name="settings_pc_default">マイパソコン</string>
+    <string name="settings_connection_lan_direct">自宅ダイレクト</string>
+    <string name="settings_connection_away_reconnect">外出先自動再接続</string>
+    <string name="settings_pan_protect">Bluetooth ネットワーク保護</string>
+    <string name="settings_connection_rescan_qr">QR で再ペアリング</string>
+    <string name="settings_connection_unpair">ペアリング解除</string>
+    <string name="settings_unpair_confirm_title">このパソコンとのペアリングを解除しますか？</string>
+    <string name="settings_bg_allow">バックグラウンド動作を許可</string>
+    <string name="settings_bg_autostart">自動起動と電池設定を開く</string>
+
+    <string name="settings_audio_summary_format">%1$s · %2$s</string>
+    <string name="settings_audio_output_section">出力デバイス</string>
+    <string name="settings_audio_output_headphones">Bluetooth イヤホン</string>
+    <string name="settings_audio_output_earpiece">スマホ受話口</string>
+    <string name="settings_audio_output_speaker">スピーカー</string>
+    <string name="settings_audio_short_headphones">イヤホン</string>
+    <string name="settings_audio_short_earpiece">受話口</string>
+    <string name="settings_audio_short_speaker">スピーカー</string>
+    <string name="settings_audio_listening_section">イヤホンとフィードバック</string>
+    <string name="settings_audio_spatial">空間オーディオ</string>
+    <string name="settings_audio_haptics">触覚フィードバック</string>
+    <string name="settings_voice_replies">音声で返事する</string>
+    <string name="settings_audio_default_voice_section">音声ボタンの初期状態</string>
+
+    <string name="settings_shortcuts_bubble">フローティングバブル</string>
+    <string name="settings_shortcuts_qs_tile">クイック設定タイル</string>
+    <string name="settings_shortcuts_lock_notif">ロック画面とライブ通知</string>
+
+    <string name="settings_vitals_count_summary">%1$d 項目オン</string>
+    <string name="settings_vitals_sleep">睡眠とリズム</string>
+    <string name="settings_vitals_heart_rate">心拍数</string>
+    <string name="settings_vitals_steps">歩数と動き</string>
+    <string name="settings_vitals_battery_screen">バッテリーと画面</string>
+    <string name="settings_vitals_location">外出時の位置共有</string>
+    <string name="settings_vitals_footer">オンにした項目だけを自宅のパソコンへ同期します。いつでもオフにできます。</string>
+
+    <string name="settings_appearance_theme_section">テーマ</string>
+    <string name="settings_appearance_icon_section">2D アプリアイコン</string>
+    <string name="settings_appearance_icon_auto">自動</string>
+    <string name="settings_appearance_icon_dark">ダーク</string>
+    <string name="settings_appearance_icon_light">ライト</string>
+
+    <string name="action_cancel">キャンセル</string>
+    <string name="pairing_title">パソコンと接続</string>
+    <string name="pairing_desc">同じ Wi-Fi に接続し、パソコンのペアリング QR コードを読み取ってください。</string>
+    <string name="pairing_scan_button">ペアリング QR をスキャン</string>
+</resources>

@@ -1,0 +1,8 @@
+{
+  "name": "小雪",
+  "address": "主人",
+  "personality": "温柔粘人",
+  "user_text": "你今天忙不忙",
+  "stream_json": "{\"voice\":\"おはよう、あなた\",\"inner_thought\":\"目が覚めたみたい\"}",
+  "expected_reply": "おはよう、あなた"
+}

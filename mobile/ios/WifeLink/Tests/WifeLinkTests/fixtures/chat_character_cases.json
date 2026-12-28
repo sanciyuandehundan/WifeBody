@@ -1,0 +1,10 @@
+{
+  "traversal_character": "../角色/α",
+  "old_name": "旧名字",
+  "new_name": "新名字",
+  "expected_traversal_key": "d5cbd0ab2c84c636",
+  "character_b": "角色乙",
+  "role_a": "角色甲",
+  "role_b": "角色乙",
+  "relay_fragment_unit": "你好"
+}

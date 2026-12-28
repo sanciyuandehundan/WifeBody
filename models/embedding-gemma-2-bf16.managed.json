@@ -1,0 +1,44 @@
+{
+  "model": "embeddinggemma-2:BF16",
+  "model_files": [
+    {
+      "path": "embedding/embeddinggemma-2-gguf/embeddinggemma-2-BF16.gguf"
+    },
+    {
+      "path": "embedding/embeddinggemma-2-gguf/mmproj-embeddinggemma-2-BF16.gguf"
+    }
+  ],
+  "cpu_executable": "runtime/llama.cpp/b12602/llama-server.exe",
+  "executable": "runtime/llama.cpp/b12602/llama-server.exe",
+  "working_directory": "runtime/llama.cpp/b12602",
+  "capabilities": [
+    "embedding",
+    "vision_embedding",
+    "audio_embedding"
+  ],
+  "fixed_args": [
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}",
+    "--model",
+    "{model_file}",
+    "--mmproj",
+    "{mmproj_file}",
+    "--no-mmproj-offload",
+    "--alias",
+    "embeddinggemma-2:BF16",
+    "--embedding",
+    "--pooling",
+    "mean",
+    "--ctx-size",
+    "2048",
+    "--threads",
+    "{threads}",
+    "--n-gpu-layers",
+    "0",
+    "--parallel",
+    "1",
+    "--no-webui"
+  ]
+}

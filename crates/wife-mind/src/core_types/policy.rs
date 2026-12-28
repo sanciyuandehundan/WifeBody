@@ -1,0 +1,990 @@
+//! Raw requirement text stays with the brain; the host enforces validated settings and hardware limits.
+
+use serde::{Deserialize, Serialize};
+use wife_core::privacy::REDACTED;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsState {
+    Pending,
+    Ready,
+    Failed,
+    Review,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreferenceRow {
+    pub id: i64,
+    pub kind: String,
+    pub content: String,
+    #[serde(default)]
+    pub her_text: String,
+    pub settings: Option<Settings>,
+    pub settings_state: SettingsState,
+    pub proposal: Option<Settings>,
+    pub settings_at: Option<f64>,
+    #[serde(default)]
+    pub source_ids: Vec<i64>,
+    pub active: bool,
+    pub created_at: f64,
+    pub source_event_id: Option<i64>,
+}
+
+#[derive(Clone, Default)]
+pub struct DesktopPolicy {
+    pub senses: serde_json::Value,
+    /// None locally. When a cloud config lacks a partition table, preserve Some(Null) so each entry point filters with zero grants.
+    pub cloud: Option<serde_json::Value>,
+    pub local: bool,
+    pub disabled_addons: Vec<String>,
+}
+
+/// Layer-0 read abstraction implemented by `storage::db::Database`.
+pub trait PreferenceStore {
+    fn active_preferences_list(&self) -> Vec<PreferenceRow>;
+    fn desktop_policy_snapshot(&self) -> DesktopPolicy;
+}
+
+impl<T: PreferenceStore + ?Sized> PreferenceStore for std::sync::Arc<T> {
+    fn active_preferences_list(&self) -> Vec<PreferenceRow> {
+        (**self).active_preferences_list()
+    }
+    fn desktop_policy_snapshot(&self) -> DesktopPolicy {
+        (**self).desktop_policy_snapshot()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NudgeLevel {
+    Quiet,
+    Normal,
+    Frequent,
+}
+
+impl Default for NudgeLevel {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+impl NudgeLevel {
+    /// Maps discrete level to numeric `nudge_frequency` (0..=100) for `thinking::remark_gap`.
+    pub fn to_frequency(self) -> f64 {
+        match self {
+            Self::Quiet => 20.0,
+            Self::Normal => 50.0,
+            Self::Frequent => 85.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietMask {
+    pub always: bool,
+    pub gaming: bool,
+    pub watching_video: bool,
+    pub busy: bool,
+}
+
+impl QuietMask {
+    pub fn is_quiet_for(&self, user_state: &str) -> bool {
+        if self.always {
+            return true;
+        }
+        match user_state {
+            "game" | "gaming" => self.gaming,
+            "video" | "watching_video" => self.watching_video,
+            "work" | "busy" | "idle" => self.busy,
+            _ => false,
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.always || self.gaming || self.watching_video || self.busy
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreferencePolicy {
+    // -- Proactive & Do-Not-Disturb --
+    pub proactive_enabled: bool,
+    pub nudge_level: NudgeLevel,
+    pub quiet_modes: QuietMask,
+    pub dnd_range: Option<(u8, u8)>,
+    pub wake_hour: Option<u8>,
+
+    // -- Her life and tool permissions (enabled by default, tightened on user request) --
+    pub her_life_enabled: bool,
+    pub her_pc_enabled: bool,
+    pub his_pc_control_allowed: bool,
+    pub her_sandbox_install_allowed: bool,
+    pub phone_messages_enabled: bool,
+    pub addons_acting_allowed: bool,
+
+    // -- Dialogue / voice / subtitles / input --
+    pub voice_reply_enabled: bool,
+    pub text_input_voice_reply: bool,
+    pub backchannels_enabled: bool,
+    pub reply_subtitles: bool,
+    pub voice_subtitles: bool,
+    pub voice_confirm_before_send: bool,
+    pub mic_enabled: bool,
+    pub asr_language: String,
+    pub system_audio_focus_only: bool,
+    pub voiceprint_check: bool,
+
+    // -- Screen and privacy hard floor --
+    pub sees_screen: bool,
+    pub screen_text_enabled: bool,
+    pub screen_private_names: Vec<String>,
+    pub process_blacklist: Vec<String>,
+    pub mic_recordings_enabled: bool,
+    pub cloud_allowed: bool,
+    pub window_title_redacted: bool,
+    #[serde(default = "default_true")]
+    pub mask_ocr: bool,
+    #[serde(default)]
+    pub disabled_addons: Vec<String>,
+
+    // -- v44 six sensory gates (enabled by default so real inputs arrive normally) --
+    pub camera_enabled: bool,
+    pub ambient_audio_enabled: bool,
+    pub heart_rate_enabled: bool,
+    pub rhythm_sense_enabled: bool,
+
+    // -- v44+ iOS/device life-sensing hard gates --
+    #[serde(default)]
+    pub health_sleep_enabled: bool,
+    #[serde(default)]
+    pub motion_activity_enabled: bool,
+    #[serde(default = "default_true")]
+    pub device_state_enabled: bool,
+    #[serde(default = "default_true")]
+    pub location_enabled: bool,
+
+    // -- v44 dynamic relationship stage and sexual experience overrides (None = auto-evolve) --
+    #[serde(default)]
+    pub relationship_stage_override: Option<u8>,
+    #[serde(default)]
+    pub sex_experience_override: Option<u32>,
+
+    // -- Physical doll carrier mode (disabled by default) --
+    #[serde(default)]
+    pub doll_carrier: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for PreferencePolicy {
+    fn default() -> Self {
+        Self {
+            // Proactive & Do-Not-Disturb
+            proactive_enabled: true,
+            nudge_level: NudgeLevel::Normal,
+            quiet_modes: QuietMask::default(),
+            dnd_range: None,
+            wake_hour: None,
+            // Her life and tool permissions (enabled by default)
+            her_life_enabled: true,
+            her_pc_enabled: true,
+            his_pc_control_allowed: true,
+            her_sandbox_install_allowed: true,
+            phone_messages_enabled: true,
+            addons_acting_allowed: true,
+            // Dialogue / voice / subtitles / input (enabled by default)
+            voice_reply_enabled: true,
+            text_input_voice_reply: true,
+            backchannels_enabled: true,
+            reply_subtitles: true,
+            voice_subtitles: true,
+            voice_confirm_before_send: false,
+            mic_enabled: true,
+            asr_language: "auto".to_string(),
+            system_audio_focus_only: false,
+            voiceprint_check: true,
+            // Screen and perception (enabled by default)
+            sees_screen: true,
+            screen_text_enabled: true,
+            screen_private_names: Vec::new(),
+            process_blacklist: Vec::new(),
+            mic_recordings_enabled: true,
+            cloud_allowed: false,
+            window_title_redacted: false,
+            mask_ocr: true,
+            disabled_addons: Vec::new(),
+            // Sensory gates enabled by default
+            camera_enabled: true,
+            ambient_audio_enabled: true,
+            heart_rate_enabled: true,
+            rhythm_sense_enabled: true,
+            // v44+ iOS/device life-sensing gates (enabled by default)
+            health_sleep_enabled: true,
+            motion_activity_enabled: true,
+            device_state_enabled: true,
+            location_enabled: true,
+            // v44 dynamic relationship stage and sexual experience overrides
+            relationship_stage_override: None,
+            sex_experience_override: None,
+            // Physical doll carrier mode
+            doll_carrier: false,
+        }
+    }
+}
+
+/// The same declaration generates allowed values for the brain and enforces strict field type validation.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Settings(serde_json::Value);
+
+impl<'de> Deserialize<'de> for Settings {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = Settings;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    wife_i18n::his()
+                        .error(wife_i18n::ErrKey::ErrorMindPolicyExpectObj)
+                        .as_str(),
+                )
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut src: A) -> Result<Settings, A::Error> {
+                use serde::de::Error;
+                let mut values = serde_json::Map::new();
+                while let Some((key, item)) = src.next_entry::<String, serde_json::Value>()? {
+                    if values.insert(key, item).is_some() {
+                        return Err(A::Error::custom(
+                            wife_i18n::his().error(wife_i18n::ErrKey::ErrorMindPolicyDupField),
+                        ));
+                    }
+                }
+                Settings::parse(values.into()).map_err(A::Error::custom)
+            }
+        }
+        de.deserialize_map(Fields)
+    }
+}
+
+macro_rules! switches {
+    ($($key:ident => $ui_key:ident,)+) => {
+        fn switch<'a>(policy: &'a mut PreferencePolicy, key: &str) -> Option<&'a mut bool> {
+            match key { $(stringify!($key) => Some(&mut policy.$key),)+ _ => None }
+        }
+        const SWITCHES: &[(&str, wife_i18n::UiKey)] = &[$((stringify!($key), wife_i18n::UiKey::$ui_key)),+];
+    }
+}
+
+switches! {
+    proactive_enabled => PolicySwProactiveEnabled,
+    her_life_enabled => PolicySwHerLifeEnabled,
+    her_pc_enabled => PolicySwHerPcEnabled,
+    his_pc_control_allowed => PolicySwHisPcControlAllowed,
+    her_sandbox_install_allowed => PolicySwHerSandboxInstallAllowed,
+    phone_messages_enabled => PolicySwPhoneMessagesEnabled,
+    addons_acting_allowed => PolicySwAddonsActingAllowed,
+    voice_reply_enabled => PolicySwVoiceReplyEnabled,
+    text_input_voice_reply => PolicySwTextInputVoiceReply,
+    backchannels_enabled => PolicySwBackchannelsEnabled,
+    reply_subtitles => PolicySwReplySubtitles,
+    voice_subtitles => PolicySwVoiceSubtitles,
+    voice_confirm_before_send => PolicySwVoiceConfirmBeforeSend,
+    mic_enabled => PolicySwMicEnabled,
+    system_audio_focus_only => PolicySwSystemAudioFocusOnly,
+    voiceprint_check => PolicySwVoiceprintCheck,
+    sees_screen => PolicySwSeesScreen,
+    screen_text_enabled => PolicySwScreenTextEnabled,
+    mic_recordings_enabled => PolicySwMicRecordingsEnabled,
+    cloud_allowed => PolicySwCloudAllowed,
+    window_title_redacted => PolicySwWindowTitleRedacted,
+    camera_enabled => PolicySwCameraEnabled,
+    ambient_audio_enabled => PolicySwAmbientAudioEnabled,
+    heart_rate_enabled => PolicySwHeartRateEnabled,
+    rhythm_sense_enabled => PolicySwRhythmSenseEnabled,
+    health_sleep_enabled => PolicySwHealthSleepEnabled,
+    motion_activity_enabled => PolicySwMotionActivityEnabled,
+    device_state_enabled => PolicySwDeviceStateEnabled,
+    location_enabled => PolicySwLocationEnabled,
+    doll_carrier => PolicySwDollCarrier,
+}
+
+const EXTRA: &[(&str, wife_i18n::UiKey)] = &[
+    ("quiet_always", wife_i18n::UiKey::PolicyExtraQuietAlways),
+    ("quiet_gaming", wife_i18n::UiKey::PolicyExtraQuietGaming),
+    ("quiet_video", wife_i18n::UiKey::PolicyExtraQuietVideo),
+    ("quiet_busy", wife_i18n::UiKey::PolicyExtraQuietBusy),
+    ("nudge_level", wife_i18n::UiKey::PolicyExtraNudgeLevel),
+    ("dnd_range", wife_i18n::UiKey::PolicyExtraDndRange),
+    ("wake_hour", wife_i18n::UiKey::PolicyExtraWakeHour),
+    ("asr_language", wife_i18n::UiKey::PolicyExtraAsrLanguage),
+    ("relationship_stage_override", wife_i18n::UiKey::PolicyExtraRelationshipStageOverride),
+    ("sex_experience_override", wife_i18n::UiKey::PolicyExtraSexExperienceOverride),
+    ("block_processes", wife_i18n::UiKey::PolicyExtraBlockProcesses),
+    ("unblock_processes", wife_i18n::UiKey::PolicyExtraUnblockProcesses),
+    ("hide_names", wife_i18n::UiKey::PolicyExtraHideNames),
+    ("unhide_names", wife_i18n::UiKey::PolicyExtraUnhideNames),
+];
+
+impl Settings {
+    pub fn parse(value: serde_json::Value) -> anyhow::Result<Self> {
+        let his = wife_i18n::his();
+        let fields = value.as_object().ok_or_else(|| {
+            anyhow::anyhow!("{}", his.error(wife_i18n::ErrKey::ErrorMindPolicyMustObj))
+        })?;
+        let mut test = PreferencePolicy::default();
+        for (key, v) in fields {
+            if switch(&mut test, key).is_some() {
+                anyhow::ensure!(
+                    v.is_boolean(),
+                    "{}",
+                    his.error(wife_i18n::ErrKey::ErrorMindPolicyMustBool)
+                );
+                continue;
+            }
+            anyhow::ensure!(
+                EXTRA.iter().any(|(name, _)| key == name),
+                "{}",
+                his.error(wife_i18n::ErrKey::ErrorMindPolicyUnknownField)
+            );
+            let valid = match key.as_str() {
+                "quiet_always" | "quiet_gaming" | "quiet_video" | "quiet_busy" => v.is_boolean(),
+                "nudge_level" => matches!(v.as_str(), Some("quiet" | "normal" | "frequent")),
+                "asr_language" => matches!(v.as_str(), Some("auto" | "zh" | "ja" | "en")),
+                "wake_hour" => v.is_null() || v.as_u64().is_some_and(|x| x < 24),
+                "dnd_range" => {
+                    v.is_null()
+                        || v.as_array().is_some_and(|a| {
+                            a.len() == 2 && a.iter().all(|n| n.as_u64().is_some_and(|x| x < 24))
+                        })
+                }
+                "relationship_stage_override" => v.is_null() || v.as_u64().is_some_and(|x| x <= 4),
+                "sex_experience_override" => {
+                    v.is_null() || v.as_u64().is_some_and(|x| u32::try_from(x).is_ok())
+                }
+                "block_processes" | "unblock_processes" | "hide_names" | "unhide_names" => {
+                    v.as_array().is_some_and(|a| {
+                        !a.is_empty()
+                            && a.len() <= 64
+                            && a.iter().all(|s| {
+                                s.as_str().is_some_and(|t| {
+                                    !t.trim().is_empty() && t.len() <= 512 && !t.contains(['\r', '\n', '\0'])
+                                })
+                            })
+                    })
+                }
+                _ => false,
+            };
+            anyhow::ensure!(
+                valid,
+                "{}",
+                his.error(wife_i18n::ErrKey::ErrorMindPolicyBadType)
+            );
+        }
+        for (add, remove) in [("block_processes", "unblock_processes"), ("hide_names", "unhide_names")] {
+            if let (Some(a), Some(b)) = (value[add].as_array(), value[remove].as_array()) {
+                anyhow::ensure!(
+                    !a.iter().any(|v| {
+                        let Some(vs) = v.as_str() else {
+                            return false;
+                        };
+                        b.iter().any(|w| {
+                            w.as_str()
+                                .is_some_and(|ws| vs.trim().eq_ignore_ascii_case(ws.trim()))
+                        })
+                    }),
+                    "{}",
+                    his.error(wife_i18n::ErrKey::ErrorMindPolicyConflict)
+                );
+            }
+        }
+        Ok(Self(value))
+    }
+
+    // Each switch explicitly marks the access-widening direction. Unknown new fields require confirmation.
+    fn extends_access(key:&str,value:&serde_json::Value)->bool{
+        match key {
+            "her_life_enabled" | "her_pc_enabled" | "his_pc_control_allowed" |
+            "her_sandbox_install_allowed" | "phone_messages_enabled" | "addons_acting_allowed" |
+            "mic_enabled" | "sees_screen" | "screen_text_enabled" | "mic_recordings_enabled" |
+            "cloud_allowed" | "camera_enabled" | "ambient_audio_enabled" |
+            "heart_rate_enabled" | "rhythm_sense_enabled" | "health_sleep_enabled" |
+            "motion_activity_enabled" | "device_state_enabled" | "location_enabled" | "doll_carrier" => value==true,
+            "voice_confirm_before_send" | "system_audio_focus_only" | "voiceprint_check" |
+            "window_title_redacted" => value==false,
+            "proactive_enabled" | "voice_reply_enabled" | "text_input_voice_reply" |
+            "backchannels_enabled" | "reply_subtitles" | "voice_subtitles" |
+            "quiet_always" | "quiet_gaming" | "quiet_video" | "quiet_busy" | "nudge_level" |
+            "dnd_range" | "wake_hour" | "asr_language" | "relationship_stage_override" |
+            "sex_experience_override" | "block_processes" | "hide_names" => false,
+            _ => true,
+        }
+    }
+
+    /// The main brain may only write ordinary preferences and tightenings directly. Omitting an old restriction during edit also counts as widening.
+    /// Returns immediately saved content and the full candidate; widening parts require owner confirmation before taking effect.
+    pub(crate) fn stage(&self, previous: &Self) -> (Option<Self>, Option<Self>) {
+        let mut safe = self.0.clone();
+        let Some(fields) = safe.as_object_mut() else {
+            return (None, Some(self.clone()));
+        };
+        fields.retain(|key, v| !Self::extends_access(key, v));
+        if let Some(prev_fields) = previous.0.as_object() {
+            for (key, v) in prev_fields {
+                if matches!(key.as_str(), "block_processes" | "hide_names") {
+                    if let (Some(items), Some(prev_items)) = (
+                        fields
+                            .entry(key)
+                            .or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut(),
+                        v.as_array(),
+                    ) {
+                        for item in prev_items {
+                            let Some(item_str) = item.as_str() else {
+                                continue;
+                            };
+                            if !items.iter().any(|x| {
+                                x.as_str().is_some_and(|xs| {
+                                    xs.trim().eq_ignore_ascii_case(item_str.trim())
+                                })
+                            }) {
+                                items.push(item.clone());
+                            }
+                        }
+                    }
+                } else if let Some(b) = v.as_bool() {
+                    if Self::extends_access(key, &serde_json::Value::Bool(!b)) {
+                        fields.insert(key.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        // When merging two lists would exceed capacity, keep the previous state and priority without truncating any blocked entry.
+        let Ok(safe) = Self::parse(safe) else {
+            return (None, Some(self.clone()));
+        };
+        let pending = (safe != *self).then(|| self.clone());
+        (Some(safe), pending)
+    }
+
+    pub fn preview(&self)->String{
+        let mut policy=PreferencePolicy::default();
+        self.apply(&mut policy);
+        let text=self.summary(&policy);
+        if text.is_empty(){
+            wife_i18n::his().text(wife_i18n::UiKey::PolicyLabelNoteOnly).into_string()
+        }else{
+            text
+        }
+    }
+
+    pub fn as_json(&self) -> &serde_json::Value {
+        &self.0
+    }
+
+    pub fn apply(&self, policy: &mut PreferencePolicy) {
+        let Some(fields) = self.0.as_object() else {
+            return;
+        };
+        for (key, v) in fields {
+            if let Some(flag) = switch(policy, key) {
+                if let Some(b) = v.as_bool() {
+                    *flag = b;
+                }
+                continue;
+            }
+            match key.as_str() {
+                "quiet_always" => {
+                    if let Some(b) = v.as_bool() {
+                        policy.quiet_modes.always = b;
+                    }
+                }
+                "quiet_gaming" => {
+                    if let Some(b) = v.as_bool() {
+                        policy.quiet_modes.gaming = b;
+                    }
+                }
+                "quiet_video" => {
+                    if let Some(b) = v.as_bool() {
+                        policy.quiet_modes.watching_video = b;
+                    }
+                }
+                "quiet_busy" => {
+                    if let Some(b) = v.as_bool() {
+                        policy.quiet_modes.busy = b;
+                    }
+                }
+                "nudge_level" => {
+                    if let Ok(level) = serde_json::from_value(v.clone()) {
+                        policy.nudge_level = level;
+                    }
+                }
+                "asr_language" => {
+                    if let Some(lang) = v.as_str() {
+                        policy.asr_language = lang.to_string();
+                    }
+                }
+                "dnd_range" => {
+                    if let Ok(range) = serde_json::from_value(v.clone()) {
+                        policy.dnd_range = range;
+                    }
+                }
+                "wake_hour" => policy.wake_hour = v.as_u64().map(|n| n as u8),
+                "relationship_stage_override" => {
+                    policy.relationship_stage_override = v.as_u64().map(|n| n as u8)
+                }
+                "sex_experience_override" => policy.sex_experience_override = v.as_u64().map(|n| n as u32),
+                "block_processes" | "unblock_processes" | "hide_names" | "unhide_names" => {
+                    let list = if matches!(key.as_str(), "block_processes" | "unblock_processes") {
+                        &mut policy.process_blacklist
+                    } else {
+                        &mut policy.screen_private_names
+                    };
+                    if let Some(items) = v.as_array() {
+                        for item in items {
+                            let Some(t) = item.as_str().map(str::trim) else {
+                                continue;
+                            };
+                            if matches!(key.as_str(), "block_processes" | "hide_names") {
+                                if !list.iter().any(|s| s.eq_ignore_ascii_case(t)) {
+                                    list.push(t.to_owned());
+                                }
+                            } else {
+                                list.retain(|s| !s.eq_ignore_ascii_case(t));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn summary(&self, effective: &PreferencePolicy) -> String {
+        let his = wife_i18n::his();
+        let mut current = effective.clone();
+        let Some(fields) = self.0.as_object() else {
+            return String::new();
+        };
+        fields
+            .iter()
+            .map(|(key, v)| {
+                if let Some((_, ui_key)) = SWITCHES.iter().find(|(k, _)| *k == key) {
+                    let label = his.text(*ui_key);
+                    let requested = his.text(if v == true {
+                        wife_i18n::UiKey::PolicyLabelOn
+                    } else {
+                        wife_i18n::UiKey::PolicyLabelOff
+                    });
+                    let state = if let Some(requested_bool) = v.as_bool() {
+                        if switch(&mut current, key).is_some_and(|f| *f != requested_bool) {
+                            his.text(wife_i18n::UiKey::PolicyLabelNotActive)
+                                .into_string()
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    format!("{label}{requested}{state}")
+                } else {
+                    let label = match key.as_str() {
+                        "quiet_always" => his.text(wife_i18n::UiKey::PolicyLabelQuietAlways).into_string(),
+                        "quiet_gaming" => his.text(wife_i18n::UiKey::PolicyLabelQuietGaming).into_string(),
+                        "quiet_video" => his.text(wife_i18n::UiKey::PolicyLabelQuietVideo).into_string(),
+                        "quiet_busy" => his.text(wife_i18n::UiKey::PolicyLabelQuietBusy).into_string(),
+                        "nudge_level" => his.text(wife_i18n::UiKey::PolicyLabelNudgeLevel).into_string(),
+                        "dnd_range" => his.text(wife_i18n::UiKey::PolicyLabelDndRange).into_string(),
+                        "wake_hour" => his.text(wife_i18n::UiKey::PolicyLabelWakeHour).into_string(),
+                        "asr_language" => his.text(wife_i18n::UiKey::PolicyLabelAsrLanguage).into_string(),
+                        "relationship_stage_override" => his.text(wife_i18n::UiKey::PolicyLabelRelationshipStageOverride).into_string(),
+                        "sex_experience_override" => his.text(wife_i18n::UiKey::PolicyLabelSexExperienceOverride).into_string(),
+                        "block_processes" => his.text(wife_i18n::UiKey::PolicyLabelBlockProcesses).into_string(),
+                        "unblock_processes" => his.text(wife_i18n::UiKey::PolicyLabelUnblockProcesses).into_string(),
+                        "hide_names" => his.text(wife_i18n::UiKey::PolicyLabelHideNames).into_string(),
+                        "unhide_names" => his.text(wife_i18n::UiKey::PolicyLabelUnhideNames).into_string(),
+                        _ => key.clone(),
+                    };
+                    let value = match v {
+                        serde_json::Value::Null => his.text(wife_i18n::UiKey::PolicyLabelAutoReset).into_string(),
+                        serde_json::Value::Bool(true) => his.text(wife_i18n::UiKey::PolicyLabelOn).into_string(),
+                        serde_json::Value::Bool(false) => his.text(wife_i18n::UiKey::PolicyLabelOff).into_string(),
+                        _ => v.to_string(),
+                    };
+                    format!("{label} {value}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(wife_i18n::his().text(wife_i18n::UiKey::GlyphSeparator).as_str())
+    }
+
+    pub fn catalog() -> serde_json::Value {
+        let his = wife_i18n::his();
+        let bool_map: std::collections::BTreeMap<&'static str, String> = SWITCHES
+            .iter()
+            .map(|(k, ui_key)| (*k, his.text(*ui_key).into_string()))
+            .collect();
+        let extra_map: std::collections::BTreeMap<&'static str, String> = EXTRA
+            .iter()
+            .map(|(k, ui_key)| (*k, his.text(*ui_key).into_string()))
+            .collect();
+        let mut root = serde_json::Map::new();
+        root.insert(
+            his.text(wife_i18n::UiKey::PolicyLabelCatalogBool).into_string(),
+            serde_json::json!(bool_map),
+        );
+        root.insert(
+            his.text(wife_i18n::UiKey::PolicyLabelCatalogExtra).into_string(),
+            serde_json::json!(extra_map),
+        );
+        serde_json::Value::Object(root)
+    }
+}
+
+impl PreferencePolicy {
+    pub fn allows_reply_voice(&self, input_is_text: bool) -> bool {
+        self.voice_reply_enabled && (!input_is_text || self.text_input_voice_reply)
+    }
+
+    pub fn merge(&mut self, items: &[PreferenceRow]) {
+        let mut active: Vec<_> = items.iter().filter(|row| row.active).collect();
+        // While an edit has not succeeded yet, the old delta keeps its original priority and cannot jump after a newer ban.
+        let applied_at = |row: &PreferenceRow| row.settings_at.unwrap_or(row.created_at);
+        active.sort_by(|a, b| applied_at(a).total_cmp(&applied_at(b)).then_with(|| a.id.cmp(&b.id)));
+        for row in active {
+            if let Some(settings) = &row.settings {
+                settings.apply(self);
+            }
+        }
+    }
+
+    pub fn from_requirements(items: &[PreferenceRow]) -> Self {
+        let mut p = Self::default();
+        p.merge(items);
+        p
+    }
+
+    /// Load active requirements directly from a `PreferenceStore` (such as SQLite `Database`) and compile into a `PreferencePolicy`.
+    pub fn from_db(db: &impl PreferenceStore) -> Self {
+        let rows = db.active_preferences_list();
+        let desktop = db.desktop_policy_snapshot();
+        let gates = &desktop.senses;
+        let mut p = Self::default();
+        // Missing a valid partition table must not automatically enable the master switch; legacy explicit permission still applies only to the master switch.
+        p.cloud_allowed = desktop.cloud.as_ref().is_some_and(|g| g.is_object());
+        p.system_audio_focus_only =
+            gates["system_audio_focus_only"].as_bool().unwrap_or(false);
+        p.mask_ocr = !desktop.local && desktop.cloud.as_ref().is_none_or(|g| g["redact"] != false);
+        p.disabled_addons = desktop.disabled_addons.clone();
+        // Settings page supplies initial values, then confirmed deltas are applied in order.
+        if let Some(lang) = gates["asr_language"]
+            .as_str()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
+        {
+            p.asr_language = lang.to_ascii_lowercase();
+        }
+        for (name, flag) in [
+            ("her_life_enabled", &mut p.her_life_enabled),
+            ("her_pc", &mut p.her_pc_enabled),
+            ("his_pc_control", &mut p.his_pc_control_allowed),
+            ("her_sandbox_install", &mut p.her_sandbox_install_allowed),
+            ("addons_acting_allowed", &mut p.addons_acting_allowed),
+            ("phone_messages_enabled", &mut p.phone_messages_enabled),
+            ("window_title_redacted", &mut p.window_title_redacted),
+            ("reply_subtitles", &mut p.reply_subtitles),
+            ("voice_subtitles", &mut p.voice_subtitles),
+            ("voice_confirm_before_send", &mut p.voice_confirm_before_send),
+            ("backchannels_enabled", &mut p.backchannels_enabled),
+            ("sees_screen", &mut p.sees_screen),
+            ("screen_text_enabled", &mut p.screen_text_enabled),
+            ("microphone_enabled", &mut p.mic_enabled),
+            ("mic_recordings_enabled", &mut p.mic_recordings_enabled),
+            ("system_audio_enabled", &mut p.ambient_audio_enabled),
+            ("voiceprint_check", &mut p.voiceprint_check),
+            ("camera", &mut p.camera_enabled),
+            ("heart_rate", &mut p.heart_rate_enabled),
+            ("health_sleep", &mut p.health_sleep_enabled),
+            ("motion_activity", &mut p.motion_activity_enabled),
+            ("device_state", &mut p.device_state_enabled),
+            ("location_enabled", &mut p.location_enabled),
+        ] {
+            if let Some(v) = gates[name].as_bool() {
+                *flag = v;
+            }
+        }
+        if let Some(enabled) = gates["doll_carrier"].as_bool() {
+            p.doll_carrier = enabled;
+        }
+        p.merge(&rows);
+        // An explicitly disabled hardware master switch cannot be re-enabled by historical requests.
+        p.sees_screen &= gates["sees_screen"] != false;
+        p.screen_text_enabled &= gates["screen_text_enabled"] != false;
+        p.mic_enabled &= gates["microphone_enabled"] != false;
+        p.ambient_audio_enabled &= gates["system_audio_enabled"] != false;
+        p.voiceprint_check &= gates["voiceprint_check"] != false;
+        p.camera_enabled &= gates["camera"] != false;
+        p.doll_carrier &= gates["doll_carrier"] != false;
+        p.heart_rate_enabled &= gates["heart_rate"] != false;
+        p.health_sleep_enabled &= gates["health_sleep"] != false;
+        p.motion_activity_enabled &= gates["motion_activity"] != false;
+        p.device_state_enabled &= gates["device_state"] != false;
+        p.location_enabled &= gates["location_enabled"] != false;
+        p.screen_text_enabled &= p.sees_screen;
+        p.mic_recordings_enabled &= p.mic_enabled && gates["mic_recordings_enabled"] != false;
+        if desktop.local {
+            p.cloud_allowed = false;
+        }
+        p
+    }
+
+    /// Whether `hour` (0..24) falls within the configured DND range (supports overnight wrap).
+    pub fn is_dnd_at(&self, hour: u8) -> bool {
+        let Some((start, end)) = self.dnd_range else {
+            return false;
+        };
+        let h = hour % 24;
+        let s = start % 24;
+        let e = end % 24;
+        if s == e {
+            true
+        } else if s < e {
+            h >= s && h < e
+        } else {
+            h >= s || h < e
+        }
+    }
+
+    /// Hard host gate: whether she may speak proactively given current `user_state` and local `hour`.
+    pub fn allows_proactive(&self, user_state: &str, hour: u8) -> bool {
+        self.proactive_enabled && !self.quiet_modes.is_quiet_for(user_state) && !self.is_dnd_at(hour)
+    }
+
+    /// Hard host gate: whether a process name or window title matches `process_blacklist`.
+    pub fn is_process_blocked(&self, process_or_title: &str) -> bool {
+        if self.process_blacklist.is_empty() || process_or_title.is_empty() {
+            return false;
+        }
+        let hay = process_or_title.to_lowercase();
+        let hay_stem = hay.strip_suffix(".exe").unwrap_or(&hay);
+        for blocked in &self.process_blacklist {
+            let b = blocked.to_lowercase();
+            let b_stem = b.strip_suffix(".exe").unwrap_or(&b);
+            if b_stem.is_empty() {
+                continue;
+            }
+            if hay.contains(b_stem) || hay_stem.contains(b_stem) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// User blocklist always applies; automatic process masking follows desktop privacy settings.
+    pub fn blocks_window(&self, process: &str, title: &str) -> bool {
+        !self.sees_screen
+            || self.is_process_blocked(process)
+            || self.is_process_blocked(title)
+            || (self.mask_ocr && wife_core::privacy::is_private_process(process))
+    }
+
+    /// Hard host redaction: replaces all `screen_private_names` occurrences with the localized redacted marker.
+    pub fn redact_screen_text(&self, text: &str) -> String {
+        if self.screen_private_names.is_empty() || text.is_empty() {
+            return text.to_string();
+        }
+        let mut out = text.to_string();
+        // Sort longest-first so compound names are redacted before shorter substrings
+        let mut names: Vec<&str> =
+            self.screen_private_names.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+        names.sort_by(|a, b| b.len().cmp(&a.len()));
+        for name in names {
+            if name.is_ascii() {
+                out = replace_ascii_case_insensitive(&out, name, REDACTED);
+            } else {
+                out = out.replace(name, REDACTED);
+            }
+        }
+        out
+    }
+
+    /// Hard host redaction for window titles.
+    pub fn redact_window_title(&self, title: &str) -> String {
+        if self.window_title_redacted {
+            return String::new();
+        }
+        self.redact_screen_text(title)
+    }
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    let nlen = nb.len();
+    if hb.len() < nlen {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0usize;
+    let mut copied = 0usize;
+    while i + nlen <= hb.len() {
+        if hb[i..i + nlen].eq_ignore_ascii_case(nb) {
+            out.push_str(&haystack[copied..i]);
+            out.push_str(replacement);
+            i += nlen;
+            copied = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&haystack[copied..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(id: i64, fields: serde_json::Value) -> PreferenceRow {
+        PreferenceRow {
+            id,
+            kind: "preference".into(),
+            content: "1".into(),
+            her_text: String::new(),
+            active: true,
+            settings: Some(Settings::parse(fields).unwrap()),
+            proposal: None,
+            source_ids: vec![],
+            settings_state: SettingsState::Ready,
+            settings_at: None,
+            created_at: id as f64,
+            source_event_id: None,
+        }
+    }
+
+    #[test]
+    fn catalog_keys_roundtrip_and_wrong_types_are_rejected() {
+        let mut keys = std::collections::HashSet::new();
+        for (key, _) in SWITCHES {
+            assert!(keys.insert(key));
+            let mut policy = PreferencePolicy::default();
+            let initial = *switch(&mut policy, key).unwrap();
+            let patch = Settings::parse(json!({(*key):!initial})).unwrap();
+            patch.apply(&mut policy);
+            assert_eq!(*switch(&mut policy, key).unwrap(), !initial);
+            assert!(Settings::parse(json!({(*key):1})).is_err());
+        }
+        for (key, _) in EXTRA {
+            assert!(keys.insert(key));
+        }
+        for bad in [
+            json!({"mic_enabled":"false"}),
+            json!({"mask_ocr":false}),
+            json!({"disabled_addons":[]}),
+            json!({"camera_enabled":true,"system":true}),
+            json!({"nudge_level":"more"}),
+            json!({"wake_hour":24}),
+            json!({"dnd_range":[1,99]}),
+            json!({"relationship_stage_override":5}),
+            json!({"sex_experience_override":-1}),
+            json!({"block_processes":[""]}),
+            json!({"block_processes":["test"],"unblock_processes":["TEST"]}),
+            json!({"asr_language":"other"}),
+        ] {
+            assert!(Settings::parse(bad).is_err());
+        }
+        assert!(serde_json::from_str::<Settings>(r#"{"mic_enabled":false,"mic_enabled":true}"#).is_err());
+    }
+
+    #[test]
+    fn compound_settings_and_null_resets() {
+        let first = row(
+            1,
+            json!({"relationship_stage_override":4,"sex_experience_override":3,
+            "doll_carrier":true,"quiet_gaming":true,"nudge_level":"quiet","wake_hour":8,"dnd_range":[23,7],
+            "quiet_busy":true,"quiet_video":true,"asr_language":"ja","voice_confirm_before_send":true}),
+        );
+        let p = PreferencePolicy::from_requirements(std::slice::from_ref(&first));
+        assert_eq!((p.relationship_stage_override, p.sex_experience_override), (Some(4), Some(3)));
+        assert!(p.doll_carrier && p.voice_confirm_before_send);
+        assert_eq!(p.nudge_level, NudgeLevel::Quiet);
+        assert_eq!(p.wake_hour, Some(8));
+        assert!(p.is_dnd_at(0) && p.is_dnd_at(23) && !p.is_dnd_at(7));
+        for mode in ["game", "video", "busy"] {
+            assert!(!p.allows_proactive(mode, 10));
+        }
+        let second = row(
+            2,
+            json!({"relationship_stage_override":null,"sex_experience_override":null,
+            "doll_carrier":false,"quiet_gaming":false,"wake_hour":null,"dnd_range":null}),
+        );
+        let p = PreferencePolicy::from_requirements(&[second, first]);
+        assert_eq!((p.relationship_stage_override, p.sex_experience_override), (None, None));
+        assert!(!p.doll_carrier && p.allows_proactive("game", 0) && !p.allows_proactive("video", 12));
+        assert_eq!((p.wake_hour, p.dnd_range), (None, None));
+    }
+
+    #[test]
+    fn test_defaults_are_open_for_inputs() {
+        let p = PreferencePolicy::default();
+        assert!(p.proactive_enabled);
+        assert_eq!(p.nudge_level, NudgeLevel::Normal);
+        assert!(!p.quiet_modes.any());
+        assert_eq!(p.dnd_range, None);
+        assert_eq!(p.wake_hour, None);
+        assert!(p.her_life_enabled);
+        assert!(p.her_pc_enabled);
+        assert!(p.his_pc_control_allowed);
+        assert!(p.her_sandbox_install_allowed);
+        assert!(p.phone_messages_enabled);
+        assert!(p.addons_acting_allowed);
+        assert!(p.voice_reply_enabled);
+        assert!(p.text_input_voice_reply);
+        assert!(p.backchannels_enabled);
+        assert!(p.reply_subtitles);
+        assert!(p.voice_subtitles);
+        assert!(!p.voice_confirm_before_send);
+        assert!(p.mic_enabled);
+        assert_eq!(p.asr_language, "auto");
+        assert!(!p.system_audio_focus_only);
+        assert!(p.voiceprint_check);
+        assert!(p.sees_screen);
+        assert!(p.screen_text_enabled);
+        assert!(p.mic_recordings_enabled);
+        assert!(!p.cloud_allowed);
+        assert!(!p.window_title_redacted);
+        assert!(p.camera_enabled);
+        assert!(p.ambient_audio_enabled);
+        assert!(p.heart_rate_enabled);
+        assert!(p.rhythm_sense_enabled);
+        assert!(p.health_sleep_enabled);
+        assert!(p.motion_activity_enabled);
+        assert!(p.device_state_enabled);
+        assert!(p.location_enabled);
+        assert_eq!(p.relationship_stage_override, None);
+        assert_eq!(p.sex_experience_override, None);
+        assert!(!p.doll_carrier);
+    }
+
+    #[test]
+    fn screen_mask_never_overrides_explicit_blocks() {
+        let mut policy = PreferencePolicy::default();
+        assert!(policy.blocks_window("consent.exe", "A"));
+        policy.mask_ocr = false;
+        assert!(!policy.blocks_window("consent.exe", "A"));
+        policy.process_blacklist = vec!["1password".into(), "doc-42".into()];
+        assert!(policy.blocks_window("1password.exe", "A"));
+        assert!(policy.blocks_window("other.exe", "Doc-42"));
+        policy.sees_screen = false;
+        assert!(policy.blocks_window("other.exe", "B"));
+    }
+}

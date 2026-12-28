@@ -1,0 +1,511 @@
+//! Layer 3 Offline CLS (Complementary Learning Systems) Sleep/Idle Consolidation (`WifeMemory v2`).
+//!
+//! Evidence-locked (`E<id>` JSON schema) offline consolidation planner and applier for idle/sleep cycles:
+//! 1. Groups same-day `daily_slices` into coherent themed episodic memories (retiring naive 8-line arbitrary concatenation),
+//! 2. Merges duplicate/paraphrase `user_statement` rows via bi-temporal `supersede_memory`,
+//! 3. Evolves `lived_attitudes` from recent lived experiences via biological habituation,
+//! 4. Applies unified `emotion_peak` + `memory_strength` reconsolidation decay across ALL memory kinds,
+//! 5. Prunes expired `web_search` and stale unconfirmed `tentative` profile rows cleanly.
+//!
+//! Imports ONLY Layers 0-2 (zero sibling Layer 3 dependencies).
+
+use crate::core_types::clock::now_secs;
+use crate::core_types::emotion_constants::canonical_emotion_name;
+use crate::core_types::protocol::{task_object, RUNAWAY_MAX_CHARS};
+use crate::core_types::sanitize::{clean_model_text, sanitize_untrusted_external_text};
+use crate::core_types::spec::MindSpec;
+use crate::domain::daily_slices::{load_state, DailySlice};
+use crate::domain::lived_attitudes::{evolve_attitude, ExposureInput};
+use crate::domain::memory::{
+    HippocampalHints, Memory, MemoryExtra, RememberRequest, SupersedeRequest, VALID_AT,
+    WEB_SEARCH,
+};
+use crate::storage::db::Database;
+use chrono::{FixedOffset, TimeZone};
+use rusqlite::params;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+
+#[derive(Debug, Clone)]
+pub struct ConsolidationPlan {
+    pub day_key: String,
+    pub prompt: String,
+    pub slice_count: usize,
+    pub duplicate_candidate_ids: Vec<i64>,
+    pub visible_event_ids: BTreeSet<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConsolidationReport {
+    pub themed_episodes_written: usize,
+    pub duplicates_merged: usize,
+    pub attitudes_evolved: usize,
+    pub memories_decayed: usize,
+    pub web_search_pruned: usize,
+    pub tentative_profiles_pruned: usize,
+}
+
+pub struct ConsolidationApplyRequest<'a> {
+    pub db: &'a Database,
+    pub memory: &'a Memory,
+    pub plan: &'a ConsolidationPlan,
+    pub parsed_output: &'a Value,
+    pub now: f64,
+}
+
+fn parse_event_eid(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let rest = s.strip_prefix('E').or_else(|| s.strip_prefix('e'))?;
+    let id = rest.trim().parse::<i64>().ok()?;
+    (id > 0).then_some(id)
+}
+
+fn parse_memory_mid(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let rest = s.strip_prefix('M').or_else(|| s.strip_prefix('m'))?;
+    let id = rest.trim().parse::<i64>().ok()?;
+    (id > 0).then_some(id)
+}
+
+/// Strict evidence-locked (`E<id>`) JSON Schema for offline CLS sleep/idle consolidation.
+pub fn consolidation_schema() -> Value {
+    let eid = json!({"type": "string", "x-wire-format": "event-id"});
+    let mid = json!({"type": "string", "minLength": 2, "maxLength": 24});
+    json!({
+        "type": "object",
+        "required": ["themed_episodes", "duplicate_merges", "attitude_updates"],
+        "additionalProperties": false,
+        "properties": {
+            "themed_episodes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["theme", "summary", "evidence_ids"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "theme": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "summary": {"type": "string", "minLength": 1, "maxLength": RUNAWAY_MAX_CHARS},
+                        "evidence_ids": {"type": "array", "minItems": 1, "items": eid},
+                        "entities": {"type": "array", "items": {"type": "string"}},
+                        "trigger_cues": {"type": "string"}
+                    }
+                }
+            },
+            "duplicate_merges": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["keep_id", "drop_ids", "merged_content", "evidence_ids"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "keep_id": mid,
+                        "drop_ids": {"type": "array", "minItems": 1, "items": mid},
+                        "merged_content": {"type": "string", "minLength": 1, "maxLength": RUNAWAY_MAX_CHARS},
+                        "evidence_ids": {"type": "array", "items": eid},
+                        "entities": {"type": "array", "items": {"type": "string"}},
+                        "trigger_cues": {"type": "string"}
+                    }
+                }
+            },
+            "attitude_updates": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["target", "arousal_intensity", "valence_bias", "dominant_emotion", "attitude_summary", "evidence_ids"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "target": {"type": "string", "minLength": 1, "maxLength": 120},
+                        "arousal_intensity": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                        "valence_bias": {"type": "number", "minimum": -1.0, "maximum": 1.0},
+                        "dominant_emotion": {"type": "string"},
+                        "attitude_summary": {"type": "string", "minLength": 1, "maxLength": RUNAWAY_MAX_CHARS},
+                        "evidence_ids": {"type": "array", "minItems": 1, "items": eid}
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Parses and validates raw model output against `consolidation_schema()`.
+pub fn parse_consolidation_output(raw: &str) -> Option<Value> {
+    let val = task_object(raw)?;
+    wife_infer::grammar::validate_against_schema(&val, &consolidation_schema()).then_some(val)
+}
+
+/// Builds an evidence-locked offline CLS consolidation plan from same-day `daily_slices`
+/// and recent valid `user_statement` rows.
+pub fn build_consolidation_plan(
+    db: &Database,
+    tz: FixedOffset,
+    now: f64,
+) -> Option<ConsolidationPlan> {
+    let spec = &MindSpec::global().consolidation;
+    let slices_state = load_state(db);
+    let slices: Vec<DailySlice> = slices_state
+        .slices
+        .into_iter()
+        .filter(|s| !s.text.trim().is_empty())
+        .collect();
+
+    let dup_limit = spec.max_duplicate_candidates as i64;
+    let user_statements: Vec<(i64, String, Option<i64>)> = db.with_conn(|conn| {
+        let sql = format!(
+            "SELECT id, content, source_event_id FROM memories \
+             WHERE kind='user_statement' AND {VALID_AT} \
+             ORDER BY updated_at DESC, id DESC LIMIT ?"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![now, now, dup_limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect()
+    });
+
+    if slices.len() < spec.min_slices_for_theme && user_statements.len() < 2 {
+        return None;
+    }
+
+    let mut visible_event_ids = BTreeSet::new();
+    let mut parts = Vec::new();
+    let day_key = if slices_state.day_key.is_empty() {
+        tz.timestamp_opt(now as i64, 0)
+            .single()
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_default()
+    } else {
+        slices_state.day_key
+    };
+    parts.push(format!("[day] {day_key}"));
+
+    if !slices.is_empty() {
+        parts.push(String::new());
+        parts.push("[daily_slices]".to_string());
+        for s in slices.iter().take(spec.max_slices_per_theme * 3) {
+            if let Some(eid) = s.source_event_id {
+                if db.verified_owner_event(eid).is_some() {
+                    visible_event_ids.insert(eid);
+                    parts.push(format!("[E{eid}] [{}] {}", s.period, s.text));
+                }
+            } else {
+                parts.push(format!("[{}] {}", s.period, s.text));
+            }
+        }
+    }
+
+    let mut duplicate_candidate_ids = Vec::new();
+    if !user_statements.is_empty() {
+        parts.push(String::new());
+        parts.push("[user_statements]".to_string());
+        for (mid, content, src_eid) in &user_statements {
+            duplicate_candidate_ids.push(*mid);
+            if let Some(eid) = src_eid {
+                if db.verified_owner_event(*eid).is_some() {
+                    visible_event_ids.insert(*eid);
+                }
+            }
+            let ev_tag = src_eid
+                .map(|e| format!(" (E{e})"))
+                .unwrap_or_default();
+            parts.push(format!("[M{mid}]{ev_tag} {content}"));
+        }
+    }
+
+    Some(ConsolidationPlan {
+        day_key,
+        prompt: parts.join("\n"),
+        slice_count: slices.len(),
+        duplicate_candidate_ids,
+        visible_event_ids,
+    })
+}
+
+/// Pure deterministic offline maintenance (runs on every idle/sleep consolidation cycle):
+/// 1. Applies unified reconsolidation decay to `memory_strength` and unreinforced `emotion_peak`
+///    across all non-`self` memory kinds (eliminating eternal `1.0` `user_statement` clutter).
+/// 2. Prunes expired `web_search` rows (`age > web_search_days`).
+/// 3. Prunes stale unconfirmed `tentative` `user_understanding` rows (`locked = 0`, `age > tentative_prune_days`).
+pub fn apply_deterministic_maintenance(db: &Database, now: f64) -> ConsolidationReport {
+    let spec = MindSpec::global();
+    let mut report = ConsolidationReport::default();
+
+    // 1. Unified memory_strength & emotion_peak reconsolidation decay.
+    let mut strength: HashMap<String, f64> = db
+        .get_kv("memory_strength")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let decay_s = spec.memory_decay.reconsolidation_decay_rate.clamp(0.0, 0.5);
+    let mut strength_changed = false;
+    for val in strength.values_mut() {
+        if *val > 1.0 {
+            let next = ((*val - (*val - 1.0) * decay_s).max(1.0) * 1000.0).round() / 1000.0;
+            if (next - *val).abs() > 1e-6 {
+                *val = next;
+                strength_changed = true;
+            }
+        }
+    }
+    if strength_changed {
+        db.set_kv("memory_strength", &json!(strength));
+    }
+
+    let emo_decay = (1.0 - spec.memory_decay.emotion_peak_decay_rate.clamp(0.0, 0.5)).clamp(0.5, 1.0);
+    let cutoff_stale_emo = now - 86400.0;
+    let decayed = db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE memories \
+                 SET emotion_peak = ROUND(MAX(0.0, emotion_peak * ?1), 4) \
+                 WHERE kind NOT IN ('self', 'felt') AND valid_until IS NULL \
+                   AND emotion_peak > 0.05 AND updated_at < ?2",
+                params![emo_decay, cutoff_stale_emo],
+            )
+        })
+        .unwrap_or(0);
+    report.memories_decayed = decayed;
+
+    // 2. Prune expired web_search memories.
+    let web_cutoff = now - spec.memory_decay.web_search_days * 86400.0;
+    let pruned_web = db
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM memories WHERE kind=?1 AND updated_at < ?2",
+                params![WEB_SEARCH, web_cutoff],
+            )
+        })
+        .unwrap_or(0);
+    report.web_search_pruned = pruned_web;
+
+    // 3. Prune stale unconfirmed tentative user_understanding rows.
+    let tentative_cutoff = now - spec.consolidation.tentative_prune_days * 86400.0;
+    let pruned_tentative = db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE user_understanding SET status='retired', updated_at=?1 \
+                 WHERE status='tentative' AND locked=0 AND seen_count <= 1 AND updated_at < ?2",
+                params![now, tentative_cutoff],
+            )
+        })
+        .unwrap_or(0);
+    report.tentative_profiles_pruned = pruned_tentative;
+
+    if decayed > 0 || pruned_web > 0 || pruned_tentative > 0 {
+        db.notify_changed();
+    }
+    report
+}
+
+/// Applies a validated offline CLS consolidation JSON output against `db`, `memory`, and
+/// `lived_attitudes`, followed by deterministic maintenance.
+pub fn apply_consolidation_output(req: &ConsolidationApplyRequest<'_>) -> Option<ConsolidationReport> {
+    if !wife_infer::grammar::validate_against_schema(req.parsed_output, &consolidation_schema()) {
+        return None;
+    }
+    let now = if req.now.is_finite() && req.now > 0.0 {
+        req.now
+    } else {
+        now_secs()
+    };
+    let mut report = ConsolidationReport::default();
+
+    let verify_eids = |arr: Option<&Vec<Value>>| -> Vec<i64> {
+        let mut out = Vec::new();
+        for v in arr.into_iter().flatten() {
+            let Some(eid) = v.as_str().and_then(parse_event_eid) else {
+                continue;
+            };
+            if req.plan.visible_event_ids.contains(&eid)
+                && req.db.verified_owner_event(eid).is_some()
+                && !out.contains(&eid)
+            {
+                out.push(eid);
+            }
+        }
+        out
+    };
+
+    // 1. Group same-day daily_slices into themed episodic memories with lossless source_event_ids.
+    if let Some(episodes) = req.parsed_output["themed_episodes"].as_array() {
+        for ep in episodes {
+            let eids = verify_eids(ep.get("evidence_ids").and_then(Value::as_array));
+            if eids.is_empty() {
+                continue;
+            }
+            let theme = sanitize_untrusted_external_text(
+                clean_model_text(ep["theme"].as_str().unwrap_or("")),
+            );
+            let summary = sanitize_untrusted_external_text(
+                clean_model_text(ep["summary"].as_str().unwrap_or("")),
+            );
+            if theme.is_empty() || summary.is_empty() {
+                continue;
+            }
+            let entities: Vec<String> = ep
+                .get("entities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(clean_model_text)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let trigger_cues = ep
+                .get("trigger_cues")
+                .and_then(Value::as_str)
+                .map(clean_model_text)
+                .unwrap_or("");
+            let content = format!("[{} | {}] {}", req.plan.day_key, theme, summary);
+            let primary_eid = eids.last().copied();
+            if req
+                .memory
+                .remember_hippocampal(&RememberRequest {
+                    content: &content,
+                    kind: "experience",
+                    source_event_id: primary_eid,
+                    source_event_ids: &eids,
+                    at: Some(now),
+                    extra: MemoryExtra {
+                        scene_context: &theme,
+                        ..Default::default()
+                    },
+                    hints: HippocampalHints {
+                        entities: &entities,
+                        trigger_cues,
+                    },
+                    ..Default::default()
+                })
+                .is_some()
+            {
+                report.themed_episodes_written += 1;
+            }
+        }
+    }
+
+    // 2. Merge duplicate/paraphrase user_statements via bi-temporal supersede_memory.
+    if let Some(merges) = req.parsed_output["duplicate_merges"].as_array() {
+        for m in merges {
+            let Some(keep_id) = m.get("keep_id").and_then(Value::as_str).and_then(parse_memory_mid) else {
+                continue;
+            };
+            if !req.plan.duplicate_candidate_ids.contains(&keep_id) {
+                continue;
+            }
+            let drop_ids: Vec<i64> = m
+                .get("drop_ids")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(parse_memory_mid)
+                        .filter(|id| *id != keep_id && req.plan.duplicate_candidate_ids.contains(id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if drop_ids.is_empty() {
+                continue;
+            }
+            let merged_content = sanitize_untrusted_external_text(
+                clean_model_text(m["merged_content"].as_str().unwrap_or("")),
+            );
+            if merged_content.is_empty() {
+                continue;
+            }
+            let eids = verify_eids(m.get("evidence_ids").and_then(Value::as_array));
+            let entities: Vec<String> = m
+                .get("entities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(clean_model_text)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let trigger_cues = m
+                .get("trigger_cues")
+                .and_then(Value::as_str)
+                .map(clean_model_text)
+                .unwrap_or("");
+            if let Some(new_id) = req.memory.supersede_memory(&SupersedeRequest {
+                old_id: keep_id,
+                new_content: &merged_content,
+                source_event_id: eids.last().copied(),
+                source_event_ids: &eids,
+                hints: HippocampalHints {
+                    entities: &entities,
+                    trigger_cues,
+                },
+                now: Some(now),
+                user_only: true,
+            }) {
+                for did in drop_ids {
+                    let _ = req.db.with_conn(|conn| {
+                        conn.execute(
+                            "UPDATE memories SET valid_until=?1 WHERE id=?2 AND (valid_until IS NULL OR valid_until>?1)",
+                            params![now, did],
+                        )
+                    });
+                    let _ = req.db.upsert_directed_memory_link(&crate::storage::db::MemoryLinkWrite {
+                        src_id: new_id,
+                        dst_id: did,
+                        weight: 0.90,
+                        rel_type: "supersedes",
+                        now,
+                    });
+                }
+                report.duplicates_merged += 1;
+            }
+        }
+    }
+
+    // 3. Evolve lived_attitudes from verified recent lived experiences.
+    if let Some(updates) = req.parsed_output["attitude_updates"].as_array() {
+        for upd in updates {
+            let eids = verify_eids(upd.get("evidence_ids").and_then(Value::as_array));
+            if eids.is_empty() {
+                continue;
+            }
+            let target = upd["target"].as_str().unwrap_or("");
+            let arousal = upd["arousal_intensity"].as_f64().unwrap_or(0.5);
+            let valence = upd["valence_bias"].as_f64().unwrap_or(0.0);
+            let emo = canonical_emotion_name(upd["dominant_emotion"].as_str().unwrap_or(""));
+            let summary = upd["attitude_summary"].as_str().unwrap_or("");
+            if evolve_attitude(
+                req.db,
+                &ExposureInput {
+                    target,
+                    arousal_intensity: arousal,
+                    valence_bias: valence,
+                    dominant_emotion: &emo,
+                    attitude_summary: summary,
+                    source_event_id: eids.last().copied(),
+                    embedding: None,
+                    now: Some(now),
+                },
+            )
+            .is_ok()
+            {
+                report.attitudes_evolved += 1;
+            }
+        }
+    }
+
+    // 4. Deterministic maintenance (unified decay + expired web_search + stale tentative profile pruning).
+    let maint = apply_deterministic_maintenance(req.db, now);
+    report.memories_decayed = maint.memories_decayed;
+    report.web_search_pruned = maint.web_search_pruned;
+    report.tentative_profiles_pruned = maint.tentative_profiles_pruned;
+
+    Some(report)
+}

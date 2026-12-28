@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="channel_her_messages">Her Messages</string>
+    <string name="channel_link_connected">PC Connection</string>
+    <string name="qs_tile_label">Voice Companion</string>
+    <string name="status_in_call">Listening with %1$s</string>
+    <string name="status_sleeping">Bedtime mode</string>
+    <string name="status_connected_her">Connected to %1$s</string>
+    <string name="status_offline_retry">Offline, trying to reconnect…</string>
+    <string name="default_her_name">Her</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_disconnected">Disconnected</string>
+    <string name="conn_lan_direct">Home Direct</string>
+    <string name="conn_away_reconnect">Away Auto-Reconnect</string>
+    <string name="conn_manual">Manual</string>
+    <string name="conn_unpaired">Unpaired</string>
+
+    <string name="voice_mode_always">Always</string>
+    <string name="voice_mode_hold">Hold</string>
+    <string name="voice_mode_off">Off</string>
+    <string name="voice_status_always">Always listening</string>
+    <string name="voice_status_hold">Hold to talk</string>
+    <string name="voice_status_off">Muted</string>
+
+    <string name="appearance_system">Follow System</string>
+    <string name="appearance_light">Light</string>
+    <string name="appearance_dark">Dark</string>
+
+    <string name="chat_welcome">Say anything whenever you are ready.</string>
+    <string name="chat_back_to_latest">Back to latest</string>
+    <string name="chat_hold_listening">Listening, release to send…</string>
+    <string name="hold_release_cancel">Release to cancel</string>
+    <string name="input_placeholder">Say something to her…</string>
+    <string name="camera_sheet_title">Show Her</string>
+    <string name="camera_sheet_hint">Take a photo of what you see, or choose from your album</string>
+    <string name="camera_pick_album">From Album</string>
+
+    <string name="note_headset_disconnected">Headset disconnected</string>
+    <string name="note_wait_her_return">Waiting for her to come back online</string>
+    <string name="note_chat_io_failed">Failed to send or receive message</string>
+    <string name="input_wait_speech">Listening to your voice…</string>
+    <string name="input_wait_text">Sending message…</string>
+    <string name="input_error_default">Could not process input, please try again</string>
+    <string name="heard_empty_retry">Did not catch that clearly, please try again</string>
+    <string name="notify_link_prefix">[Link] %1$s</string>
+    <string name="note_message_too_long">Message is too long to send</string>
+    <string name="note_role_switched_photo">Character switched; please resend the photo</string>
+    <string name="note_photo_unreadable">Could not read the selected photo</string>
+    <string name="note_role_switched_message">Character switched; please resend your message</string>
+    <string name="note_connect_before_send">Connect to your PC before sending messages</string>
+    <string name="note_message_save_failed">Failed to save message locally</string>
+    <string name="note_stop_sleep_before_call">Stop bedtime audio before starting live voice</string>
+    <string name="note_connect_before_call">Connect to your PC before starting live voice</string>
+    <string name="note_unpaired">Unpaired from your computer</string>
+    <string name="pair_invalid_qr">Invalid pairing QR code</string>
+    <string name="pair_no_response">No response from PC; check that both devices share the same Wi-Fi</string>
+    <string name="pair_rejected">Pairing request was rejected or expired</string>
+    <string name="note_updating_address">Updating PC connection address…</string>
+    <string name="note_pairing">Pairing with your PC…</string>
+    <string name="note_here_code_invalid">Invalid connection address code</string>
+    <string name="note_mic_permission">Microphone permission is required for voice</string>
+    <string name="scan_prompt">Point the camera at the QR code shown on your PC</string>
+    <string name="voice_not_recognized">Could not recognize speech clearly</string>
+    <string name="open_link">Open link</string>
+    <string name="cd_photo">Photo</string>
+    <string name="cd_living_core">Wife</string>
+    <string name="glyph_seconds" translatable="false">″</string>
+
+    <string name="settings_title">Settings</string>
+    <string name="settings_banner_host_home">Home Computer</string>
+    <string name="settings_banner_host_unpaired">No Computer Paired</string>
+    <string name="settings_banner_pc_owner_note">Character profile and memories are managed on your PC.</string>
+
+    <string name="settings_group_desktop">PC Connection</string>
+    <string name="settings_group_audio">Audio &amp; Headphones</string>
+    <string name="settings_group_shortcuts">Quick Wake</string>
+    <string name="settings_group_vitals">Phone Sensor Sync</string>
+    <string name="settings_group_appearance">Terminal Appearance</string>
+
+    <string name="settings_connection_status">Current Status</string>
+    <string name="settings_paired_pc">Paired Computer</string>
+    <string name="settings_pc_default">My Computer</string>
+    <string name="settings_connection_lan_direct">Home Direct</string>
+    <string name="settings_connection_away_reconnect">Away Auto-Reconnect</string>
+    <string name="settings_pan_protect">Bluetooth Network Protection</string>
+    <string name="settings_connection_rescan_qr">Scan QR to Re-pair</string>
+    <string name="settings_connection_unpair">Unpair</string>
+    <string name="settings_unpair_confirm_title">Unpair from this computer?</string>
+    <string name="settings_bg_allow">Allow Background Running</string>
+    <string name="settings_bg_autostart">Open Auto-start Settings</string>
+
+    <string name="settings_audio_summary_format">%1$s · %2$s</string>
+    <string name="settings_audio_output_section">Output Device</string>
+    <string name="settings_audio_output_headphones">Bluetooth Headphones</string>
+    <string name="settings_audio_output_earpiece">Phone Earpiece</string>
+    <string name="settings_audio_output_speaker">Speaker</string>
+    <string name="settings_audio_short_headphones">Headphones</string>
+    <string name="settings_audio_short_earpiece">Earpiece</string>
+    <string name="settings_audio_short_speaker">Speaker</string>
+    <string name="settings_audio_listening_section">Headphones &amp; Feedback</string>
+    <string name="settings_audio_spatial">Spatial Audio</string>
+    <string name="settings_audio_haptics">Haptics</string>
+    <string name="settings_voice_replies">Spoken Voice Replies</string>
+    <string name="settings_audio_default_voice_section">Default Voice Button State</string>
+
+    <string name="settings_shortcuts_bubble">Floating Companion Bubble</string>
+    <string name="settings_shortcuts_qs_tile">Quick Settings Tile</string>
+    <string name="settings_shortcuts_lock_notif">Lock Screen &amp; Live Notification</string>
+
+    <string name="settings_vitals_count_summary">%1$d enabled</string>
+    <string name="settings_vitals_sleep">Sleep &amp; Routine</string>
+    <string name="settings_vitals_heart_rate">Heart Rate</string>
+    <string name="settings_vitals_steps">Steps &amp; Activity</string>
+    <string name="settings_vitals_battery_screen">Battery &amp; Screen</string>
+    <string name="settings_vitals_location">Away Location Sharing</string>
+    <string name="settings_vitals_footer">Only syncs enabled items to your home PC. Turn off anytime.</string>
+
+    <string name="settings_appearance_theme_section">Theme</string>
+    <string name="settings_appearance_icon_section">2D App Icon Style</string>
+    <string name="settings_appearance_icon_auto">Auto</string>
+    <string name="settings_appearance_icon_dark">Dark</string>
+    <string name="settings_appearance_icon_light">Light</string>
+
+    <string name="action_cancel">Cancel</string>
+    <string name="pairing_title">Connect to PC</string>
+    <string name="pairing_desc">Connect to the same Wi-Fi and scan the pairing QR code on your PC.</string>
+    <string name="pairing_scan_button">Scan Pairing QR Code</string>
+</resources>

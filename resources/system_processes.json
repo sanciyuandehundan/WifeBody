@@ -1,0 +1,22 @@
+{
+  "os_shell": [
+    "explorer.exe",
+    "shellexperiencehost.exe",
+    "shellhost.exe",
+    "searchhost.exe",
+    "searchapp.exe",
+    "startmenuexperiencehost.exe",
+    "taskmgr.exe",
+    "lockapp.exe",
+    "textinputhost.exe",
+    "applicationframehost.exe",
+    "dwm.exe",
+    "consent.exe",
+    "wife.exe",
+    "wife-re.exe"
+  ],
+  "dwell_shell": [
+    "taskmgr.exe",
+    "explorer.exe"
+  ]
+}

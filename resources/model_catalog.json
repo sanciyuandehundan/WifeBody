@@ -1,0 +1,1196 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "slot": "brain_primary",
+      "id": "wife-qwen4-v56-native",
+      "rel_dir": ".",
+      "files": [
+        {
+          "rel_path": "brains/wife-qwen4-v56-native.managed.json",
+          "expected_bytes": 4390,
+          "sha256": "df45f8e7b29eb7531b09f8506f0c606bef2d1b6d8d4e59151124684f1f9f472c",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/wife-qwen4-v56-native.managed.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/wife-qwen4-v56-native.managed.json"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v54/qwen4-wife-official.w4m",
+          "expected_bytes": 18629824512,
+          "sha256": "caede457e57a4af2096d780c994a3523de30ebbc248d69a6149879581bb82ec0",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v54/qwen4-wife-official.w4m",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v54/qwen4-wife-official.w4m"
+          ]
+        },
+        {
+          "rel_path": "base/ISTA-DASLab__Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+          "expected_bytes": 21760487616,
+          "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+          "mirrors": [
+            "https://www.modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/master/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+            "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/adapters/think_ja_in_zh.w4lora",
+          "expected_bytes": 38370816,
+          "sha256": "df3e4f7ec8b98cf2971b34aded899aeb122fd0932c45fde89d336eb1b29e4768",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/adapters/think_ja_in_zh.w4lora",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/adapters/think_ja_in_zh.w4lora"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/adapters/lpfchan_ja_rank64.w4lora",
+          "expected_bytes": 32047360,
+          "sha256": "8756dc4a1a1a422eef2c4ba4f65baa12a6e68f0c8f5a67b5426d9a18191b8e34",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/adapters/lpfchan_ja_rank64.w4lora",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/adapters/lpfchan_ja_rank64.w4lora"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/adapters/subtitle_ja_to_zh.w4lora",
+          "expected_bytes": 38370816,
+          "sha256": "3561dc50d113cf59592900477aff351c987827aee738d6095af33865f8b1fbea",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/adapters/subtitle_ja_to_zh.w4lora",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/adapters/subtitle_ja_to_zh.w4lora"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/adapters/listen_his_zh.w4lora",
+          "expected_bytes": 38370816,
+          "sha256": "2e4865b890752fa467a35b2fcf0809a5221cb1d65b2076947274af00715a5d4a",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/adapters/listen_his_zh.w4lora",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/adapters/listen_his_zh.w4lora"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/adapters/think_zh_in_zh.w4lora",
+          "expected_bytes": 38370816,
+          "sha256": "5105b323405064c89cac27fbec7d216bc2bef8ec0f5b084bc2f68fe2b2b926e7",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/adapters/think_zh_in_zh.w4lora",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/adapters/think_zh_in_zh.w4lora"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/cvec_ja.w4cv",
+          "expected_bytes": 1118208,
+          "sha256": "c9b4b6e41ca42e506c284d8ee53237ef9278238d8f95bd581382e7a4e8e7f5b5",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/cvec_ja.w4cv",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/cvec_ja.w4cv"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/masks/masks_ja_daily/listen_his_zh.mask.json",
+          "expected_bytes": 135279,
+          "sha256": "92a427a42317540356e8ea1d418804b76dfd0141be9fd85f7c8c715c98e53d7d",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_daily/listen_his_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_daily/listen_his_zh.mask.json"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/masks/masks_ja_daily/subtitle_ja_to_zh.mask.json",
+          "expected_bytes": 142572,
+          "sha256": "d1df14ab683b6f89888111f8fb2963a4f25286248f6eb59b418266424404d87c",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_daily/subtitle_ja_to_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_daily/subtitle_ja_to_zh.mask.json"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/masks/masks_ja_daily/think_ja_in_zh.mask.json",
+          "expected_bytes": 144924,
+          "sha256": "28367bcf9114bc1c9db0de1b4e82d82557a72deefc35ad16f0e9caa11cc1e23d",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_daily/think_ja_in_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_daily/think_ja_in_zh.mask.json"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/masks/masks_ja_game/listen_his_zh.mask.json",
+          "expected_bytes": 87491,
+          "sha256": "abc0df99c14599e82fe0f08d26e46cfe0c1009d29d2e4b0213fc17ad74894222",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_game/listen_his_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_game/listen_his_zh.mask.json"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/masks/masks_ja_game/subtitle_ja_to_zh.mask.json",
+          "expected_bytes": 95103,
+          "sha256": "4900782455c5615002bf18b3ef1a14fc5d281fead46ac38978954d6ee20d2622",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_game/subtitle_ja_to_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_game/subtitle_ja_to_zh.mask.json"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/masks/masks_ja_game/think_ja_in_zh.mask.json",
+          "expected_bytes": 95630,
+          "sha256": "df604b859dcdd3ed2c1c778ec0d11aa19326ed5cf8a18d78d4f887d817e05ed0",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_game/think_ja_in_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_game/think_ja_in_zh.mask.json"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/masks/masks_zh_daily/listen_his_zh.mask.json",
+          "expected_bytes": 135279,
+          "sha256": "112200e5d1a7f5beddb5847584675a5204eb956ae5746ad0b6a0f0b8d8984ac6",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_zh_daily/listen_his_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_zh_daily/listen_his_zh.mask.json"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/masks/masks_zh_daily/think_zh_in_zh.mask.json",
+          "expected_bytes": 144430,
+          "sha256": "af74caeaabb7fbb51ea6ab5f6c95daafec51008859bff699a1eb88d5a6050905",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_zh_daily/think_zh_in_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_zh_daily/think_zh_in_zh.mask.json"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/masks/masks_zh_game/listen_his_zh.mask.json",
+          "expected_bytes": 87491,
+          "sha256": "0be33c5cfb1f57fb20bc63bd065ee4c11c7c083d2f23a98fdb9e8f142efee967",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_zh_game/listen_his_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_zh_game/listen_his_zh.mask.json"
+          ]
+        },
+        {
+          "rel_path": "ours/qwen4-v56/masks/masks_zh_game/think_zh_in_zh.mask.json",
+          "expected_bytes": 94858,
+          "sha256": "f79a110388d773816fe86ac87e2fecd9326c31364bc68ad94c4fd0ec969c7670",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_zh_game/think_zh_in_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_zh_game/think_zh_in_zh.mask.json"
+          ]
+        }
+      ],
+      "managed_manifest": "brains/wife-qwen4-v56-native.managed.json"
+    },
+    {
+      "slot": "asr_vad",
+      "id": "firered-vad-onnx",
+      "rel_dir": "asr/firered-vad",
+      "files": [
+        {
+          "rel_path": "model.onnx",
+          "expected_bytes": 2387932,
+          "sha256": "75896c473c83749916cf83dacda4a4679834dd14c28d8f8ecd31dfd98e22dd61",
+          "mirrors": [
+            "https://huggingface.co/istupakov/firered-vad-onnx/resolve/main/model.onnx"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "asr_streaming",
+      "id": "sensevoice-onnx",
+      "rel_dir": "asr/sensevoice-onnx",
+      "files": [
+        {
+          "rel_path": "model.int8.onnx",
+          "expected_bytes": 239233841,
+          "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+          "mirrors": [
+            "https://www.modelscope.cn/models/WEAAEW/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/master/model.int8.onnx",
+            "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx"
+          ]
+        },
+        {
+          "rel_path": "tokens.txt",
+          "expected_bytes": 315894,
+          "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+          "mirrors": [
+            "https://www.modelscope.cn/models/WEAAEW/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/master/tokens.txt",
+            "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "asr_high_accuracy",
+      "id": "qwen3-asr-0.6b-onnx",
+      "rel_dir": "asr/qwen3-asr-0.6b-onnx",
+      "files": [
+        {
+          "rel_path": "config.json",
+          "expected_bytes": 1250,
+          "sha256": "df31c4689abe9d782366fffd2454b546291d0205d082b3fd01b99fb76a45b11f",
+          "mirrors": [
+            "https://www.modelscope.cn/models/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/master/config.json",
+            "https://huggingface.co/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/main/config.json"
+          ]
+        },
+        {
+          "rel_path": "tokenizer.json",
+          "expected_bytes": 11429377,
+          "sha256": "bd2a97b55c8f7f9c328c73ee9b9178771037e9f566dfca8e238a063d41cbac92",
+          "mirrors": [
+            "https://www.modelscope.cn/models/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/master/tokenizer.json",
+            "https://huggingface.co/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/main/tokenizer.json"
+          ]
+        },
+        {
+          "rel_path": "encoder.int4.onnx",
+          "expected_bytes": 269239,
+          "sha256": "fa42c87613923c9df9576f1bb40adbe6bf14fe5e0f249f1780d9da03d4aa4b78",
+          "mirrors": [
+            "https://www.modelscope.cn/models/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/master/encoder.int4.onnx",
+            "https://huggingface.co/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/main/encoder.int4.onnx"
+          ]
+        },
+        {
+          "rel_path": "encoder.int4.onnx.data",
+          "expected_bytes": 121314432,
+          "sha256": "25597bfb2765ac8d82fa725cbe9fe9b8322456a8db093df941def95ebbe41edb",
+          "mirrors": [
+            "https://www.modelscope.cn/models/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/master/encoder.int4.onnx.data",
+            "https://huggingface.co/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/main/encoder.int4.onnx.data"
+          ]
+        },
+        {
+          "rel_path": "decoder_merged.int4.onnx",
+          "expected_bytes": 939518,
+          "sha256": "b30f58b4d590ea86445514374e27cf160bd03d9e3f984ea1e9972c6feaf9fb13",
+          "mirrors": [
+            "https://www.modelscope.cn/models/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/master/decoder_merged.int4.onnx",
+            "https://huggingface.co/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/main/decoder_merged.int4.onnx"
+          ]
+        },
+        {
+          "rel_path": "decoder_merged.int4.onnx.data",
+          "expected_bytes": 340130816,
+          "sha256": "5b5c847632e2d74910c81285a4cf6d2479c4d57f897242e8bb3eba772dc3208b",
+          "mirrors": [
+            "https://www.modelscope.cn/models/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/master/decoder_merged.int4.onnx.data",
+            "https://huggingface.co/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/main/decoder_merged.int4.onnx.data"
+          ]
+        },
+        {
+          "rel_path": "embed_tokens.bin",
+          "expected_bytes": 311164928,
+          "sha256": "e80150119fa5f7e56e85aed64c3a02d5c78eb7a37cfdcb973d0987316f15bee2",
+          "mirrors": [
+            "https://www.modelscope.cn/models/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/master/embed_tokens.bin",
+            "https://huggingface.co/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/resolve/main/embed_tokens.bin"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "asr_turn",
+      "id": "turnsense-v1.1",
+      "rel_dir": "asr/turnsense-v1.1",
+      "files": [
+        {
+          "rel_path": "model_int8.onnx",
+          "expected_bytes": 226546518,
+          "sha256": "d5105b9ad4df677578b8b7bbbdc360946ae64dc2fc8b208386c5b544b65a5e4c",
+          "mirrors": [
+            "https://www.modelscope.cn/models/wyawya/TurnSense/resolve/master/TurnSense1.1/model_int8.onnx",
+            "https://huggingface.co/brgroup/TurnSense/resolve/main/TurnSense1.1/model_int8.onnx"
+          ]
+        },
+        {
+          "rel_path": "am.mvn",
+          "expected_bytes": 11203,
+          "sha256": "29b3c740a2c0cfc6b308126d31d7f265fa2be74f3bb095cd2f143ea970896ae5",
+          "mirrors": [
+            "https://www.modelscope.cn/models/wyawya/TurnSense/resolve/master/TurnSense1.1/am.mvn",
+            "https://huggingface.co/brgroup/TurnSense/resolve/main/TurnSense1.1/am.mvn"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "asr_turn_semantic",
+      "id": "livekit-turn-v0.4.1-intl",
+      "rel_dir": "asr/livekit-turn",
+      "files": [
+        {
+          "rel_path": "model_q8.onnx",
+          "expected_bytes": 396316457,
+          "sha256": "bd2c30776882138a1d95a07faddc13756fe1a35bef6323505f1124fca349bc9c",
+          "mirrors": [
+            "https://huggingface.co/livekit/turn-detector/resolve/v0.4.1-intl/onnx/model_q8.onnx"
+          ]
+        },
+        {
+          "rel_path": "tokenizer.json",
+          "expected_bytes": 11421896,
+          "sha256": "9c5ae00e602b8860cbd784ba82a8aa14e8feecec692e7076590d014d7b7fdafa",
+          "mirrors": [
+            "https://huggingface.co/livekit/turn-detector/resolve/v0.4.1-intl/tokenizer.json"
+          ]
+        },
+        {
+          "rel_path": "languages.json",
+          "expected_bytes": 1296,
+          "sha256": "05a16e11e4282173331dbf140624048e581a727ba45c361bed35e3014ad68187",
+          "mirrors": [
+            "https://huggingface.co/livekit/turn-detector/resolve/v0.4.1-intl/languages.json"
+          ]
+        },
+        {
+          "rel_path": "config.json",
+          "expected_bytes": 738,
+          "sha256": "ce173959a04af7e0a3219cf97ee70cc4635f97272ee885e8fc855bde6012c787",
+          "mirrors": [
+            "https://huggingface.co/livekit/turn-detector/resolve/v0.4.1-intl/config.json"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "asr_speaker",
+      "id": "wespeaker-campplus",
+      "rel_dir": "asr/campplus",
+      "files": [
+        {
+          "rel_path": "campplus.onnx",
+          "expected_bytes": 28303423,
+          "sha256": "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73",
+          "mirrors": [
+            "https://www.modelscope.cn/models/FunAudioLLM/Fun-CosyVoice3-0.5B-2512/resolve/master/campplus.onnx",
+            "https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512/resolve/main/campplus.onnx"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "asr_audio_tagging",
+      "on_demand": true,
+      "id": "ced-audio-tagging",
+      "rel_dir": "asr/ced-audio-tagging",
+      "files": [
+        {
+          "rel_path": "model.onnx",
+          "expected_bytes": 38951050,
+          "sha256": "b38e290c9ccfbcf38bed05b3d20cfe9c2a04d56821a8bfbcef4fd54e16c29b65",
+          "mirrors": [
+            "https://www.modelscope.cn/models/manyeyes/ced-mini-audio-tagging-onnx/resolve/master/model.onnx"
+          ]
+        },
+        {
+          "rel_path": "vocab.json",
+          "expected_bytes": 12672,
+          "sha256": "6f2450c5f55668941fa588b3609ed01a73979c20f0cbf83d294464b87dc68bc0",
+          "mirrors": [
+            "https://www.modelscope.cn/models/manyeyes/ced-mini-audio-tagging-onnx/resolve/master/vocab.json"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "asr_ser",
+      "id": "emotion2vec-plus-large-onnx",
+      "rel_dir": "asr/emotion2vec-plus-large",
+      "files": [
+        {
+          "rel_path": "emotion2vec_plus_large.onnx",
+          "expected_bytes": 648984830,
+          "sha256": "fb3857310f20d298ee3f10dcebf01bdbb69d4e1722f8f0aa7cea20d31324417f",
+          "mirrors": [
+            "https://huggingface.co/Voldorn/emotion2vec-plus-large-onnx/resolve/main/emotion2vec_plus_large.onnx"
+          ]
+        },
+        {
+          "rel_path": "tokens.txt",
+          "expected_bytes": 119,
+          "sha256": "866121e470057b847d7a50e9923509141fb2924392f53385a186482a1ec0fb7f",
+          "mirrors": [
+            "https://www.modelscope.cn/models/iic/emotion2vec_plus_large/resolve/master/tokens.txt",
+            "https://huggingface.co/emotion2vec/emotion2vec_plus_large/resolve/main/tokens.txt"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "asr_audio_frontend",
+      "id": "gemma-4-e4b-audio-cpu",
+      "rel_dir": "asr/gemma4-e4b-audio",
+      "managed_manifest": "asr-gemma4-e4b-audio-cpu.managed.json",
+      "files": [
+        {
+          "rel_path": "gemma-4-E4B_q4_0-it.gguf",
+          "expected_bytes": 5154941280,
+          "sha256": "676c35070db6dbe52f93e9c864ee0fba4eddea94b9c875d9cb10daff453fbaee",
+          "mirrors": [
+            "https://www.modelscope.cn/models/google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/master/gemma-4-E4B_q4_0-it.gguf",
+            "https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/main/gemma-4-E4B_q4_0-it.gguf"
+          ]
+        },
+        {
+          "rel_path": "gemma-4-E4B-it-mmproj.gguf",
+          "expected_bytes": 991552256,
+          "sha256": "7498a37cb619e55f2fcf87eb931f56e99389ed6d432e4c5c66110694c0d65578",
+          "mirrors": [
+            "https://www.modelscope.cn/models/google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/master/gemma-4-E4B-it-mmproj.gguf",
+            "https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf/resolve/main/gemma-4-E4B-it-mmproj.gguf"
+          ]
+        },
+        {
+          "rel_path": "e4b-audio-lora.gguf",
+          "expected_bytes": 34917280,
+          "sha256": "bc29ab4c24a5bd9d028723c991c1384b3fcc0d7f2f03b64cdbe408f45318079d",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/adapters/e4b-audio-lora-1203/e4b-audio-lora.gguf",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/adapters/e4b-audio-lora-1203/e4b-audio-lora.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "embedding",
+      "id": "embeddinggemma-2-bf16",
+      "rel_dir": "embedding/embeddinggemma-2-gguf",
+      "managed_manifest": "embedding-gemma-2-bf16.managed.json",
+      "files": [
+        {
+          "rel_path": "embeddinggemma-2-BF16.gguf",
+          "expected_bytes": 557950176,
+          "sha256": "68bae29d62fb8c7d23e98d21fd4662753ddd636e6b62b8a70dfe059a9844f216",
+          "mirrors": [
+            "https://www.modelscope.cn/models/ggml-org/embeddinggemma-2-GGUF/resolve/master/embeddinggemma-2-BF16.gguf",
+            "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/main/embeddinggemma-2-BF16.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "embedding_projector",
+      "on_demand": true,
+      "id": "embeddinggemma-2-projector-bf16",
+      "rel_dir": "embedding/embeddinggemma-2-gguf",
+      "files": [
+        {
+          "rel_path": "mmproj-embeddinggemma-2-BF16.gguf",
+          "expected_bytes": 982074816,
+          "sha256": "cc8d7eb30a9984c5128d6b1ccdec7510bfce213dc92a840be0d20e2a62b26bcd",
+          "mirrors": [
+            "https://www.modelscope.cn/models/ggml-org/embeddinggemma-2-GGUF/resolve/master/mmproj-embeddinggemma-2-BF16.gguf",
+            "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/main/mmproj-embeddinggemma-2-BF16.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "tts_engine",
+      "id": "zonos3-mini-fullmr",
+      "rel_dir": "tts/zonos3-mini-hf",
+      "files": [
+        {
+          "rel_path": "config.json",
+          "expected_bytes": 6717,
+          "sha256": "8240d4ec52fa0403e1685c700df17e01d707888d962fcfa401edde0a62ac569b",
+          "mirrors": [
+            "https://www.modelscope.cn/models/Zyphra/ZONOS3-Mini-hf/resolve/master/config.json",
+            "https://huggingface.co/Zyphra/ZONOS3-Mini-hf/resolve/e39d30df560125d9c434acd5cb0e83e4c2d64e0d/config.json"
+          ]
+        },
+        {
+          "rel_path": "model.safetensors",
+          "expected_bytes": 2393730512,
+          "sha256": "2d84a7b35c8e8bd4e962de84616285cf46ced398df016d7391f8cd2324985cb3",
+          "mirrors": [
+            "https://www.modelscope.cn/models/Zyphra/ZONOS3-Mini-hf/resolve/master/model.safetensors",
+            "https://huggingface.co/Zyphra/ZONOS3-Mini-hf/resolve/e39d30df560125d9c434acd5cb0e83e4c2d64e0d/model.safetensors"
+          ]
+        },
+        {
+          "rel_path": "tokenizer.json",
+          "expected_bytes": 561504,
+          "sha256": "065373b77939d79e27d86300c7c9112da8dcd7f36bd949fa658a7550ffdbfed0",
+          "mirrors": [
+            "https://www.modelscope.cn/models/Zyphra/ZONOS3-Mini-hf/resolve/master/tokenizer.json",
+            "https://huggingface.co/Zyphra/ZONOS3-Mini-hf/resolve/e39d30df560125d9c434acd5cb0e83e4c2d64e0d/tokenizer.json"
+          ]
+        },
+        {
+          "rel_path": "voices.json",
+          "expected_bytes": 3064,
+          "sha256": "e38c9517b995a3ac952adaef462a18271cacd359448ed57d9a9a6ee22b1e8174",
+          "mirrors": [
+            "https://www.modelscope.cn/models/Zyphra/ZONOS3-Mini-hf/resolve/master/voices.json",
+            "https://huggingface.co/Zyphra/ZONOS3-Mini-hf/resolve/e39d30df560125d9c434acd5cb0e83e4c2d64e0d/voices.json"
+          ]
+        },
+        {
+          "rel_path": "voices.safetensors",
+          "expected_bytes": 239960,
+          "sha256": "da2377fb4c530dda80ae7aba71be99f032fa33377b447cbac706e376ce972c0b",
+          "mirrors": [
+            "https://www.modelscope.cn/models/Zyphra/ZONOS3-Mini-hf/resolve/master/voices.safetensors",
+            "https://huggingface.co/Zyphra/ZONOS3-Mini-hf/resolve/e39d30df560125d9c434acd5cb0e83e4c2d64e0d/voices.safetensors"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "ocr",
+      "id": "pp-ocrv6-small",
+      "rel_dir": "ocr/pp-ocrv6-small",
+      "files": [
+        {
+          "rel_path": "PP-OCRv6_small_det_onnx/inference.onnx",
+          "expected_bytes": 9880512,
+          "sha256": "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
+          "mirrors": [
+            "https://www.modelscope.cn/models/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/master/inference.onnx",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx"
+          ]
+        },
+        {
+          "rel_path": "PP-OCRv6_small_det_onnx/inference.yml",
+          "expected_bytes": 885,
+          "sha256": "193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516",
+          "mirrors": [
+            "https://www.modelscope.cn/models/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/master/inference.yml",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.yml"
+          ]
+        },
+        {
+          "rel_path": "PP-OCRv6_small_rec_onnx/inference.onnx",
+          "expected_bytes": 21159378,
+          "sha256": "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
+          "mirrors": [
+            "https://www.modelscope.cn/models/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/master/inference.onnx",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx"
+          ]
+        },
+        {
+          "rel_path": "PP-OCRv6_small_rec_onnx/inference.yml",
+          "expected_bytes": 150579,
+          "sha256": "ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",
+          "mirrors": [
+            "https://www.modelscope.cn/models/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/master/inference.yml",
+            "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "vision_semantic",
+      "on_demand": true,
+      "id": "siglip2-base-patch16-224-q4",
+      "rel_dir": "vision_semantic/siglip2-base-patch16-224/ba1f3b0843f24bc5417d38e19c37b287d719b2f4/ONNX-Q4",
+      "managed_manifest": "wife-siglip2-semantic.manifest.json",
+      "files": [
+        {
+          "rel_path": "model_q4.onnx",
+          "expected_bytes": 906101733,
+          "sha256": "85533965e4dacaa490e7614de951c2008e723a4ce62677781c01a7bb5a5af76f",
+          "mirrors": [
+            "https://www.modelscope.cn/models/onnx-community/siglip2-base-patch16-224-ONNX/resolve/master/onnx/model_q4.onnx",
+            "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/ba1f3b0843f24bc5417d38e19c37b287d719b2f4/onnx/model_q4.onnx"
+          ]
+        },
+        {
+          "rel_path": "tokenizer.json",
+          "expected_bytes": 34363039,
+          "sha256": "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+          "mirrors": [
+            "https://www.modelscope.cn/models/onnx-community/siglip2-base-patch16-224-ONNX/resolve/master/tokenizer.json",
+            "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/ba1f3b0843f24bc5417d38e19c37b287d719b2f4/tokenizer.json"
+          ]
+        }
+      ]
+    },
+    {
+      "slot": "foley_pack",
+      "id": "wife-foley-pack",
+      "rel_dir": "foley",
+      "files": [
+        {
+          "rel_path": "kemar_close.npy",
+          "expected_bytes": 11168,
+          "sha256": "46d7e3c631586efb5dc9733bf82f99a4a3ca9aa91cbc4601676934a1d8db52c0",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/kemar_close.npy",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/kemar_close.npy"
+          ]
+        },
+        {
+          "rel_path": "kiss_cheek.wav",
+          "expected_bytes": 12392,
+          "sha256": "1f21ba910f354790653bf8b5e140b4c2e4b60ebbc850b30f11c48595ea2785c1",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/kiss_cheek.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/kiss_cheek.wav"
+          ]
+        },
+        {
+          "rel_path": "kiss_ear.wav",
+          "expected_bytes": 21300,
+          "sha256": "7d1816936541162a0fa08c135545bf359043ded4b177ea16a2a25ae6ad6ebfe8",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/kiss_ear.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/kiss_ear.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cloth_01.wav",
+          "expected_bytes": 82952,
+          "sha256": "834c8b68fb56d8135c272b0fc3820c73a08c5cfee20567c95c766aae2667fcdc",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cloth_01.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cloth_01.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cloth_02.wav",
+          "expected_bytes": 81188,
+          "sha256": "dd9a74806697bd2562d3f2251dcccdc1e4dafc301208ec65a372ef8cb3b6e9ca",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cloth_02.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cloth_02.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cloth_03.wav",
+          "expected_bytes": 81188,
+          "sha256": "8fd1adb4a56743ac3456e9af1509a839a79eb228f7c7290a7fce7171b2b10d7f",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cloth_03.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cloth_03.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cloth_04.wav",
+          "expected_bytes": 82952,
+          "sha256": "259544f7d5fcece3aac14316b8e7b025e62ed3ed94f391e13ceb5cdc695300b7",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cloth_04.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cloth_04.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cloth_05.wav",
+          "expected_bytes": 82952,
+          "sha256": "f6279bd74c4ed64fd6058660b54fb1e6c717b2e53d4227698aefd85082d5e053",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cloth_05.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cloth_05.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cloth_06.wav",
+          "expected_bytes": 82952,
+          "sha256": "3351cb4803e2c8aee6609e3bf994098f08f94cc64e1b80502ba7d2e7e36503cf",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cloth_06.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cloth_06.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cloth_07.wav",
+          "expected_bytes": 72368,
+          "sha256": "1693a73b75e04174cb6456b9394312bb4911b513285bd5d771b38f0b5771a645",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cloth_07.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cloth_07.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cloth_08.wav",
+          "expected_bytes": 82952,
+          "sha256": "39e2a3817892e1d788734d87e2ad90bcf922ced17e641b68901a900dff892830",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cloth_08.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cloth_08.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cloth_09.wav",
+          "expected_bytes": 82952,
+          "sha256": "d65d4210af64fa40dd59125749911dfd775e1c2250ac43804897a9f089affc90",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cloth_09.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cloth_09.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cloth_10.wav",
+          "expected_bytes": 82952,
+          "sha256": "c9647c71a9d39d54c38fb5670dc9bd38a807f11d5fb060c571bcb97dedbbe039",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cloth_10.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cloth_10.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cushion_01.wav",
+          "expected_bytes": 80306,
+          "sha256": "ede55204dd45499b88bcd9d4f174149138be36f722ec1f2494350daaaa3c66a1",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cushion_01.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cushion_01.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cushion_02.wav",
+          "expected_bytes": 70786,
+          "sha256": "47a5c8eb3198f91b2847ee586c6edd722828a730e15a61230b564b54fd789e0d",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cushion_02.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cushion_02.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cushion_03.wav",
+          "expected_bytes": 67958,
+          "sha256": "75fc88b381c0c1789fef3ba6e28d16ccf30d652d14463f4c31e917a0af60bebb",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cushion_03.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cushion_03.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cushion_04.wav",
+          "expected_bytes": 64724,
+          "sha256": "a359c9eefd09f2a36ef001125a439dd23f08633cca55e7b71e8114bd8f95bf14",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cushion_04.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cushion_04.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cushion_05.wav",
+          "expected_bytes": 64724,
+          "sha256": "fec478e7bd47d6ff4b6d50ab25895aa0852dc11b99df794a45473002f081df34",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cushion_05.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cushion_05.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cushion_06.wav",
+          "expected_bytes": 67958,
+          "sha256": "8d5aee877b712cf603d293e818d63acd5bd132d421213ce448b73a51405d0e32",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cushion_06.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cushion_06.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cushion_07.wav",
+          "expected_bytes": 64724,
+          "sha256": "983ad095561d9af8a41d8e37cf86e31edebc0c4f63d02e46dd1c067c3b2c61d5",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cushion_07.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cushion_07.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cushion_08.wav",
+          "expected_bytes": 67958,
+          "sha256": "6f08d7190da87fc5140b3f35a0498d7a9a768202f76d907378de863b16ea8382",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cushion_08.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cushion_08.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cushion_09.wav",
+          "expected_bytes": 71532,
+          "sha256": "0e137943b5785a22015c6ddccfc247bccbeac9f44949baf78cd5c1a44ed8d928",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cushion_09.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cushion_09.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/cushion_10.wav",
+          "expected_bytes": 71532,
+          "sha256": "4ad0130cfc22dadec98180ee31ef710f22b89fb08b60bfed52aa0e80e3bbd86d",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/cushion_10.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/cushion_10.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/hair_01.wav",
+          "expected_bytes": 98828,
+          "sha256": "ac14e6101b539e781e7f7ac9d7a562898a0fec208d98de0950e7dda028cfaeb8",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/hair_01.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/hair_01.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/hair_02.wav",
+          "expected_bytes": 102356,
+          "sha256": "4bb881616fc3bd9a954a1ae31ecf9ec5b95bacc4b7fb4a55733836929f32ec7e",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/hair_02.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/hair_02.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/hair_03.wav",
+          "expected_bytes": 102356,
+          "sha256": "f256b89b90e447c843047b27c5c6aa9133188e5fbb05f61b81c423510287c4b2",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/hair_03.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/hair_03.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/hair_04.wav",
+          "expected_bytes": 102356,
+          "sha256": "3ac4e3ebd873da0820634508c4b4197439b7532a8c2c43e3ecd8deba1d1f2ef9",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/hair_04.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/hair_04.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/hair_05.wav",
+          "expected_bytes": 102356,
+          "sha256": "72b9592d3b7c555e91b2f0531604bb8c8040bf3f467b1fcf1c3a903df11cdba4",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/hair_05.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/hair_05.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/hair_06.wav",
+          "expected_bytes": 102356,
+          "sha256": "aaff9042b59f879bc82aec18a1e685151352e9f65cca63464eced32bdd044276",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/hair_06.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/hair_06.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/hair_07.wav",
+          "expected_bytes": 102356,
+          "sha256": "57c0af38304880c8e5deb4aa84ea93324dcabf25f50dc09a577bc6d37f2ce228",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/hair_07.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/hair_07.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/hair_08.wav",
+          "expected_bytes": 94876,
+          "sha256": "a072e4895e217bffe213d550bd41c39f1076225eb9e7ac12975e929e7b833167",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/hair_08.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/hair_08.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/hair_09.wav",
+          "expected_bytes": 98828,
+          "sha256": "7097be56297467e62b12d3d371396b377ed4702781ecc7a464ab295fb81f17f0",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/hair_09.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/hair_09.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/hair_10.wav",
+          "expected_bytes": 102356,
+          "sha256": "e4b0f9324fb65705714e3486b56e2d541ede9af562a2d49834f1680d9ce434d9",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/hair_10.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/hair_10.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/inhale_01.wav",
+          "expected_bytes": 50848,
+          "sha256": "93c22910a65af6dd46e3f3bbdb0c8d7edf56074374156b603d5348f03d722ac5",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/inhale_01.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/inhale_01.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/inhale_02.wav",
+          "expected_bytes": 46260,
+          "sha256": "d92d7bb784ad5bbab574d9993c4c7bfe6d064941cc88f4351e2cc5bec923dd9f",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/inhale_02.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/inhale_02.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/inhale_03.wav",
+          "expected_bytes": 55434,
+          "sha256": "ac16b1e3d0bd926a781443a2b33bbea3b424b618e7450d7b8d6db44d9312c2ec",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/inhale_03.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/inhale_03.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/inhale_04.wav",
+          "expected_bytes": 55434,
+          "sha256": "c614a3bb9f7412fadd053d2e38390c27f17c59c3718dcf2f48fe2777dae5d0b6",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/inhale_04.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/inhale_04.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/inhale_05.wav",
+          "expected_bytes": 46260,
+          "sha256": "f937a0b9db2ad370c86c79f67393ead21407b294d4dcacf89f25e4add75b7d57",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/inhale_05.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/inhale_05.wav"
+          ]
+        },
+        {
+          "rel_path": "neural/inhale_06.wav",
+          "expected_bytes": 46260,
+          "sha256": "2de5008568f2e4d8a82e4397be4a983b624e94c0d89465b890e7826cc350cff0",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/neural/inhale_06.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/neural/inhale_06.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/heartbeat_01.wav",
+          "expected_bytes": 49436,
+          "sha256": "8318b6942aadee32219fd555990e5184fbedaaf89f3d357c512bf7aa2aa1d22d",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/heartbeat_01.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/heartbeat_01.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/heartbeat_02.wav",
+          "expected_bytes": 49436,
+          "sha256": "924ce9dd3c3a483d38da5dd839e67bc45346dc1c1546351f786e7ae11dabd8a3",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/heartbeat_02.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/heartbeat_02.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/heartbeat_03.wav",
+          "expected_bytes": 50318,
+          "sha256": "aaf6e87960fd12d94a6af5437acf917318365c0f3d64e25b6a2761b96f58e458",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/heartbeat_03.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/heartbeat_03.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/heartbeat_04.wav",
+          "expected_bytes": 49436,
+          "sha256": "c9b608ceafa6ebe9be5a8353d3261ffb92d6f483a7aa9820635b2c422ac13cf0",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/heartbeat_04.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/heartbeat_04.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/heartbeat_05.wav",
+          "expected_bytes": 49436,
+          "sha256": "4fee27cab3cdb8766dd5866485fc0a96fd960142cffe31f6b00c6fd5da9859d3",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/heartbeat_05.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/heartbeat_05.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/heartbeat_06.wav",
+          "expected_bytes": 48554,
+          "sha256": "9843df639787f54ee221746650f3588dea85794c6aa74771a8d6bf53b225ce63",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/heartbeat_06.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/heartbeat_06.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/heartbeat_07.wav",
+          "expected_bytes": 49436,
+          "sha256": "900eefb10f68dd62ce58108558b58dd6e39b0c6033566701fcf454ceb62703b9",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/heartbeat_07.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/heartbeat_07.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/heartbeat_08.wav",
+          "expected_bytes": 51200,
+          "sha256": "7d04f711ba7e5cbc9f0bc50583625d02e17b8bdae4d6c981e33994242408dc56",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/heartbeat_08.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/heartbeat_08.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/kiss_cheek_01.wav",
+          "expected_bytes": 11950,
+          "sha256": "3af96cb06be5ad40c76a9353c6fd92f6dd772cad37fe688a1da68f4ad33b73d7",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/kiss_cheek_01.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/kiss_cheek_01.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/kiss_cheek_02.wav",
+          "expected_bytes": 11156,
+          "sha256": "78e5c7dda0135b95665235a494e6f74824331c3bc68794ceb50beb8f9699e0ac",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/kiss_cheek_02.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/kiss_cheek_02.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/kiss_cheek_03.wav",
+          "expected_bytes": 11774,
+          "sha256": "2cec85f112126195ad6d0576d8ef354db2f44af8f1a49cb875b6ab4a7d6a47b1",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/kiss_cheek_03.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/kiss_cheek_03.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/kiss_ear_01.wav",
+          "expected_bytes": 20154,
+          "sha256": "8f5c0dc68e35a8513106809b1b1b92ba87c22198ee2bd2c53a755004111a630f",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/kiss_ear_01.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/kiss_ear_01.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/kiss_ear_02.wav",
+          "expected_bytes": 19800,
+          "sha256": "ca9ce7917d891509235030cbbf8e2c21dc61b9ebc84dbe97e0815068575365dd",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/kiss_ear_02.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/kiss_ear_02.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/kiss_ear_03.wav",
+          "expected_bytes": 20066,
+          "sha256": "2118430edb2c93854bcb56f8e05036bed16199704437c1e93f15fe1f0b13d219",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/kiss_ear_03.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/kiss_ear_03.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/kiss_lips_01.wav",
+          "expected_bytes": 23416,
+          "sha256": "a80636a2f53537e5817dcbe737bc128acca452e9493028d343420ab2677c1c35",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/kiss_lips_01.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/kiss_lips_01.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/kiss_lips_02.wav",
+          "expected_bytes": 20066,
+          "sha256": "c77d9fa4b63ee297645d9caf47a93e262767df78e6c36698864e739b3b309da8",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/kiss_lips_02.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/kiss_lips_02.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/kiss_lips_03.wav",
+          "expected_bytes": 23240,
+          "sha256": "297da7452edc906b3f24c1a26c29f787638eeb8559130f4c0d5b40c1927f7027",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/kiss_lips_03.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/kiss_lips_03.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/lip_smack_01.wav",
+          "expected_bytes": 8776,
+          "sha256": "df64943668b3d51e127be7f5a274d2e80d8f66c6f295044fe7192886fb6997c6",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/lip_smack_01.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/lip_smack_01.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/lip_smack_02.wav",
+          "expected_bytes": 9746,
+          "sha256": "7727e399a95f8219953e779cae6d380d4228cf46e27fb1575129763f101b0eae",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/lip_smack_02.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/lip_smack_02.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/lip_smack_03.wav",
+          "expected_bytes": 9922,
+          "sha256": "9313fcf274d136bf91f5f3531e0e3020d9bc1ce5a0e1d9764bb942ef4598f64d",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/lip_smack_03.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/lip_smack_03.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/lip_smack_04.wav",
+          "expected_bytes": 9218,
+          "sha256": "dc1a68299d135cef5e328573a2c219268906c694db0fdb5ac02c757f0e4631d2",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/lip_smack_04.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/lip_smack_04.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/swallow_01.wav",
+          "expected_bytes": 30560,
+          "sha256": "91038f23575e2abc6ae862786fd3b0291f91384b60a0e8b19418c1ad7cfbdcae",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/swallow_01.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/swallow_01.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/swallow_02.wav",
+          "expected_bytes": 22976,
+          "sha256": "d2cabc0d0eea893a1ee4edabf87e5e91f406d6585ef175bf05099d7cc7611fda",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/swallow_02.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/swallow_02.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/swallow_03.wav",
+          "expected_bytes": 24828,
+          "sha256": "970d3322bb57f869506416650b896566bd18184f105d9078cc20b39b77358c88",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/swallow_03.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/swallow_03.wav"
+          ]
+        },
+        {
+          "rel_path": "oral/swallow_04.wav",
+          "expected_bytes": 17948,
+          "sha256": "e33bbb803e515c371501c8a06e986d990966f2eab3ef1ffda2b64ee65950915a",
+          "mirrors": [
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/foley/oral/swallow_04.wav",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/foley/oral/swallow_04.wav"
+          ]
+        }
+      ]
+    }
+  ]
+}

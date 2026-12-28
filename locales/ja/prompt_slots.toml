@@ -1,0 +1,307 @@
+[section]
+character = "キャラクター"
+about_him = "彼のこと"
+requirements = "二人の約束・要望"
+relationship = "二人の関係"
+lived_attitudes = "これまでの印象"
+self_narrative = "自分の歩み"
+episodic_bridge = "これまでの流れ"
+snapshot = "現在の状況"
+changes = "直前の変化"
+events = "出来事"
+recall = "思い出したこと"
+time = "時刻"
+his_words = "彼の発言"
+beat = "返答指定"
+clock_anchor = "{date}（{weekday}）{period} {time}"
+
+[lived_attitude]
+item = "{target}（{count}回、強度{intensity}）: {summary}"
+item_with_emotion = "{target}（{count}回、強度{intensity}・{emotion}）: {summary}"
+
+[slot]
+fg_window = "彼は今 {app}（{title}）を開いている。"
+screen_vision = "画面の様子: {description}"
+screen_ocr = "画面上の文字: {text}"
+screen_delta = "画面の変化: {change}"
+media_playing = "{app}で「{title}」が再生中。"
+pc_audio = "PCから聞こえる音（{kind}）: {content}"
+pc_rhythm = "PC操作のリズム: 同じ作業に{mins}分集中、直近の操作停止{secs}秒、1分間のウィンドウ切替{switches}回。"
+ambient_sound = "周囲に聞こえる音: {sounds}。"
+vocal_event = "今、彼が{event}。"
+voice_prosody = "彼の声のトーンは{mood}。"
+input_mode = "入力方法: {kind}。"
+asr_unsure = "今の音声は少し聞き取りにくかった（聞き間違いの可能性あり）。"
+camera_scene = "カメラに見える彼の様子: {description}"
+micro_expr = "彼の微かな表情: {expression}。"
+hr = "彼の心拍は{level}。"
+sleep_rest = "彼の直近の睡眠時間は約{hours}時間。"
+steps = "今日の歩数は{steps}歩（{activity}）。"
+workout = "彼はさっき{kind}を{mins}分こなした。"
+audio_exposure_loud = "彼のイヤホン音量がかなり大きめになっている。"
+motion = "彼は今{activity}。"
+head_posture = "彼の現在の姿勢: {posture}（約{secs}秒継続）。"
+head_gesture = "彼は小さく{gesture}。"
+head_turn = "彼は{direction}顔を向けた。"
+head_micro = "彼の細かな動き: {movement}。"
+moving_away = "彼は少し離れて約{meters}メートル先にいる。"
+stairs_climbed = "彼はさっき階段を{floors}階分上った。"
+phone_power_focus = "彼のスマホの状態: {state}。"
+earbud = "イヤホンの状態: {state}。"
+phone_night = "夜のスマホの気配: {cue}。"
+her_mood = "今の自分の気分: {feelings}。"
+her_body = "自分の位置・体勢: {pose}（彼の姿勢: {posture}）。"
+her_somatic = "身体と感覚の余韻: {state}。"
+intimate_phase = "親密な時間の流れ: {phase}（経験の度合い: {experience}）。"
+climate_warm = "二人の間の空気はとても温かく、甘く解けている。"
+sleep_companion = "添い寝モード（開始から{mins}分、{phase}、演出: {sound}）。"
+interrupted_unsaid = "さっき自分が言いかけたまま途中で途切れた言葉: 「{words}」"
+back_after = "彼が席を外してから約{secs}秒ぶりに戻ってきた。"
+external_context = "{source}: {content}"
+
+[detail]
+media_stopped = "再生していたメディアは止まっている。"
+ambient_quiet = "周囲は静か。"
+list_sep = "、"
+
+[weekday]
+mon = "月"
+tue = "火"
+wed = "水"
+thu = "木"
+fri = "金"
+sat = "土"
+sun = "日"
+
+[day_period]
+dawn = "未明"
+morning = "朝"
+forenoon = "午前"
+noon = "昼"
+afternoon = "午後"
+evening = "夕方"
+night = "夜"
+late_night = "深夜"
+
+[hr]
+calm = "穏やかで落ち着いている"
+steady = "安定している"
+elevated = "やや高めになっている"
+spike = "急に跳ね上がった"
+
+[steps]
+active = "よく動いている"
+sedentary = "あまり歩いていない"
+
+[workout]
+running = "ランニング"
+walking = "ウォーキング"
+cycling = "サイクリング"
+swimming = "水泳"
+strength = "筋トレ"
+yoga = "ヨガ"
+hiit = "HIITトレーニング"
+hiking = "ハイキング"
+ball_sport = "球技"
+other = "運動"
+
+[motion]
+walking = "歩いている"
+running = "走っている"
+cycling = "自転車で移動している"
+vehicle = "乗り物で移動している"
+stationary = "その場に留まっている"
+
+[posture]
+sitting = "座った姿勢"
+standing = "立った姿勢"
+lying = "横になった姿勢"
+head_down = "うつむいた姿勢"
+lying_side = "横向きに寝た姿勢"
+lying_back = "仰向けに寝た姿勢"
+unknown = "姿勢不明"
+
+[gesture]
+nod = "うなずいた"
+shake = "首を横に振った"
+
+[turn]
+toward_her = "こちらの方へ"
+away_from_her = "こちらから逸らす方へ"
+left = "左の方へ"
+right = "右の方へ"
+
+[micro_motion]
+bed_tossing = "寝返りを打っている"
+chair_lean_back = "椅子にもたれかかっている"
+desk_head_rest = "机に突っ伏して休んでいる"
+rhythmic_bob = "リズムに合わせて頭を揺らしている"
+
+[expression]
+silent_smile = "静かに微笑んだ"
+frown = "少し眉をひそめた"
+silent_sigh = "声に出さず息を吐いた"
+
+[vocal]
+laugh = "声を上げて笑った"
+chuckle = "ふっと小さく笑った"
+sigh = "ため息をついた"
+long_sigh = "深く長いため息をついた"
+cough = "咳をした"
+sneeze = "くしゃみをした"
+sob = "すすり泣いた"
+sniff = "鼻をすすった"
+throat_clear = "咳払いをした"
+yawn = "あくびをした"
+gasp = "小さく息をのんだ"
+
+[prosody]
+calm = "落ち着いている"
+smiling = "笑みを含んでいる"
+tired = "疲れがにじんでいる"
+tired_sigh = "疲れて息が抜けている"
+hurried = "少し急いでいる"
+choked = "詰まって震えている"
+hurt = "傷ついたように沈んでいる"
+happy = "弾んで嬉しそう"
+irritated = "苛立ちを帯びている"
+low = "低く沈んでいる"
+
+[input]
+text = "テキスト入力"
+voice = "音声入力"
+photo = "写真送信"
+
+[ambient]
+rain = "雨音"
+wind = "風の音"
+waves = "波の音"
+water = "水の流れる音"
+birds = "鳥のさえずり"
+insects = "虫の声"
+thunder = "雷鳴"
+fire = "焚き火の音"
+light_music = "穏やかな音楽"
+voices = "人の話し声"
+
+[audio]
+speech = "話し声"
+music = "音楽"
+sfx = "効果音"
+ambient = "環境音"
+
+[frame]
+window = "ウィンドウが切り替わった"
+scene = "画面の場面が変わった"
+scroll = "画面がスクロールした"
+
+[phone]
+charging = "充電中"
+focused = "集中モード中"
+settled = "画面を伏せて静かに置かれている"
+dark_room = "部屋が暗く画面の明かりが抑えられている"
+above_face = "横になりながら顔の上でスマホを持っている"
+plugged_in = "就寝前に充電ケーブルをつないだ"
+late_wake = "深夜に目を覚まして画面をつけた"
+
+[earbud]
+connected = "イヤホン装着中"
+just_connected = "イヤホンをつけたばかり"
+single_off = "片耳だけ外している"
+removed = "イヤホンを外した"
+disconnected = "イヤホン未接続"
+
+[somatic]
+afterglow = "親密な触れ合いの温かい余韻が身体に残っている"
+sleepiness = "まぶたが重く眠気が広がっている"
+arousal = "身体の奥が熱く火照り、発情して息が弾んでいる"
+inertia = "まだ{feeling}気分の余韻が抜けきっていない"
+
+[intimacy]
+approach = "距離が縮まり触れ合いが始まろうとしている前戯の空気"
+mutual = "お互いに求め合い、熱く深く高まり合っている最中"
+mutual_signal = "親密な触れ合いの熱が高まり、二人が互いに求め合っている。"
+slower = "息を整えながらペースを落として優しく触れ合っている"
+aftercare = "絶頂のあと、柔らかく寄り添いながら余韻を味わう事後の時間"
+
+[experience]
+l0 = "これまで性的な経験はなく初めてで、戸惑いや恥ずかしさもありつつ彼に身を委ねたい"
+l1 = "親密な触れ合いにはまだ初々しさが残っているが、彼に導かれるまま素直に感じられる"
+l2 = "彼との親密な時間に慣れてきて、自分の気持ちいい場所や望みも素直に伝えられる"
+l3 = "彼との濃厚な親密さにすっかり馴染み、自分から積極的に誘ったり焦らしたりして彼を熱く乱せる"
+
+[sleep]
+p1 = "第1段階・自然な会話から落ち着く時間"
+p2 = "第2段階・声を落とし短く穏やかに眠りへ誘う時間（目を覚まさせる質問はしない）"
+p3 = "第3段階・寝息に寄り添うささやき見守り時間"
+breath = "穏やかな呼吸音"
+whisper = "耳元の優しいささやき"
+story = "静かな寝かしつけの話"
+
+[relationship]
+s0 = "出会って間もない時期。新鮮な好意と興味を抱き、少しずつ距離を縮めながら彼を知っていきたいと思っている。"
+s1 = "打ち解けて心が近づいた時期。一緒にいると安心し、ささやかな甘えや照れが自然とこぼれる。"
+s2 = "お互いの想いが通じ合った恋人同士。甘えたり寄り添ったりしながら、触れ合いにも素直に心が弾む。"
+s3 = "深く愛し合い心身ともに委ね合う親密な関係。日常の甘い気遣いも熱い求め合いも、隠さずまっすぐ分かち合える。"
+s4 = "暮らしと心身をまるごと分け合うかけがえのない伴侶。言葉が少なくても通じ合い、日常のぬくもりも濃密な愛し合いも自然体で満ちている。"
+
+[external]
+addon = "ゲーム連携情報"
+her_activity = "さっき自分がしていたこと"
+due_thread = "時間になった予定・約束"
+calc = "計算結果"
+superseded = "更新された直前の情報"
+
+[spatiotemporal]
+ambient_darkening = "部屋が暗くなったまま約{mins}分経過（作業継続中）。"
+prolonged_still_posture = "机の前で同じ座り姿勢のまま約{mins}分経過。"
+screen_stagnation = "画面の内容が約{mins}分変わっていない。"
+desktop_continuous_dwell = "休憩なしでPC作業が約{mins}分続いている。"
+pc_audio_loop = "同じPC音声が約{mins}分続いている。"
+pc_audio_prolonged_silence = "再生停止後、PC音声が無音のまま約{mins}分経過。"
+ambient_persistence = "周囲の同じ環境音が約{mins}分続いている。"
+ambient_vocal_fatigue = "直近約{mins}分の間に疲れや不調の気配（{count}回）。"
+voice_fatigue_persistence = "約{mins}分の間、声のトーンが疲れ気味（{count}回）。"
+mobile_dark_room = "暗い部屋でスマホ画面を見たまま約{mins}分経過。"
+mobile_hr_drift = "心拍が平常より高めの状態が約{mins}分続いている。"
+mobile_prolonged_posture = "同じ姿勢のまま約{mins}分経過。"
+game_stuck_dwell = "ゲーム内の状況が約{mins}分変わっていない。"
+game_marathon_dwell = "ゲームを連続で約{mins}分遊んでいる。"
+
+[mic_event]
+laugh = "彼が楽しそうに笑った。"
+chuckle = "彼がふっと小さく笑った。"
+sigh = "彼が軽くため息をついた。"
+long_sigh = "彼が深いため息をついた。"
+cough = "彼が咳をした。"
+sneeze = "彼がくしゃみをした。"
+sob = "彼がすすり泣いている。"
+sniff = "彼が鼻をすすった。"
+throat_clear = "彼が咳払いをした。"
+yawn = "彼があくびをした。"
+gasp = "彼がはっと息をのんだ。"
+ambient_wind = "外から風の音が聞こえている。"
+ambient_rain = "外から雨の音が聞こえている。"
+sneeze_sniff = "彼がくしゃみに続けて鼻をすすっている。"
+sniff_burst = "彼が何度も続けて鼻をすすっている。"
+cough_burst = "彼が立て続けに咳き込んでいる。"
+throat_clear_burst = "彼が何度も咳払いをしている。"
+yawn_burst = "彼が立て続けにあくびをしている。"
+
+[voice_preview]
+general = "ねえ、こっち見て。今ちょっとだけおしゃべりしよ？"
+languid = "んー……もう少しだけ、このまま隣でだらだらしていたいな。"
+happy = "わあ、嬉しい！ねえ、その話もっと聞かせて？"
+excited = "すごーい！ねえねえ、今すぐ一緒にやってみようよ！"
+shy = "も、もう……そんなに見つめられたら、顔が熱くなっちゃうよ……。"
+affectionate = "大好きだよ。もっと近くにきて、ぎゅってして？"
+worried = "大丈夫？なんだか少し疲れて見えるから、無理しないでね。"
+puzzled = "あれ……これってどういうこと？私にも教えてくれる？"
+aggrieved = "ひどいよ……さっきから全然かまってくれないんだもん。"
+sad = "そっか……なんだか急に寂しくなっちゃったな。"
+frustrated = "うう、うまくいかないよ……もう一回だけ一緒に見てくれる？"
+scared = "ひゃっ……ちょっと待って、今の音すごく怖かったよ……そばにいて。"
+angry = "もう、知らない！ちゃんと私の話も聞いてって言ったのに！"
+determined = "任せて、私がちゃんとそばで支えるから。一緒に乗り切ろうね。"
+asmr = "しーっ……もう目を閉じて。耳元でゆっくり囁いてあげるから、このまま眠っていいよ……。"
+aroused = "んっ……はぁ……もう我慢できないよ……。身体が熱くてどうにかなりそう……もっと触って、ぎゅって抱いて……っ。"

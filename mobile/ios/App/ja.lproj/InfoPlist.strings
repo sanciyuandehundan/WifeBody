@@ -1,0 +1,10 @@
+"NSMicrophoneUsageDescription" = "通話や音声メッセージで、あなたの声をパソコンにいる彼女へ届けます。";
+"NSCameraUsageDescription" = "パソコンのペアリングコードの読み取り、写真撮影、有効時のカメラ共有に使います。";
+"NSLocalNetworkUsageDescription" = "自宅ではパソコンにいる彼女へ直接接続します。";
+"NSBluetoothAlwaysUsageDescription" = "Bluetooth でペアリング済みのパソコンと直接つながり、メッセージと音声をやり取りします。";
+"NSMotionUsageDescription" = "イヤホンの向きで空間オーディオを調整し、動作感知が有効なときに歩行やうなずき・首振りを検出します。";
+"NSHealthShareUsageDescription" = "有効時のみ心拍数、睡眠リズム、歩数・活動量、ワークアウト、ヘッドホン音量を取得し、体調の変化に気付けるようにします。";
+"NSHealthUpdateUsageDescription" = "Bluetooth イヤホンの光学式心拍センサーを起こすため短時間だけワークアウトセッションを開始し、終了時に破棄して記録は残しません。";
+"NSFocusStatusUsageDescription" = "デバイス状態感知が有効なときに集中モード / おやすみモードを読み取り、集中中や休息中に邪魔しないようにします。";
+"NSLocationWhenInUseUsageDescription" = "位置感知が有効なときに実際の都市と座標を取得し、現地の天気や外出・帰宅を把握します。自宅のパソコンへ暗号化して送るだけで、第三者には送信しません。";
+"NSLocationAlwaysAndWhenInUseUsageDescription" = "位置感知が有効なときに省電力で都市移動や帰宅を検知します。大きな移動時のみ更新し、自宅のパソコンへ暗号化して送ります。";

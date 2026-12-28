@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WifeSpotlightBar</title>
+<style>
+__WIFE_THEME_CSS__
+
+  html, body {
+    pointer-events: none;
+  }
+
+  /* Full-window borderless WebGL1 living-core shader canvas.
+     1.0x CSS px backing store with zero CSS blur filter; exact alpha envelope decays to 0.0
+     within outer 2 px guard so zero rectangular clipping edge ever appears on desktop. */
+  .nebula-canvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+    z-index: 1;
+  }
+
+  /* Core-Anchored Floating Companion Container: positioned by quadrant-aware layout
+     so expanding in any of the four screen corners preserves exact 0.0 px core invariance. */
+  .ghost-anchor {
+    position: fixed;
+    left: var(--shadow-pad);
+    top: var(--shadow-pad);
+    z-index: 10;
+    pointer-events: none;
+  }
+
+  .ghost-capsule {
+    position: relative;
+    overflow: visible;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    cursor: grab;
+    transform-origin: top left;
+    outline: none;
+    pointer-events: none;
+  }
+  .ghost-capsule.expand-left { transform-origin: top right; }
+  .ghost-capsule.expand-up { transform-origin: bottom left; }
+  .ghost-capsule.expand-left.expand-up { transform-origin: bottom right; }
+  .ghost-capsule:active { cursor: grabbing; }
+  .ghost-capsule.is-ghost-passthrough,
+  .ghost-capsule.is-ghost-passthrough:active {
+    cursor: default;
+  }
+  .ghost-capsule.is-repositioning {
+    cursor: move;
+  }
+
+  /* Constant core-side padding (var(--capsule-pad)) across BOTH idle and expanded states
+     guarantees exact 0.0 px horizontal & vertical core anchor invariance in all 4 quadrants. */
+  .ghost-inner {
+    position: relative;
+    z-index: 2;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: flex-start;
+    padding: var(--capsule-pad);
+    gap: 0px;
+    pointer-events: none;
+  }
+  .ghost-capsule.expand-left .ghost-inner {
+    flex-direction: row-reverse;
+  }
+  .ghost-capsule.expand-up .ghost-inner {
+    align-items: flex-end;
+  }
+  .ghost-capsule.has-body .ghost-inner {
+    gap: 14px;
+    padding-top: var(--capsule-pad);
+    padding-left: var(--capsule-pad);
+    padding-right: 16px;
+    padding-bottom: 10px;
+  }
+  .ghost-capsule.has-body.expand-left .ghost-inner {
+    padding-left: 16px;
+    padding-right: var(--capsule-pad);
+  }
+  .ghost-capsule.has-body.expand-up .ghost-inner {
+    padding-top: 10px;
+    padding-bottom: var(--capsule-pad);
+  }
+
+  /* Borderless feathered living-core portrait: ZERO hard circle, ZERO ring, ZERO border.
+     Tight circular pointer target matches the visible core itself. */
+  .avatar-wrap {
+    position: relative;
+    width: var(--avatar-size);
+    height: var(--avatar-size);
+    border-radius: 50%;
+    flex-shrink: 0;
+    cursor: pointer;
+    display: grid;
+    place-items: center;
+    pointer-events: auto;
+  }
+  .ghost-capsule.is-ghost-passthrough .avatar-wrap {
+    cursor: default;
+    pointer-events: none;
+  }
+  .ghost-capsule.is-repositioning .avatar-wrap {
+    cursor: move;
+  }
+
+  /* Single upward-shifted elliptical portrait feather on .avatar-core-media ONLY.
+     Keeps the face whole and prevents reading like a hard coin. */
+  .avatar-core-media {
+    position: absolute;
+    inset: -6px;
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+    background: transparent;
+    border: none;
+    -webkit-mask-image: radial-gradient(
+      ellipse 48% 51% at 50% 47%,
+      #000 0%,
+      #000 40%,
+      rgba(0, 0, 0, 0.96) 52%,
+      rgba(0, 0, 0, 0.80) 64%,
+      rgba(0, 0, 0, 0.52) 74%,
+      rgba(0, 0, 0, 0.22) 84%,
+      rgba(0, 0, 0, 0.06) 92%,
+      transparent 97%
+    );
+    mask-image: radial-gradient(
+      ellipse 48% 51% at 50% 47%,
+      #000 0%,
+      #000 40%,
+      rgba(0, 0, 0, 0.96) 52%,
+      rgba(0, 0, 0, 0.80) 64%,
+      rgba(0, 0, 0, 0.52) 74%,
+      rgba(0, 0, 0, 0.22) 84%,
+      rgba(0, 0, 0, 0.06) 92%,
+      transparent 97%
+    );
+    -webkit-mask-size: 100% 100%;
+    mask-size: 100% 100%;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+  }
+  .avatar-core-media img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    border: none;
+    background: transparent;
+    pointer-events: none;
+  }
+
+  .ghost-body {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    max-height: 100%;
+    overflow-y: auto;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    display: none;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 2px;
+    opacity: 0;
+    transform: translateY(3px);
+    pointer-events: none;
+    transition: opacity 0.14s ease, transform 0.14s ease;
+  }
+  .ghost-body::-webkit-scrollbar {
+    display: none;
+  }
+  .ghost-capsule.has-body .ghost-body {
+    display: flex;
+  }
+  .ghost-capsule.has-body.is-revealed .ghost-body {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+    transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1), transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .ghost-capsule.is-ghost-passthrough .ghost-body {
+    pointer-events: none;
+  }
+
+  .ghost-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 18px;
+    flex-shrink: 0;
+  }
+  .ghost-name-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .ghost-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--accent-warm);
+    text-shadow: var(--text-soft-halo);
+    opacity: 0.98;
+    white-space: nowrap;
+  }
+  .ghost-state-tag {
+    font-size: 11px;
+    color: var(--text-muted);
+    text-shadow: var(--text-soft-halo);
+    white-space: nowrap;
+  }
+
+  .ghost-micro-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    opacity: 0.56;
+    transition: opacity 0.22s ease;
+    flex-shrink: 0;
+  }
+  .ghost-capsule:hover .ghost-micro-actions,
+  .ghost-micro-actions:focus-within {
+    opacity: 0.98;
+  }
+  .ghost-capsule.is-ghost-passthrough .ghost-micro-actions,
+  .ghost-capsule.is-repositioning .ghost-micro-actions {
+    display: none !important;
+  }
+  .micro-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-her);
+    text-shadow: var(--text-soft-halo);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 99px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    transition: background 0.18s ease, color 0.18s ease;
+    white-space: nowrap;
+    font-family: inherit;
+  }
+  .micro-btn:hover {
+    background: var(--accent-soft);
+    color: var(--accent-warm);
+  }
+  .micro-btn.stop-btn {
+    background: rgba(235, 137, 173, 0.28);
+    color: var(--text-her);
+  }
+
+  .line-his {
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-his);
+    text-shadow: var(--text-soft-halo);
+    word-break: break-word;
+  }
+  .line-thought {
+    position: relative;
+    font-size: 12px;
+    line-height: 1.5;
+    font-style: italic;
+    color: var(--text-thought);
+    text-shadow: var(--text-soft-halo);
+    padding-left: 9px;
+    word-break: break-word;
+  }
+  .line-thought::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 1px;
+    bottom: 1px;
+    width: 1px;
+    background: linear-gradient(to bottom, transparent, var(--accent-border), transparent);
+  }
+  .line-her {
+    font-family: "Yu Gothic UI", "Meiryo UI", "Hiragino Sans", "Segoe UI", system-ui, sans-serif;
+    font-feature-settings: "palt";
+    font-size: 15.5px;
+    line-height: 1.7;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    color: var(--text-her);
+    opacity: var(--her-text-opacity);
+    text-shadow: var(--text-her-halo);
+    word-break: auto-phrase;
+    overflow-wrap: break-word;
+    max-height: 220px;
+    overflow-y: auto;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .line-her::-webkit-scrollbar {
+    display: none;
+  }
+  .line-her.has-top-fade {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 4px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 4px), transparent 100%);
+  }
+  .stream-caret {
+    display: inline-block;
+    width: 2px;
+    height: 14px;
+    margin-left: 3px;
+    vertical-align: -2px;
+    border-radius: 2px;
+    background: var(--accent-grad);
+    animation: breathCaret 1.6s ease-in-out infinite;
+  }
+  @keyframes breathCaret {
+    0%, 100% { opacity: 0.88; }
+    50% { opacity: 0.16; }
+  }
+
+  .failed-row {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--warn);
+    text-shadow: var(--text-soft-halo);
+  }
+  .failed-row.open { display: flex; }
+
+  .recap-drawer {
+    display: none;
+    flex-direction: column;
+    margin-top: 2px;
+    flex-shrink: 0;
+    opacity: 0;
+    transition: opacity 0.28s ease;
+  }
+  .recap-drawer.open {
+    display: flex;
+    opacity: 1;
+  }
+  .recap-scroll {
+    max-height: 172px;
+    overflow-y: auto;
+    padding: 12px 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 1) 14%, rgba(0, 0, 0, 1) 86%, transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 1) 14%, rgba(0, 0, 0, 1) 86%, transparent 100%);
+  }
+  .recap-scroll::-webkit-scrollbar { display: none; }
+  .recap-turn {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .recap-speaker {
+    font-size: 10.5px;
+    letter-spacing: 0.03em;
+    color: var(--accent-warm);
+    opacity: 0.76;
+    text-shadow: var(--text-soft-halo);
+  }
+  .recap-turn.is-user .recap-speaker { color: var(--text-muted); }
+  .recap-text {
+    font-size: 12.5px;
+    line-height: 1.48;
+    word-break: break-word;
+    text-shadow: var(--text-soft-halo);
+  }
+  .recap-turn.is-user .recap-text {
+    color: var(--text-his);
+    opacity: 0.86;
+  }
+  .recap-turn.is-companion .recap-text {
+    color: var(--text-her);
+    opacity: var(--her-text-opacity);
+    text-shadow: var(--text-her-halo);
+  }
+
+  .reposition-row {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 3px;
+    padding: 4px 6px 4px 2px;
+    flex-shrink: 0;
+  }
+  .reposition-row.open { display: flex; }
+  .reposition-hint {
+    font-size: 12.5px;
+    color: var(--text-her);
+    text-shadow: var(--text-her-halo);
+    white-space: nowrap;
+  }
+  .reposition-lock-btn {
+    border: none;
+    border-radius: 99px;
+    padding: 4px 12px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: var(--accent-grad);
+    color: var(--btn-primary-text);
+    cursor: pointer;
+    font-family: inherit;
+    flex-shrink: 0;
+    transition: transform 0.16s ease, filter 0.16s ease;
+  }
+  .reposition-lock-btn:hover {
+    transform: scale(1.04);
+    filter: brightness(1.06);
+  }
+
+  .voice-confirm-row {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    margin-top: 3px;
+    padding: 5px 8px;
+    border-radius: 99px;
+    flex-shrink: 0;
+    background: rgba(16, 10, 28, 0.36);
+    border: none;
+    box-shadow: inset 0 0 0 1px rgba(255, 214, 200, 0.12);
+    transition: box-shadow 0.18s ease;
+  }
+  .voice-confirm-row:focus-within {
+    box-shadow: inset 0 0 0 1px rgba(255, 214, 200, 0.20);
+  }
+  body[data-theme="light"] .voice-confirm-row {
+    background: rgba(255, 252, 253, 0.60);
+    box-shadow: inset 0 0 0 1px rgba(196, 110, 140, 0.14);
+  }
+  .voice-confirm-row.open { display: flex; }
+  .voice-confirm-row input {
+    flex: 1;
+    min-width: 120px;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-her);
+    caret-color: var(--accent-mid);
+    font-size: 13px;
+    font-family: inherit;
+    user-select: text;
+  }
+  .vc-btn {
+    border: none;
+    border-radius: 99px;
+    padding: 3px 10px;
+    font-size: 11.5px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .vc-send {
+    background: var(--accent-grad);
+    color: var(--btn-primary-text);
+    font-weight: 600;
+  }
+  .vc-cancel {
+    background: transparent;
+    color: var(--text-muted);
+  }
+
+  .typing-row {
+    display: none;
+    align-items: center;
+    gap: 7px;
+    margin-top: 4px;
+    padding: 5px 6px 5px 12px;
+    border-radius: 99px;
+    flex-shrink: 0;
+    background: rgba(16, 10, 28, 0.34);
+    border: none;
+    box-shadow: inset 0 0 0 1px rgba(255, 214, 200, 0.10);
+    transition: box-shadow 0.18s ease, background 0.18s ease;
+  }
+  .typing-row:focus-within {
+    box-shadow: inset 0 0 0 1px rgba(255, 214, 200, 0.18);
+  }
+  body[data-theme="light"] .typing-row {
+    background: rgba(255, 252, 253, 0.58);
+    box-shadow: inset 0 0 0 1px rgba(196, 110, 140, 0.14);
+  }
+  body[data-theme="light"] .typing-row:focus-within {
+    box-shadow: inset 0 0 0 1px rgba(196, 110, 140, 0.24);
+  }
+  .typing-row.open { display: flex; }
+  .typing-row input {
+    flex: 1;
+    min-width: 190px;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-her);
+    caret-color: var(--accent-mid);
+    font-size: 13.5px;
+    font-family: inherit;
+    user-select: text;
+  }
+  .typing-row input::placeholder { color: var(--text-muted); }
+  .send-pill {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: none;
+    background: var(--accent-grad);
+    color: var(--btn-primary-text);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.16s ease, filter 0.16s ease;
+  }
+  .send-pill.has-text {
+    opacity: 0.92;
+    pointer-events: auto;
+  }
+  .send-pill.has-text:hover {
+    opacity: 1;
+    transform: scale(1.06);
+    filter: brightness(1.07);
+  }
+
+  .measure-mirror {
+    position: fixed;
+    left: -9999px;
+    top: -9999px;
+    visibility: hidden;
+    pointer-events: none;
+    width: max-content;
+    max-width: var(--capsule-max-w);
+  }
+
+  /* Right-click warm glass context menu (only reachable when mouse-invisible is off) */
+  .ctx-menu {
+    position: fixed;
+    z-index: 90;
+    min-width: 214px;
+    padding: 6px;
+    border-radius: 16px;
+    background: var(--modal-bg);
+    backdrop-filter: blur(26px) saturate(1.4);
+    -webkit-backdrop-filter: blur(26px) saturate(1.4);
+    border: 1px solid var(--glass-rim-soft);
+    box-shadow: var(--glass-shadow);
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+    pointer-events: none;
+  }
+  .ctx-menu.open {
+    display: flex;
+    pointer-events: auto;
+  }
+  /* Invisible hover/pointer bridge between core and menu prevents dead-zone gaps */
+  .ctx-menu.open::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: -14px;
+    width: 14px;
+    pointer-events: auto;
+  }
+  .ctx-menu.ctx-left.open::before {
+    left: auto;
+    right: -14px;
+  }
+  .ctx-item {
+    border: none;
+    background: transparent;
+    color: var(--text-strong);
+    font-size: 13px;
+    padding: 8px 11px;
+    border-radius: 10px;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-family: inherit;
+  }
+  .ctx-item:hover {
+    background: var(--accent-soft);
+    color: var(--accent-warm);
+  }
+  .ctx-kbd {
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: var(--card-bg);
+  }
+  .ctx-sep {
+    height: 1px;
+    background: var(--divider);
+    margin: 4px 6px;
+  }
+</style>
+</head>
+<body data-theme="dark">
+
+<canvas class="nebula-canvas" id="nebulaCanvas"></canvas>
+
+<div class="ghost-anchor" id="ghostAnchor">
+  <div class="ghost-capsule" id="ghostCapsule" tabindex="0">
+    <div class="ghost-inner" id="ghostInner">
+      <div class="avatar-wrap" id="avatarWrap">
+        <div class="avatar-core-media" id="avatarFrame"></div>
+      </div>
+
+      <div class="ghost-body" id="ghostBody">
+        <div class="ghost-top-row" id="ghostTopRow">
+          <div class="ghost-name-wrap">
+            <span class="ghost-name" id="ghostName"></span>
+            <span class="ghost-state-tag" id="ghostStateTag"></span>
+          </div>
+          <div class="ghost-micro-actions">
+            <button class="micro-btn stop-btn" id="btnStopSpeak" type="button" style="display:none;"></button>
+          </div>
+        </div>
+
+        <div class="line-his" id="lineHis" style="display:none;"></div>
+        <div class="line-thought" id="lineThought" style="display:none;"></div>
+        <div class="line-her" id="lineHer" lang="ja" style="display:none;"></div>
+
+        <div class="recap-drawer" id="recapDrawer">
+          <div class="recap-scroll" id="recapScroll"></div>
+        </div>
+
+        <div class="failed-row" id="failedRow">
+          <span id="failedNotice"></span>
+          <button class="micro-btn" id="btnResend" type="button"></button>
+        </div>
+
+        <div class="reposition-row" id="repositionRow">
+          <span class="reposition-hint" id="repositionHint"></span>
+          <button class="reposition-lock-btn" id="btnLockPosition" type="button"></button>
+        </div>
+
+        <div class="voice-confirm-row" id="voiceConfirmRow">
+          <input type="text" id="voiceConfirmInput" value="">
+          <button class="vc-btn vc-send" id="btnVoiceConfirmSend" type="button"></button>
+          <button class="vc-btn vc-cancel" id="btnVoiceConfirmCancel" type="button"></button>
+        </div>
+
+        <div class="typing-row" id="typingRow">
+          <input type="text" id="typingInput" autocomplete="off">
+          <button class="send-pill" id="btnSendText" type="button">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="22" y1="2" x2="11" y2="13"></line>
+              <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="measure-mirror" id="measureMirror"></div>
+
+<div class="ctx-menu" id="ctxMenu">
+  <button class="ctx-item" data-act="type" type="button"><span id="ctxTypeLbl"></span><span class="ctx-kbd" id="ctxHotkeyBadge">ALT+SPACE</span></button>
+  <button class="ctx-item" data-act="recap" type="button"><span id="ctxRecapLbl"></span><span class="ctx-kbd" id="ctxRecapBadge">ALT+R</span></button>
+  <button class="ctx-item" data-act="thought" type="button"><span id="ctxThoughtLbl"></span></button>
+  <button class="ctx-item" data-act="wake" type="button"><span id="ctxWakeLbl"></span></button>
+  <div class="ctx-sep"></div>
+  <button class="ctx-item" data-act="settings" type="button"><span id="ctxSettingsLbl"></span></button>
+</div>
+
+<script>
+__WIFE_CAPSULE_JS__
+</script>
+</body>
+</html>

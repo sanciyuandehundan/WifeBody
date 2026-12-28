@@ -1,0 +1,25 @@
+{
+  "budget_slices": [
+    { "text": "早上起床有点赖床，喝了杯热美式清醒了一下", "mood": "困倦", "offset": "morn_0" },
+    { "text": "上午把编译器报错排查完了，松了口气", "mood": "开心", "offset": "morn_3600" },
+    { "text": "中午去吃了番茄牛腩面，汤底特别香", "mood": "满足", "offset": "noon_0" },
+    { "text": "下午开会有点冗长，听得脑壳疼", "mood": "烦躁", "offset": "noon_7200" },
+    { "text": "傍晚下雨了，回家路上鞋子稍微沾了点水", "mood": "平静", "offset": "eve_m3600" },
+    { "text": "晚上一起看了一集老动画，笑得很开心", "mood": "开心", "offset": "eve_0" },
+    { "text": "临睡前聊了周末去吃火锅的计划", "mood": "期待", "offset": "eve_1800" }
+  ],
+  "period_noon_prefix": "[中]",
+  "period_evening_prefix": "[晚]",
+  "period_morning": "早",
+  "rollover_day1_text": "睡前整理好了明天的行程",
+  "rollover_day1_mood": "平静",
+  "rollover_late_text": "迟到的旧日志事件",
+  "rollover_day2_text": "第二天去喝了手冲咖啡",
+  "rollover_day2_mood": "开心",
+  "care_failed_again": "又挂了",
+  "care_hungry": "饿了",
+  "care_id_key": "编号",
+  "privacy_rain_text": "晚上在屋里听雨写代码",
+  "future_clock_text": "未来异常时钟记录",
+  "recovered_text": "恢复正常日期后的新切片"
+}

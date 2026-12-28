@@ -1,0 +1,162 @@
+kiss_cheek.wav, kiss_ear.wav - Joseph Sardin, Kisses #1 (CC0 1.0)
+https://bigsoundbank.com/kisses-s0178.html
+Cheek: the existing 0.988-1.128 s take, unchanged.
+Ear: 4.173-4.414 s, 90 Hz high-pass, 6.1 kHz low-pass, short fades and fixed gain.
+
+kemar_close.npy - adapted from Yuqing Li, A near-field Head-Related Transfer
+Function (HRTF) data set of KEMAR with high distance resolution (2023).
+https://doi.org/10.5281/zenodo.7626148
+Measurements and these adapted filters: CC BY 4.0
+https://creativecommons.org/licenses/by/4.0/
+Response order [left, right] at 44.1 kHz: lower cheek (about right 57 deg,
+elevation -32 deg), ear (right 90 deg, -5 deg) and three puff anchors (right 70 deg/0 deg,
+80 deg/-5 deg and 90 deg/-10 deg). The ear and middle puff are the original 20 cm
+anchors. The cheek starts from the 25 cm right 45 deg/-15 deg anchor. These
+near-field anchors use common partial diffuse-field EQ from 30 cm, bounded
+low-frequency distance adjustment, and far-ear level moderation.
+
+Cheek and outer puff anchors also use the angular differences between measured
+MIT KEMAR compact HRIRs (Bill Gardner and Keith Martin, MIT Media Lab, 1994):
+https://sound.media.mit.edu/resources/KEMAR.html
+The cheek adds bounded spectral and delay changes from the -10 deg/-20 deg rows
+toward the lower, more lateral direction (54 deg and 60 deg at -30 deg, 58 deg at -40 deg).
+A broad front-presence trim and 2 dB of far-ear attenuation keep cheek
+and ear distinct. The outer puff anchors add their corresponding angular
+spectral changes and small lag shifts. MIT's data are measured at 1.4 m;
+only directional changes are borrowed. These are contact-distance
+approximations, not HRTFs recorded at a cheek or in an occluded ear.
+
+Scheme 1 close-miked recordings - CC0 1.0
+https://creativecommons.org/publicdomain/zero/1.0/
+Times are seconds in the linked public previews. All mono at 44.1 kHz,
+soft adaptive RMS attenuation, fixed gain, smooth entry and exit.
+
+oral/kiss_cheek_01.wav - 0.988-1.123 s; 90-6400 Hz; fades 10/27 ms
+  https://bigsoundbank.com/kisses-s0178.html
+  https://lasonotheque.org/UPLOAD/ogg/0178.ogg
+oral/kiss_cheek_02.wav - 2.095-2.221 s; 90-6400 Hz; fades 10/27 ms
+  https://bigsoundbank.com/kisses-s0178.html
+  https://lasonotheque.org/UPLOAD/ogg/0178.ogg
+oral/kiss_cheek_03.wav - 7.686-7.819 s; 90-6400 Hz; fades 10/27 ms
+  https://bigsoundbank.com/kisses-s0178.html
+  https://lasonotheque.org/UPLOAD/ogg/0178.ogg
+oral/kiss_ear_01.wav - 4.173-4.401 s; 90-6400 Hz; fades 10/27 ms
+  https://bigsoundbank.com/kisses-s0178.html
+  https://lasonotheque.org/UPLOAD/ogg/0178.ogg
+oral/kiss_ear_02.wav - 3.120-3.344 s; 90-6400 Hz; fades 10/27 ms
+  https://bigsoundbank.com/kisses-s0178.html
+  https://lasonotheque.org/UPLOAD/ogg/0178.ogg
+oral/kiss_ear_03.wav - 5.320-5.547 s; 90-6400 Hz; fades 10/27 ms
+  https://bigsoundbank.com/kisses-s0178.html
+  https://lasonotheque.org/UPLOAD/ogg/0178.ogg
+oral/kiss_lips_01.wav - 6.477-6.742 s; 90-6400 Hz; fades 10/27 ms
+  https://bigsoundbank.com/kisses-s0178.html
+  https://lasonotheque.org/UPLOAD/ogg/0178.ogg
+oral/kiss_lips_02.wav - 0.340-0.567 s; 90-6400 Hz; fades 10/27 ms
+  https://freesound.org/people/noahpardo/sounds/352340/
+  https://cdn.freesound.org/previews/352/352340_6246023-hq.mp3
+oral/kiss_lips_03.wav - 0.230-0.493 s; 90-6400 Hz; fades 10/27 ms
+  https://freesound.org/people/noahpardo/sounds/352344/
+  https://cdn.freesound.org/previews/352/352344_6246023-hq.mp3
+oral/lip_smack_01.wav - 0.022-0.121 s; 105-9400 Hz; fades 10/27 ms
+  https://freesound.org/people/magicjoshua/sounds/704175/
+  https://cdn.freesound.org/previews/704/704175_6893335-hq.mp3
+oral/lip_smack_02.wav - 0.272-0.382 s; 105-9400 Hz; fades 10/27 ms
+  https://freesound.org/people/AlexisAndrews/sounds/828044/
+  https://cdn.freesound.org/previews/828/828044_17908324-hq.mp3
+oral/lip_smack_03.wav - 0.589-0.701 s; 105-9400 Hz; fades 10/27 ms
+  https://freesound.org/people/bmusic92/sounds/232930/
+  https://cdn.freesound.org/previews/232/232930_4211564-hq.mp3
+oral/lip_smack_04.wav - 0.264-0.368 s; 105-9400 Hz; fades 10/27 ms
+  https://freesound.org/people/benniknop/sounds/317848/
+  https://cdn.freesound.org/previews/317/317848_2821704-hq.mp3
+oral/swallow_01.wav - 0.106-0.452 s; 55-4100 Hz; fades 10/27 ms
+  https://freesound.org/people/magnuswaker/sounds/531755/
+  https://cdn.freesound.org/previews/531/531755_11537497-hq.mp3
+oral/swallow_02.wav - 0.078-0.338 s; 55-4100 Hz; fades 10/27 ms
+  https://freesound.org/people/DeVern/sounds/341651/
+  https://cdn.freesound.org/previews/341/341651_2866779-hq.mp3
+oral/swallow_03.wav - 1.759-2.040 s; 55-4100 Hz; fades 10/27 ms
+  https://freesound.org/people/DeVern/sounds/341651/
+  https://cdn.freesound.org/previews/341/341651_2866779-hq.mp3
+oral/swallow_04.wav - 6.549-6.752 s; 55-4100 Hz; fades 10/27 ms
+  https://freesound.org/people/DeVern/sounds/341651/
+  https://cdn.freesound.org/previews/341/341651_2866779-hq.mp3
+
+Scheme 1 - real resting heart sounds, recorded by Andy Jack and published by
+JonasTisell as CC0 1.0 Universal. Times are in the decoded public preview.
+https://freesound.org/people/JonasTisell/sounds/670465/
+https://creativecommons.org/publicdomain/zero/1.0/
+https://cdn.freesound.org/previews/670/670465_3910073-hq.mp3
+Mono 44.1 kHz, 21-182 Hz soft bandpass, short edge fades, and short-window
+gain shaping to soften the strongest transients. Each cut is one intact S1/S2
+pair, not repeated or synthesized.
+Playback changes beat intensity and spacing with emotion, not playback speed
+of the doublet. The default chest hug combines a centred 155 Hz forehead
+bone path with a quiet 70-185 Hz cloth layer; explicit leaning uses the
+original shoulder path.
+
+oral/heartbeat_01.wav - 0.010-0.570 s
+oral/heartbeat_02.wav - 0.990-1.550 s
+oral/heartbeat_03.wav - 2.020-2.590 s
+oral/heartbeat_04.wav - 3.070-3.630 s
+oral/heartbeat_05.wav - 4.080-4.640 s
+oral/heartbeat_06.wav - 5.050-5.600 s
+oral/heartbeat_07.wav - 5.980-6.540 s
+oral/heartbeat_08.wav - 7.000-7.580 s
+
+Scheme 1 - material dry takes, generated locally with TangoFlux (25 steps, CFG 4.5).
+Each line gives the independent inference seed, source interval, and selected channel.
+Hair: 200 Hz soft high-pass on dry takes; high-band takes retain the generated fibre texture
+and use its motion envelope to drive a broad, unpitched carrier. All: gentle gate and 55-60 ms fades.
+
+hair prompt: soft dry silk brush gliding very slowly over fine loose silky strands, delicate quiet tactile rustling, dry studio foley
+cloth prompt: single gentle slow brush of soft thick cotton fabric folding once, quiet dry studio foley
+cushion prompt: single slow muted hand press into a soft foam and fabric pillow once then silence, no motor, no hum, dry studio foley
+
+neural/hair_01.wav - seed 24207, 0.110-1.230 s, mono, cleanup aperiodic_fiber, speed 1.00x, carrier seed 2420705
+neural/hair_02.wav - seed 24223, 0.220-1.380 s, mono, cleanup aperiodic_fiber, speed 1.00x, carrier seed 24223004
+neural/hair_03.wav - seed 24209, 0.920-2.080 s, mono, cleanup aperiodic_fiber, speed 1.00x, carrier seed 24209012
+neural/hair_04.wav - seed 24203, 0.220-1.380 s, mono, cleanup aperiodic_fiber, speed 1.00x, carrier seed 24203002
+neural/hair_05.wav - seed 24204, 0.220-1.380 s, mono, cleanup aperiodic_fiber, speed 1.00x, carrier seed 24204001
+neural/hair_06.wav - seed 24221, 0.560-1.720 s, mono, cleanup aperiodic_fiber, speed 1.00x, carrier seed 24221026
+neural/hair_07.wav - seed 24222, 0.220-1.380 s, mono, cleanup aperiodic_fiber, speed 1.00x, carrier seed 24222007
+neural/hair_08.wav - seed 24216, 0.480-1.555 s, mono, cleanup spectral_texture, speed 1.00x
+neural/hair_09.wav - seed 24218, 0.410-1.530 s, mono, cleanup aperiodic_fiber, speed 1.00x, carrier seed 2421813
+neural/hair_10.wav - seed 24217, 0.220-1.380 s, mono, cleanup aperiodic_fiber, speed 1.00x, carrier seed 24217002
+neural/cloth_01.wav - seed 24223, 0.040-0.980 s, mono, cleanup spectral_texture, speed 1.00x
+neural/cloth_02.wav - seed 24230, 0.965-1.885 s, mono, cleanup 0.6, speed 1.00x
+neural/cloth_03.wav - seed 24213, 0.810-1.730 s, mono, cleanup 0.6, speed 1.00x
+neural/cloth_04.wav - seed 24204, 0.720-1.660 s, mono, cleanup spectral_texture, speed 1.00x
+neural/cloth_05.wav - seed 24207, 0.330-1.270 s, mono, cleanup spectral_texture, speed 1.00x
+neural/cloth_06.wav - seed 24224, 0.330-1.270 s, mono, cleanup spectral_texture, speed 1.00x
+neural/cloth_07.wav - seed 24219, 0.163-0.983 s, mono, cleanup line_eq2, speed 1.00x
+neural/cloth_08.wav - seed 24201, 0.720-1.660 s, mono, cleanup spectral_texture, speed 1.00x
+neural/cloth_09.wav - seed 24214, 0.720-1.660 s, mono, cleanup spectral_texture, speed 1.00x
+neural/cloth_10.wav - seed 24208, 0.720-1.660 s, mono, cleanup spectral_texture, speed 1.00x
+neural/cushion_01.wav - seed 24223, 0.000-0.910 s, mono, cleanup 1.0, speed 1.00x
+neural/cushion_02.wav - seed 24224, 0.523-1.293 s, mono, cleanup line_eq2, speed 0.96x
+neural/cushion_03.wav - seed 24209, 0.110-0.880 s, mono, cleanup line_eq2, speed 1.00x
+neural/cushion_04.wav - seed 24228, 0.255-1.025 s, mono, cleanup line_eq2, speed 1.05x
+neural/cushion_05.wav - seed 24213, 0.000-0.770 s, mono, cleanup line_eq2, speed 1.05x
+neural/cushion_06.wav - seed 24221, 0.000-0.770 s, mono, cleanup line_eq2, speed 1.00x
+neural/cushion_07.wav - seed 24230, 0.000-0.770 s, mono, cleanup line_eq2, speed 1.05x
+neural/cushion_08.wav - seed 24212, 0.583-1.353 s, mono, cleanup line_eq2, speed 1.00x
+neural/cushion_09.wav - seed 24217, 0.120-0.890 s, mono, cleanup line_eq2, speed 0.95x
+neural/cushion_10.wav - seed 24207, 0.120-0.890 s, mono, cleanup line_eq2, speed 0.95x
+
+Scheme 1 - unvoiced inhales. Fades 55/65 ms.
+
+neural/inhale_01.wav - physical breath model air-23, 0.000-0.576 s, cleanup 0.86, speed 1.00x
+neural/inhale_02.wav - physical breath model air-22, 0.000-0.524 s, cleanup 0.86, speed 1.00x
+neural/inhale_03.wav - physical breath model air-24, 0.000-0.628 s, cleanup 0.86, speed 1.00x
+neural/inhale_04.wav - physical breath model air-9, 0.000-0.628 s, cleanup 0.86, speed 1.00x
+neural/inhale_05.wav - physical breath model air-7, 0.000-0.524 s, cleanup 1.0, speed 1.00x
+neural/inhale_06.wav - physical breath model air-17, 0.000-0.524 s, cleanup 1.0, speed 1.00x
+
+Character-timbre vocalizations and intimate oral/breath clips (such as soft_moan,
+moan_soft, puff_intimate, puff_subtle, contact_air, ear_lick, ear_bite, deep_kiss,
+and pant) are intentionally omitted from this shared public foley pack. They belong
+in per-character tier-isolated directories:
+  <voice_dir>/{lora_oral,foley}/{t1_sleep,t2_soft,t3_nsfw}/
+or in a future dedicated public-dataset ASMR oral foley pack.

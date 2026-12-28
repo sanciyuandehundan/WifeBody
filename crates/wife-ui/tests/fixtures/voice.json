@@ -1,0 +1,11 @@
+{
+  "label_unknown": "其他声线",
+  "custom_preview_padded": "  晚上想吃火锅吗？ ",
+  "custom_preview": "晚上想吃火锅吗？",
+  "custom_line_offline": "新台词",
+  "cand_text_1": "识别原文",
+  "cand_reason_1": "语调平稳自然",
+  "cand_text_2": "太好了",
+  "cand_reason_2": "SenseVoice: 开心",
+  "cand_text_edited": "修正后的台词"
+}

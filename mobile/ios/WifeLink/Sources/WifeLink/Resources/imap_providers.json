@@ -1,0 +1,59 @@
+{
+  "providers": [
+    {
+      "domains": ["gmail.com", "googlemail.com"],
+      "host": "imap.gmail.com",
+      "port": 993
+    },
+    {
+      "domains": ["icloud.com", "me.com", "mac.com"],
+      "host": "imap.mail.me.com",
+      "port": 993
+    },
+    {
+      "domains": ["outlook.com", "hotmail.com", "live.com", "msn.com"],
+      "host": "outlook.office365.com",
+      "port": 993
+    },
+    {
+      "domains": ["yahoo.com", "ymail.com"],
+      "host": "imap.mail.yahoo.com",
+      "port": 993
+    },
+    {
+      "domains": ["yahoo.co.jp"],
+      "host": "imap.mail.yahoo.co.jp",
+      "port": 993
+    },
+    {
+      "domains": ["fastmail.com", "fastmail.fm"],
+      "host": "imap.fastmail.com",
+      "port": 993
+    },
+    {
+      "domains": ["zoho.com", "zohomail.com"],
+      "host": "imap.zoho.com",
+      "port": 993
+    },
+    {
+      "domains": ["gmx.com"],
+      "host": "imap.gmx.com",
+      "port": 993
+    },
+    {
+      "domains": ["gmx.de", "gmx.net"],
+      "host": "imap.gmx.net",
+      "port": 993
+    },
+    {
+      "domains": ["aol.com"],
+      "host": "imap.aol.com",
+      "port": 993
+    },
+    {
+      "domains": ["mail.com"],
+      "host": "imap.mail.com",
+      "port": 993
+    }
+  ]
+}

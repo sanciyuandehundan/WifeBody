@@ -1,0 +1,29 @@
+{
+  "ja_name": "ハナ",
+  "ja_initial_address": "あなた",
+  "ja_intimate_address": "あなた",
+  "ja_personality": "素直",
+  "ja_turn1_user": "今日は疲れた",
+  "ja_mem_7": "カフェが好き",
+  "ja_turn1_reply": "{\"voice\":\"おつかれさま\",\"inner_thought\":\"そっと寄り添おう\"}",
+  "ja_turn2_user": "コーヒー飲みたい",
+  "ja_mem_8": "夜はデカフェ",
+  "zh_you_are": "你是",
+  "zh_her_tag": "【她】",
+  "day_periods": [
+    [0, "凌晨", "未明", "early morning"],
+    [4, "凌晨", "未明", "early morning"],
+    [5, "早上", "朝", "morning"],
+    [8, "上午", "午前", "late morning"],
+    [12, "中午", "昼", "midday"],
+    [15, "下午", "午後", "afternoon"],
+    [17, "傍晚", "夕方", "early evening"],
+    [20, "晚上", "夜", "evening"],
+    [22, "深夜", "深夜", "late night"],
+    [23, "深夜", "深夜", "late night"]
+  ],
+  "zh_card_name": "小星",
+  "zh_are_you_there": "在吗",
+  "zh_mm": "嗯",
+  "zh_mutual_word": "互相回应"
+}

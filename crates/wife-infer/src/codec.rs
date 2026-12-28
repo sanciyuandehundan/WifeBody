@@ -1,0 +1,609 @@
+//! Pure Rust codecs & verifiers matching `w4m_format.py` bit-for-bit:
+//!   - IEEE-754 f16 <-> f32 helpers (zero extra dependency)
+//!   - GGML `Q6_K` (256 elems -> 210B) & `Q8_0` (32 elems -> 34B)
+//!   - `MarlinW4` (nibble-packed symmetric 4-bit) & `MarlinW5` (5-bit packed)
+//!   - Bounded 7-bit canonical Huffman `HuffQ4` & `HuffQ5MagSign` (128B LUT + 16B sentinel)
+
+use anyhow::{bail, Result};
+use bytemuck::pod_read_unaligned;
+
+use crate::w4m::{
+    align_up_usize, ExpertSlabHeader, WeightCodec, GROUP_SIZE, HUFF_LUT_SIZE, HUFF_MAX_LEN,
+    QUANT_GUARD_BYTES,
+};
+
+pub const Q6_K_BLOCK_SIZE: usize = 256;
+pub const Q6_K_BLOCK_BYTES: usize = 210;
+pub const Q8_0_BLOCK_SIZE: usize = 32;
+pub const Q8_0_BLOCK_BYTES: usize = 34;
+
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits as u32) >> 15) & 1;
+    let exp = ((bits as u32) >> 10) & 0x1F;
+    let mant = (bits as u32) & 0x3FF;
+    let f_bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            let mut m = mant;
+            let mut e = 127i32 - 14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3FF;
+            (sign << 31) | ((e as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        (sign << 31) | 0x7F80_0000 | (mant << 13)
+    } else {
+        (sign << 31) | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(f_bits)
+}
+
+#[inline]
+pub fn f32_to_f16(val: f32) -> u16 {
+    let b = val.to_bits();
+    let sign = ((b >> 31) & 1) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32;
+    let mant = b & 0x7F_FFFF;
+    if exp == 255 {
+        return (sign << 15) | 0x7C00 | if mant != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return (sign << 15) | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign << 15;
+        }
+        let shift = (14 - e) as u32;
+        let m = mant | 0x80_0000;
+        let rounded = (m + ((1 << (shift - 1)) - 1) + ((m >> shift) & 1)) >> shift;
+        return (sign << 15) | rounded as u16;
+    }
+    let rounded = mant + 0xfff + ((mant >> 13) & 1);
+    let (e_out, m_out) = if rounded >= 0x80_0000 {
+        (e + 1, 0)
+    } else {
+        (e, rounded >> 13)
+    };
+    if e_out >= 31 {
+        (sign << 15) | 0x7C00
+    } else {
+        (sign << 15) | ((e_out as u16) << 10) | (m_out as u16)
+    }
+}
+
+pub fn dequantize_q8_0(raw: &[u8], numel: usize) -> Result<Vec<f32>> {
+    validate_q8_0(raw, numel)?;
+    let mut out = vec![0.0f32; numel];
+    decode_q8_0_blocks(raw, &mut out);
+    Ok(out)
+}
+
+fn validate_q8_0(raw: &[u8], numel: usize) -> Result<()> {
+    if numel % Q8_0_BLOCK_SIZE != 0 {
+        bail!("Q8_0 numel ({numel}) must be divisible by {Q8_0_BLOCK_SIZE}");
+    }
+    let n_blocks = numel / Q8_0_BLOCK_SIZE;
+    if raw.len() != n_blocks * Q8_0_BLOCK_BYTES {
+        bail!(
+            "Q8_0 byte len mismatch: got {}, expected {}",
+            raw.len(),
+            n_blocks * Q8_0_BLOCK_BYTES
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_q8_0_blocks(raw: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % Q8_0_BLOCK_SIZE, 0);
+    debug_assert_eq!(raw.len(), (out.len() / Q8_0_BLOCK_SIZE) * Q8_0_BLOCK_BYTES);
+    for b in 0..out.len() / Q8_0_BLOCK_SIZE {
+        let blk = &raw[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        for i in 0..Q8_0_BLOCK_SIZE {
+            out[b * Q8_0_BLOCK_SIZE + i] = d * (blk[2 + i] as i8 as f32);
+        }
+    }
+}
+
+pub fn dequantize_q6_k(raw: &[u8], numel: usize) -> Result<Vec<f32>> {
+    validate_q6_k(raw, numel)?;
+    let mut out = vec![0.0f32; numel];
+    decode_q6_k_blocks(raw, &mut out);
+    Ok(out)
+}
+
+fn validate_q6_k(raw: &[u8], numel: usize) -> Result<()> {
+    if numel % Q6_K_BLOCK_SIZE != 0 {
+        bail!("Q6_K numel ({numel}) must be divisible by {Q6_K_BLOCK_SIZE}");
+    }
+    let n_blocks = numel / Q6_K_BLOCK_SIZE;
+    if raw.len() != n_blocks * Q6_K_BLOCK_BYTES {
+        bail!(
+            "Q6_K byte len mismatch: got {}, expected {}",
+            raw.len(),
+            n_blocks * Q6_K_BLOCK_BYTES
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_q6_k_blocks(raw: &[u8], out: &mut [f32]) {
+    debug_assert_eq!(out.len() % Q6_K_BLOCK_SIZE, 0);
+    debug_assert_eq!(raw.len(), (out.len() / Q6_K_BLOCK_SIZE) * Q6_K_BLOCK_BYTES);
+    for b in 0..out.len() / Q6_K_BLOCK_SIZE {
+        let blk = &raw[b * Q6_K_BLOCK_BYTES..(b + 1) * Q6_K_BLOCK_BYTES];
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let scales = &blk[192..208];
+        let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        let dst = &mut out[b * Q6_K_BLOCK_SIZE..(b + 1) * Q6_K_BLOCK_SIZE];
+
+        for half in 0..2 {
+            let ql_l = &ql[half * 64..half * 64 + 32];
+            let ql_h = &ql[half * 64 + 32..half * 64 + 64];
+            let qh_h = &qh[half * 32..half * 32 + 32];
+            let sc_base = half * 8;
+            let dst_h = &mut dst[half * 128..(half + 1) * 128];
+            for l in 0..32 {
+                let is_idx = l / 16;
+                let q1 = ((ql_l[l] & 0x0F) | (((qh_h[l]) & 0x03) << 4)) as i32 - 32;
+                let q2 = ((ql_h[l] & 0x0F) | (((qh_h[l] >> 2) & 0x03) << 4)) as i32 - 32;
+                let q3 = ((ql_l[l] >> 4) | (((qh_h[l] >> 4) & 0x03) << 4)) as i32 - 32;
+                let q4 = ((ql_h[l] >> 4) | (((qh_h[l] >> 6) & 0x03) << 4)) as i32 - 32;
+
+                dst_h[l] = d * (scales[sc_base + is_idx] as i8 as f32) * (q1 as f32);
+                dst_h[32 + l] = d * (scales[sc_base + is_idx + 2] as i8 as f32) * (q2 as f32);
+                dst_h[64 + l] = d * (scales[sc_base + is_idx + 4] as i8 as f32) * (q3 as f32);
+                dst_h[96 + l] = d * (scales[sc_base + is_idx + 6] as i8 as f32) * (q4 as f32);
+            }
+        }
+    }
+}
+
+pub fn dequantize_marlin_w4_i8(packed: &[u8], rows: usize, cols: usize) -> Result<Vec<i8>> {
+    if cols % 2 != 0 || packed.len() != rows * (cols / 2) {
+        bail!("MarlinW4 packed shape mismatch for ({rows}, {cols}): {} bytes", packed.len());
+    }
+    let mut out = vec![0i8; rows * cols];
+    for i in 0..packed.len() {
+        let b = packed[i];
+        out[2 * i] = (b & 0x0F) as i8 - 8;
+        out[2 * i + 1] = (b >> 4) as i8 - 8;
+    }
+    Ok(out)
+}
+
+pub fn dequantize_marlin_w5_i8(packed: &[u8], rows: usize, cols: usize) -> Result<Vec<i8>> {
+    if cols % 8 != 0 || packed.len() != rows * (cols / 8) * 5 {
+        bail!("MarlinW5 packed shape mismatch for ({rows}, {cols}): {} bytes", packed.len());
+    }
+    let chunks = rows * (cols / 8);
+    let mut out = vec![0i8; rows * cols];
+    for c in 0..chunks {
+        let p = &packed[c * 5..(c + 1) * 5];
+        let word = (p[0] as u64)
+            | ((p[1] as u64) << 8)
+            | ((p[2] as u64) << 16)
+            | ((p[3] as u64) << 24)
+            | ((p[4] as u64) << 32);
+        for k in 0..8 {
+            out[c * 8 + k] = ((word >> (5 * k)) & 0x1F) as i8 - 16;
+        }
+    }
+    Ok(out)
+}
+
+pub fn dequantize_with_group_scales(q: &[i8], scales_f16: &[u16], rows: usize, cols: usize) -> Result<Vec<f32>> {
+    if cols % GROUP_SIZE != 0 {
+        bail!("cols ({cols}) must be divisible by {GROUP_SIZE}");
+    }
+    let n_groups = cols / GROUP_SIZE;
+    if q.len() != rows * cols || scales_f16.len() != rows * n_groups {
+        bail!("group scale shape mismatch");
+    }
+    let mut out = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for g in 0..n_groups {
+            let sc = f16_to_f32(scales_f16[r * n_groups + g]);
+            let base = r * cols + g * GROUP_SIZE;
+            for i in 0..GROUP_SIZE {
+                out[base + i] = (q[base + i] as f32) * sc;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a 128-byte bounded 7-bit canonical Huffman LUT (every entry length in 1..=7).
+pub fn validate_huff_lut(lut: &[u8]) -> Result<()> {
+    if lut.len() != HUFF_LUT_SIZE {
+        bail!("Huffman LUT must be {HUFF_LUT_SIZE} bytes, got {}", lut.len());
+    }
+    for (i, &entry) in lut.iter().enumerate() {
+        let clen = (entry >> 4) as usize;
+        if !(1..=HUFF_MAX_LEN).contains(&clen) {
+            bail!("invalid Huffman LUT code length {clen} at slot {i}");
+        }
+    }
+    Ok(())
+}
+
+/// Decode MSB-first bounded 7-bit Huffman symbol stream using 128B LUT.
+pub fn decode_huff_symbols(
+    huff_bytes: &[u8],
+    lut: &[u8],
+    row_offsets: &[u32],
+    rows: usize,
+    cols: usize,
+    strict_uint4_guard: bool,
+) -> Result<Vec<u8>> {
+    validate_huff_lut(lut)?;
+    if rows == 0 || cols == 0 || row_offsets.len() != rows {
+        bail!("row_offsets len ({}) != rows ({rows})", row_offsets.len());
+    }
+    if huff_bytes.len() < QUANT_GUARD_BYTES {
+        bail!("huff_bytes missing 16B trailing zero guard");
+    }
+    if strict_uint4_guard {
+        if huff_bytes.len() % QUANT_GUARD_BYTES != 0 {
+            bail!("huff_bytes must be 16B aligned");
+        }
+        if huff_bytes[huff_bytes.len() - QUANT_GUARD_BYTES..].iter().any(|&b| b != 0) {
+            bail!("huff_bytes trailing 16B sentinel must be all zeros");
+        }
+    }
+
+    let limit = (huff_bytes.len() - QUANT_GUARD_BYTES) * 8;
+    let count = rows.checked_mul(cols).filter(|&n| n <= limit).ok_or_else(|| anyhow::anyhow!("short Huffman payload"))?;
+    let mut out = vec![0u8; count];
+    for r in 0..rows {
+        let start_bit = row_offsets[r] as usize;
+        let end = row_offsets.get(r+1).map_or(limit,|&v| v as usize);
+        if start_bit >= end || end > limit { bail!("invalid Huffman row {r}"); }
+        let mut byte_pos = start_bit / 8;
+        let bit_pos = start_bit & 7;
+        if strict_uint4_guard && byte_pos + QUANT_GUARD_BYTES > huff_bytes.len() {
+            bail!("uint4 start out of bounds at row {r}");
+        }
+        let mut bitbuf = 0u32;
+        let mut nbits = 0usize;
+        if bit_pos != 0 {
+            bitbuf = (huff_bytes[byte_pos] as u32) & ((1u32 << (8 - bit_pos)) - 1);
+            nbits = 8 - bit_pos;
+            byte_pos += 1;
+        }
+        let dst = &mut out[r * cols..(r + 1) * cols];
+        for slot in dst.iter_mut() {
+            while nbits < HUFF_MAX_LEN {
+                let next_b = huff_bytes[byte_pos] as u32;
+                bitbuf = (bitbuf << 8) | next_b;
+                nbits += 8;
+                byte_pos += 1;
+            }
+            let peek = ((bitbuf >> (nbits - HUFF_MAX_LEN)) & 0x7F) as usize;
+            let entry = lut[peek];
+            let clen = (entry >> 4) as usize;
+            let sym = entry & 0x0F;
+            *slot = sym;
+            nbits -= clen;
+            if byte_pos * 8 - nbits > end { bail!("Huffman row {r} crosses boundary"); }
+            bitbuf &= (1u32 << nbits) - 1;
+        }
+    }
+    Ok(out)
+}
+
+pub fn decode_huff_q4_i8(
+    huff_bytes: &[u8],
+    lut: &[u8],
+    row_offsets: &[u32],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<i8>> {
+    let syms = decode_huff_symbols(huff_bytes, lut, row_offsets, rows, cols, true)?;
+    Ok(syms.into_iter().map(|s| (s as i8) - 8).collect())
+}
+
+pub fn decode_huff_q5_magsign_i8(
+    huff_bytes: &[u8],
+    sign_bytes: &[u8],
+    lut: &[u8],
+    row_huff_offs: &[u32],
+    row_sign_offs: &[u32],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<i8>> {
+    if row_sign_offs.len() != rows {
+        bail!("row_sign_offs len ({}) != rows ({rows})", row_sign_offs.len());
+    }
+    if sign_bytes.len() % 16 != 0 || sign_bytes.len() < QUANT_GUARD_BYTES
+        || sign_bytes[sign_bytes.len() - QUANT_GUARD_BYTES..].iter().any(|&b| b != 0)
+    {
+        bail!("sign_bytes missing valid 16B zero sentinel");
+    }
+    let mags = decode_huff_symbols(huff_bytes, lut, row_huff_offs, rows, cols, true)?;
+    let mut out = vec![0i8; rows * cols];
+    for r in 0..rows {
+        let limit = (sign_bytes.len() - QUANT_GUARD_BYTES) * 8;
+        let end = row_sign_offs.get(r+1).map_or(limit,|&v| v as usize);
+        if row_sign_offs[r] as usize > end || end > limit { bail!("invalid sign row {r}"); }
+        let mut byte_pos = (row_sign_offs[r] as usize) / 8;
+        let mut bit_off = (row_sign_offs[r] as usize) & 7;
+        for c in 0..cols {
+            let mag = mags[r * cols + c] as i8;
+            if mag != 0 {
+                if byte_pos * 8 + bit_off >= end { bail!("sign row {r} crosses boundary"); }
+                let sgn = ((sign_bytes[byte_pos] >> (7 - bit_off)) & 1) as i8;
+                out[r * cols + c] = if sgn != 0 { -mag } else { mag };
+                bit_off += 1;
+                if bit_off == 8 {
+                    bit_off = 0;
+                    byte_pos += 1;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validate the exact section layout before deriving pointers for CUDA or the reference decoder.
+pub(crate) fn slab_layout(slab: &[u8], hidden: usize, inter: usize, lut_bytes: usize) -> Result<ExpertSlabHeader> {
+    if slab.len() < 80 || slab.len() % 16 != 0 || !slab.ends_with(&[0;16])
+        || hidden == 0 || inter == 0 || hidden % GROUP_SIZE != 0 || inter % GROUP_SIZE != 0
+        || hidden.checked_mul(inter).is_none_or(|n| n > u32::MAX as usize) {
+        bail!("invalid expert dimensions or guard");
+    }
+    let h: ExpertSlabHeader = pod_read_unaligned(&slab[..64]);
+    let codec = WeightCodec::from_u16(h.codec)?;
+    let signed = codec == WeightCodec::HuffQ5MagSign;
+    if h.gate_up_scales_off != 64 { bail!("invalid gate scales"); }
+    for (rows, cols, sc, offsets, data, signs, words, end) in [
+        (2*inter,hidden,h.gate_up_scales_off,h.gate_up_tile_offs_off,h.gate_up_huff_off,h.gate_up_sign_off,h.gate_up_words,h.down_scales_off as usize),
+        (hidden,inter,h.down_scales_off,h.down_tile_offs_off,h.down_huff_off,h.down_sign_off,h.down_words,slab.len()-16),
+    ] {
+        let after_sc = align_up_usize(sc as usize + rows*cols/GROUP_SIZE*2,16);
+        let stop = data as usize + words as usize*4;
+        if end > slab.len()-16 || end%16 != 0 || stop > end { bail!("invalid expert section end"); }
+        match codec {
+            WeightCodec::HuffQ4 | WeightCodec::HuffQ5MagSign => {
+                if (h.codebook_id as usize+1)*HUFF_LUT_SIZE > lut_bytes || offsets as usize != after_sc
+                    || data as usize != align_up_usize(after_sc + rows * if signed {8} else {4},16)
+                    || words < 4 || words%4 != 0 || !slab[..stop].ends_with(&[0;16])
+                    || (signed && (signs as usize != stop || stop+16 > end || !slab[..end].ends_with(&[0;16])))
+                    || (!signed && (signs != 0 || stop != end)) { bail!("invalid Huffman slab sections"); }
+            }
+            WeightCodec::MarlinW4 | WeightCodec::MarlinW5 => {
+                let bits = if codec == WeightCodec::MarlinW4 {4} else {5};
+                if data as usize != after_sc || stop != end || offsets != 0 || signs != 0 || words as usize * 32 != rows*cols*bits {
+                    bail!("invalid Marlin slab sections");
+                }
+            }
+            _ => bail!("invalid expert codec"),
+        }
+    }
+    Ok(h)
+}
+
+/// Unpack a complete `ExpertSlab` (either `MarlinW4`/`MarlinW5` or `HuffQ4`/`HuffQ5MagSign`)
+/// into exact `(gate_up_i8, gate_up_scales_f16, down_i8, down_scales_f16)`.
+pub fn unpack_expert_slab_exact(
+    slab: &[u8],
+    codebooks_lut: &[u8],
+    hidden: usize,
+    inter: usize,
+) -> Result<(ExpertSlabHeader, Vec<i8>, Vec<u16>, Vec<i8>, Vec<u16>)> {
+    let hdr = slab_layout(slab,hidden,inter,codebooks_lut.len())?;
+    let codec = WeightCodec::from_u16(hdr.codec)?;
+    let gu_rows = 2 * inter;
+    let gu_cols = hidden;
+    let dn_rows = hidden;
+    let dn_cols = inter;
+    let gu_sc_n = gu_rows * (gu_cols / GROUP_SIZE);
+    let dn_sc_n = dn_rows * (dn_cols / GROUP_SIZE);
+
+    let read_scales = |off: usize, count: usize| -> Result<Vec<u16>> {
+        let end = off + count * 2;
+        if end > slab.len() {
+            bail!("scales out of bounds");
+        }
+        Ok((0..count)
+            .map(|i| u16::from_le_bytes([slab[off + 2 * i], slab[off + 2 * i + 1]]))
+            .collect())
+    };
+    let read_u32s = |off: usize, count: usize| -> Result<Vec<u32>> {
+        let end = off + count * 4;
+        if end > slab.len() {
+            bail!("row offsets out of bounds");
+        }
+        Ok((0..count)
+            .map(|i| {
+                let s = off + 4 * i;
+                u32::from_le_bytes(slab[s..s + 4].try_into().unwrap())
+            })
+            .collect())
+    };
+
+    let gu_sc = read_scales(hdr.gate_up_scales_off as usize, gu_sc_n)?;
+    let dn_sc = read_scales(hdr.down_scales_off as usize, dn_sc_n)?;
+
+    let (gu_q, dn_q) = match codec {
+        WeightCodec::MarlinW4 => {
+            let gu_b = &slab[hdr.gate_up_huff_off as usize..hdr.gate_up_huff_off as usize + (hdr.gate_up_words as usize) * 4];
+            let dn_b = &slab[hdr.down_huff_off as usize..hdr.down_huff_off as usize + (hdr.down_words as usize) * 4];
+            (
+                dequantize_marlin_w4_i8(gu_b, gu_rows, gu_cols)?,
+                dequantize_marlin_w4_i8(dn_b, dn_rows, dn_cols)?,
+            )
+        }
+        WeightCodec::MarlinW5 => {
+            let gu_b = &slab[hdr.gate_up_huff_off as usize..hdr.gate_up_huff_off as usize + (hdr.gate_up_words as usize) * 4];
+            let dn_b = &slab[hdr.down_huff_off as usize..hdr.down_huff_off as usize + (hdr.down_words as usize) * 4];
+            (
+                dequantize_marlin_w5_i8(gu_b, gu_rows, gu_cols)?,
+                dequantize_marlin_w5_i8(dn_b, dn_rows, dn_cols)?,
+            )
+        }
+        WeightCodec::HuffQ4 => {
+            let cb_off = (hdr.codebook_id as usize) * HUFF_LUT_SIZE;
+            let lut = &codebooks_lut[cb_off..cb_off + HUFF_LUT_SIZE];
+            let gu_offs = read_u32s(hdr.gate_up_tile_offs_off as usize, gu_rows)?;
+            let dn_offs = read_u32s(hdr.down_tile_offs_off as usize, dn_rows)?;
+            let gu_h = &slab[hdr.gate_up_huff_off as usize..hdr.gate_up_huff_off as usize + (hdr.gate_up_words as usize) * 4];
+            let dn_h = &slab[hdr.down_huff_off as usize..hdr.down_huff_off as usize + (hdr.down_words as usize) * 4];
+            (
+                decode_huff_q4_i8(gu_h, lut, &gu_offs, gu_rows, gu_cols)?,
+                decode_huff_q4_i8(dn_h, lut, &dn_offs, dn_rows, dn_cols)?,
+            )
+        }
+        WeightCodec::HuffQ5MagSign => {
+            let cb_off = (hdr.codebook_id as usize) * HUFF_LUT_SIZE;
+            let lut = &codebooks_lut[cb_off..cb_off + HUFF_LUT_SIZE];
+            let gu_h_offs = read_u32s(hdr.gate_up_tile_offs_off as usize, gu_rows)?;
+            let gu_s_offs = read_u32s(hdr.gate_up_tile_offs_off as usize + gu_rows * 4, gu_rows)?;
+            let dn_h_offs = read_u32s(hdr.down_tile_offs_off as usize, dn_rows)?;
+            let dn_s_offs = read_u32s(hdr.down_tile_offs_off as usize + dn_rows * 4, dn_rows)?;
+            let gu_h = &slab[hdr.gate_up_huff_off as usize..hdr.gate_up_huff_off as usize + (hdr.gate_up_words as usize) * 4];
+            let gu_s = &slab[hdr.gate_up_sign_off as usize..hdr.down_scales_off as usize];
+            let dn_h = &slab[hdr.down_huff_off as usize..hdr.down_huff_off as usize + (hdr.down_words as usize) * 4];
+            let dn_s = &slab[hdr.down_sign_off as usize..slab.len() - QUANT_GUARD_BYTES];
+            (
+                decode_huff_q5_magsign_i8(gu_h, gu_s, lut, &gu_h_offs, &gu_s_offs, gu_rows, gu_cols)?,
+                decode_huff_q5_magsign_i8(dn_h, dn_s, lut, &dn_h_offs, &dn_s_offs, dn_rows, dn_cols)?,
+            )
+        }
+        other => bail!("unsupported ExpertSlab codec: {other:?}"),
+    };
+    Ok((hdr, gu_q, gu_sc, dn_q, dn_sc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_round_even_and_row_boundaries() {
+        assert_eq!(f32_to_f16(1.0 + 1.0/2048.0),0x3c00);
+        assert_eq!(f32_to_f16(2f32.powi(-25)),0);
+        let lut = [0x11;128];
+        let buf = [0;32];
+        assert!(decode_huff_symbols(&buf,&lut,&[0,3],2,4,true).is_err());
+        assert!(decode_huff_symbols(&buf,&lut,&[u32::MAX],1,1,false).is_err());
+        assert!(decode_huff_q5_magsign_i8(&buf,&buf,&lut,&[0,8],&[0,1],2,4).is_err());
+        assert!(decode_huff_q5_magsign_i8(&buf,&[0;16],&[0x10;128],&[0,8],&[0,0],2,4).is_ok());
+        assert!(unpack_expert_slab_exact(&[0;80],&[],usize::MAX,128).is_err());
+    }
+
+    #[test]
+    fn f16_roundtrip_common_values() {
+        for v in [0.0f32, -0.0, 1.0, -1.0, 0.5, 3.140625, 1024.0, -0.0009765625] {
+            let h = f32_to_f16(v);
+            let back = f16_to_f32(h);
+            assert!((back - v).abs() <= 1e-3, "v={v}, back={back}");
+        }
+    }
+
+    #[test]
+    fn cross_verify_q6k_q80_marlin_huff_against_python() {
+        let tools_dir = match std::env::var("WIFE_BRAIN_TOOLS_DIR")
+            .ok()
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
+        {
+            Some(d) => d,
+            None => return,
+        };
+        let Some(py) = crate::w4m::find_python_with_imports(&["numpy"]) else {
+            return;
+        };
+        let script = r#"
+import os, sys, json, numpy as np
+sys.path.insert(0, os.environ['WIFE_BRAIN_TOOLS_DIR'])
+from qwen4_engine import w4m_format as wf
+rng = np.random.default_rng(7)
+w256 = (rng.normal(0, 0.4, (2, 256))).astype(np.float32)
+q6 = wf.quantize_q6_k(w256)
+q6_dec = wf.dequantize_q6_k(q6, w256.shape)
+q8 = wf.quantize_q8_0(w256)
+q8_dec = wf.dequantize_q8_0(q8, w256.shape)
+
+# Expert slab sizes: hidden=128, inter=128
+gu = rng.normal(0, 0.3, (256, 128)).astype(np.float32)
+dn = rng.normal(0, 0.3, (128, 128)).astype(np.float32)
+m4_gu_p, m4_gu_s, m4_gu_q = wf.quantize_marlin_w4(gu)
+m4_dn_p, m4_dn_s, m4_dn_q = wf.quantize_marlin_w4(dn)
+m4_slab, _ = wf.pack_marlin_expert_slab(wf.WeightCodec.MARLIN_W4, m4_gu_p, m4_gu_s, m4_dn_p, m4_dn_s)
+
+m5_gu_p, m5_gu_s, m5_gu_q = wf.quantize_marlin_w5(gu)
+m5_dn_p, m5_dn_s, m5_dn_q = wf.quantize_marlin_w5(dn)
+m5_slab, _ = wf.pack_marlin_expert_slab(wf.WeightCodec.MARLIN_W5, m5_gu_p, m5_gu_s, m5_dn_p, m5_dn_s)
+
+h4_gu = wf.encode_huff_q4_from_quantized(m4_gu_q, m4_gu_s)
+h4_dn = wf.encode_huff_q4_from_quantized(m4_dn_q, m4_dn_s, codebook=h4_gu.codebook)
+h4_slab, _ = wf.pack_expert_slab(h4_gu, h4_dn, codebook_id=0)
+
+h5_gu = wf.encode_huff_q5_magsign_from_quantized(m5_gu_q, m5_gu_s)
+h5_dn = wf.encode_huff_q5_magsign_from_quantized(m5_dn_q, m5_dn_s, codebook=h5_gu.codebook)
+h5_slab, _ = wf.pack_expert_slab(h5_gu, h5_dn, codebook_id=1)
+
+print(json.dumps({
+    "q6": q6.hex(),
+    "q6_dec": q6_dec.ravel().tolist(),
+    "q8": q8.hex(),
+    "q8_dec": q8_dec.ravel().tolist(),
+    "m4_slab": m4_slab.hex(),
+    "m4_gu_q": m4_gu_q.ravel().tolist(),
+    "m5_slab": m5_slab.hex(),
+    "m5_gu_q": m5_gu_q.ravel().tolist(),
+    "h4_slab": h4_slab.hex(),
+    "h5_slab": h5_slab.hex(),
+    "luts": (h4_gu.codebook.lut + h5_gu.codebook.lut).hex(),
+}))
+"#;
+        let out = std::process::Command::new(py)
+            .env("WIFE_BRAIN_TOOLS_DIR", &tools_dir)
+            .arg("-c")
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let unhex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+
+        let q6_raw = unhex(v["q6"].as_str().unwrap());
+        let q6_rs = dequantize_q6_k(&q6_raw, 512).unwrap();
+        let q6_py: Vec<f32> = serde_json::from_value(v["q6_dec"].clone()).unwrap();
+        let max_q6 = q6_rs.iter().zip(&q6_py).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_q6 < 1e-6, "Q6_K diff={max_q6}");
+
+        let q8_raw = unhex(v["q8"].as_str().unwrap());
+        let q8_rs = dequantize_q8_0(&q8_raw, 512).unwrap();
+        let q8_py: Vec<f32> = serde_json::from_value(v["q8_dec"].clone()).unwrap();
+        let max_q8 = q8_rs.iter().zip(&q8_py).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_q8 < 1e-6, "Q8_0 diff={max_q8}");
+
+        let luts = unhex(v["luts"].as_str().unwrap());
+        let m4_q_py: Vec<i8> = serde_json::from_value(v["m4_gu_q"].clone()).unwrap();
+        let m5_q_py: Vec<i8> = serde_json::from_value(v["m5_gu_q"].clone()).unwrap();
+
+        let (_, m4_gu, _, _, _) = unpack_expert_slab_exact(&unhex(v["m4_slab"].as_str().unwrap()), &luts, 128, 128).unwrap();
+        let (_, h4_gu, _, _, _) = unpack_expert_slab_exact(&unhex(v["h4_slab"].as_str().unwrap()), &luts, 128, 128).unwrap();
+        assert_eq!(m4_gu, m4_q_py, "MarlinW4 mismatch");
+        assert_eq!(h4_gu, m4_q_py, "HuffQ4 MUST be 0-bit identical to MarlinW4");
+
+        let (_, m5_gu, _, _, _) = unpack_expert_slab_exact(&unhex(v["m5_slab"].as_str().unwrap()), &luts, 128, 128).unwrap();
+        let (_, h5_gu, _, _, _) = unpack_expert_slab_exact(&unhex(v["h5_slab"].as_str().unwrap()), &luts, 128, 128).unwrap();
+        assert_eq!(m5_gu, m5_q_py, "MarlinW5 mismatch");
+        assert_eq!(h5_gu, m5_q_py, "HuffQ5MagSign MUST be 0-bit identical to MarlinW5");
+    }
+}

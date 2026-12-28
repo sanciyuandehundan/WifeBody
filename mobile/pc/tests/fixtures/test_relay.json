@@ -1,0 +1,15 @@
+{
+  "endpoint_match": "播放设备",
+  "say_hi": "你好",
+  "reply_welcome_short": "欢迎",
+  "role_new": "新角色",
+  "pending_msg": "留给你的话",
+  "doing_bt": "蓝牙连着",
+  "say_home": "我到家了",
+  "reply_welcome": "欢迎回来",
+  "doing_wifi_bt": "无线与蓝牙连着",
+  "reply_now_wifi": "现在走无线",
+  "reply_bt_still": "蓝牙还连着",
+  "capture_err": "没能听到电脑的声音，请重新选择播放设备",
+  "relay_stopped": "电脑音频中转停止"
+}

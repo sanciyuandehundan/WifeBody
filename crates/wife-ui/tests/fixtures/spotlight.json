@@ -1,0 +1,12 @@
+{
+  "btn_interrupt": "打断",
+  "btn_stop": "停手",
+  "btn_allow_closer": "可再靠近",
+  "reply_half": "先说一半",
+  "reply_stale": "旧的回复",
+  "reply_done": "说完啦！",
+  "voice_pending_weather": "帮我查一下天气",
+  "voice_edited_weather": "帮我查一下杭州天气",
+  "voice_accidental": "误触听写",
+  "reply_sleep_early": "今晚早点休息呀"
+}

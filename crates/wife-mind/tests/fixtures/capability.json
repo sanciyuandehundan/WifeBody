@@ -1,0 +1,39 @@
+{
+  "closed_zh": [
+    "你现在看不到他本人。",
+    "你现在看不到他的屏幕。",
+    "你现在测不到他的心跳。",
+    "你现在听不到他周围和窗外的环境声。",
+    "你现在动不了他的电脑。"
+  ],
+  "closed_ja": [
+    "今、彼の姿や表情は見えていない。",
+    "今、彼の画面は見えていない。",
+    "今、彼の心拍は測れていない。",
+    "今、彼の周りや外の音は聞こえていない。",
+    "今、彼のパソコンは操作できない。"
+  ],
+  "closed_en": [
+    "You cannot see him right now.",
+    "You cannot see his screen right now.",
+    "You cannot sense his heartbeat right now.",
+    "You cannot hear his surroundings or outside right now.",
+    "You cannot control his computer right now."
+  ],
+  "banned": [
+    "穿着",
+    "后台",
+    "摄像头",
+    "传感器",
+    "权限",
+    "開",
+    "カメラ",
+    "センサー",
+    "権限",
+    "camera",
+    "sensor",
+    "permission",
+    "background",
+    "wearing"
+  ]
+}

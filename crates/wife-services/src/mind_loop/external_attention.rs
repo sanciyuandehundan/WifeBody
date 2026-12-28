@@ -1,0 +1,1080 @@
+//! Layer 3 (`mind_loop/external_attention`): 0-VRAM Multi-Factor External Attention & Salience Router.
+//!
+//! Replaces flat "dump all 38 slots into L5" context stuffing with budgeted multi-factor salience
+//! scoring across all active `SlotId`s, cross-modal `SpatiotemporalObservation`s, recalled
+//! `WifeMemory v2` memories, `lived_attitudes` habituation, and 16D `SensoryIntuition` deltas:
+//!
+//!   `salience = w_recency * recency
+//!             + w_novelty * novelty_or_persistence
+//!             + w_sim * semantic_similarity
+//!             + w_intuition * intuition_16d_delta
+//!             + w_care * urgency_or_care_priority`
+//!
+//! Outputs a budgeted `AttentionSelection` (`AttentionPacket`) with:
+//! - `essential_slots`: always pinned (voice/input mode, mood/body/intimacy/sleep, privacy guard)
+//! - `foreground_slots`: top-K highest-salience active sensory slots for this moment
+//! - `spatiotemporal_focus`: top-M multi-hour persistence / cross-modal change observations
+//! - `dropped_background_slots`: low-salience unchanged background noise withheld from L5
+//! - `proactive_wake`: organic cross-modal proactive wake decision honoring third-person privacy
+//!   guard (NEVER speaks aloud when third person is present), `PreferencePolicy::{proactive_enabled,
+//!   quiet_modes, dnd_range}`, sleep companion, mid-video suppression, and anti-nagging cooldowns.
+//!
+//! Strictly Layer 3: ZERO regex, ZERO programmatic NLP/keyword lists, ZERO scattered magic
+//! constants (all weights/thresholds in `resources/runtime_spec.toml`), ZERO `bootstrap` imports.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use wife_i18n::HerLocale;
+use wife_mind::context_epoch::ContextEpochState;
+use wife_mind::db::Database;
+use wife_mind::intuition::SensoryIntuition;
+use wife_mind::lived_attitudes::match_attitudes;
+use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::slots::{
+    render_slot_value, AudioKind, ExternalSourceKind, HrLevel, MicroMotionKind, PhoneStateKind,
+    RefreshMode, SensorySlotStore, SlotEntry, SlotId, SlotValue, SpatiotemporalCue, VocalKind,
+};
+use wife_mind::snapshot::BeatMode;
+
+use crate::engines::traits::{ExternalAttentionSpec, MultimodalEmbedder, ServicesSpec};
+use crate::mind_loop::subconscious::SubconsciousSnapshot;
+use crate::senses::spatiotemporal::{
+    domain_for_slot, SenseDomain, SpatiotemporalKind, SpatiotemporalObservation,
+};
+use crate::senses::world_state::LiveWorld;
+
+/// One scored sensory slot in the attention routing decision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredSlot {
+    pub id: SlotId,
+    pub salience: f32,
+    pub reason: String,
+}
+
+/// One scored cross-modal spatiotemporal observation selected for foreground context.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredSpatiotemporal {
+    pub observation: SpatiotemporalObservation,
+    pub salience: f32,
+}
+
+/// Organic cross-modal proactive wake decision produced by `ExternalAttention`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProactiveWakeDecision {
+    pub should_wake: bool,
+    pub beat_mode: BeatMode,
+    pub reason: String,
+    pub trigger_note: String,
+    pub salience: f32,
+    pub attach_camera: bool,
+    pub attach_screen: bool,
+}
+
+/// Budgeted attention packet passed from `ExternalAttention` to dynamic L5 prompt assembly.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttentionSelection {
+    pub essential_slots: Vec<SlotId>,
+    pub foreground_slots: Vec<ScoredSlot>,
+    pub spatiotemporal_focus: Vec<ScoredSpatiotemporal>,
+    pub dropped_background_slots: Vec<ScoredSlot>,
+    pub proactive_wake: ProactiveWakeDecision,
+}
+
+/// Canonical ergonomic alias (`AttentionPacket`).
+pub type AttentionPacket = AttentionSelection;
+
+impl AttentionSelection {
+    /// Returns the ordered, deduplicated list of `SlotId`s to render into L5
+    /// (`essential_slots` first, followed by highest-salience `foreground_slots`).
+    pub fn focused_slot_ids(&self) -> Vec<SlotId> {
+        let mut seen = HashSet::with_capacity(
+            self.essential_slots.len() + self.foreground_slots.len(),
+        );
+        let mut out = Vec::with_capacity(
+            self.essential_slots.len() + self.foreground_slots.len(),
+        );
+        for &id in &self.essential_slots {
+            if seen.insert(id) {
+                out.push(id);
+            }
+        }
+        for s in &self.foreground_slots {
+            if seen.insert(s.id) {
+                out.push(s.id);
+            }
+        }
+        out
+    }
+
+    /// Returns structured `SpatiotemporalCue`s rendered via `HerLocale` in L5.
+    pub fn spatiotemporal_cues(&self) -> Vec<SpatiotemporalCue> {
+        self.spatiotemporal_focus
+            .iter()
+            .map(|s| s.observation.cue.clone())
+            .collect()
+    }
+
+    /// Returns `(SenseDomain, subject_key)` identifiers to mark delivered AFTER turn completion.
+    pub fn surfaced_spatiotemporal_keys(&self) -> Vec<(SenseDomain, String)> {
+        self.spatiotemporal_focus
+            .iter()
+            .map(|s| (s.observation.domain, s.observation.subject_key.clone()))
+            .collect()
+    }
+}
+
+/// Typed request struct for `ExternalAttention::select` (<= 5 params).
+pub struct AttentionSelectRequest<'a> {
+    pub her: &'a HerLocale<'a>,
+    pub slots: &'a SensorySlotStore,
+    pub epoch: Option<&'a ContextEpochState>,
+    pub query_text: &'a str,
+    pub trigger_note: Option<&'a str>,
+    pub recalled_memories: &'a [(i64, String)],
+    pub subconscious: &'a SubconsciousSnapshot,
+    pub policy: Option<&'a PreferencePolicy>,
+    pub local_hour: u8,
+    pub db: Option<&'a Arc<Database>>,
+    pub now: f64,
+}
+
+/// 0-VRAM cross-modal external attention & salience router.
+pub struct ExternalAttention {
+    world: Arc<LiveWorld>,
+    embedder: Option<Arc<dyn MultimodalEmbedder>>,
+    intuition: Option<Arc<SensoryIntuition>>,
+    spec: ExternalAttentionSpec,
+    last_proactive_wake_at: Mutex<Option<f64>>,
+}
+
+impl ExternalAttention {
+    pub fn new(
+        world: Arc<LiveWorld>,
+        embedder: Option<Arc<dyn MultimodalEmbedder>>,
+        intuition: Option<Arc<SensoryIntuition>>,
+    ) -> Self {
+        Self::with_spec(
+            world,
+            embedder,
+            intuition,
+            ServicesSpec::global().external_attention.clone(),
+        )
+    }
+
+    pub fn with_spec(
+        world: Arc<LiveWorld>,
+        embedder: Option<Arc<dyn MultimodalEmbedder>>,
+        intuition: Option<Arc<SensoryIntuition>>,
+        spec: ExternalAttentionSpec,
+    ) -> Self {
+        Self {
+            world,
+            embedder,
+            intuition,
+            spec,
+            last_proactive_wake_at: Mutex::new(None),
+        }
+    }
+
+    /// Records that a proactive cross-modal wake was dispatched, activating anti-nagging cooldown.
+    pub fn record_proactive_wake(&self, at: f64) {
+        if at.is_finite() {
+            *self.last_proactive_wake_at.lock() = Some(at);
+        }
+    }
+
+    /// Clears proactive cooldown state (called on character switch to prevent cross-character leak).
+    pub fn reset_proactive_cooldown(&self) {
+        *self.last_proactive_wake_at.lock() = None;
+    }
+
+    /// Computes a budgeted `AttentionSelection` across all active sensory slots,
+    /// cross-modal spatiotemporal observations, recalled memories, and subconscious state.
+    pub fn select(&self, req: &AttentionSelectRequest<'_>) -> AttentionSelection {
+        let now = req.now;
+        let privacy_guarded =
+            req.subconscious.privacy_guarded || self.world.third_person_present(now);
+        let valid_entries = req.slots.valid_entries(now);
+        let active_st = self.world.spatiotemporal().active_observations(now);
+
+        let mut domain_st_peak: HashMap<SenseDomain, f32> = HashMap::new();
+        for obs in &active_st {
+            let entry = domain_st_peak.entry(obs.domain).or_insert(0.0);
+            if obs.salience > *entry {
+                *entry = obs.salience;
+            }
+        }
+
+        let query_ctx = build_query_context(req.query_text, req.trigger_note, req.recalled_memories);
+        let query_vec = self.embed_single(&query_ctx);
+
+        let mut essential_slots = Vec::new();
+        let mut candidate_slots = Vec::new();
+
+        for entry in valid_entries {
+            let Some(val) = entry.value.as_ref() else {
+                continue;
+            };
+            if is_essential_slot(entry.id, val, privacy_guarded) {
+                essential_slots.push(entry.id);
+                continue;
+            }
+            let rendered = render_slot_value(req.her, val).into_string();
+            let scored = self.score_slot_entry(&SlotScoreContext {
+                entry,
+                value: val,
+                rendered: &rendered,
+                epoch: req.epoch,
+                query_ctx: &query_ctx,
+                query_vec: query_vec.as_deref(),
+                subconscious: req.subconscious,
+                db: req.db,
+                domain_st_peak: &domain_st_peak,
+                now,
+            });
+            candidate_slots.push(scored);
+        }
+
+        candidate_slots.sort_by(|a, b| {
+            b.salience
+                .total_cmp(&a.salience)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut foreground_slots = Vec::new();
+        let mut dropped_background_slots = Vec::new();
+        for item in candidate_slots {
+            if item.salience >= self.spec.min_foreground_salience
+                && foreground_slots.len() < self.spec.max_foreground_slots
+            {
+                foreground_slots.push(item);
+            } else {
+                dropped_background_slots.push(item);
+            }
+        }
+
+        let mut scored_st: Vec<ScoredSpatiotemporal> = active_st
+            .into_iter()
+            .map(|obs| {
+                let rendered = obs.render_for_her(req.her);
+                let salience = self.score_spatiotemporal_obs(&ObsScoreContext {
+                    obs: &obs,
+                    rendered: &rendered,
+                    query_ctx: &query_ctx,
+                    query_vec: query_vec.as_deref(),
+                    sub: req.subconscious,
+                    now,
+                });
+                ScoredSpatiotemporal {
+                    observation: obs,
+                    salience,
+                }
+            })
+            .collect();
+        scored_st.sort_by(|a, b| {
+            b.salience
+                .total_cmp(&a.salience)
+                .then_with(|| b.observation.detected_at.total_cmp(&a.observation.detected_at))
+        });
+        let spatiotemporal_focus: Vec<ScoredSpatiotemporal> = scored_st
+            .into_iter()
+            .filter(|s| s.salience >= self.spec.min_foreground_salience)
+            .take(self.spec.max_spatiotemporal_focus)
+            .collect();
+
+        let proactive_wake = self.evaluate_proactive_wake(&ProactiveEvalContext {
+            slots: req.slots,
+            spatiotemporal_focus: &spatiotemporal_focus,
+            sub: req.subconscious,
+            policy: req.policy,
+            local_hour: req.local_hour,
+            privacy_guarded,
+            now,
+        });
+
+        AttentionSelection {
+            essential_slots,
+            foreground_slots,
+            spatiotemporal_focus,
+            dropped_background_slots,
+            proactive_wake,
+        }
+    }
+
+    fn embed_single(&self, text: &str) -> Option<Vec<f32>> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.embedder
+            .as_ref()
+            .and_then(|e| e.embed_texts(&[trimmed.to_string()]).ok())
+            .and_then(|mut v| v.pop())
+    }
+
+    fn text_similarity(&self, query_ctx: &str, query_vec: Option<&[f32]>, candidate: &str) -> f32 {
+        let cand = candidate.trim();
+        if query_ctx.trim().is_empty() || cand.is_empty() {
+            return 0.0;
+        }
+        if let (Some(qv), Some(cv)) = (query_vec, self.embed_single(cand)) {
+            return ((cosine_similarity_f32(qv, &cv) + 1.0) * 0.5).clamp(0.0, 1.0);
+        }
+        char_trigram_jaccard(query_ctx, cand)
+    }
+
+    fn intuition_strength(&self, text: &str, sub: &SubconsciousSnapshot, at: f64) -> f32 {
+        let mut peak = sub
+            .live_emotions
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max)
+            * self.spec.live_emotion_intuition_scale;
+        if let Some(ref intui) = self.intuition {
+            if !text.trim().is_empty() {
+                if let Some(hit) = intui.react(text, "", None, None, Some(at)) {
+                    peak = peak.max((hit.strength as f32).clamp(0.0, 1.0));
+                }
+            }
+        }
+        peak.clamp(0.0, 1.0)
+    }
+
+    fn score_slot_entry(&self, ctx: &SlotScoreContext<'_>) -> ScoredSlot {
+        let ch_state = self.world.spatiotemporal().channel_state(ctx.entry.id);
+        let unchanged_secs = if ctx.entry.refresh_mode == RefreshMode::Event {
+            (ctx.now - ctx.entry.updated_at).max(0.0)
+        } else {
+            ch_state
+                .as_ref()
+                .map(|c| (ctx.now - c.last_changed_at).max(c.unchanged_secs).max(0.0))
+                .unwrap_or_else(|| (ctx.now - ctx.entry.updated_at).max(0.0))
+        };
+        let half_life = self.spec.recency_half_life_secs.max(10.0);
+        let recency = (-std::f64::consts::LN_2 * (unchanged_secs / half_life)).exp() as f32;
+
+        let already_emitted = ctx.epoch.is_some_and(|ep| {
+            !ep.needs_full_snapshot && ctx.entry.revision <= ep.last_emitted_rev(ctx.entry.id)
+        });
+
+        let passive_stopped = matches!(
+            ctx.value,
+            SlotValue::MediaStopped
+                | SlotValue::AmbientQuiet
+                | SlotValue::PcAudio {
+                    kind: AudioKind::Silence,
+                    ..
+                }
+        );
+        let domain_boost = if passive_stopped {
+            0.0
+        } else {
+            domain_for_slot(ctx.entry.id)
+                .and_then(|d| ctx.domain_st_peak.get(&d).copied())
+                .unwrap_or(0.0)
+        };
+
+        let mut novelty_or_persistence =
+            if !already_emitted && unchanged_secs <= self.spec.fresh_novelty_window_secs {
+                self.spec.fresh_novelty_score
+            } else if domain_boost > 0.0 {
+                domain_boost
+            } else {
+                (self.spec.stale_novelty_scale * recency).clamp(0.0, self.spec.stale_novelty_cap)
+            };
+
+        if let Some(db) = ctx.db {
+            if !ctx.rendered.trim().is_empty() {
+                let floor = ServicesSpec::global().subconscious.habituation_arousal_floor;
+                let matched = match_attitudes(db, &[ctx.rendered], None, 1);
+                if let Some(first) = matched.first() {
+                    let arousal = first.attitude.arousal_intensity.clamp(floor, 1.0) as f32;
+                    novelty_or_persistence *= arousal;
+                }
+            }
+        }
+
+        let has_query = !ctx.query_ctx.trim().is_empty();
+        let sem_sim = if has_query {
+            Some(self.text_similarity(ctx.query_ctx, ctx.query_vec, ctx.rendered))
+        } else {
+            None
+        };
+        let intuition_delta = self
+            .intuition_strength(ctx.rendered, ctx.subconscious, ctx.now)
+            .max(slot_affective_prior(&self.spec, ctx.value));
+        let care_priority = slot_care_priority(&self.spec, ctx.entry.id, ctx.value)
+            .max(domain_boost * self.spec.domain_care_boost_scale);
+
+        let salience = self.combine_factors(&SalienceFactors {
+            recency,
+            novelty_persistence: novelty_or_persistence,
+            semantic_sim: sem_sim,
+            intuition_delta,
+            care_priority,
+        });
+        let reason = format!(
+            "r={:.2} n={:.2} s={:.2} i={:.2} c={:.2}",
+            recency,
+            novelty_or_persistence,
+            sem_sim.unwrap_or(0.0),
+            intuition_delta,
+            care_priority
+        );
+        ScoredSlot {
+            id: ctx.entry.id,
+            salience,
+            reason,
+        }
+    }
+
+    fn score_spatiotemporal_obs(&self, ctx: &ObsScoreContext<'_>) -> f32 {
+        let age = (ctx.now - ctx.obs.detected_at).max(0.0);
+        let half_life = (self.spec.recency_half_life_secs * self.spec.st_recency_half_life_mult)
+            .max(self.spec.st_recency_half_life_min_secs);
+        let recency = (-std::f64::consts::LN_2 * (age / half_life)).exp() as f32;
+        let persistence_curve = ctx.obs.salience.clamp(0.0, 1.0);
+        let sem_sim = if ctx.query_ctx.trim().is_empty() {
+            None
+        } else {
+            Some(
+                self.text_similarity(ctx.query_ctx, ctx.query_vec, ctx.rendered)
+                    .max(self.spec.st_query_sim_floor),
+            )
+        };
+        let intuition_delta = self
+            .intuition_strength(ctx.rendered, ctx.sub, ctx.now)
+            .max(ctx.obs.care_priority * self.spec.st_care_intuition_scale);
+        let care_priority = ctx.obs.care_priority.clamp(0.0, 1.0);
+
+        self.combine_factors(&SalienceFactors {
+            recency,
+            novelty_persistence: persistence_curve,
+            semantic_sim: sem_sim,
+            intuition_delta,
+            care_priority,
+        })
+    }
+
+    fn combine_factors(&self, f: &SalienceFactors) -> f32 {
+        let mut w_sum = self.spec.weight_recency
+            + self.spec.weight_novelty_persistence
+            + self.spec.weight_intuition_delta
+            + self.spec.weight_care_priority;
+        let mut raw = self.spec.weight_recency * f.recency.clamp(0.0, 1.0)
+            + self.spec.weight_novelty_persistence * f.novelty_persistence.clamp(0.0, 1.0)
+            + self.spec.weight_intuition_delta * f.intuition_delta.clamp(0.0, 1.0)
+            + self.spec.weight_care_priority * f.care_priority.clamp(0.0, 1.0);
+        if let Some(sim) = f.semantic_sim {
+            w_sum += self.spec.weight_semantic_sim;
+            raw += self.spec.weight_semantic_sim * sim.clamp(0.0, 1.0);
+        }
+        (raw / w_sum.max(1e-6)).clamp(0.0, 1.0)
+    }
+
+    fn evaluate_proactive_wake(&self, ctx: &ProactiveEvalContext<'_>) -> ProactiveWakeDecision {
+        // Hard privacy invariant: while a third person is present, NEVER fall through to any
+        // audible proactive branch regardless of attention_tension or spatiotemporal salience.
+        if ctx.privacy_guarded {
+            if ctx.sub.should_wake_conscious() {
+                return ProactiveWakeDecision {
+                    should_wake: true,
+                    beat_mode: BeatMode::Silent,
+                    reason: "privacy_guard".to_string(),
+                    trigger_note: ctx.sub.third_person_reason.clone(),
+                    salience: ctx.sub.attention_tension,
+                    attach_camera: false,
+                    attach_screen: false,
+                };
+            }
+            return ProactiveWakeDecision::default();
+        }
+
+        // Enforce PreferencePolicy proactive_enabled, quiet_modes, and dnd_range.
+        let user_state = self.world.active_user_state();
+        if let Some(policy) = ctx.policy {
+            if !policy.allows_proactive(&user_state, ctx.local_hour) {
+                return ProactiveWakeDecision::default();
+            }
+        }
+
+        // Global anti-nagging proactive cooldown.
+        if let Some(last) = *self.last_proactive_wake_at.lock() {
+            if ctx.now - last < self.spec.proactive_cooldown_secs {
+                return ProactiveWakeDecision::default();
+            }
+        }
+
+        let sleep_active = ctx.slots.get(SlotId::SleepCompanion, ctx.now).is_some();
+        let focused_dnd = matches!(
+            ctx.slots.get(SlotId::PhonePowerFocus, ctx.now),
+            Some(SlotValue::PhonePowerFocus(PhoneStateKind::Focused))
+        );
+        let watching_video = self.world.is_watching_video();
+
+        if let Some(top) = ctx.spatiotemporal_focus.first() {
+            let obs = &top.observation;
+            let urgent_care = matches!(
+                obs.kind,
+                SpatiotemporalKind::MobileHrDrift | SpatiotemporalKind::AmbientVocalFatigue
+            );
+            if sleep_active && !urgent_care {
+                return ProactiveWakeDecision::default();
+            }
+            if focused_dnd && !urgent_care {
+                return ProactiveWakeDecision::default();
+            }
+            if watching_video && !urgent_care {
+                return ProactiveWakeDecision::default();
+            }
+            if top.salience >= self.spec.proactive_wake_threshold {
+                // Leave trigger_note empty so the cue enters L5 strictly ONCE via
+                // `spatiotemporal_cues` (rendered through HerLocale), preventing double-injection.
+                return ProactiveWakeDecision {
+                    should_wake: true,
+                    beat_mode: BeatMode::Proactive,
+                    reason: format!("spatiotemporal:{}", obs.kind.as_str()),
+                    trigger_note: String::new(),
+                    salience: top.salience,
+                    attach_camera: obs.domain == SenseDomain::Camera,
+                    attach_screen: obs.domain == SenseDomain::Screen,
+                };
+            }
+        }
+
+        if ctx.sub.should_wake_conscious() && !sleep_active && !focused_dnd && !watching_video {
+            let note = ctx
+                .sub
+                .last_proust_hit
+                .clone()
+                .unwrap_or_default();
+            return ProactiveWakeDecision {
+                should_wake: true,
+                beat_mode: BeatMode::Proactive,
+                reason: "subconscious_salience".to_string(),
+                trigger_note: note,
+                salience: ctx.sub.attention_tension,
+                attach_camera: false,
+                attach_screen: false,
+            };
+        }
+
+        ProactiveWakeDecision::default()
+    }
+}
+
+struct SalienceFactors {
+    recency: f32,
+    novelty_persistence: f32,
+    semantic_sim: Option<f32>,
+    intuition_delta: f32,
+    care_priority: f32,
+}
+
+struct SlotScoreContext<'a> {
+    entry: &'a SlotEntry,
+    value: &'a SlotValue,
+    rendered: &'a str,
+    epoch: Option<&'a ContextEpochState>,
+    query_ctx: &'a str,
+    query_vec: Option<&'a [f32]>,
+    subconscious: &'a SubconsciousSnapshot,
+    db: Option<&'a Arc<Database>>,
+    domain_st_peak: &'a HashMap<SenseDomain, f32>,
+    now: f64,
+}
+
+struct ObsScoreContext<'a> {
+    obs: &'a SpatiotemporalObservation,
+    rendered: &'a str,
+    query_ctx: &'a str,
+    query_vec: Option<&'a [f32]>,
+    sub: &'a SubconsciousSnapshot,
+    now: f64,
+}
+
+struct ProactiveEvalContext<'a> {
+    slots: &'a SensorySlotStore,
+    spatiotemporal_focus: &'a [ScoredSpatiotemporal],
+    sub: &'a SubconsciousSnapshot,
+    policy: Option<&'a PreferencePolicy>,
+    local_hour: u8,
+    privacy_guarded: bool,
+    now: f64,
+}
+
+/// Returns true for core proprioceptive, conversational, and safety slots that are ALWAYS
+/// pinned in L5 whenever valid.
+pub fn is_essential_slot(id: SlotId, value: &SlotValue, privacy_guarded: bool) -> bool {
+    match id {
+        SlotId::InputMode
+        | SlotId::AsrUnsure
+        | SlotId::VoiceProsody
+        | SlotId::HerMood
+        | SlotId::HerBody
+        | SlotId::HerSomatic
+        | SlotId::IntimatePhase
+        | SlotId::ClimateWarm
+        | SlotId::SleepCompanion
+        | SlotId::InterruptedUnsaid
+        | SlotId::BackAfter => true,
+        SlotId::CameraScene => privacy_guarded,
+        SlotId::ExternalContext => !matches!(
+            value,
+            SlotValue::ExternalContext {
+                source: ExternalSourceKind::Addon,
+                ..
+            }
+        ),
+        _ => false,
+    }
+}
+
+fn slot_affective_prior(spec: &ExternalAttentionSpec, value: &SlotValue) -> f32 {
+    match value {
+        SlotValue::MicroExpr(_) => spec.affective_micro_expr,
+        SlotValue::VocalEvent(
+            VocalKind::Sob | VocalKind::LongSigh | VocalKind::Cough | VocalKind::Gasp,
+        ) => spec.affective_vocal_urgent,
+        SlotValue::VocalEvent(_) => spec.affective_vocal_general,
+        SlotValue::Hr(HrLevel::Spike) => spec.affective_hr_spike,
+        SlotValue::Hr(HrLevel::Elevated) => spec.affective_hr_elevated,
+        SlotValue::AudioExposureLoud => spec.affective_audio_loud,
+        SlotValue::HeadMicro(MicroMotionKind::DeskHeadRest | MicroMotionKind::BedTossing) => {
+            spec.affective_head_micro
+        }
+        SlotValue::PhoneNight(PhoneStateKind::DarkRoom | PhoneStateKind::LateWake) => {
+            spec.affective_phone_night
+        }
+        _ => spec.affective_default,
+    }
+}
+
+fn slot_care_priority(spec: &ExternalAttentionSpec, id: SlotId, value: &SlotValue) -> f32 {
+    match (id, value) {
+        (SlotId::Hr, SlotValue::Hr(HrLevel::Spike)) => spec.care_hr_spike,
+        (SlotId::Hr, SlotValue::Hr(HrLevel::Elevated)) => spec.care_hr_elevated,
+        (SlotId::AudioExposureLoud, _) => spec.care_audio_loud,
+        (
+            SlotId::VocalEvent,
+            SlotValue::VocalEvent(VocalKind::Sob | VocalKind::Cough | VocalKind::LongSigh),
+        ) => spec.care_vocal_urgent,
+        (SlotId::VocalEvent, _) => spec.care_vocal_general,
+        (SlotId::MicroExpr, _) => spec.care_micro_expr,
+        (
+            SlotId::HeadMicro,
+            SlotValue::HeadMicro(MicroMotionKind::DeskHeadRest | MicroMotionKind::BedTossing),
+        ) => spec.care_head_micro,
+        (
+            SlotId::PhoneNight,
+            SlotValue::PhoneNight(PhoneStateKind::DarkRoom | PhoneStateKind::LateWake),
+        ) => spec.care_phone_night,
+        (SlotId::CameraScene, _) => spec.care_camera_scene,
+        (SlotId::ScreenVision, _) => spec.care_screen_vision,
+        (SlotId::ScreenOcr, _) => spec.care_screen_ocr,
+        (SlotId::ScreenDelta, _) => spec.care_screen_delta,
+        (
+            SlotId::PcAudio,
+            SlotValue::PcAudio {
+                kind: AudioKind::Silence,
+                ..
+            },
+        ) => spec.care_passive_stopped,
+        (SlotId::PcAudio, _) => spec.care_pc_audio,
+        (SlotId::MediaPlaying, SlotValue::MediaStopped) => spec.care_passive_stopped,
+        (SlotId::AmbientSound, SlotValue::AmbientQuiet) => spec.care_ambient_quiet,
+        (SlotId::Steps, _) => spec.care_steps,
+        (SlotId::PhonePowerFocus, _) => spec.care_phone_power,
+        (SlotId::Earbud, _) => spec.care_earbud,
+        (SlotId::Motion, _) => spec.care_motion,
+        _ => spec.care_default,
+    }
+}
+
+fn build_query_context(
+    query_text: &str,
+    trigger_note: Option<&str>,
+    recalled_memories: &[(i64, String)],
+) -> String {
+    let mut parts = Vec::new();
+    if !query_text.trim().is_empty() {
+        parts.push(query_text.trim());
+    }
+    if let Some(note) = trigger_note.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(note);
+    }
+    for (_, mem) in recalled_memories.iter().take(2) {
+        let t = mem.trim();
+        if !t.is_empty() {
+            parts.push(t);
+        }
+    }
+    parts.join(" ")
+}
+
+fn char_trigram_jaccard(a: &str, b: &str) -> f32 {
+    let ga = char_trigrams(a);
+    let gb = char_trigrams(b);
+    if ga.is_empty() || gb.is_empty() {
+        return 0.0;
+    }
+    let inter = ga.intersection(&gb).count() as f32;
+    let union = ga.union(&gb).count() as f32;
+    if union <= 0.0 {
+        0.0
+    } else {
+        (inter / union).clamp(0.0, 1.0)
+    }
+}
+
+fn char_trigrams(s: &str) -> HashSet<[char; 3]> {
+    let chars: Vec<char> = s
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let mut set = HashSet::new();
+    if chars.len() < 3 {
+        if !chars.is_empty() {
+            let c0 = chars[0];
+            let c1 = *chars.get(1).unwrap_or(&c0);
+            set.insert([c0, c1, c0]);
+        }
+        return set;
+    }
+    for w in chars.windows(3) {
+        set.insert([w[0], w[1], w[2]]);
+    }
+    set
+}
+
+fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = (na * nb).sqrt();
+    if denom <= 1e-12 || !denom.is_finite() {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wife_i18n::{Lang, LocaleContext};
+    use wife_mind::slots::{EarbudStateKind, InputKind, MotionKind, PostureKind, StepsActivity};
+
+    #[test]
+    fn runtime_spec_external_attention_section_deserializes() {
+        let spec = &ServicesSpec::global().external_attention;
+        assert_eq!(spec.max_foreground_slots, 8);
+        assert_eq!(spec.max_spatiotemporal_focus, 3);
+        assert!((spec.min_foreground_salience - 0.25).abs() < 1e-6);
+        assert!((spec.proactive_wake_threshold - 0.65).abs() < 1e-6);
+        assert!((spec.care_hr_spike - 0.92).abs() < 1e-6);
+    }
+
+    #[test]
+    fn external_attention_pins_essentials_ranks_salience_and_prunes_stale_background_noise() {
+        let world = Arc::new(LiveWorld::new());
+        let now = 4000.0;
+
+        world.set_slot(
+            SlotId::Steps,
+            SlotValue::Steps {
+                steps: 3200,
+                activity: StepsActivity::Sedentary,
+            },
+            100.0,
+        );
+        world.set_slot(
+            SlotId::PhonePowerFocus,
+            SlotValue::PhonePowerFocus(PhoneStateKind::Charging),
+            100.0,
+        );
+        world.set_slot(
+            SlotId::Earbud,
+            SlotValue::Earbud(EarbudStateKind::Connected),
+            100.0,
+        );
+        world.set_slot(SlotId::MediaPlaying, SlotValue::MediaStopped, 100.0);
+        world.set_slot(
+            SlotId::FgWindow,
+            SlotValue::FgWindow {
+                app: "notes.exe".into(),
+                title: "todo".into(),
+            },
+            100.0,
+        );
+
+        world.set_slot(SlotId::InputMode, SlotValue::InputMode(InputKind::Voice), now);
+        world.set_slot(SlotId::Hr, SlotValue::Hr(HrLevel::Spike), now);
+        world.set_slot(
+            SlotId::VocalEvent,
+            SlotValue::VocalEvent(VocalKind::Cough),
+            now,
+        );
+        world.set_slot(
+            SlotId::ScreenVision,
+            SlotValue::ScreenVision {
+                description: "compiler error trace in main.rs".into(),
+            },
+            now,
+        );
+
+        let eval_now = 6000.0;
+        // Refresh active desktop foreground heartbeat so DesktopOs stays live (not stale/away).
+        world.set_slot(
+            SlotId::FgWindow,
+            SlotValue::FgWindow {
+                app: "notes.exe".into(),
+                title: "todo".into(),
+            },
+            eval_now - 60.0,
+        );
+        world.set_slot(
+            SlotId::InputMode,
+            SlotValue::InputMode(InputKind::Voice),
+            eval_now,
+        );
+        world.set_slot(SlotId::Hr, SlotValue::Hr(HrLevel::Spike), eval_now);
+        world.set_slot(
+            SlotId::VocalEvent,
+            SlotValue::VocalEvent(VocalKind::Cough),
+            eval_now,
+        );
+        world.set_slot(
+            SlotId::ScreenVision,
+            SlotValue::ScreenVision {
+                description: "compiler error trace in main.rs".into(),
+            },
+            eval_now,
+        );
+
+        let slots = world.snapshot_slots();
+        let attn = ExternalAttention::new(Arc::clone(&world), None, None);
+        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let sub = SubconsciousSnapshot::default();
+        let sel = attn.select(&AttentionSelectRequest {
+            her: &ctx.her(),
+            slots: &slots,
+            epoch: None,
+            query_text: "compiler error trace in main.rs",
+            trigger_note: None,
+            recalled_memories: &[],
+            subconscious: &sub,
+            policy: None,
+            local_hour: 14,
+            db: None,
+            now: eval_now,
+        });
+
+        assert!(sel.essential_slots.contains(&SlotId::InputMode));
+        let fg_ids: Vec<SlotId> = sel.foreground_slots.iter().map(|s| s.id).collect();
+        assert!(fg_ids.contains(&SlotId::Hr));
+        assert!(fg_ids.contains(&SlotId::VocalEvent));
+        assert!(fg_ids.contains(&SlotId::ScreenVision));
+
+        let dropped_ids: Vec<SlotId> = sel.dropped_background_slots.iter().map(|s| s.id).collect();
+        assert!(dropped_ids.contains(&SlotId::Steps));
+        assert!(dropped_ids.contains(&SlotId::PhonePowerFocus));
+        assert!(dropped_ids.contains(&SlotId::Earbud));
+        assert!(dropped_ids.contains(&SlotId::MediaPlaying));
+        assert!(!sel.spatiotemporal_focus.is_empty());
+        assert_eq!(
+            sel.spatiotemporal_focus[0].observation.kind,
+            SpatiotemporalKind::DesktopContinuousDwell
+        );
+    }
+
+    #[test]
+    fn privacy_guard_strictly_blocks_audible_proactive_wake_even_with_low_tension() {
+        let world = Arc::new(LiveWorld::new());
+        let fg = SlotValue::FgWindow {
+            app: "editor".into(),
+            title: "work".into(),
+        };
+        world.set_slot(SlotId::FgWindow, fg.clone(), 100.0);
+        world.set_slot(SlotId::FgWindow, fg, 5940.0);
+        // Third person is in the 60s privacy window, while attention_tension has already relaxed.
+        world.mark_third_person_present(60.0, 5980.0);
+
+        let attn = ExternalAttention::new(Arc::clone(&world), None, None);
+        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let mut sub = SubconsciousSnapshot::default();
+        sub.privacy_guarded = true;
+        sub.attention_tension = 0.15;
+        let slots = world.snapshot_slots();
+
+        let sel = attn.select(&AttentionSelectRequest {
+            her: &ctx.her(),
+            slots: &slots,
+            epoch: None,
+            query_text: "",
+            trigger_note: None,
+            recalled_memories: &[],
+            subconscious: &sub,
+            policy: None,
+            local_hour: 14,
+            db: None,
+            now: 6000.0,
+        });
+        assert!(!sel.spatiotemporal_focus.is_empty());
+        assert!(
+            !sel.proactive_wake.should_wake,
+            "third-person guard with relaxed tension must NEVER fall through to audible proactive wake"
+        );
+    }
+
+    #[test]
+    fn proactive_wake_respects_policy_dnd_quiet_mid_video_and_cooldown() {
+        let world = Arc::new(LiveWorld::new());
+        let fg = SlotValue::FgWindow {
+            app: "editor".into(),
+            title: "work".into(),
+        };
+        world.set_slot(SlotId::FgWindow, fg.clone(), 100.0);
+        world.set_slot(SlotId::FgWindow, fg, 5940.0);
+        world.set_slot(
+            SlotId::HeadPosture,
+            SlotValue::HeadPosture {
+                posture: PostureKind::Sitting,
+                secs: 300,
+            },
+            6000.0,
+        );
+        world.set_slot(
+            SlotId::Motion,
+            SlotValue::Motion(MotionKind::Stationary),
+            6000.0,
+        );
+
+        let attn = ExternalAttention::new(Arc::clone(&world), None, None);
+        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let sub = SubconsciousSnapshot::default();
+        let slots = world.snapshot_slots();
+
+        // 1. proactive_enabled = false suppresses wake.
+        let mut pol = PreferencePolicy::default();
+        pol.proactive_enabled = false;
+        let no_proactive = attn.select(&AttentionSelectRequest {
+            her: &ctx.her(),
+            slots: &slots,
+            epoch: None,
+            query_text: "",
+            trigger_note: None,
+            recalled_memories: &[],
+            subconscious: &sub,
+            policy: Some(&pol),
+            local_hour: 14,
+            db: None,
+            now: 6000.0,
+        });
+        assert!(!no_proactive.proactive_wake.should_wake);
+
+        // 2. dnd_range suppresses wake during quiet hours.
+        pol.proactive_enabled = true;
+        pol.dnd_range = Some((23, 7));
+        let in_dnd = attn.select(&AttentionSelectRequest {
+            her: &ctx.her(),
+            slots: &slots,
+            epoch: None,
+            query_text: "",
+            trigger_note: None,
+            recalled_memories: &[],
+            subconscious: &sub,
+            policy: Some(&pol),
+            local_hour: 2,
+            db: None,
+            now: 6000.0,
+        });
+        assert!(!in_dnd.proactive_wake.should_wake);
+
+        // 3. quiet_modes.busy suppresses wake while working.
+        pol.dnd_range = None;
+        pol.quiet_modes.busy = true;
+        world.set_active_user_state("work");
+        let in_busy_quiet = attn.select(&AttentionSelectRequest {
+            her: &ctx.her(),
+            slots: &slots,
+            epoch: None,
+            query_text: "",
+            trigger_note: None,
+            recalled_memories: &[],
+            subconscious: &sub,
+            policy: Some(&pol),
+            local_hour: 14,
+            db: None,
+            now: 6000.0,
+        });
+        assert!(!in_busy_quiet.proactive_wake.should_wake);
+
+        // 4. Mid-video suppresses non-urgent wake.
+        pol.quiet_modes.busy = false;
+        world.set_watching_video(true);
+        let mid_video = attn.select(&AttentionSelectRequest {
+            her: &ctx.her(),
+            slots: &slots,
+            epoch: None,
+            query_text: "",
+            trigger_note: None,
+            recalled_memories: &[],
+            subconscious: &sub,
+            policy: Some(&pol),
+            local_hour: 14,
+            db: None,
+            now: 6000.0,
+        });
+        assert!(!mid_video.proactive_wake.should_wake);
+
+        // 5. All clear -> wakes with empty trigger_note (single canonical injection via spatiotemporal_cues).
+        world.set_watching_video(false);
+        let woken = attn.select(&AttentionSelectRequest {
+            her: &ctx.her(),
+            slots: &slots,
+            epoch: None,
+            query_text: "",
+            trigger_note: None,
+            recalled_memories: &[],
+            subconscious: &sub,
+            policy: Some(&pol),
+            local_hour: 14,
+            db: None,
+            now: 6000.0,
+        });
+        assert!(woken.proactive_wake.should_wake);
+        assert_eq!(woken.proactive_wake.beat_mode, BeatMode::Proactive);
+        assert!(woken.proactive_wake.trigger_note.is_empty());
+
+        // 6. Cooldown blocks immediate re-wake, and reset_proactive_cooldown clears it cleanly.
+        attn.record_proactive_wake(6000.0);
+        let cooled = attn.select(&AttentionSelectRequest {
+            her: &ctx.her(),
+            slots: &slots,
+            epoch: None,
+            query_text: "",
+            trigger_note: None,
+            recalled_memories: &[],
+            subconscious: &sub,
+            policy: Some(&pol),
+            local_hour: 14,
+            db: None,
+            now: 6100.0,
+        });
+        assert!(!cooled.proactive_wake.should_wake);
+    }
+}

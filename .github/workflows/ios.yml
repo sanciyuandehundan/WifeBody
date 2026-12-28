@@ -1,0 +1,49 @@
+# The iPhone app is built here, on GitHub's Macs: there is no Mac at home. The result is an unsigned .ipa; sign and
+# install it with an Apple ID (Sideloadly on Windows, for example). Builds only; nothing here takes part in a call.
+name: iOS
+
+on:
+  push:
+    paths: ["mobile/ios/**", "mobile/pc/tests/vectors.json", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The protocol, against the computer's vectors
+        working-directory: mobile/ios/WifeLink
+        run: swift test
+
+      - name: Test the native audio ring
+        working-directory: mobile/ios/WifeLink
+        run: |
+          xcrun clang -std=c11 -I Sources/AudioRing/include Sources/AudioRing/AudioRing.c \
+            Tests/NativeAudioRing/AudioRingTests.c -o "$RUNNER_TEMP/audio-ring-tests"
+          "$RUNNER_TEMP/audio-ring-tests"
+
+      - name: Make the Xcode project
+        working-directory: mobile/ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build for iPhone (unsigned)
+        working-directory: mobile/ios
+        run: |
+          xcodebuild -project Wife.xcodeproj -scheme Wife -configuration Release -sdk iphoneos \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Pack the .ipa
+        working-directory: mobile/ios
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Wife.app Payload/
+          zip -qr Wife-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wife-unsigned-ipa
+          path: mobile/ios/Wife-unsigned.ipa

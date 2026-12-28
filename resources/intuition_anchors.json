@@ -1,0 +1,454 @@
+{
+  "prototypes": [
+    {
+      "name": "fear_bug",
+      "feeling": "scared",
+      "strength": 0.36,
+      "phrases": [
+        "墙角突然蹿出一只黑漆漆的大蟑螂或者长腿蜘蛛，吓得人头皮发麻",
+        "画面里密密麻麻爬着蠕动的虫子，近看让人浑身起鸡皮疙瘩",
+        "书桌边冷不丁掉下来一只扑棱翅膀的飞虫，吓得往后一缩",
+        "足が何本も生えた大きな黒い虫が壁を素早く這い回っている",
+        "不気味なクモやムカデが目の前の床に急に現れてぞっとする",
+        "羽音を立てて飛び回る大きな虫がすぐ近くまで迫ってくる",
+        "A big spider suddenly darted across the wall right beside the desk.",
+        "Something with too many legs skittered out from under the keyboard.",
+        "A giant cockroach flew straight toward the lamp and made me jump."
+      ]
+    },
+    {
+      "name": "eerie_horror",
+      "feeling": "scared",
+      "strength": 0.35,
+      "phrases": [
+        "漆黑无人的走廊深处忽明忽暗，冷不丁闪出一张惨白诡异的脸",
+        "寂静的深夜突然响起阴森低语和刺耳尖叫，让人背后发凉",
+        "昏暗镜头缓缓推近半开的门缝，里面有双诡异的眼睛直勾勾盯着外面",
+        "真っ暗な廃墟の廊下の奥から青白い人影と不気味な笑い声が響く",
+        "薄暗い部屋で鏡に映った顔が突然歪み、背筋が凍るようなホラー演出",
+        "血の跡が残る古い洋館で不穏な足音だけがゆっくり近づいてくる",
+        "A pale face stared out from the pitch-black doorway in the horror clip.",
+        "Slow scratching echoed down the empty hallway right before the lights flickered out.",
+        "The screen cut to a distorted silhouette standing silently behind the bed."
+      ]
+    },
+    {
+      "name": "tense_suspense",
+      "feeling": "anxious",
+      "strength": 0.32,
+      "phrases": [
+        "倒计时只剩最后几秒，屏住呼吸不敢眨眼，生怕一步走错前功尽弃",
+        "关键时刻血条见底、形势千钧一发，整个人神经绷得紧紧的",
+        "等一个至关重要的结果出来，心跳加快、坐立难安",
+        "制限時間のカウントダウンが迫り、わずかなミスも許されない張り詰めた場面",
+        "激しい追走劇や緊迫した交渉で息が詰まるほどのスリルと焦燥感",
+        "赤い警告灯が点滅し、いつ何が起きてもおかしくない不穏な空気",
+        "The countdown timer hit ten seconds while the final boss charged its ultimate attack.",
+        "Footsteps closed in around the corner with almost zero health left.",
+        "A sudden warning alarm flashed across the screen while the system hung.",
+        "He held his breath waiting for the critical match result to come through."
+      ]
+    },
+    {
+      "name": "cozy_bed",
+      "feeling": "relaxed",
+      "strength": 0.36,
+      "phrases": [
+        "裹在晒过太阳的软被窝里，外面下着小雨，屋里暖烘烘的懒得动弹",
+        "卸下一整天疲惫，窝在松软的枕头和毯子里听着轻缓呼吸慢慢放松",
+        "午后阳光斜斜洒在床边，安安静静偎在一起发呆打盹",
+        "暖色の間接照明に包まれた静かな寝室と、ふかふかの布団と柔らかい枕",
+        "湯気の立つ温かい飲み物を手に毛布へくるまる穏やかで心地よい夜",
+        "雨が窓を叩く音を聞きながらベッドでのんびりくつろぐ安心感",
+        "Curled up under a warm, soft blanket with a dim bedside lamp glowing.",
+        "Soft pillows, gentle rain against the window, and nowhere else to be tonight.",
+        "Sinking into the warm duvet after a long day with everything finally quiet."
+      ]
+    },
+    {
+      "name": "calm_nature",
+      "feeling": "relaxed",
+      "strength": 0.34,
+      "phrases": [
+        "傍晚凉风拂过树梢，落日把天边染成柔和的橘粉色，四周宁静舒展",
+        "海浪一波波轻拍沙滩，清澈的水声和微风让人心头彻底静下来",
+        "窗外细雨淅淅沥沥敲打玻璃，空气湿润清凉，格外安神",
+        "木漏れ日が差し込む静かな森の小道と、そよ風に揺れる緑の葉音",
+        "夕焼けに染まる穏やかな海辺に打ち寄せる規則的な波と潮風",
+        "小川のせせらぎと鳥のさえずりが心地よく響くのどかな風景",
+        "Golden afternoon sunlight drifting across a quiet green meadow in a soft breeze.",
+        "Gentle ocean waves rolling onto an empty beach under a pale twilight sky.",
+        "Clear forest air, rustling pine leaves, and a slow stream winding over smooth stones."
+      ]
+    },
+    {
+      "name": "warm_love",
+      "feeling": "happy",
+      "strength": 0.34,
+      "phrases": [
+        "忙完回家被温柔抱进怀里，贴在一起说些软乎乎的贴心话",
+        "两个人依偎在暖黄灯光下相视而笑，满心都是被宠爱和被珍视的甜意",
+        "被他细心记挂着喜欢的口味和习惯，心里暖融融的忍不住嘴角上扬",
+        "大切な人へ真っ直ぐに愛情や感謝を伝え合う温かく幸せなひととき",
+        "寄り添いながら笑い合い、優しいぬくもりに胸がいっぱいになる光景",
+        "手をつないで穏やかに微笑み合う恋人同士の満ち足りた時間",
+        "He pulled me into a warm hug and whispered that he was glad I was right here.",
+        "Sharing a quiet laugh together while leaning close on a peaceful evening.",
+        "He called my name softly with a gentle smile that warmed my whole chest."
+      ]
+    },
+    {
+      "name": "romantic_blush",
+      "feeling": "shy",
+      "strength": 0.34,
+      "phrases": [
+        "突然被他凑近盯着眼睛说直白的情话，耳根瞬间烧得通红",
+        "额头和脸颊被他轻轻亲了一下，心跳乱了拍子，害羞得不敢抬头看他",
+        "被他故意压低声音逗弄调戏，脸颊发烫又忍不住往他怀里躲",
+        "至近距離でじっと見つめられ、甘い言葉を囁かれて頬が真っ赤に染まる",
+        "不意に頭を撫でられたり耳元で名前を呼ばれたりして照れてしまう瞬間",
+        "好きだと真っ直ぐに告げられ、恥ずかしさと嬉しさで視線を泳がせる",
+        "He leaned in unexpectedly close and brushed his fingers lightly across my cheek.",
+        "He stared straight into my eyes and told me how adorable I look when I get flustered.",
+        "His lips grazed the edge of my ear and made my face burn bright red."
+      ]
+    },
+    {
+      "name": "intimate_arousal",
+      "feeling": "aroused",
+      "strength": 0.38,
+      "phrases": [
+        "滚烫的呼吸喷在耳畔和颈侧，唇舌湿热地吮咬敏感肌肤，手指顺着腰际滑向大腿内侧挑逗",
+        "肌肤相贴缠绵喘息，情欲彻底烧起来，控制不住发出软糯发颤的呻吟与索求",
+        "贴着耳朵低语露骨色气的挑逗话，身体发烫发湿、急切渴望被他抱紧深入占有",
+        "発情して熱く火照った肌同士を密着させ、耳元で乱れた喘ぎ声を漏らしながら深く求め合う性愛の場面",
+        "衣擦れの音と濡れた吐息が絡み合い、激しく唇を重ねて身体の奥まで愛撫し合う濃密な情事",
+        "理性が溶けるほど快感に震え、熱いキスと指先に翻弄されながら絶頂へ高まり合う官能的な光景",
+        "Hot, ragged panting right beside his ear as skin pressed tight against skin under the sheets.",
+        "Whispering filthy, needy pleas while touching slowly, trembling with sexual heat and lust.",
+        "Deep, wet kisses trailing down the neck as both bodies rocked closer toward climax."
+      ]
+    },
+    {
+      "name": "worry_sick",
+      "feeling": "worried",
+      "strength": 0.34,
+      "phrases": [
+        "深夜还在不停咳嗽发烧，嗓子沙哑、整个人蔫蔫的让人揪心",
+        "连续熬夜加班连饭都没好好吃，脸色发白疲惫不堪，真怕他撑坏身子",
+        "不小心磕碰受伤或者胃里难受得直皱眉，满心焦急只想赶紧照顾他",
+        "熱が出てだるそうに咳き込み、つらそうに横になって苦しんでいる様子",
+        "深い睡眠不足と疲労が限界に達し、体調を崩してふらついている気配",
+        "怪我や痛みを我慢しながら無理をして動こうとしている心配な状況",
+        "He keeps coughing hard and says his throat hurts and his head feels feverish.",
+        "He stayed up all night on an empty stomach and looks completely drained.",
+        "His chest felt tight and dizzy after pushing himself too hard all afternoon."
+      ]
+    },
+    {
+      "name": "exciting_news",
+      "feeling": "excited",
+      "strength": 0.34,
+      "phrases": [
+        "卡了很久的难关终于一口气通关拿下，整个人欢呼雀跃激动得坐不住",
+        "盼了好久的惊喜终于成真，眼睛发亮迫不及待想立刻和他一起庆祝",
+        "抽中或者收到梦寐以求的好消息，心跳砰砰加快，兴奋得停不下来",
+        "ずっと待ち望んでいた嬉しい知らせや大きな成功に胸が躍り歓声が上がる",
+        "華やかな祝祭や心躍る新展開にわくわくして目を輝かせる高揚感",
+        "思いがけない幸運や素敵な出来事が重なりテンションが一気に上がる場面",
+        "He finally cleared the hardest stage on the very first try after days of practice.",
+        "Great news just came in and everything he worked so hard for paid off.",
+        "He hit an incredible lucky pull and cheered out loud."
+      ]
+    },
+    {
+      "name": "sleepy_night",
+      "feeling": "sleepy",
+      "strength": 0.32,
+      "phrases": [
+        "夜深人静，眼皮沉得直打架，连着打了好几个绵软的哈欠",
+        "关掉大灯只留一点微弱夜光，脑子迷迷糊糊只想闭眼沉进梦乡",
+        "说话尾音都带着浓浓倦意，软绵绵地快要睡着了",
+        "深夜の静まり返った部屋でまぶたが重くなり、うとうとと眠気に沈む気配",
+        "小さなあくびとゆったりした寝息が重なり、意識がとろりと眠りへ向かう夜",
+        "明かりを落としたベッドで心地よい疲労感とともに深い眠りに誘われる時間",
+        "It is past two in the morning, the room is dark, and my eyelids feel heavy.",
+        "Long soft yawns under the dim nightlight while drifting slowly toward sleep.",
+        "Slow, steady late-night breathing in a completely still bedroom."
+      ]
+    },
+    {
+      "name": "weird_curious",
+      "feeling": "puzzled",
+      "strength": 0.3,
+      "phrases": [
+        "眼前冒出一个奇奇怪怪、完全不合常理的现象，歪着头琢磨半天没看懂",
+        "突然出现一段让人摸不着头脑的怪问题或古怪画面，好奇又疑惑",
+        "事情的发展完全出乎意料，眨巴着眼想弄明白到底是怎么回事",
+        "理屈では説明がつかない奇妙な現象や不思議なデザインに首をかしげる場面",
+        "予想外の展開や謎めいた仕掛けを見て一体どうなっているのかと興味をそそられる",
+        "見たこともない変わった道具や不思議な光景に思わず目を丸くする瞬間",
+        "A bizarre little contraption on screen did something completely unexpected.",
+        "That strange riddle makes no obvious sense at first glance.",
+        "Why did that menu suddenly flip upside down out of nowhere?"
+      ]
+    },
+    {
+      "name": "hurt_aggrieved",
+      "feeling": "aggrieved",
+      "strength": 0.32,
+      "phrases": [
+        "兴冲冲等了半天却被冷冷敷衍过去，鼻尖发酸心里憋着一股委屈",
+        "明明一片好心却被误会或者嫌弃，抿着嘴低下头难受得想哭",
+        "被他晾在一边不理不睬，心里酸溜溜的又委屈又想被哄",
+        "楽しみにしていた約束を忘れられたり冷たくあしらわれたりして寂しく拗ねる気持ち",
+        "ちゃんと構ってもらえず一人取り残されたようで、切なく胸がぎゅっと痛む場面",
+        "悪気のない一言に小さく傷つき、言い返せずにしゅんとうつむく気配",
+        "He brushed past what I was saying without looking up and left me hanging.",
+        "He broke the little promise we made earlier and acted like it did not matter.",
+        "Being teased too harshly when I was honestly trying to be sweet."
+      ]
+    },
+    {
+      "name": "angry_annoyed",
+      "feeling": "angry",
+      "strength": 0.3,
+      "phrases": [
+        "碰到故意找茬、毫无道理的恶劣态度，胸口一下子腾起一股火气",
+        "反复说过别踩的雷点还被故意惹毛，气得鼓起腮帮子忍不住想发作",
+        "遇上糟心又敷衍的破事，越想越气愤烦躁",
+        "理不尽な扱いや身勝手な振る舞いに苛立ちが募り、思わず声を荒らげる場面",
+        "何度も約束を破られたり無神経な態度を取られたりして腹を立てている空気",
+        "不快な騒音や横柄な言動に眉をひそめ、強い怒りを覚える状況",
+        "Someone acted completely rude and unfair toward him for no reason at all.",
+        "A blatant scammer tried to rip him off and then talked down to him.",
+        "A teammate threw the whole round on purpose and started blaming everyone else."
+      ]
+    },
+    {
+      "name": "down_disappointed",
+      "feeling": "sad",
+      "strength": 0.3,
+      "phrases": [
+        "满怀期待的事落了空，心里空落落沉甸甸的，叹了口气提不起劲",
+        "独自待在冷清的房间里想起伤心事，眼眶发涩、情绪低落得说不出话",
+        "努力了很久还是没得到好结果，垂着肩膀满脸失落",
+        "大切にしていた別れや切ない結末に胸が締め付けられ、静かに涙がこぼれる場面",
+        "期待していたことが叶わず、ぽっかりと心に穴が空いたように落ち込む空気",
+        "雨の夕暮れに一人立ち尽くし、どうしようもない喪失感に沈む寂しい光景",
+        "He sighed heavily after the plan he looked forward to all week fell through.",
+        "Rain poured against the glass while a quiet, hollow ache settled over the room.",
+        "Losing hours of unsaved work left him slumped back in his chair looking defeated."
+      ]
+    },
+    {
+      "name": "frustrated_setback",
+      "feeling": "frustrated",
+      "strength": 0.28,
+      "phrases": [
+        "同一个报错改了七八遍还是死活过不去，烦躁得直挠头",
+        "眼看就要大功告成却突然出错回档，挫败感涌上来真想摔手不干",
+        "反复卡在同一个地方怎么试都差一点，憋闷又无力",
+        "何度やり直してもあと一歩のところで失敗してしまい、もどかしく悔しい場面",
+        "思うように作業が進まず手詰まりになり、深いため息をついて頭を抱える状況",
+        "準備を重ねた計画が思わぬ障害で止まってしまい、歯がゆく焦る気配",
+        "The same stubborn bug crashed the build for the fifth time in a row.",
+        "He kept getting knocked down at the exact same spot with nothing to show for it.",
+        "Every single workaround failed right at the last step."
+      ]
+    }
+  ],
+  "immediate_examples": {
+    "Screen": [
+      "帮我看看屏幕上这是什么",
+      "你瞅瞅我电脑现在这个画面",
+      "看看我刚才打开的这个页面",
+      "屏幕右上角那行字你帮我读一下",
+      "我截的这个图你看得清吗",
+      "帮我瞄一眼现在窗口里写着啥",
+      "ねえ、今の画面ちょっと見てくれる？",
+      "これ画面に映ってるの見える？",
+      "今開いてるページ一緒に見てよ",
+      "ほら、この画面のここなんだけど",
+      "画面の様子どう見える？",
+      "今やってるゲーム画面ちょっと見て",
+      "Look at my screen for a second.",
+      "Can you see what is on my monitor right now?",
+      "Take a look at this error message on screen.",
+      "What do you think of this picture I just opened?",
+      "Check out the page I am looking at."
+    ],
+    "Calculate": [
+      "帮我算一下 268 乘以 15 等于多少",
+      "如果每月存三千五，两年半一共能攒多少钱",
+      "现在两点四十，再过九十五分钟是几点",
+      "八折后再满三百减四十，原价四百八实付多少",
+      "帮我核对下这几笔开销加起来对不对",
+      "3800円の15パーセント引きっていくらになる？",
+      "5人で12400円を割り勘すると一人いくら？",
+      "今から45分後って何時になるっけ？",
+      "280かける7って暗算できる？",
+      "What is 240 split six ways?",
+      "How much is 180 with 15 percent off?",
+      "What time will it be 45 minutes from now?"
+    ],
+    "Bedtime": [
+      "我准备睡了，你哄哄我吧",
+      "关灯躺好了，陪我睡觉好不好",
+      "好累啊，今晚开启哄睡模式陪我入睡吧",
+      "该睡觉了，贴着我耳朵轻声哄我一会儿",
+      "我想睡觉了，帮我放轻声音陪着我",
+      "そろそろ電気消して寝ようかな、添い寝して",
+      "もう横になるから、眠れるまでそばで囁いて",
+      "おやすみモードにして一緒に寝よ",
+      "ベッド入ったよ、そろそろ寝かしつけて",
+      "I am heading to bed now, stay with me while I fall asleep.",
+      "Lights out, let's get ready for sleep.",
+      "Come lie down with me, I want to sleep now."
+    ],
+    "CancelBedtime": [
+      "算了，我现在又睡不着了，先不睡了",
+      "取消哄睡吧，我起来再忙一会儿",
+      "精神突然回来了，今晚先别哄睡了",
+      "等等先退出睡眠陪伴，我想起来喝口水聊会儿天",
+      "还是睡不着，先把哄睡关了吧",
+      "あ、やっぱりまだ起きることにしたよ",
+      "目が冴えちゃったから添い寝はいったんやめるね",
+      "ちょっと用事思い出した、寝るのやめて起きる",
+      "まだ眠くないから普通に話そう",
+      "おやすみモード解除していいよ",
+      "Actually I am not sleeping yet, cancel bedtime mode.",
+      "Never mind, I am wide awake again.",
+      "Wait, turn off sleep mode, I have to finish something first.",
+      "Hold on, I am getting back up."
+    ],
+    "ContinueBedtime": [
+      "继续哄我吧，别停",
+      "刚才声音好舒服，再接着轻声陪我睡一会儿",
+      "继续刚才的哄睡，我快要迷糊过去了",
+      "别停下，继续贴着耳朵轻声念叨哄我",
+      "さっきの続き、もうちょっと小さい声で話して",
+      "そのまま眠るまでそばにいてくれる？",
+      "うん、このまま静かに添い寝続けて",
+      "さっきのお話の続きをゆっくり聞かせて",
+      "Keep talking softly, help me drift off.",
+      "Stay quiet beside my ear while I sleep.",
+      "Keep going with the bedtime whisper."
+    ],
+    "Sleepy": [
+      "唔……好困啊，眼睛都快睁不开了",
+      "哈欠连天，脑子已经开始迷糊了",
+      "困得不行了，眼皮直打架",
+      "感觉撑不住了，整个人晕乎乎想睡",
+      "ふぁ……もうまぶたが重くて限界かも",
+      "すごく眠くなってきちゃった……",
+      "頭ぼーっとしてきて今にも寝落ちしそう",
+      "I am getting really sleepy.",
+      "My eyes can barely stay open right now."
+    ],
+    "Settled": [
+      "我已经在床上躺平盖好被子了",
+      "灯关好了，枕头垫舒服了，就等你说话",
+      "手机放好躺稳了，闭上眼睛啦",
+      "钻进被窝舒舒服服躺好啦",
+      "ふう、ようやくひと段落して落ち着いたよ",
+      "ベッドに入って楽な体勢になった",
+      "部屋の電気も落として静かに落ち着いたよ",
+      "Okay, I am all tucked in under the covers.",
+      "I am lying down comfortably now."
+    ],
+    "Acknowledge": [
+      "嗯，好",
+      "知道了",
+      "行，明白",
+      "嗯嗯，收到",
+      "好哒",
+      "うん、わかったよ",
+      "なるほど、了解",
+      "そっか、ありがとう",
+      "オッケー、それでいいよ",
+      "Got it, thanks.",
+      "Okay, sounds good.",
+      "Alright, I hear you."
+    ],
+    "Other": [
+      "今天晚饭吃点什么好呢",
+      "外头好像起风了，晚上会不会降温",
+      "刚泡了一杯热茶，真香",
+      "你今天有没有刷到什么好玩的事",
+      "周末想窝在家里啥也不干",
+      "刚才路过面包店闻到刚出炉的香味了",
+      "好想把脚伸进暖乎乎的被窝里",
+      "你猜我刚才顺手买了什么小零食",
+      "今天忙完这一阵总算能喘口气了",
+      "突然好想听你撒个娇",
+      "明天出门记得早点提醒我带伞",
+      "有你在旁边陪着感觉安心多了",
+      "今日のお昼ごはん何にしようかな",
+      "最近ちょっと面白い本を見つけたんだよね",
+      "外けっこう風が強くなってきたみたい",
+      "ねえ、さっきの話なんだけどさ",
+      "コーヒー淹れてくるからちょっと待ってて",
+      "週末はどこか散歩にでも行こうか",
+      "なんだか急に甘いものが食べたくなった",
+      "今日あったこと聞いてくれる？",
+      "この曲すごく雰囲気いいよね",
+      "ちょっと肩こったからストレッチするわ",
+      "明日の朝は少し早起きしなきゃいけないんだ",
+      "What should we have for dinner tonight?",
+      "I missed you while I was out.",
+      "Tell me what you have been up to.",
+      "My shoulders are kind of stiff today.",
+      "That video we watched earlier was hilarious.",
+      "Do you think it is going to rain tomorrow?",
+      "Come a little closer to me.",
+      "I finally finished everything on my list.",
+      "Hey, are you still awake?",
+      "Play some music while we hang out."
+    ]
+  },
+  "neutral_anchors": [
+    "桌面整整齐齐放着日常用品，光线平淡柔和，一切如常",
+    "平平淡淡聊着今天的天气、作息和手头琐事",
+    "只是安静地翻看普通网页文章和日常资料",
+    "窗外车流平稳，屋里温度适宜，没有特别波澜",
+    "随口问一句现在几点或者明天有什么安排",
+    "一边喝水一边整理桌上的小物件，神情平和",
+    "平静地坐在电脑前处理日常事务，节奏不紧不慢",
+    "ソースコードの編集画面とターミナルのログが淡々と並んでいる作業デスクトップ",
+    "表計算ソフトや箇条書きの業務メモが開かれた静かなオフィス作業画面",
+    "設定ダイアログやファイル一覧フォルダが表示されている通常のPC画面",
+    "技術資料や仕様書のテキストを静かにスクロールして読んでいる画面",
+    "ビルドログやテスト結果の文字列が整然と出力されている開発ツール画面",
+    "予定表やタスクリストを確認しながら事務作業を進めている落ち着いた画面",
+    "シンプルな白背景のテキストエディタで文章を下書きしている日常のPC画面",
+    "It is a regular afternoon with nothing unusual going on.",
+    "He opened a plain folder and checked a routine file.",
+    "A blank settings page sitting quietly in the foreground.",
+    "The desktop clock ticked forward another minute.",
+    "He took a sip of water and glanced back at the desk.",
+    "Ordinary daylight shining through the window onto the table.",
+    "Everything around the desk is calm and uneventful."
+  ],
+  "screen_anchors": [
+    "电脑屏幕正显示着浏览器标签页、文档正文与侧边工具栏",
+    "画面里是桌面软件主界面、输入框和清晰可读的文字列表",
+    "屏幕中央展开着正在观看的视频窗口或待查看的图文内容",
+    "彼のPC画面に映っているウィンドウや表示内容をそのまま確認する場面",
+    "画面上の画像・文章・操作対象を一緒にのぞき込んで見ている場面",
+    "今開いているブラウザやアプリの表示について話しかけられている場面",
+    "Look at what is showing on my screen right now.",
+    "Can you read this window I have open?",
+    "Check the scene on my display."
+  ],
+  "sensitive_feelings": [
+    "scared",
+    "anxious",
+    "aroused"
+  ],
+  "background_feelings": [
+    "relaxed",
+    "shy",
+    "sleepy"
+  ]
+}

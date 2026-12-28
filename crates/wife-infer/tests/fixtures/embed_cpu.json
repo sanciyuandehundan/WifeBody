@@ -1,0 +1,12 @@
+{
+  "gemma_q": "task: search result | query: 晚上听着轻柔雨声哄我睡觉",
+  "gemma_pos": "title: none | text: 窗外下着细雨，陪他窝在被窝里放助眠雨声慢慢入睡",
+  "gemma_neg": "title: none | text: 股票交易印花税税率调整与季度财务报表审计流程",
+  "gemma_q2": "task: search result | query: 喝冰美式以后胃有点不舒服",
+  "gemma_pos2": "title: none | text: 喝冰咖啡以后他容易肚子不舒服",
+  "qwen3_batch": [
+    "下雨天的晚上听雨声睡觉很舒服",
+    "窗外细雨绵绵，盖好被子伴着雨声入眠",
+    "数据库索引 B+ 树分裂与事务隔离级别"
+  ]
+}

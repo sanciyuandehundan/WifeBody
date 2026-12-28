@@ -1,0 +1,22 @@
+{
+  "xiaoling_name": "小铃",
+  "call_user": "哥哥",
+  "childhood": "青梅竹马",
+  "bg_draft": "喜欢画水彩和泡热茶，总惦记他别熬夜。",
+  "line_draft": "哼，又忘记喝水了吧。",
+  "personality_tags": ["粘人", "细心"],
+  "clip_whisper": "晚安呀，快睡吧。",
+  "clip_happy": "太好啦我们终于赢了！",
+  "clip_other_speaker": "这是别人的声音",
+  "clip_clipped": "爆音样本",
+  "reject_speaker_mismatch": "声纹不一致",
+  "reject_clipped": "失真",
+  "speech_tag_soft": "轻声",
+  "xiaotao_name": "小桃",
+  "lover": "恋人",
+  "bg_lover": "总爱靠在他肩头听他讲今天的事。",
+  "line_lover": "快靠过来嘛。",
+  "bg_spoiled": "爱撒娇也爱护短。",
+  "bg_watercolor": "喜欢画水彩。",
+  "line_rest": "快过来休息啦。"
+}

@@ -1,0 +1,12 @@
+{
+  "story_seg_tpl": "第{i}段轻柔故事：窗外细雨慢慢落在屋檐上，屋里暖黄小灯轻轻晃着，海风带着微凉的味道吹过港口。",
+  "p2_elapsed": "已持续 32 分钟",
+  "p2_label": "第2阶段",
+  "p2_no_question": "禁止发问把人问清醒",
+  "p2_memo_prefix": "上一段讲到：",
+  "interrupt_continue": "我还没睡着，接着讲刚刚那个港口吧",
+  "memo_harbor": "港口",
+  "interrupt_cancel_1": "别哄我了，关了吧",
+  "interrupt_cancel_2": "别哄我了",
+  "interrupt_restart": "再哄我睡一会儿吧"
+}

@@ -1,0 +1,2 @@
+locales/**/*.toml text eol=lf
+/tests/fixtures/semantic/*.jsonl text eol=lf

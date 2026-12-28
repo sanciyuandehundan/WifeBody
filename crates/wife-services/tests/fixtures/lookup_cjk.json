@@ -1,0 +1,16 @@
+{
+  "hz_city": "杭州市",
+  "hz_short": "杭州",
+  "hz_district": "西湖区",
+  "zj_admin": "浙江省",
+  "cn_country": "中国",
+  "hz_display": "杭州市西湖区",
+  "bj_city": "北京市",
+  "bj_haidian": "海淀区",
+  "bj_chaoyang": "朝阳区",
+  "bj_chaoyang_display": "北京市朝阳区",
+  "sh_city": "上海市",
+  "tokyo": "东京",
+  "moved_to_bj_haidian": "他到了北京市海淀区",
+  "no_rain_text": "不太会下雨"
+}

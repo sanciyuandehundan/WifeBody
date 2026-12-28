@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="channel_her_messages">她的消息</string>
+    <string name="channel_link_connected">电脑连接状态</string>
+    <string name="qs_tile_label">语音陪伴</string>
+    <string name="status_in_call">正在与 %1$s 语音陪伴</string>
+    <string name="status_sleeping">伴眠中</string>
+    <string name="status_connected_her">已连接到 %1$s</string>
+    <string name="status_offline_retry">连接已断开，正在重试…</string>
+    <string name="default_her_name">她</string>
+    <string name="status_connected">已连接</string>
+    <string name="status_connecting">连接中…</string>
+    <string name="status_disconnected">未连接</string>
+    <string name="conn_lan_direct">家中直连</string>
+    <string name="conn_away_reconnect">外出自动重连</string>
+    <string name="conn_manual">手动连接</string>
+    <string name="conn_unpaired">未配对</string>
+
+    <string name="voice_mode_always">常驻</string>
+    <string name="voice_mode_hold">按住听到</string>
+    <string name="voice_mode_off">关闭</string>
+    <string name="voice_status_always">常驻倾听</string>
+    <string name="voice_status_hold">按住听到</string>
+    <string name="voice_status_off">静音关闭</string>
+
+    <string name="appearance_system">跟随系统</string>
+    <string name="appearance_light">浅色</string>
+    <string name="appearance_dark">深色</string>
+
+    <string name="chat_welcome">想聊什么都可以。</string>
+    <string name="chat_back_to_latest">回到最新</string>
+    <string name="chat_hold_listening">正在听你说，松开发送…</string>
+    <string name="hold_release_cancel">松开取消</string>
+    <string name="input_placeholder">和她说点什么…</string>
+    <string name="camera_sheet_title">拍给她看</string>
+    <string name="camera_sheet_hint">拍一张眼前的画面，或从相册选一张</string>
+    <string name="camera_pick_album">从相册选</string>
+
+    <string name="note_headset_disconnected">耳机已断开连接</string>
+    <string name="note_wait_her_return">正在等她重新上线</string>
+    <string name="note_chat_io_failed">消息收发失败</string>
+    <string name="input_wait_speech">正在听你说话…</string>
+    <string name="input_wait_text">正在发送…</string>
+    <string name="input_error_default">暂时无法处理输入，请重试</string>
+    <string name="heard_empty_retry">没听清楚，请再说一遍</string>
+    <string name="notify_link_prefix">[链接] %1$s</string>
+    <string name="note_message_too_long">消息内容过长，无法发送</string>
+    <string name="note_role_switched_photo">角色已切换，请重新发送照片</string>
+    <string name="note_photo_unreadable">无法读取所选照片</string>
+    <string name="note_role_switched_message">角色已切换，请重新发送消息</string>
+    <string name="note_connect_before_send">请先连接到电脑再发送消息</string>
+    <string name="note_message_save_failed">消息本地保存失败</string>
+    <string name="note_stop_sleep_before_call">请先结束伴眠再开启实时语音</string>
+    <string name="note_connect_before_call">请先连接到电脑再开实时语音</string>
+    <string name="note_unpaired">已解除与电脑的配对</string>
+    <string name="pair_invalid_qr">无效的配对二维码</string>
+    <string name="pair_no_response">电脑未响应，请确认手机和电脑连接同一 Wi-Fi</string>
+    <string name="pair_rejected">配对请求被拒绝或二维码已过期</string>
+    <string name="note_updating_address">正在更新电脑连接地址…</string>
+    <string name="note_pairing">正在与电脑配对…</string>
+    <string name="note_here_code_invalid">无效的连接地址码</string>
+    <string name="note_mic_permission">语音陪伴需要麦克风权限</string>
+    <string name="scan_prompt">对准电脑端屏幕上的配对二维码</string>
+    <string name="voice_not_recognized">这段声音没太听清</string>
+    <string name="open_link">打开链接</string>
+    <string name="cd_photo">照片</string>
+    <string name="cd_living_core">Wife</string>
+
+    <string name="settings_title">设置</string>
+    <string name="settings_banner_host_home">家里的电脑</string>
+    <string name="settings_banner_host_unpaired">尚未配对电脑</string>
+    <string name="settings_banner_pc_owner_note">角色资料与记忆在电脑端管理。</string>
+
+    <string name="settings_group_desktop">电脑连接</string>
+    <string name="settings_group_audio">声音与耳机</string>
+    <string name="settings_group_shortcuts">快捷唤起</string>
+    <string name="settings_group_vitals">手机感知同步</string>
+    <string name="settings_group_appearance">终端外观</string>
+
+    <string name="settings_connection_status">当前状态</string>
+    <string name="settings_paired_pc">已配对电脑</string>
+    <string name="settings_pc_default">我的电脑</string>
+    <string name="settings_connection_lan_direct">家中直连</string>
+    <string name="settings_connection_away_reconnect">外出自动重连</string>
+    <string name="settings_pan_protect">蓝牙网络稳定保护</string>
+    <string name="settings_connection_rescan_qr">扫码重新配对</string>
+    <string name="settings_connection_unpair">解除配对</string>
+    <string name="settings_unpair_confirm_title">确定要解除与这台电脑的配对吗？</string>
+    <string name="settings_bg_allow">允许后台保活运行</string>
+    <string name="settings_bg_autostart">前往自启动与省电设置</string>
+
+    <string name="settings_audio_summary_format">%1$s · %2$s</string>
+    <string name="settings_audio_output_section">输出设备</string>
+    <string name="settings_audio_output_headphones">蓝牙耳机</string>
+    <string name="settings_audio_output_earpiece">手机听筒</string>
+    <string name="settings_audio_output_speaker">扬声器</string>
+    <string name="settings_audio_short_headphones">耳机</string>
+    <string name="settings_audio_short_earpiece">听筒</string>
+    <string name="settings_audio_short_speaker">扬声器</string>
+    <string name="settings_audio_listening_section">耳机与反馈</string>
+    <string name="settings_audio_spatial">空间音效</string>
+    <string name="settings_audio_haptics">触感反馈</string>
+    <string name="settings_voice_replies">她用语音回复</string>
+    <string name="settings_audio_default_voice_section">语音按钮默认态</string>
+
+    <string name="settings_shortcuts_bubble">悬浮气泡</string>
+    <string name="settings_shortcuts_qs_tile">快捷开关</string>
+    <string name="settings_shortcuts_lock_notif">锁屏与实时通知</string>
+
+    <string name="settings_vitals_count_summary">已开启 %1$d 项</string>
+    <string name="settings_vitals_sleep">睡眠与作息</string>
+    <string name="settings_vitals_heart_rate">心率</string>
+    <string name="settings_vitals_steps">步数与运动</string>
+    <string name="settings_vitals_battery_screen">电量与亮屏</string>
+    <string name="settings_vitals_location">外出位置共享</string>
+    <string name="settings_vitals_footer">仅同步你勾选的项目到家里电脑，随时可关。</string>
+
+    <string name="settings_appearance_theme_section">明暗主题</string>
+    <string name="settings_appearance_icon_section">2D 桌面图标风格</string>
+    <string name="settings_appearance_icon_auto">自动</string>
+    <string name="settings_appearance_icon_dark">深色</string>
+    <string name="settings_appearance_icon_light">浅色</string>
+
+    <string name="action_cancel">取消</string>
+    <string name="pairing_title">连接电脑</string>
+    <string name="pairing_desc">手机与电脑连接同一 Wi-Fi，扫描电脑上的配对二维码。</string>
+    <string name="pairing_scan_button">扫描配对二维码</string>
+</resources>

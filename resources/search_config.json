@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "blocked_domains": [
+    "baike.baidu.com",
+    "wapbaike.baidu.com",
+    "jingyan.baidu.com"
+  ],
+  "blocked_domain_suffix_rules": [
+    {
+      "suffix": ".baidu.com",
+      "contains": "baike"
+    }
+  ],
+  "exact_site_labels": [
+    { "domain": "zh.wikipedia.org", "i18n_key": "search_wiki" },
+    { "domain": "en.wikipedia.org", "i18n_key": "search_wiki" },
+    { "domain": "zh.moegirl.org.cn", "i18n_key": "search_moegirl" },
+    { "domain": "mzh.moegirl.org.cn", "i18n_key": "search_moegirl" },
+    { "domain": "bgm.tv", "label": "Bangumi" },
+    { "domain": "bangumi.tv", "label": "Bangumi" },
+    { "domain": "www.bilibili.com", "i18n_key": "search_bilibili" },
+    { "domain": "www.zhihu.com", "i18n_key": "search_zhihu" },
+    { "domain": "zhuanlan.zhihu.com", "i18n_key": "search_zhihu" },
+    { "domain": "github.com", "label": "GitHub" },
+    { "domain": "store.steampowered.com", "label": "Steam" }
+  ],
+  "suffix_site_labels": [
+    { "suffix": ".wikipedia.org", "i18n_key": "search_wiki" },
+    { "suffix": "moegirl.org.cn", "i18n_key": "search_moegirl" }
+  ],
+  "strip_domain_prefixes": ["www.", "m."]
+}

@@ -1,0 +1,14 @@
+{
+  "posture_chest_hug": "抱着他的头贴在胸口",
+  "posture_ear": "贴在他耳边",
+  "posture_front_close": "面对面贴得很近",
+  "loc_lick": "轻舔",
+  "tall_char_name": "高个角色",
+  "forbidden_furniture": ["沙发", "床边", "窗边", "门口", "书桌", "房间深处"],
+  "emb_part_1": "从背后贴紧环抱在他右耳后",
+  "emb_part_2": "脸朝他侧颈",
+  "cup_ear_part": "双手拢成空腔捂在他右耳边",
+  "lie_parts": ["左侧", "侧躺着", "面向他这边"],
+  "far_seat_parts": ["右后方", "席地坐下", "面向他这边"],
+  "hug_word": "环抱"
+}

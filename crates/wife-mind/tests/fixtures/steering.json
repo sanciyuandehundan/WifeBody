@@ -1,0 +1,28 @@
+{
+  "puzzled_zh": "疑惑",
+  "angry_zh": "生气",
+  "overlap_emotions": [
+    ["开心", 5.0, 4.5],
+    ["害羞", 5.0, 4.5],
+    ["发情", 6.0, 5.0],
+    ["想他", 4.5, 4.0]
+  ],
+  "canonical_pairs": [
+    ["想他", "longing"],
+    ["开心", "happy"],
+    ["害羞", "shy"],
+    ["发情", "aroused"],
+    ["放松", "relaxed"],
+    ["期待", "excited"],
+    ["担心", "worried"],
+    ["疑惑", "puzzled"],
+    ["委屈", "aggrieved"],
+    ["失落", "sad"],
+    ["挫败", "frustrated"],
+    ["生气", "angry"],
+    ["不安", "anxious"],
+    ["害怕", "scared"],
+    ["困", "sleepy"],
+    ["爱", "love"]
+  ]
+}

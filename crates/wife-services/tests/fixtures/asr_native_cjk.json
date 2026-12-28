@@ -1,0 +1,17 @@
+{
+  "calm_terms": ["小雨", "微风", "钢琴"],
+  "bed_terms": ["大床", "被子"],
+  "worry_terms": ["咳嗽", "喷嚏", "发烧", "抽泣", "生病"],
+  "warm_terms": ["笑了一声", "最喜欢她", "真可爱"],
+  "sv_yue_input": "<|yue|>测试",
+  "sv_zh_input": "<|zh|><|HAPPY|><|Laughter|><|BGM|><|withitn|>  今天 天气   真好！ ",
+  "sv_zh_expected": "今天 天气 真好！",
+  "heard_prefix": "听到：",
+  "alt_text": "我想吃货国",
+  "alt_hint_plain": "（另一路听成：我想吃货国）",
+  "alt_candidates": ["火/货", "锅/国"],
+  "alt_hint_with_cands": "（另一路听成：我想吃货国；低置信字候选：火/货, 锅/国）",
+  "ctc_tokens": ["<blk>", "火", "货"],
+  "ctc_decoded": "火",
+  "ctc_cands": ["火/货"]
+}

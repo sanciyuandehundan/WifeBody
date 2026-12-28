@@ -1,0 +1,68 @@
+{
+  "my_phone": "我的手机",
+  "maid_attack_desc": "让女仆切换为攻击模式",
+  "maid_attack_mob": "让女仆打怪",
+  "maid_attack_zombie": "让女仆去打僵尸",
+  "zombie_locked": "已锁定僵尸",
+  "told_zombie_ok": "让女仆去打僵尸，做到了：已锁定僵尸",
+  "maid_attack_creeper": "让女仆打苦力怕",
+  "told_creeper_unknown": "让女仆打苦力怕，还不知道做成没有",
+  "maid_attack_skeleton": "让女仆打骷髅",
+  "denied_substr": "禁止外设执行动作",
+  "voice_pick_up": "帮我捡一下东西",
+  "master_phone": "主人的手机",
+  "sunset_desc": "窗外橙红色的晚霞",
+  "traffic_stt": "路上有点堵车",
+  "mobile_boba": "在外面买奶茶呢",
+  "sunset_about": "他用手机拍的晚霞",
+  "msg_safe_home": "回家路上注意安全呀",
+  "msg_blocked": "这句不该发出去",
+  "msg_bypass": "绕过尝试",
+  "avatar_dir_prefix": "头像-",
+  "mobile_manifest_json": "{\"schema_version\":1,\"addon_id\":\"wife-mobile\",\"name\":\"手机\",\"description\":\"手机端\",\"binding\":{\"file\":\"wife-binding.json\"},\"settings\":{\"entrypoint\":\"main.py\",\"args\":[\"--settings\"]},\"background\":{\"entrypoint\":\"main.py\"}}",
+  "mc_addon_name": "车万女仆",
+  "cam_chair": "他靠在椅子上",
+  "cam_frown": "他正对着屏幕皱眉",
+  "loc_city": "杭州市",
+  "loc_district": "西湖区",
+  "loc_admin": "浙江省",
+  "loc_country": "中国",
+  "loc_mars": "火星",
+  "cam_coffee_tpl": "桌面上放着一杯热咖啡（{scene}）",
+  "mc_context": {
+    "状态": "女仆在农场收麦子"
+  },
+  "mc_ctx_key": "状态",
+  "mc_ctx_val": "女仆在农场收麦子",
+  "mc_ability": "会在我的世界里帮他收庄稼",
+  "status_connected": "已连接",
+  "scene_desk": "书桌",
+  "cam_coffee_desk": "桌面上放着一杯热咖啡（书桌）",
+  "test_phone": "测试手机",
+  "cam_slow_tpl": "慢推理完成：{scene}",
+  "scene_living": "客厅",
+  "cam_slow_living": "慢推理完成：客厅",
+  "decide_req": {
+    "task": "1c",
+    "state": {
+      "recently_played": [
+        "台词A"
+      ]
+    },
+    "ask": [
+      "line"
+    ],
+    "options": {
+      "line": {
+        "台词A": "",
+        "台词B": ""
+      }
+    }
+  },
+  "decide_choice_b": "台词B",
+  "hana_name": "花",
+  "hana_addr": "你",
+  "lang_ja_alt": "日文",
+  "dispatch_text": "别吵我……`} {",
+  "dispatch_voice": "邪魔しないで……"
+}

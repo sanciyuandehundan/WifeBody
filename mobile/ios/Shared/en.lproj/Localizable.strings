@@ -1,0 +1,262 @@
+/* Appearance */
+"appearance.system" = "Follow System";
+"appearance.light" = "Light";
+"appearance.dark" = "Dark";
+
+/* Common */
+"common.back" = "Back";
+"common.cancel" = "Cancel";
+"her.default_name" = "Her";
+"core.accessibility_label" = "Wife";
+"glyph_seconds" = "\"";
+
+/* Voice 3-State */
+"voice.mode.always" = "Always";
+"voice.mode.hold" = "Hold";
+"voice.mode.off" = "Off";
+"voice.status.always" = "Always listening";
+"voice.status.hold" = "Hold to talk";
+"voice.status.off" = "Muted";
+
+/* Quick Actions */
+"shortcut.action.wake" = "Wake";
+"shortcut.action.hold" = "Hold to Talk";
+"shortcut.action.type" = "Quick Type";
+"shortcut.action.photo" = "Quick Photo";
+"shortcut.action.mute" = "Mute";
+
+/* Pairing & QR */
+"pair.welcome_title" = "Connect to PC";
+"pair.welcome_body" = "Connect to the same Wi-Fi and scan the pairing QR code on your PC.";
+"pair.scan_button" = "Scan Pairing Code";
+"pair.paste_button" = "Paste Pairing Link";
+"pair.clipboard_missing" = "No Wife pairing link found in the clipboard";
+"pair.unrecognized_qr" = "Unrecognized QR code. Please scan the pairing or address QR code on your computer.";
+"pair.in_progress" = "Pairing with your computer...";
+"pair.repaired" = "Paired with your computer.";
+"pair.unpaired" = "Unpaired from your computer.";
+"pair.error.not_code" = "This is not a Wife pairing code";
+"pair.error.unreachable" = "Your computer did not reply. Make sure both devices share the same Wi-Fi and the pairing code is open.";
+"pair.error.invalid" = "Invalid or expired pairing code";
+
+/* Scanner */
+"scanner.hint" = "Point at the QR code on your computer";
+"scanner.camera_denied" = "Camera permission is off. Enable Camera for Wife in iPhone Settings.";
+"scanner.no_camera" = "No camera is available on this device";
+"scanner.init_failed" = "Could not start the camera. Please try again.";
+"scanner.not_wife_qr" = "This is not a Wife QR code";
+
+/* Connection & Presence */
+"conn.connected" = "Connected";
+"conn.connecting" = "Connecting";
+"conn.disconnected" = "Disconnected";
+"conn.lan_direct" = "Home Direct";
+"conn.away_reconnect" = "Away Auto-Reconnect";
+"conn.manual" = "Manual";
+"conn.unpaired" = "Unpaired";
+"conn.check_pc" = "Make sure Wife is running on your computer and try again.";
+"via.join" = " & ";
+"presence.searching" = "Looking for her on your computer...";
+"presence.waiting" = "Waiting for her";
+"presence.resting" = "She is resting on your computer";
+"presence.speaking" = "Speaking...";
+"presence.sleeping" = "Bedtime mode";
+"presence.with_you" = "Here with you";
+"presence.waking" = "Waiting for her";
+
+/* Call */
+"call.near_pc" = "At Desk";
+"call.unmute" = "Unmute";
+"call.mute" = "Mute";
+"call.speaker" = "Speaker";
+"call.hang_up" = "Hang Up";
+"call.need_wifi" = "Connect over Wi-Fi for live voice; you can send voice clips for now";
+"call.need_pc" = "Not connected to your computer yet";
+"call.stop_relay_first" = "Turn off USB headphone relay before starting live voice";
+"call.stop_sleep_first" = "Stop bedtime audio before starting live voice";
+"call.mic_denied" = "Microphone permission is required for voice";
+
+/* Chat & Camera */
+"chat.shortcut.settings" = "Settings";
+"chat.welcome" = "Say anything whenever you are ready.";
+"chat.composing_voice" = "Putting words together...";
+"chat.quick.type" = "Type";
+"chat.input_placeholder" = "Say something to her...";
+"chat.dismiss_keyboard" = "Hide keyboard";
+"chat.back_to_latest" = "Back to latest";
+"chat.hold_listening" = "Listening, release to send...";
+"chat.send" = "Send";
+"chat.take_photo" = "Photo";
+"chat.bubble.open_link" = "Open Link";
+"chat.bubble.unrecognized_voice" = "Your voice was not recognized clearly";
+"chat.record.release_cancel" = "Release to cancel";
+"chat.record.mic_failed" = "Could not open the microphone. Please try again.";
+"chat.record.mic_denied" = "Microphone permission is off. Enable Microphone for Wife in iPhone Settings.";
+"chat.record.too_short" = "Too short — hold and try again";
+"camera.sheet_title" = "Show Her";
+"camera.sheet_hint" = "Take a photo of what you see, or choose from your album";
+"camera.pick_album" = "From Album";
+
+/* Relay & Spatial Audio */
+"relay.toggle_usb" = "Route PC audio to headphones over USB";
+"posture.desk" = "Seated";
+"posture.bed" = "Lying Down";
+"relay.via.bluetooth" = "Bluetooth";
+"relay.via.wireless" = "Wi-Fi";
+"relay.via.usb" = "USB";
+"relay.activity.sleep" = " · Bedtime audio";
+"relay.activity.playing" = " · Playing in headphones";
+"relay.status.interrupted" = "Interrupted by system; paused";
+"relay.status.off" = "Off";
+"relay.status.preparing" = "Preparing USB headphone relay";
+"relay.status.turn_head" = "Put on your headphones and gently turn your head to retry";
+"relay.status.room_aligned" = "Room direction aligned";
+"relay.status.calibrate_first" = "Set current direction as front first";
+"relay.status.move_phone_away" = "Hold the phone slightly farther away and retry";
+"relay.status.recording_paused" = "Holding to talk; relay resumes on release";
+"relay.status.paused" = "Audio relay paused";
+"relay.status.headphone_changed" = "Headphones changed; paused";
+"relay.status.open_failed" = "Could not open headphone audio";
+"relay.status.ready_preparing" = "Headphones ready; preparing PC audio";
+"relay.status.open_failed_reconnect" = "Could not open headphone audio. Please reconnect.";
+"relay.status.usb_ready" = "Connected over USB. Ready to enable PC audio relay.";
+"relay.status.pc_interrupted" = "PC audio interrupted; relay paused";
+"relay.wait_headphones" = "Starts automatically once headphones connect";
+"relay.headphones_disconnected" = "Headphones disconnected";
+
+/* Audio & Sensors */
+"mic.format_failed" = "Unsupported microphone format (%@)";
+"audio.in_use" = "Audio is already in use by another feature";
+"audio.builtin_mic_failed" = "Could not switch to the built-in iPhone microphone";
+"health.motion_denied" = "Motion & Fitness permission is off. Enable it for Wife in iPhone Settings.";
+"location.denied" = "Location permission is off. Enable Location for Wife in iPhone Settings.";
+"location.prefix" = "Location: %@";
+"location.coords" = "Location: %.4f, %.4f";
+
+/* Thin-Terminal Settings (5 Groups) */
+"settings.title" = "Settings";
+"settings.close" = "Close Settings";
+"settings.host_disabled" = "Disabled on PC";
+"settings.banner.host_home" = "Home Computer";
+"settings.banner.host_unpaired" = "No Computer Paired";
+"settings.banner.pc_owner_note" = "Character profile and memories are managed on your PC.";
+
+"settings.group.desktop" = "PC Connection";
+"settings.group.audio" = "Audio & Headphones";
+"settings.group.shortcuts" = "Quick Wake";
+"settings.group.vitals" = "Phone Sensor Sync";
+"settings.group.appearance" = "Terminal Appearance";
+
+"settings.connection.status" = "Current Status";
+"settings.connection.paired_pc" = "Paired Computer";
+"settings.connection.pc_fallback" = "My Computer";
+"settings.connection.via" = "Link";
+"settings.connection.latency" = "Latency";
+"settings.connection.latency_ms" = "%d ms";
+"settings.connection.lan_direct" = "Home Direct";
+"settings.connection.away_reconnect" = "Away Auto-Reconnect";
+"settings.connection.rescan_qr" = "Scan QR to Re-pair";
+"settings.connection.unpair" = "Unpair";
+"settings.connection.unpair_confirm_title" = "Unpair from this computer?";
+"settings.hotspot.toggle" = "Block PC internet over hotspot";
+
+"settings.mail.heading" = "Away Address Recovery";
+"settings.mail.synced_label" = "Synced Email";
+"settings.mail.checking" = "Checking...";
+"settings.mail.check_now" = "Check for New Address";
+"settings.mail.edit" = "Edit Email";
+"settings.mail.address_placeholder" = "Email address";
+"settings.mail.password_placeholder" = "App password";
+"settings.mail.imap_host" = "IMAP host";
+"settings.mail.tls_port" = "TLS port";
+"settings.mail.save" = "Save";
+
+"settings.audio.summary_format" = "%@ · %@";
+"settings.audio.output_section" = "Output Device";
+"settings.audio.output_headphones" = "Bluetooth / Wired Headphones";
+"settings.audio.output_earpiece" = "Phone Earpiece";
+"settings.audio.output_speaker" = "Speaker";
+"settings.audio.short_headphones" = "Headphones";
+"settings.audio.short_earpiece" = "Earpiece";
+"settings.audio.short_speaker" = "Speaker";
+"settings.audio.listening_section" = "Headphones & Feedback";
+"settings.audio.head_gestures" = "Headphone Nod / Shake Replies";
+"settings.audio.spatial" = "Spatial Audio";
+"settings.audio.haptics" = "Haptics";
+"settings.appearance.voice_replies" = "Spoken Voice Replies";
+"settings.audio.default_voice_section" = "Default Voice Button State";
+
+"settings.shortcuts.action_button" = "Action Button";
+"settings.shortcuts.lock_buttons" = "Lock Screen Bottom Quick Buttons";
+"settings.shortcuts.lock_left" = "Bottom Left Button";
+"settings.shortcuts.lock_right" = "Bottom Right Button";
+"settings.shortcuts.back_tap" = "Back Tap";
+"settings.shortcuts.dynamic_island" = "Dynamic Island";
+"settings.shortcuts.lock_live_activity" = "Lock Screen Live Activity";
+"settings.shortcuts.standby" = "StandBy Nightstand";
+
+"settings.vitals.count_summary" = "%d enabled";
+"settings.vitals.sleep" = "Sleep & Routine";
+"settings.vitals.heart_rate" = "Heart Rate";
+"settings.vitals.steps" = "Steps & Activity";
+"settings.vitals.battery_screen" = "Battery & Screen";
+"settings.vitals.location" = "Away Location Sharing";
+"settings.vitals.footer" = "Only syncs enabled items to your home PC. Turn off anytime.";
+
+"settings.appearance.theme_section" = "Theme";
+"settings.appearance.icon_section" = "2D App Icon Style";
+"settings.appearance.icon_auto" = "Auto";
+"settings.appearance.icon_dark" = "Dark";
+"settings.appearance.icon_light" = "Light";
+
+/* Notes, Delivery, Mail & Address */
+"note.headphone_sleep_stopped" = "Headphones disconnected; bedtime audio stopped";
+"note.clear_chat_failed" = "Could not clear chat history";
+"input.wait_stt" = "Your computer is still catching up on voice; it will retry automatically";
+"input.wait_text" = "Delivered to your computer; it will retry automatically";
+"input.rejected" = "Your computer did not accept this message";
+"heard.empty" = "Could not hear that clearly. Please try again.";
+"notify.share_link" = "Shared with you: %@";
+"note.message_too_long" = "Message exceeds 8,000 characters. Please split it up.";
+"note.camera_denied" = "Camera permission is off. Enable Camera for Wife in iPhone Settings.";
+"note.connect_first_name" = "Connect to your computer and wait for her name to appear first";
+"note.save_failed" = "Could not save this message. Check available phone storage.";
+"note.connect_first" = "Connect to her on your computer first";
+"note.sleep_unavailable" = "Bedtime audio is unavailable right now";
+"note.audio_open_failed" = "Could not open audio. Please try again.";
+"mail.save_failed" = "Could not save email settings. Please try again.";
+"mail.cleared" = "Local email configuration cleared.";
+"mail.synced" = "Synced email configuration from your computer.";
+"mail.saved" = "Email configuration saved.";
+"mail.checking" = "Checking mailbox...";
+"mail.not_found" = "No usable address found. Check email settings and PC sync.";
+"address.repairing" = "Detected pairing code; re-pairing...";
+"address.pair_first" = "Please scan the pairing code on your computer first.";
+"address.invalid" = "This address code does not belong to the current pairing or has expired.";
+"address.updated" = "Address updated.";
+
+/* App Intents & Widgets */
+"intent.wake.title" = "Wake";
+"intent.wake.description" = "Open Wife in continuous listening mode.";
+"intent.wake.short" = "Wake";
+"intent.hold.title" = "Hold to Talk";
+"intent.hold.description" = "Open Wife ready for hold-to-talk voice.";
+"intent.type.title" = "Quick Type";
+"intent.type.description" = "Open Wife with the keyboard ready.";
+"intent.type.short" = "Quick Type";
+"intent.photo.title" = "Quick Photo";
+"intent.photo.description" = "Open camera to share a moment with her.";
+"intent.photo.short" = "Quick Photo";
+"intent.mute.title" = "Mute Voice";
+"intent.mute.description" = "Switch Wife voice to quiet muted mode.";
+"intent.mute.short" = "Mute";
+"intent.toggle_voice.title" = "Toggle Voice";
+"intent.toggle_voice.description" = "Switch Wife voice between listening and muted.";
+"widget.standby.title" = "Wife";
+"widget.standby.description" = "Quiet nightstand presence for StandBy mode.";
+"widget.lock_left.title" = "Wife Wake";
+"widget.lock_left.description" = "Wake voice from Lock Screen or Control Center.";
+"widget.lock_right.title" = "Wife Photo";
+"widget.lock_right.description" = "Take a photo to share with her from Lock Screen.";
+"widget.voice.title" = "Wife Type";
+"widget.voice.description" = "Jump straight into typing with her.";

@@ -1,0 +1,13 @@
+{
+  "ja_fact_content": "玄関の引き出しの一番上に鎮痛剤を移した",
+  "ja_fact_entities": ["鎮痛剤", "玄関"],
+  "ja_fact_cues": "頭痛 薬",
+  "ja_fact_cue_token": "頭痛",
+  "zh_source_word": "原话",
+  "ja_profile_update": "ホットラテ派",
+  "ja_history_marker": "以前のイメージ",
+  "zh_assumed_marker": "以为他",
+  "zh_to_remember": "要记的",
+  "zh_long_term_fact": "长期事实",
+  "now_zh": "2026-12-23 星期三 下午 15:49"
+}

@@ -1,0 +1,13 @@
+{
+  "name": "小祈",
+  "address": "亲爱的",
+  "language": "中文",
+  "personality": "温柔认真",
+  "background": "住在电脑里陪他打游戏",
+  "ref_text": "早安呀",
+  "invalid_card": "性格：温柔",
+  "catalog_json": "{\"scenes\":[{\"id\":\"greet\",\"lines\":[{\"text\":\"早安\",\"spoken_text\":\"早安呀\",\"audio\":\"clips/hi.wav\"},{\"text\":\"缺失\",\"audio\":\"clips/missing.wav\"}]}]}",
+  "greet_text": "早安",
+  "greet_spoken": "早安呀",
+  "missing_text": "缺失"
+}

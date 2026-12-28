@@ -1,0 +1,11 @@
+{
+  "usb_mic": "麦克风 (USB Audio)",
+  "airpods_2": "耳机 (2- AirPods Pro 3 - Find My)",
+  "airpods_query": "耳机 (AirPods Pro 3)",
+  "missing_mic": "不存在的麦克风",
+  "cue_whisper": "他压低声音轻声说",
+  "cue_loud": "他拔高声音急促地说",
+  "cue_hesitant": "他说话断断续续、慢吞吞地说",
+  "cue_breath_slow": "呼吸渐渐慢而均匀",
+  "cue_breath_rapid": "呼吸明显变沉变急"
+}

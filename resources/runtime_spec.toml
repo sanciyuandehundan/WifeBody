@@ -1,0 +1,339 @@
+# Single-source runtime specification for wife-mind budgets, decay half-lives,
+# habituation curves, recall caps, slot quantization, and consolidation limits.
+# Embedded into wife-mind via include_str! with zero scattered magic constants.
+
+[recall]
+max_recall_items = 6
+max_lived_recall = 2
+max_web_recall = 2
+max_own_recall = 0
+sensory_at_most = 12
+link_threshold = 0.55
+links_at_most = 24
+silence_bm25_floor = 0.55
+silence_dense_floor = 0.08
+primary_bm25_min = 0.65
+primary_dense_min = 0.14
+cross_modal_text_to_image = 0.67
+cross_modal_text_to_audio = 0.665
+cross_modal_image_to_image = 0.91
+cross_modal_audio_to_audio = 0.96
+cross_modal_media_to_text = 0.70
+temporal_link_window_secs = 1800.0
+ppr_alpha = 0.38
+rrf_k = 20.0
+event_drilldown_default_radius = 3
+gemma_threshold_low = 0.52
+gemma_threshold_mid = 0.56
+gemma_threshold_high = 0.58
+
+[memory_decay]
+half_life_days = 30.0
+fade_days = 7.0
+faded_threshold = 0.1
+web_search_days = 30.0
+felt_after_secs = 3600.0
+reinforcement_step = 0.25
+reinforcement_max = 4.0
+reconsolidation_decay_rate = 0.08
+emotion_peak_decay_rate = 0.05
+
+[habituation]
+decay_k = 0.45
+min_arousal_floor = 0.08
+novelty_recovery = 0.18
+recovery_half_life_secs = 604800.0
+valence_ema_alpha = 0.35
+max_source_event_ids = 16
+max_active_attitudes = 6
+match_cosine_threshold = 0.60
+
+[reflection]
+gap_secs = 3600.0
+min_user_turns = 3
+max_tries = 3
+part_char_budget = 12000
+known_recent_limit = 32
+known_candidate_limit = 64
+understanding_max_confirmed = 48
+understanding_max_per_facet = 16
+understanding_max_total_chars = 2400
+profile_consolidate_gap_secs = 21600.0
+profile_consolidate_min_talks = 3
+profile_events_limit = 512
+profile_memories_limit = 192
+profile_char_budget = 32000
+
+[consolidation]
+tentative_prune_days = 14.0
+max_slices_per_theme = 16
+max_duplicate_candidates = 32
+min_slices_for_theme = 2
+
+[epoch]
+daily_soft_watermark = 72000
+daily_hard_watermark = 96000
+daily_keep_recent = 48000
+game_soft_watermark = 18000
+game_hard_watermark = 24000
+game_keep_recent = 12000
+silence_gap_secs = 300.0
+max_episodic_bridge_chars = 2400
+max_episodic_bridge_segments = 4
+
+[slots]
+steps_small_band = 500
+steps_large_band = 1000
+steps_large_threshold = 2000
+posture_bucket_1_secs = 60
+posture_bucket_2_secs = 300
+posture_bucket_3_secs = 900
+posture_bucket_4_secs = 1800
+posture_bucket_5_secs = 3600
+
+[daily_slices]
+max_slices = 48
+max_total_chars = 6000
+max_total_tokens = 2048
+max_pinned_care = 12
+
+[emotions]
+afterglow_half_life_secs = 720.0
+afterglow_render_min = 0.15
+inertia_peak_min = 0.55
+inertia_min_secs = 480.0
+inertia_max_secs = 1200.0
+sleepiness_render_min = 0.25
+posture_hold_secs = 180.0
+
+[thinking]
+here_secs = 120.0
+away_secs = 1800.0
+playing_hold_secs = 10800.0
+hush_secs = 1800.0
+told_within_secs = 21600.0
+soon_secs = 1800.0
+long_game_secs = 3600.0
+screen_fresh_secs = 600.0
+seen_for_secs = 3600.0
+go_on_max_added = 2
+
+[senses_screen]
+glance_cooldown_secs = 30.0
+vlm_budget_chars = 600
+ocr_max_lines = 48
+diff_min_change_ratio = 0.06
+dark_luma_threshold = 14.0
+
+[senses_camera]
+dark_luma_threshold = 14.0
+micro_expr_cooldown_secs = 12.0
+micro_expr_min_confidence = 0.55
+person_behind_cooldown_secs = 45.0
+
+[senses_mic_voice]
+speaker_threshold_default = 0.60
+speaker_threshold_min = 0.45
+speaker_threshold_max = 0.80
+auto_vp_collect_cooldown_secs = 120.0
+max_auto_voiceprints = 12
+min_voiced_secs = 0.8
+vad_chunk_samples = 512
+barge_in_fade_out_ms = 12
+
+[senses_pc_audio]
+gist_window_secs = 24.0
+gist_char_budget = 420
+gist_max_lines = 8
+ced_gate_min_prob = 0.25
+loopback_flush_secs = 4.0
+
+[senses_ambient]
+vocal_window_secs = 18.0
+breathing_window_secs = 8.0
+third_person_hold_secs = 60.0
+diarizer_cluster_threshold = 0.62
+max_roommate_clusters = 6
+narration_max_sim = 0.42
+ema_alpha = 0.25
+min_duration_secs = 0.35
+
+[senses_desktop_os]
+fg_window_dwell_secs = 1.5
+micro_poll_interval_ms = 250
+salience_cooldown_secs = 15.0
+away_idle_secs = 180.0
+gpu_sample_interval_secs = 2.0
+
+[senses_mobile]
+head_pose_max_age_ms = 350
+telemetry_stale_secs = 300.0
+geofence_hysteresis_m = 40.0
+
+[senses_game_world]
+delta_token_budget = 256
+delta_char_budget = 900
+min_emit_interval_secs = 1.0
+
+[subconscious]
+proust_flash_threshold = 0.68
+novelty_attention_threshold = 0.62
+third_person_privacy_hold_secs = 60.0
+emotion_push_interval_ms = 200
+habituation_arousal_floor = 0.08
+
+[mind_loop]
+post_turn_max_concurrency = 2
+post_turn_queue_cap = 32
+proactive_tick_secs = 5.0
+reflection_check_secs = 60.0
+consolidation_check_secs = 300.0
+archive_idle_secs = 20.0
+
+[vram]
+switch_cooldown_secs = 30.0
+game_enter_secs = 8.0
+pressure_enter_secs = 12.0
+recover_hold_secs = 25.0
+poll_interval_secs = 5.0
+
+[spatiotemporal]
+checkpoint_interval_secs = 900.0
+max_semantic_anchors = 16
+max_comparison_anchors = 6
+max_anchor_chars = 320
+max_condenser_chars = 420
+semantic_stagnation_min_secs = 3600.0
+semantic_max_anchor_age_secs = 10800.0
+semantic_min_salience = 0.65
+semantic_cooldown_secs = 7200.0
+lighting_window_secs = 7200.0
+lighting_max_samples = 256
+lighting_bright_baseline_min = 75.0
+lighting_dim_luma_max = 55.0
+lighting_min_luma_drop = 30.0
+lighting_dim_persist_secs = 1200.0
+lighting_recover_luma_min = 70.0
+lighting_light_on_jump = 25.0
+lighting_cooldown_secs = 7200.0
+posture_sedentary_min_secs = 3600.0
+posture_standup_centroid_shift = 0.14
+posture_standup_structural_diff = 0.65
+posture_break_reset_secs = 45.0
+posture_absence_reset_secs = 120.0
+posture_reset_min_samples = 2
+posture_cooldown_secs = 5400.0
+screen_stagnation_min_secs = 1800.0
+screen_cooldown_secs = 3600.0
+desktop_dwell_min_secs = 5400.0
+desktop_cooldown_secs = 5400.0
+pc_audio_loop_min_secs = 2700.0
+pc_audio_silence_min_secs = 3600.0
+pc_audio_cooldown_secs = 5400.0
+ambient_persist_min_secs = 1800.0
+ambient_vocal_window_secs = 1800.0
+ambient_vocal_min_count = 3
+ambient_cooldown_secs = 3600.0
+mic_fatigue_window_secs = 2400.0
+mic_fatigue_min_count = 3
+mic_fatigue_min_span_secs = 900.0
+mic_cooldown_secs = 5400.0
+mobile_dark_room_min_secs = 1200.0
+mobile_hr_drift_min_secs = 600.0
+mobile_posture_min_secs = 3600.0
+mobile_cooldown_secs = 5400.0
+game_stuck_min_secs = 1800.0
+game_marathon_min_secs = 5400.0
+game_cooldown_secs = 5400.0
+user_active_fresh_secs = 300.0
+screen_active_stale_secs = 120.0
+pc_audio_active_stale_secs = 120.0
+ambient_active_stale_secs = 180.0
+game_active_stale_secs = 600.0
+observation_ttl_secs = 1800.0
+salience_ambient_darkening = 0.68
+salience_ambient_darkening_drop_scale = 120.0
+salience_ambient_darkening_drop_max = 0.25
+care_ambient_darkening = 0.78
+salience_posture_base = 0.66
+salience_posture_slope = 0.14
+salience_posture_max = 0.95
+care_posture = 0.80
+care_semantic_change = 0.70
+care_semantic_persistence = 0.82
+salience_screen_stagnation = 0.68
+care_screen_stagnation = 0.65
+salience_desktop_dwell = 0.72
+care_desktop_dwell = 0.76
+salience_pc_audio_silence = 0.62
+care_pc_audio_silence = 0.55
+salience_pc_audio_loop = 0.66
+care_pc_audio_loop = 0.58
+salience_ambient_persistence = 0.64
+care_ambient_persistence = 0.55
+salience_ambient_vocal_fatigue = 0.78
+care_ambient_vocal_fatigue = 0.85
+salience_voice_fatigue = 0.79
+care_voice_fatigue = 0.86
+salience_mobile_dark_room = 0.75
+care_mobile_dark_room = 0.78
+salience_mobile_hr_drift = 0.80
+care_mobile_hr_drift = 0.86
+salience_mobile_posture = 0.72
+care_mobile_posture = 0.75
+salience_game_stuck = 0.68
+care_game_stuck = 0.64
+salience_game_marathon = 0.71
+care_game_marathon = 0.72
+
+[external_attention]
+max_foreground_slots = 8
+max_spatiotemporal_focus = 3
+min_foreground_salience = 0.25
+proactive_wake_threshold = 0.65
+proactive_cooldown_secs = 900.0
+recency_half_life_secs = 180.0
+weight_recency = 0.25
+weight_novelty_persistence = 0.25
+weight_semantic_sim = 0.20
+weight_intuition_delta = 0.15
+weight_care_priority = 0.15
+live_emotion_intuition_scale = 0.45
+fresh_novelty_window_secs = 60.0
+fresh_novelty_score = 0.90
+stale_novelty_scale = 0.15
+stale_novelty_cap = 0.35
+domain_care_boost_scale = 0.85
+st_recency_half_life_mult = 3.0
+st_recency_half_life_min_secs = 60.0
+st_query_sim_floor = 0.30
+st_care_intuition_scale = 0.65
+affective_micro_expr = 0.72
+affective_vocal_urgent = 0.78
+affective_vocal_general = 0.55
+affective_hr_spike = 0.85
+affective_hr_elevated = 0.58
+affective_audio_loud = 0.75
+affective_head_micro = 0.65
+affective_phone_night = 0.60
+affective_default = 0.10
+care_hr_spike = 0.92
+care_hr_elevated = 0.68
+care_audio_loud = 0.84
+care_vocal_urgent = 0.82
+care_vocal_general = 0.60
+care_micro_expr = 0.72
+care_head_micro = 0.70
+care_phone_night = 0.70
+care_camera_scene = 0.48
+care_screen_vision = 0.45
+care_screen_ocr = 0.40
+care_screen_delta = 0.35
+care_pc_audio = 0.35
+care_passive_stopped = 0.08
+care_ambient_quiet = 0.06
+care_steps = 0.12
+care_phone_power = 0.10
+care_earbud = 0.12
+care_motion = 0.15
+care_default = 0.25

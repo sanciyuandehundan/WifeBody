@@ -1,0 +1,73 @@
+# Build artifacts
+**/__pycache__/
+**/.pytest_cache/
+.ruff_cache/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+build_*/
+dist_*/
+
+# Virtual environments and local runtimes
+**/.venv/
+venv/
+env/
+.env
+runtime/
+/tools/
+
+# Local runtime data directories
+**/data/
+downloads/
+
+# External engines fetched locally (not tracked)
+/engines/
+
+# IDE and editor files
+.vscode/
+.idea/
+.claude/
+.codex/
+.agents/
+.kilo/
+*.swp
+*.swo
+
+# OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs, packaging outputs, and temporary scratch directories
+*.log
+*.spec
+!wife_icon.ico
+Wife*.exe
+Wife.exe.backup-*
+.codex_tmp/
+.codex_voice_tmp/
+# Local reference documents (not tracked)
+*.docx
+
+# Privacy and personal credential/biometric data (never commit)
+*cookies*
+*.cookies
+*voiceprint*
+
+# Model weights and experiment outputs (large local assets)
+models/
+output/
+
+# AppHome portable runtime directories (never commit personal voiceprints or caches)
+speakers/
+cache/
+logs/
+/addons/
+config/
+
+# Rust build outputs
+/target/
+/target_*/
+
