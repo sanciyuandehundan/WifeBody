@@ -101,6 +101,8 @@ struct RenderRequest {
     history: Vec<HistoryTurnInput>,
     capabilities: Option<Vec<CapabilityId>>,
     structured_slots: Vec<StructuredSlotInput>,
+    #[serde(default)]
+    spatiotemporal_cues: Vec<wife_mind::slots::SpatiotemporalCue>,
     recalled_memories_v5: Vec<RecalledMemV5>,
     transient_events: Vec<String>,
     beat_mode: Option<BeatMode>,
@@ -142,6 +144,7 @@ impl Default for RenderRequest {
             history: Vec::new(),
             capabilities: None,
             structured_slots: Vec::new(),
+            spatiotemporal_cues: Vec::new(),
             recalled_memories_v5: Vec::new(),
             transient_events: Vec::new(),
             beat_mode: None,
@@ -750,7 +753,7 @@ fn render_with_ctx(
             now,
         },
         attention_focus_slots: None,
-        spatiotemporal_cues: Vec::new(),
+        spatiotemporal_cues: req.spatiotemporal_cues.clone(),
     });
 
     let messages: Vec<MessageOut> = assembled
@@ -1510,6 +1513,98 @@ mod tests {
             assert!(
                 render_with_ctx(&retired_req, &ctx).is_err(),
                 "retired her_lang={retired} must be rejected"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn spatiotemporal_cues_render_pure_ja_neutral_facts_without_english_leak() -> Result<()> {
+        let ctx = wife_i18n::LocaleContext::default();
+        let her_view = ctx.her();
+
+        // Omitting spatiotemporal_cues preserves default empty Vec for full backwards compatibility.
+        let baseline_req: RenderRequest = serde_json::from_value(json!({
+            "her_lang": "ja",
+            "his_lang": "zh",
+            "beat_mode": "proactive",
+            "user_text": "",
+            "needs_full_snapshot": true
+        }))?;
+        assert!(baseline_req.spatiotemporal_cues.is_empty());
+        let baseline_resp = render_with_ctx(&baseline_req, &ctx)?;
+        let baseline_l5 = &baseline_resp.messages.last().expect("baseline L5").content;
+
+        // Passing spatiotemporal_cues renders localized neutral Japanese facts from locales/ja/prompt_slots.toml.
+        let cues_req: RenderRequest = serde_json::from_value(json!({
+            "her_lang": "ja",
+            "his_lang": "zh",
+            "beat_mode": "proactive",
+            "user_text": "",
+            "needs_full_snapshot": true,
+            "spatiotemporal_cues": [
+                { "kind": "ambient_darkening", "mins": 45 },
+                { "kind": "prolonged_still_posture", "mins": 90 },
+                { "kind": "voice_fatigue_persistence", "count": 3, "mins": 25 }
+            ]
+        }))?;
+        assert_eq!(cues_req.spatiotemporal_cues.len(), 3);
+        let resp = render_with_ctx(&cues_req, &ctx)?;
+        let l5 = &resp.messages.last().expect("rendered L5").content;
+
+        let expected_lines = [
+            her_view.fmt_spatiotemporal_ambient_darkening(45).into_string(),
+            her_view.fmt_spatiotemporal_prolonged_still_posture(90).into_string(),
+            her_view.fmt_spatiotemporal_voice_fatigue_persistence(3, 25).into_string(),
+        ];
+
+        let snapshot_header = format!("[{}]\n", her_view.text(wife_i18n::PromptKey::SectionSnapshot).as_str());
+        let snapshot_start = l5
+            .find(&snapshot_header)
+            .expect("rendered L5 must contain localized snapshot section");
+        let after_header = &l5[snapshot_start + snapshot_header.len()..];
+        let snapshot_body = after_header
+            .split("\n[")
+            .next()
+            .unwrap_or(after_header);
+        let snapshot_lines: Vec<&str> = snapshot_body.lines().collect();
+        assert_eq!(snapshot_lines.len(), expected_lines.len());
+
+        for expected in &expected_lines {
+            assert!(!expected.is_empty());
+            assert!(
+                !expected.bytes().any(|b| b.is_ascii_alphabetic()),
+                "expected pure Japanese spatiotemporal line had ASCII letters: {expected:?}"
+            );
+            assert!(
+                !baseline_l5.contains(expected.as_str()),
+                "baseline render without cues must not include {expected:?}"
+            );
+            assert!(
+                snapshot_body.contains(expected.as_str()),
+                "L5 snapshot missing rendered Japanese spatiotemporal cue {expected:?}:\n{l5}"
+            );
+        }
+
+        // Snapshot body containing only these Japanese cues must have zero ASCII/English leaks.
+        assert!(
+            !snapshot_body.bytes().any(|b| b.is_ascii_alphabetic()),
+            "ASCII/English leak found in Japanese spatiotemporal snapshot section:\n{snapshot_body}"
+        );
+        for english_leak in [
+            "ambient_darkening",
+            "prolonged_still_posture",
+            "voice_fatigue_persistence",
+            "spatiotemporal",
+            "minutes",
+            "darkening",
+            "posture",
+            "fatigue",
+        ] {
+            assert!(
+                !l5.contains(english_leak),
+                "English leak {english_leak:?} found in rendered L5:\n{l5}"
             );
         }
 

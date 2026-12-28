@@ -90,8 +90,8 @@ struct WifeLiveActivityWidget: Widget {
                             .foregroundStyle(isVoiceOn ? Color(red: 1.0, green: 0.976, blue: 0.969) : Color(red: 0.91, green: 0.43, blue: 0.65))
                             .frame(width: 44, height: 44)
                             .background(
-                                Group {
-                                    if isVoiceOn {
+                                isVoiceOn
+                                    ? AnyShapeStyle(
                                         LinearGradient(
                                             colors: [
                                                 Color(red: 0.97, green: 0.65, blue: 0.55),
@@ -101,10 +101,8 @@ struct WifeLiveActivityWidget: Widget {
                                             startPoint: .topLeading,
                                             endPoint: .bottomTrailing
                                         )
-                                    } else {
-                                        Color(red: 0.91, green: 0.43, blue: 0.65).opacity(0.22)
-                                    }
-                                },
+                                    )
+                                    : AnyShapeStyle(Color(red: 0.91, green: 0.43, blue: 0.65).opacity(0.22)),
                                 in: Circle()
                             )
                     }
