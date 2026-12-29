@@ -540,8 +540,8 @@ impl ThinkingScheduler {
                                 attach_screen: false,
                                 route: None,
                                 voice: true,
-                                pending_care: None,
                                 expected_owner: wake.owner,
+                                ..Default::default()
                             });
                         }
                     } else {
@@ -554,7 +554,7 @@ impl ThinkingScheduler {
                             let due = active.threads.due(Some(now), true);
                             if let Some(th) = due.first() {
                                 let note = life::due_trigger(th);
-                                let outcome = mind_w.run_proactive_turn(ProactiveTurnRequest {
+                                let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
                                     beat_mode: BeatMode::Proactive,
                                     trigger_note: note,
                                     reason: "due_thread".into(),
@@ -563,13 +563,9 @@ impl ThinkingScheduler {
                                     route: None,
                                     voice: true,
                                     pending_care: None,
+                                    due_thread_id: Some(th.id),
                                     expected_owner: Some(Arc::clone(&owner)),
                                 });
-                                if outcome.is_ok_and(|o| !o.interrupted && matches!(o.played.as_str(), "full" | "text")) {
-                                    if let Ok(_commit) = owner.commit() {
-                                        active.threads.mark_asked(&[th.id], Some(now));
-                                    }
-                                }
                             } else if policy.allows_proactive(&user_state, local_hour) {
                                 let tz_offset = active.tz.local_minus_utc();
                                 if let Some(care) = daily_slices::peek_pending_care_followup(
@@ -588,6 +584,7 @@ impl ThinkingScheduler {
                                         voice: true,
                                         pending_care: Some(care),
                                         expected_owner: Some(Arc::clone(&owner)),
+                                        ..Default::default()
                                     });
                                 } else if let Some(offer) =
                                     life::PersonalActivity::pending(&active.db, now, policy.her_life_enabled)
@@ -604,8 +601,8 @@ impl ThinkingScheduler {
                                             attach_screen: false,
                                             route: None,
                                             voice: true,
-                                            pending_care: None,
                                             expected_owner: Some(Arc::clone(&owner)),
+                                            ..Default::default()
                                         });
                                     }
                                 } else {
@@ -620,8 +617,8 @@ impl ThinkingScheduler {
                                             attach_screen: wake.attach_screen,
                                             route: None,
                                             voice: wake.beat_mode != BeatMode::Silent,
-                                            pending_care: None,
                                             expected_owner: Some(owner),
+                                            ..Default::default()
                                         });
                                     }
                                 }
@@ -714,8 +711,8 @@ impl BoundedLoopScheduler {
                     attach_screen: false,
                     route: None,
                     voice: true,
-                    pending_care: None,
                     expected_owner: item.owner,
+                    ..Default::default()
                 });
             },
         )

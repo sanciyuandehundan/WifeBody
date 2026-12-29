@@ -393,6 +393,7 @@ pub trait AudioSink: Send + Sync {
         false
     }
     fn cancel_turn(&self, _turn: i64) {}
+    fn finish_turn(&self, _turn: i64, _completed: bool) {}
     fn stop(&self);
 }
 

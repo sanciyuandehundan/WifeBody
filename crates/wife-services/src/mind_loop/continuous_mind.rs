@@ -85,7 +85,9 @@ use crate::outputs::voice::sleep_ambience_dsp::{
     BedtimePhase, BedtimeSignals, BedtimeStateMachine,
 };
 use crate::outputs::voice::spatial_presence::{BodyPlanInput, Presence};
-use crate::outputs::voice::voice_out::{PlaybackSettlement, TranslationCommit, VoiceOutPipeline};
+use crate::outputs::voice::voice_out::{
+    PlaybackSettlement, RemotePlaybackReceipt, TranslationCommit, VoiceOutPipeline,
+};
 use crate::outputs::{ExpressionEvent, OutputRegistry};
 use crate::senses::world_state::{Activation, FrameSource, HerBodyStateInput, LiveWorld, SleepCompanionState};
 use crate::mind_loop::inbox::Inbox;
@@ -249,6 +251,7 @@ pub struct ProactiveTurnRequest {
     pub route: Option<TurnRoute>,
     pub voice: bool,
     pub pending_care: Option<daily_slices::PendingCareFollowup>,
+    pub due_thread_id: Option<i64>,
     pub expected_owner: Option<Arc<Activation>>,
 }
 
@@ -263,6 +266,7 @@ impl Default for ProactiveTurnRequest {
             route: None,
             voice: true,
             pending_care: None,
+            due_thread_id: None,
             expected_owner: None,
         }
     }
@@ -371,6 +375,7 @@ struct MindLoopState {
     owner: Arc<Activation>,
     mind: Arc<Mind>,
     epoch: ContextEpochState,
+    epoch_mutation_seq: u64,
     route: TurnRoute,
     pending_voice: Option<(String, UserInputOptions)>,
     bedtime: BedtimeStateMachine,
@@ -391,6 +396,7 @@ impl MindLoopState {
             owner,
             mind,
             epoch,
+            epoch_mutation_seq: 0,
             route: TurnRoute::default(),
             pending_voice: None,
             bedtime: BedtimeStateMachine::new(),
@@ -453,6 +459,7 @@ struct PreparedTurn {
     emitted_memory_ids: Vec<i64>,
     surfaced_spatiotemporal: Vec<(SenseDomain, String)>,
     pending_care: Option<daily_slices::PendingCareFollowup>,
+    due_thread_id: Option<i64>,
     approx_total_tokens: usize,
     is_proactive: bool,
 }
@@ -496,7 +503,7 @@ struct InterruptedTurnInput<'a> {
 struct TurnSnapshot {
     mind: Arc<Mind>,
     epoch: ContextEpochState,
-    base_epoch_id: u64,
+    base_epoch_mutation_seq: u64,
     route: TurnRoute,
 }
 
@@ -607,11 +614,34 @@ struct PendingDeliveryCommit {
     emitted_memory_ids: Vec<i64>,
     surfaced_spatiotemporal: Vec<(SenseDomain, String)>,
     pending_care: Option<daily_slices::PendingCareFollowup>,
+    due_thread_id: Option<i64>,
     approx_total_tokens: usize,
     is_proactive: bool,
     first_event_id: Option<i64>,
     now: f64,
     progress: Mutex<DeliveryCommitState>,
+}
+
+struct EpochCompactionJob<'a> {
+    owner: Arc<Activation>,
+    mind: Arc<Mind>,
+    brain: Arc<dyn BrainClient>,
+    state_arc: Arc<Mutex<MindLoopState>>,
+    epoch_counter: Arc<AtomicU64>,
+    post_turn: &'a PostTurnExecutor,
+    his_lang: Lang,
+    now: f64,
+}
+
+struct PostTurnJob<'a> {
+    post_turn: &'a PostTurnExecutor,
+    brain: Arc<dyn BrainClient>,
+    tools: Arc<dyn ToolExecutorBackend>,
+    tool_ctx: ToolContext,
+    outputs: Arc<OutputRegistry>,
+    world: Arc<LiveWorld>,
+    his_lang: Lang,
+    payload: PostTurnPayload,
 }
 
 impl PendingDeliveryCommit {
@@ -671,6 +701,9 @@ impl PendingDeliveryCommit {
                 let tz_offset = self.mind.tz.local_minus_utc();
                 daily_slices::mark_care_followed_up(&self.mind.db, care, self.now, tz_offset);
             }
+            if let Some(tid) = self.due_thread_id {
+                self.mind.threads.mark_asked(&[tid], Some(self.now));
+            }
         }
 
         if should_commit_epoch {
@@ -707,6 +740,7 @@ impl PendingDeliveryCommit {
                         self.epoch_counter
                             .store(st.epoch.epoch_id.max(1), Ordering::Release);
                     }
+                    st.epoch_mutation_seq = st.epoch_mutation_seq.wrapping_add(1);
                     st.epoch.save_to_db(&self.mind.db);
                     let prep =
                         !st.archiving && st.epoch.should_prepare_archive(self.approx_total_tokens);
@@ -717,29 +751,29 @@ impl PendingDeliveryCommit {
                 }
             };
             if need_archive_prep {
-                schedule_epoch_compaction_with(
-                    Arc::clone(&self.owner),
-                    Arc::clone(&self.mind),
-                    Arc::clone(&self.brain),
-                    Arc::clone(&self.state),
-                    Arc::clone(&self.epoch_counter),
-                    &self.post_turn,
-                    self.his_lang,
-                    self.now,
-                );
+                schedule_epoch_compaction_with(EpochCompactionJob {
+                    owner: Arc::clone(&self.owner),
+                    mind: Arc::clone(&self.mind),
+                    brain: Arc::clone(&self.brain),
+                    state_arc: Arc::clone(&self.state),
+                    epoch_counter: Arc::clone(&self.epoch_counter),
+                    post_turn: &self.post_turn,
+                    his_lang: self.his_lang,
+                    now: self.now,
+                });
             }
         }
 
         if should_schedule_post_turn {
-            submit_post_turn_job(
-                &self.post_turn,
-                Arc::clone(&self.brain),
-                Arc::clone(&self.tools),
-                self.tool_ctx.clone(),
-                Arc::clone(&self.outputs),
-                Arc::clone(&self.world),
-                self.his_lang,
-                PostTurnPayload {
+            submit_post_turn_job(PostTurnJob {
+                post_turn: &self.post_turn,
+                brain: Arc::clone(&self.brain),
+                tools: Arc::clone(&self.tools),
+                tool_ctx: self.tool_ctx.clone(),
+                outputs: Arc::clone(&self.outputs),
+                world: Arc::clone(&self.world),
+                his_lang: self.his_lang,
+                payload: PostTurnPayload {
                     owner: Arc::clone(&self.owner),
                     mind: Arc::clone(&self.mind),
                     turn_id: self.turn_id,
@@ -748,7 +782,7 @@ impl PendingDeliveryCommit {
                     her_reply: confirmed.to_string(),
                     now: self.now,
                 },
-            );
+            });
         }
     }
 }
@@ -1509,13 +1543,9 @@ impl ContinuousMind {
     /// Record a monotonic remote playback receipt (from mobile bridge `audio-result`) for `turn_id`.
     pub fn record_remote_playback_receipt(
         &self,
-        turn_id: i64,
-        played: bool,
-        samples: u64,
-        is_final: bool,
+        receipt: RemotePlaybackReceipt,
     ) -> Option<&'static str> {
-        self.voice_out
-            .record_remote_receipt(turn_id, played, samples, is_final)
+        self.voice_out.record_remote_receipt(receipt)
     }
 
     pub fn handle_user_input(
@@ -1939,7 +1969,7 @@ impl ContinuousMind {
         Ok(TurnSnapshot {
             mind: Arc::clone(&st.mind),
             epoch: st.epoch.clone(),
-            base_epoch_id: st.epoch.epoch_id,
+            base_epoch_mutation_seq: st.epoch_mutation_seq,
             route: st.route.clone(),
         })
     }
@@ -1952,10 +1982,9 @@ impl ContinuousMind {
         content_id: Option<&str>,
         now: f64,
     ) -> Result<PrepareUserResult> {
-        // Take a brief read-only snapshot under `self.state.lock()`, then run all slow DB,
-        // recall, external-attention, and prompt-assembly work completely outside the lock.
-        let mut snap = self.take_turn_snapshot(owner)?;
-        let mind = Arc::clone(&snap.mind);
+        // Take an initial snapshot to identify active mind and record the deduplicated user event once.
+        let initial_snap = self.take_turn_snapshot(owner)?;
+        let mind = Arc::clone(&initial_snap.mind);
 
         self.world
             .record_input_mode(opts.input_kind.to_slot_kind(), now);
@@ -1985,7 +2014,7 @@ impl ContinuousMind {
             meta.insert("content_id".into(), json!(cid));
         }
         let msg_id = opts.msg_id.as_deref().unwrap_or("");
-        let (event_id, is_new) = {
+        let event_id = {
             let _commit = owner.commit()?;
             let (eid, created) = mind.db.add_message_once(msg_id, text, now, meta)?;
             if !created {
@@ -1999,9 +2028,8 @@ impl ContinuousMind {
                 let tz = mind.tz.local_minus_utc();
                 daily_slices::record_user(&mind.db, Some(&mind.memory), eid, "", tz);
             }
-            (Some(eid), created)
+            Some(eid)
         };
-        let _ = is_new;
         turn.event_id = event_id;
 
         let beat_mode = match opts.double_beat {
@@ -2018,26 +2046,43 @@ impl ContinuousMind {
             seen: opts.seen,
         };
         let images = visual.images(&self.world, now);
-        let assembled =
-            self.assemble_turn_request(&mut snap, &turn, beat_mode, None, &visual, images);
-        if let Ok(mut ctx) = turn.context.lock() {
-            ctx.insert("her_lang".into(), json!(assembled.her_lang.code()));
-        }
 
-        // Brief commit lock: validate activation didn't change during slow assembly.
-        {
+        // Lock-free slow assembly with optimistic epoch_mutation_seq validation so concurrent
+        // async delivery commits (PendingDeliveryCommit::apply) are NEVER silently overwritten.
+        let mut snap = initial_snap;
+        let assembled = loop {
+            let candidate = self.assemble_turn_request(
+                &mut snap,
+                &turn,
+                beat_mode,
+                None,
+                &visual,
+                images.clone(),
+            );
             let mut st = self.state.lock();
             owner.check()?;
             if !Arc::ptr_eq(&st.owner, owner) {
                 bail!("stale character activation during turn preparation");
             }
-            if st.epoch.epoch_id == snap.base_epoch_id {
+            if st.epoch_mutation_seq == snap.base_epoch_mutation_seq {
                 st.epoch = snap.epoch;
+                st.epoch_mutation_seq = st.epoch_mutation_seq.wrapping_add(1);
+                st.route = opts.route;
+                st.active_cancel = Some(Arc::clone(&turn.cancel));
+                st.active_turn_id = Some(turn.id);
+                st.last_turn_at = now;
+                break candidate;
             }
-            st.route = opts.route;
-            st.active_cancel = Some(Arc::clone(&turn.cancel));
-            st.active_turn_id = Some(turn.id);
-            st.last_turn_at = now;
+            // Concurrent async commit mutated st.epoch while assembling; rebase onto fresh state.
+            snap = TurnSnapshot {
+                mind: Arc::clone(&st.mind),
+                epoch: st.epoch.clone(),
+                base_epoch_mutation_seq: st.epoch_mutation_seq,
+                route: st.route.clone(),
+            };
+        };
+        if let Ok(mut ctx) = turn.context.lock() {
+            ctx.insert("her_lang".into(), json!(assembled.her_lang.code()));
         }
 
         Ok(PrepareUserResult::Ready(PreparedTurn {
@@ -2056,6 +2101,7 @@ impl ContinuousMind {
             emitted_memory_ids: assembled.emitted_memory_ids,
             surfaced_spatiotemporal: assembled.surfaced_spatiotemporal,
             pending_care: None,
+            due_thread_id: None,
             approx_total_tokens: assembled.approx_total_tokens,
             is_proactive: false,
         }))
@@ -2097,25 +2143,39 @@ impl ContinuousMind {
         let images = visual.images(&self.world, now);
         let trigger_note =
             (!req_in.trigger_note.trim().is_empty()).then_some(req_in.trigger_note.as_str());
-        let assembled =
-            self.assemble_turn_request(&mut snap, &turn, beat_mode, trigger_note, &visual, images);
-        if let Ok(mut ctx) = turn.context.lock() {
-            ctx.insert("her_lang".into(), json!(assembled.her_lang.code()));
-        }
 
-        {
+        let assembled = loop {
+            let candidate = self.assemble_turn_request(
+                &mut snap,
+                &turn,
+                beat_mode,
+                trigger_note,
+                &visual,
+                images.clone(),
+            );
             let mut st = self.state.lock();
             owner.check()?;
             if !Arc::ptr_eq(&st.owner, owner) {
                 bail!("stale character activation during proactive preparation");
             }
-            if st.epoch.epoch_id == snap.base_epoch_id {
+            if st.epoch_mutation_seq == snap.base_epoch_mutation_seq {
                 st.epoch = snap.epoch;
+                st.epoch_mutation_seq = st.epoch_mutation_seq.wrapping_add(1);
+                st.route = route;
+                st.active_cancel = Some(Arc::clone(&turn.cancel));
+                st.active_turn_id = Some(turn.id);
+                st.last_turn_at = now;
+                break candidate;
             }
-            st.route = route;
-            st.active_cancel = Some(Arc::clone(&turn.cancel));
-            st.active_turn_id = Some(turn.id);
-            st.last_turn_at = now;
+            snap = TurnSnapshot {
+                mind: Arc::clone(&st.mind),
+                epoch: st.epoch.clone(),
+                base_epoch_mutation_seq: st.epoch_mutation_seq,
+                route: st.route.clone(),
+            };
+        };
+        if let Ok(mut ctx) = turn.context.lock() {
+            ctx.insert("her_lang".into(), json!(assembled.her_lang.code()));
         }
 
         Ok(PreparedTurn {
@@ -2134,6 +2194,7 @@ impl ContinuousMind {
             emitted_memory_ids: assembled.emitted_memory_ids,
             surfaced_spatiotemporal: assembled.surfaced_spatiotemporal,
             pending_care: req_in.pending_care,
+            due_thread_id: req_in.due_thread_id,
             approx_total_tokens: assembled.approx_total_tokens,
             is_proactive: true,
         })
@@ -2378,6 +2439,7 @@ impl ContinuousMind {
             emitted_memory_ids,
             surfaced_spatiotemporal,
             pending_care,
+            due_thread_id,
             approx_total_tokens,
             is_proactive,
         } = prep;
@@ -2780,6 +2842,7 @@ impl ContinuousMind {
                 emitted_memory_ids: emitted_memory_ids.clone(),
                 surfaced_spatiotemporal: surfaced_spatiotemporal.clone(),
                 pending_care: pending_care.clone(),
+                due_thread_id,
                 approx_total_tokens,
                 is_proactive,
                 first_event_id: first_eid,
@@ -2840,6 +2903,9 @@ impl ContinuousMind {
                     let tz_offset = mind.tz.local_minus_utc();
                     daily_slices::mark_care_followed_up(&mind.db, care, now, tz_offset);
                 }
+                if let Some(tid) = due_thread_id {
+                    mind.threads.mark_asked(&[tid], Some(now));
+                }
                 let need_archive_prep = {
                     let mut st = self.state.lock();
                     if !Arc::ptr_eq(&st.owner, &owner) {
@@ -2868,6 +2934,7 @@ impl ContinuousMind {
                             self.epoch_counter
                                 .store(st.epoch.epoch_id.max(1), Ordering::Release);
                         }
+                        st.epoch_mutation_seq = st.epoch_mutation_seq.wrapping_add(1);
                         st.epoch.save_to_db(&mind.db);
                         let prep =
                             !st.archiving && st.epoch.should_prepare_archive(approx_total_tokens);
@@ -3060,29 +3127,29 @@ impl ContinuousMind {
     }
 
     fn schedule_epoch_compaction(&self, owner: Arc<Activation>, mind: Arc<Mind>, now: f64) {
-        schedule_epoch_compaction_with(
+        schedule_epoch_compaction_with(EpochCompactionJob {
             owner,
             mind,
-            self.brain(),
-            Arc::clone(&self.state),
-            Arc::clone(&self.epoch_counter),
-            &self.post_turn,
-            *self.his_lang.read(),
+            brain: self.brain(),
+            state_arc: Arc::clone(&self.state),
+            epoch_counter: Arc::clone(&self.epoch_counter),
+            post_turn: &self.post_turn,
+            his_lang: *self.his_lang.read(),
             now,
-        );
+        });
     }
 
     fn schedule_post_turn(&self, payload: PostTurnPayload) {
-        submit_post_turn_job(
-            &self.post_turn,
-            self.brain(),
-            Arc::clone(&self.tools.read()),
-            self.tool_ctx.read().clone(),
-            Arc::clone(&self.outputs),
-            Arc::clone(&self.world),
-            *self.his_lang.read(),
+        submit_post_turn_job(PostTurnJob {
+            post_turn: &self.post_turn,
+            brain: self.brain(),
+            tools: Arc::clone(&self.tools.read()),
+            tool_ctx: self.tool_ctx.read().clone(),
+            outputs: Arc::clone(&self.outputs),
+            world: Arc::clone(&self.world),
+            his_lang: *self.his_lang.read(),
             payload,
-        );
+        });
     }
 
     /// Execute one real `reflection` pass over unreflected dialogue (`reflection::talks` -> brain
@@ -3720,16 +3787,17 @@ pub fn build_declared_tools(
     list
 }
 
-fn schedule_epoch_compaction_with(
-    owner: Arc<Activation>,
-    mind: Arc<Mind>,
-    brain: Arc<dyn BrainClient>,
-    state_arc: Arc<Mutex<MindLoopState>>,
-    epoch_counter: Arc<AtomicU64>,
-    post_turn: &PostTurnExecutor,
-    his_lang: Lang,
-    now: f64,
-) {
+fn schedule_epoch_compaction_with(job: EpochCompactionJob<'_>) {
+    let EpochCompactionJob {
+        owner,
+        mind,
+        brain,
+        state_arc,
+        epoch_counter,
+        post_turn,
+        his_lang,
+        now,
+    } = job;
     let state_snapshot = {
         let st = state_arc.lock();
         if !Arc::ptr_eq(&st.owner, &owner) {
@@ -3808,6 +3876,7 @@ fn schedule_epoch_compaction_with(
                 });
                 if staged {
                     let _ = st.epoch.try_commit_pending_to_db(&mind.db, true, 0);
+                    st.epoch_mutation_seq = st.epoch_mutation_seq.wrapping_add(1);
                     st.epoch.save_to_db(&mind.db);
                     epoch_counter.store(st.epoch.epoch_id.max(1), Ordering::Release);
                 }
@@ -3816,17 +3885,17 @@ fn schedule_epoch_compaction_with(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn submit_post_turn_job(
-    post_turn: &PostTurnExecutor,
-    brain: Arc<dyn BrainClient>,
-    tools: Arc<dyn ToolExecutorBackend>,
-    tool_ctx: ToolContext,
-    outputs: Arc<OutputRegistry>,
-    world: Arc<LiveWorld>,
-    his_lang: Lang,
-    payload: PostTurnPayload,
-) {
+fn submit_post_turn_job(job: PostTurnJob<'_>) {
+    let PostTurnJob {
+        post_turn,
+        brain,
+        tools,
+        tool_ctx,
+        outputs,
+        world,
+        his_lang,
+        payload,
+    } = job;
     post_turn.submit(move || {
         let PostTurnPayload {
             owner,
@@ -5544,16 +5613,362 @@ mod tests {
         assert_eq!(cm.state.lock().epoch.turns.len(), 0);
 
         // Mobile confirms playback -> promotes to self and commits epoch once.
-        let upgraded = cm.record_remote_playback_receipt(outcome.turn_id, true, 2048, true);
+        let upgraded = cm.record_remote_playback_receipt(RemotePlaybackReceipt {
+            turn_id: outcome.turn_id,
+            played: true,
+            samples: 2048,
+            is_final: true,
+        });
         assert_eq!(upgraded, Some("full"));
         assert_eq!(mind.db.events(Some(&["self"]), 0, 0.0, 10, None).len(), 1);
         assert_eq!(cm.state.lock().epoch.turns.len(), 1);
 
         // Late/duplicate failure receipt must NOT regress confirmed playback or duplicate epoch.
-        let late = cm.record_remote_playback_receipt(outcome.turn_id, false, 0, true);
+        let late = cm.record_remote_playback_receipt(RemotePlaybackReceipt {
+            turn_id: outcome.turn_id,
+            played: false,
+            samples: 0,
+            is_final: true,
+        });
         assert_eq!(late, Some("full"));
         assert_eq!(mind.db.events(Some(&["self"]), 0, 0.0, 10, None).len(), 1);
         assert_eq!(cm.state.lock().epoch.turns.len(), 1);
+
+        // Non-final partial receipt on another turn must never prematurely upgrade to full.
+        let opts2 = UserInputOptions {
+            voice: true,
+            input_kind: InputKind::Voice,
+            double_beat: Some(false),
+            route: TurnRoute::new("wife-mobile", "phone-1"),
+            ..Default::default()
+        };
+        let out2 = cm.handle_user_input("second", opts2).unwrap();
+        let ch2 = voice.playback(out2.turn_id).expect("voiced").lock().completion();
+        assert_eq!(ch2.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), "forwarded");
+        let mid = cm.record_remote_playback_receipt(RemotePlaybackReceipt {
+            turn_id: out2.turn_id,
+            played: true,
+            samples: 512,
+            is_final: false,
+        });
+        assert_eq!(mid, None, "non-final mobile receipt must never upgrade turn to full");
+        assert_eq!(mind.db.events(Some(&["self"]), 0, 0.0, 10, None).len(), 1);
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p0_3_due_thread_marked_asked_only_after_confirmed_delivery() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_p0_3_due_thread_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mind = make_test_mind(&tmp, "char_due", "Aoi");
+        let bus = Bus::new();
+
+        struct SwitchableSink(AtomicBool);
+        impl crate::drivers::waveout_sink::AudioSink for SwitchableSink {
+            fn play_chunk(&self, _: &AudioChunk, _: &AtomicBool) -> anyhow::Result<bool> {
+                Ok(self.0.load(Ordering::Acquire))
+            }
+            fn play_for(
+                &self,
+                _: &AudioChunk,
+                _: &AtomicBool,
+                _: i64,
+                _: &TurnRoute,
+            ) -> anyhow::Result<crate::engines::traits::Delivery> {
+                if self.0.load(Ordering::Acquire) {
+                    Ok(crate::engines::traits::Delivery::Forwarded)
+                } else {
+                    Ok(crate::engines::traits::Delivery::Failed)
+                }
+            }
+            fn drain(&self, _: i64, _: &AtomicBool) -> crate::engines::traits::Delivery {
+                if self.0.load(Ordering::Acquire) {
+                    crate::engines::traits::Delivery::Forwarded
+                } else {
+                    crate::engines::traits::Delivery::Failed
+                }
+            }
+            fn stop(&self) {}
+        }
+
+        let sink = Arc::new(SwitchableSink(AtomicBool::new(false)));
+        let mock = TTSClient::with_mock(Arc::new(|_, _, send| {
+            send(AudioChunk {
+                pcm: vec![1u8; 4096],
+                sample_rate: 24000,
+                channels: 1,
+                spatial: None,
+                scene: None,
+            })
+        }));
+        let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: Some(mock),
+            sink: sink.clone(),
+            ref_audio_path: "ref.wav".into(),
+            speak_enabled: Arc::new(AtomicBool::new(true)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let brain = Arc::new(RecordingFollowBeatBrain {
+            reply_json: r#"{"interpretation":"due","inner_thought":"ask","voice":"How did the meeting go?"}"#.to_string(),
+            delivered_commits: Mutex::new(Vec::new()),
+        });
+        let cm = ContinuousMind::with_client(
+            mind.clone(),
+            brain,
+            voice.clone(),
+            bus.clone(),
+            rt.handle().clone(),
+        );
+        cm.set_his_lang(Lang::Ja);
+
+        let now = unix_now();
+        mind.threads.apply(
+            &[json!({
+                "operation": "open",
+                "owner": "her",
+                "summary": "job interview",
+                "follow_up_at": now - 600.0
+            })],
+            None,
+            Some(now - 3600.0),
+        );
+        let due_initial = mind.threads.due(Some(now), true);
+        assert_eq!(due_initial.len(), 1);
+        let tid = due_initial[0].id;
+
+        // 1. Rejected playback must NOT mark the thread as asked.
+        let fail_out = cm
+            .run_proactive_turn(ProactiveTurnRequest {
+                beat_mode: BeatMode::Proactive,
+                trigger_note: "due interview".into(),
+                reason: "due_thread".into(),
+                voice: true,
+                due_thread_id: Some(tid),
+                ..Default::default()
+            })
+            .unwrap();
+        let fail_ch = voice.playback(fail_out.turn_id).expect("voiced").lock().completion();
+        assert_eq!(fail_ch.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), "failed");
+        assert_eq!(
+            mind.threads.due(Some(now + 10.0), true).len(),
+            1,
+            "failed due_thread audio must not mark_asked"
+        );
+
+        // 2. Forwarded audio stays un-asked until remote confirmation arrives.
+        sink.0.store(true, Ordering::Release);
+        let fwd_out = cm
+            .run_proactive_turn(ProactiveTurnRequest {
+                beat_mode: BeatMode::Proactive,
+                trigger_note: "due interview".into(),
+                reason: "due_thread".into(),
+                voice: true,
+                due_thread_id: Some(tid),
+                route: TurnRoute::new("wife-mobile", "phone-1").into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let fwd_ch = voice.playback(fwd_out.turn_id).expect("voiced").lock().completion();
+        assert_eq!(fwd_ch.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), "forwarded");
+        assert_eq!(
+            mind.threads.due(Some(now + 10.0), true).len(),
+            1,
+            "unconfirmed forwarded due_thread must not mark_asked yet"
+        );
+
+        // 3. Final remote playback confirmation marks the thread as asked.
+        let status = cm.record_remote_playback_receipt(RemotePlaybackReceipt {
+            turn_id: fwd_out.turn_id,
+            played: true,
+            samples: 2048,
+            is_final: true,
+        });
+        assert_eq!(status, Some("full"));
+        assert!(
+            mind.threads.due(Some(now + 10.0), true).is_empty(),
+            "confirmed due_thread playback must call mark_asked"
+        );
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p1_2_async_delivery_commit_during_turn2_prep_never_loses_turn1_epoch() {
+        struct BarrierEmbedder {
+            armed: AtomicBool,
+            entered_tx: Mutex<Option<std_mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<std_mpsc::Receiver<()>>>,
+        }
+        impl crate::engines::traits::MultimodalEmbedder for BarrierEmbedder {
+            fn embed_texts(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+                if self.armed.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = self.entered_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().take() {
+                        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                }
+                Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+            }
+            fn embed_image_rgb(&self, _: &RgbFrame) -> anyhow::Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0])
+            }
+        }
+        struct ForwardOnlySink;
+        impl crate::drivers::waveout_sink::AudioSink for ForwardOnlySink {
+            fn play_chunk(&self, _: &AudioChunk, _: &AtomicBool) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            fn play_for(
+                &self,
+                _: &AudioChunk,
+                _: &AtomicBool,
+                _: i64,
+                _: &TurnRoute,
+            ) -> anyhow::Result<crate::engines::traits::Delivery> {
+                Ok(crate::engines::traits::Delivery::Forwarded)
+            }
+            fn drain(&self, _: i64, _: &AtomicBool) -> crate::engines::traits::Delivery {
+                crate::engines::traits::Delivery::Forwarded
+            }
+            fn stop(&self) {}
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_p1_2_epoch_race_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mind = make_test_mind(&tmp, "char_race", "Aoi");
+        let bus = Bus::new();
+        let mock = TTSClient::with_mock(Arc::new(|_, _, send| {
+            send(AudioChunk {
+                pcm: vec![1u8; 4096],
+                sample_rate: 24000,
+                channels: 1,
+                spatial: None,
+                scene: None,
+            })
+        }));
+        let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: Some(mock),
+            sink: Arc::new(ForwardOnlySink),
+            ref_audio_path: "ref.wav".into(),
+            speak_enabled: Arc::new(AtomicBool::new(true)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let brain = Arc::new(RecordingFollowBeatBrain {
+            reply_json: r#"{"inner_thought":"ok","voice":"Reply line."}"#.to_string(),
+            delivered_commits: Mutex::new(Vec::new()),
+        });
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let embedder = Arc::new(BarrierEmbedder {
+            armed: AtomicBool::new(false),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let world = Arc::new(LiveWorld::new());
+        let sub = Arc::new(SubconsciousAttention::new(
+            Arc::clone(&world),
+            brain.clone() as Arc<dyn BrainClient>,
+            Some(embedder.clone() as Arc<dyn crate::engines::traits::MultimodalEmbedder>),
+            None,
+        ));
+        let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
+        let tool_ctx = ToolContext::default();
+        let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
+        let cm = Arc::new(ContinuousMind::new(ContinuousMindConfig {
+            mind: mind.clone(),
+            brain: brain.clone() as Arc<dyn BrainClient>,
+            world: Arc::clone(&world),
+            subconscious: sub,
+            outputs,
+            voice_out: voice.clone(),
+            bus: bus.clone(),
+            tools,
+            tool_ctx,
+            rt_handle: rt.handle().clone(),
+        }));
+        cm.set_his_lang(Lang::Ja);
+
+        // Turn 1: voiced forwarded turn (pending remote receipt, epoch still empty).
+        let out1 = cm
+            .handle_user_input(
+                "turn one",
+                UserInputOptions {
+                    voice: true,
+                    input_kind: InputKind::Voice,
+                    double_beat: Some(false),
+                    route: TurnRoute::new("wife-mobile", "phone-1"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ch1 = voice.playback(out1.turn_id).expect("voiced").lock().completion();
+        assert_eq!(ch1.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), "forwarded");
+        assert_eq!(cm.state.lock().epoch.turns.len(), 0);
+
+        // Arm barrier inside ExternalAttention::select during Turn 2's off-lock preparation.
+        embedder.armed.store(true, Ordering::Release);
+        let cm_t2 = Arc::clone(&cm);
+        let t2 = std::thread::spawn(move || {
+            cm_t2
+                .handle_user_input(
+                    "turn two",
+                    UserInputOptions {
+                        voice: false,
+                        double_beat: Some(false),
+                        route: TurnRoute::new("wife-mobile", "phone-1"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Turn 2 must enter off-lock ExternalAttention preparation");
+
+        // While Turn 2 is paused outside self.state.lock(), settle Turn 1 asynchronously!
+        let status1 = cm.record_remote_playback_receipt(RemotePlaybackReceipt {
+            turn_id: out1.turn_id,
+            played: true,
+            samples: 2048,
+            is_final: true,
+        });
+        assert_eq!(status1, Some("full"));
+        assert_eq!(cm.state.lock().epoch.turns.len(), 1);
+
+        // Release Turn 2 to finish preparing and commit: Turn 1 must NOT be overwritten!
+        let _ = release_tx.send(());
+        let _out2 = t2.join().unwrap();
+        let turns = &cm.state.lock().epoch.turns;
+        assert_eq!(
+            turns.len(),
+            2,
+            "Turn 2 off-lock preparation must preserve Turn 1's concurrent async epoch commit"
+        );
 
         bus.stop();
         let _ = std::fs::remove_dir_all(&tmp);

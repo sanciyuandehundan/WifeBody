@@ -877,8 +877,14 @@ impl InboundSenseSink for BootstrapInboundSink {
         let samples = body.get("samples").and_then(Value::as_u64).unwrap_or(0);
         let is_final = body.get("final").and_then(Value::as_bool).unwrap_or(true);
         let status = turn_id.and_then(|tid| {
-            self.mind
-                .record_remote_playback_receipt(tid, played, samples, is_final)
+            self.mind.record_remote_playback_receipt(
+                crate::outputs::voice::voice_out::RemotePlaybackReceipt {
+                    turn_id: tid,
+                    played,
+                    samples,
+                    is_final,
+                },
+            )
         });
         Ok(json!({
             "ok": true,

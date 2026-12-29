@@ -183,6 +183,22 @@ struct PendingUpload {
     started_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RemoteRelayResult {
+    turn_id: i64,
+    stream_id: Option<u64>,
+    played: bool,
+    samples: u64,
+    is_final: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RelaySettlement {
+    delivery: Delivery,
+    total_samples: u64,
+    all_finalized: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RelayStreamState {
     peer_id: u64,
@@ -194,26 +210,73 @@ struct RelayStreamState {
 #[derive(Default)]
 struct RelayTurnState {
     streams: HashMap<u64, RelayStreamState>,
+    host_finished: bool,
     delivery: Option<Delivery>,
     samples_played: u64,
 }
 
 impl RelayTurnState {
-    fn recompute_delivery(&mut self) -> Delivery {
+    fn all_streams_finalized(&self) -> bool {
+        !self.streams.is_empty() && self.streams.values().all(|s| s.finalized)
+    }
+
+    fn recompute_delivery(&mut self) -> RelaySettlement {
         if self.delivery == Some(Delivery::Played) {
-            return Delivery::Played;
+            return RelaySettlement {
+                delivery: Delivery::Played,
+                total_samples: self.samples_played.max(1),
+                all_finalized: true,
+            };
         }
         if !self.streams.is_empty() {
-            if self.streams.values().any(|s| s.delivery == Delivery::Played) {
+            let all_final = self.all_streams_finalized();
+            let all_played = self
+                .streams
+                .values()
+                .all(|s| s.finalized && s.delivery == Delivery::Played);
+            let any_played = self
+                .streams
+                .values()
+                .any(|s| s.delivery == Delivery::Played || s.samples > 0);
+            if self.host_finished && all_played {
                 self.delivery = Some(Delivery::Played);
-                return Delivery::Played;
+                return RelaySettlement {
+                    delivery: Delivery::Played,
+                    total_samples: self.samples_played.max(1),
+                    all_finalized: true,
+                };
             }
-            if self.streams.values().all(|s| s.finalized && matches!(s.delivery, Delivery::Failed | Delivery::Skipped)) {
-                self.delivery = Some(Delivery::Failed);
-                return Delivery::Failed;
+            if all_final {
+                let any_failed = self
+                    .streams
+                    .values()
+                    .any(|s| matches!(s.delivery, Delivery::Failed | Delivery::Skipped));
+                if any_failed {
+                    self.delivery = Some(Delivery::Failed);
+                    let reported_samples = if any_played {
+                        self.samples_played.max(1)
+                    } else {
+                        self.samples_played
+                    };
+                    return RelaySettlement {
+                        delivery: Delivery::Failed,
+                        total_samples: reported_samples,
+                        all_finalized: true,
+                    };
+                }
             }
+            return RelaySettlement {
+                delivery: Delivery::Forwarded,
+                total_samples: self.samples_played,
+                all_finalized: false,
+            };
         }
-        self.delivery.unwrap_or(Delivery::Forwarded)
+        let delivery = self.delivery.unwrap_or(Delivery::Forwarded);
+        RelaySettlement {
+            delivery,
+            total_samples: self.samples_played,
+            all_finalized: self.host_finished && delivery != Delivery::Forwarded,
+        }
     }
 }
 
@@ -240,45 +303,51 @@ impl RelayPlayback {
         }
     }
 
-    fn record_result(
-        &self,
-        turn_id: i64,
-        stream_id: Option<u64>,
-        played: bool,
-        samples: u64,
-        is_final: bool,
-    ) -> (Delivery, u64, bool) {
+    fn mark_host_finished(&self, turn_id: i64) -> Option<RelaySettlement> {
         let mut turns = self.turns.lock();
-        let entry = turns.entry(turn_id).or_default();
-        entry.samples_played = entry.samples_played.max(samples);
-        let next = if played {
+        let entry = turns.get_mut(&turn_id)?;
+        entry.host_finished = true;
+        let settlement = entry.recompute_delivery();
+        Some(settlement)
+    }
+
+    fn record_result(&self, input: RemoteRelayResult) -> RelaySettlement {
+        let mut turns = self.turns.lock();
+        let entry = turns.entry(input.turn_id).or_default();
+        entry.samples_played = entry.samples_played.max(input.samples);
+        let next = if input.played {
             Delivery::Played
-        } else if is_final {
+        } else if input.is_final {
             Delivery::Failed
         } else {
             Delivery::Forwarded
         };
-        if let Some(sid) = stream_id {
+        if let Some(sid) = input.stream_id {
             if let Some(st) = entry.streams.get_mut(&sid) {
-                st.samples = st.samples.max(samples);
+                st.samples = st.samples.max(input.samples);
                 if st.delivery != Delivery::Played {
                     st.delivery = next;
                 }
-                if is_final || played {
+                if input.is_final || input.played {
                     st.finalized = true;
                 }
+                if input.played && st.samples == 0 {
+                    st.samples = 1;
+                    entry.samples_played = entry.samples_played.max(1);
+                }
             }
-        } else if entry.delivery != Some(Delivery::Played) && (played || is_final) {
-            entry.delivery = Some(next);
+        } else if entry.delivery != Some(Delivery::Played) && (input.played || input.is_final) {
+            if entry.streams.is_empty() && entry.host_finished {
+                entry.delivery = Some(next);
+            } else if !input.played && input.is_final {
+                entry.delivery = Some(Delivery::Failed);
+            }
         }
-        let delivery = entry.recompute_delivery();
-        let all_done = entry.streams.is_empty()
-            || entry.streams.values().all(|s| s.finalized);
-        let total_samples = entry.samples_played;
-        if all_done && delivery != Delivery::Forwarded && turns.len() > 64 {
+        let settlement = entry.recompute_delivery();
+        if settlement.all_finalized && settlement.delivery != Delivery::Forwarded && turns.len() > 64 {
             turns.retain(|_, v| v.delivery == Some(Delivery::Forwarded));
         }
-        (delivery, total_samples, all_done)
+        settlement
     }
 
     fn disconnect_peer(&self, peer_id: u64) -> Vec<(i64, u64)> {
@@ -296,9 +365,9 @@ impl RelayPlayback {
                 }
             }
             if touched && entry.delivery != Some(Delivery::Played) {
-                let d = entry.recompute_delivery();
-                if matches!(d, Delivery::Failed | Delivery::Skipped) {
-                    failed_turns.push((turn_id, entry.samples_played));
+                let s = entry.recompute_delivery();
+                if s.all_finalized && matches!(s.delivery, Delivery::Failed | Delivery::Skipped) {
+                    failed_turns.push((turn_id, s.total_samples));
                 }
             }
         }
@@ -783,11 +852,6 @@ impl AddonApiServer {
                 continue;
             }
             let sid = self.next_stream_id();
-            last_stream_id = Some(sid);
-            if let Some(tid) = pkt.turn_id {
-                self.stream_turns.lock().insert(sid, (tid, peer.peer_id));
-                self.relay_playback.mark_forwarded(tid, sid, peer.peer_id);
-            }
             let out_session = if !pkt.session.is_empty() {
                 pkt.session.to_string()
             } else {
@@ -833,6 +897,11 @@ impl AddonApiServer {
                     .is_ok();
                 if ok && end_ok {
                     sent += 1;
+                    last_stream_id = Some(sid);
+                    if let Some(tid) = pkt.turn_id {
+                        self.stream_turns.lock().insert(sid, (tid, peer.peer_id));
+                        self.relay_playback.mark_forwarded(tid, sid, peer.peer_id);
+                    }
                 }
             }
         }
@@ -858,6 +927,7 @@ impl AddonApiServer {
 
     pub fn finish_relay_turn(&self, turn_id: Option<i64>, completed: bool) {
         let mut cancelled_streams = Vec::new();
+        let mut settled_on_close: Option<(i64, RelaySettlement)> = None;
         if let Some(tid) = turn_id {
             if !completed {
                 self.relay_playback.cancel(tid);
@@ -870,12 +940,24 @@ impl AddonApiServer {
                         true
                     }
                 });
-            } else {
-                let delivery = self.relay_playback.finish(tid, &AtomicBool::new(false));
-                if delivery != Delivery::Forwarded {
+            } else if let Some(settlement) = self.relay_playback.mark_host_finished(tid) {
+                if settlement.all_finalized && settlement.delivery != Delivery::Forwarded {
                     self.stream_turns.lock().retain(|_, (t, _)| *t != tid);
-                    self.relay_playback.cancel(tid);
+                    settled_on_close = Some((tid, settlement));
                 }
+            }
+        }
+        if let Some((tid, settlement)) = settled_on_close {
+            if let Some(sink) = self.inbound_sink.read().clone() {
+                let _ = sink.on_audio_result(
+                    MOBILE_ADDON_ID,
+                    &json!({
+                        "turn_id": tid,
+                        "played": settlement.delivery == Delivery::Played,
+                        "samples": settlement.total_samples,
+                        "final": true,
+                    }),
+                );
             }
         }
         if !completed {
@@ -2111,16 +2193,16 @@ impl AddonApiServer {
                 let mut effective_samples = samples;
                 let mut effective_final = is_final;
                 if let Some(tid) = turn_id {
-                    let (delivery, total_samples, all_done) = self.relay_playback.record_result(
-                        tid,
+                    let settlement = self.relay_playback.record_result(RemoteRelayResult {
+                        turn_id: tid,
                         stream_id,
                         played,
                         samples,
                         is_final,
-                    );
-                    effective_played = delivery == Delivery::Played;
-                    effective_samples = total_samples;
-                    effective_final = is_final && all_done;
+                    });
+                    effective_played = settlement.delivery == Delivery::Played;
+                    effective_samples = settlement.total_samples;
+                    effective_final = settlement.all_finalized && settlement.delivery != Delivery::Forwarded;
                 }
                 if is_final || played {
                     if let Some(sid) = stream_id {

@@ -4822,7 +4822,8 @@ async fn p0_3_mobile_relay_audio_result_releases_stream_and_never_regresses() {
     .unwrap();
     let _ = ws.next().await.unwrap().unwrap();
 
-    let (sent, mute_local) = rt.addon.forward_turn_pcm(&DownlinkAudioPacket {
+    // Multi-stream turn 777: forward 2 chunks (stream 1 & stream 2).
+    let (sent1, mute_local) = rt.addon.forward_turn_pcm(&DownlinkAudioPacket {
         sample_rate: 24000,
         channels: 1,
         pcm: &[1u8; 64],
@@ -4830,13 +4831,23 @@ async fn p0_3_mobile_relay_audio_result_releases_stream_and_never_regresses() {
         channel: "wife-mobile",
         session: "phone-relay-1",
     });
-    assert_eq!(sent, 1);
+    let (sent2, _) = rt.addon.forward_turn_pcm(&DownlinkAudioPacket {
+        sample_rate: 24000,
+        channels: 1,
+        pcm: &[2u8; 64],
+        turn_id: Some(777),
+        channel: "wife-mobile",
+        session: "phone-relay-1",
+    });
+    assert_eq!(sent1, 1);
+    assert_eq!(sent2, 1);
     assert!(mute_local);
-    assert_eq!(rt.addon.active_stream_count(), 1);
+    assert_eq!(rt.addon.active_stream_count(), 2);
     assert_eq!(rt.addon.turn_id_for_stream(1), Some(777));
+    assert_eq!(rt.addon.turn_id_for_stream(2), Some(777));
 
-    // Confirm playback via audio-result -> releases stream mapping and records played=true.
-    let ok_res = rt
+    // Confirming only stream 1 while stream 2 is still pending must NEVER mark turn played=true!
+    let part_res = rt
         .addon
         .handle_rpc_for_test(
             "wife-mobile",
@@ -4845,11 +4856,27 @@ async fn p0_3_mobile_relay_audio_result_releases_stream_and_never_regresses() {
             None,
         )
         .unwrap();
-    assert_eq!(ok_res["turn_id"], json!(777));
-    assert_eq!(ok_res["played"], json!(true));
+    assert_eq!(part_res["turn_id"], json!(777));
+    assert_eq!(part_res["played"], json!(false));
+    assert_eq!(rt.addon.active_stream_count(), 1);
+
+    // Confirming stream 2 before host finishes sending still waits for host_finished.
+    let pre_end_res = rt
+        .addon
+        .handle_rpc_for_test(
+            "wife-mobile",
+            "audio-result",
+            &json!({ "id": 2, "played": true, "samples": 64, "final": true }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(pre_end_res["played"], json!(false));
     assert_eq!(rt.addon.active_stream_count(), 0);
 
-    // Late duplicate failure receipt for the same turn must never regress played=true.
+    // Host signals all streams for turn 777 are sent -> turn resolves as played=true.
+    rt.addon.finish_relay_turn(Some(777), true);
+
+    // Late duplicate failure receipt for turn 777 must never regress played=true.
     let late_res = rt
         .addon
         .handle_rpc_for_test(
@@ -4861,6 +4888,98 @@ async fn p0_3_mobile_relay_audio_result_releases_stream_and_never_regresses() {
         .unwrap();
     assert_eq!(late_res["played"], json!(true));
 
+    // Multi-stream turn 778: stream 3 plays, stream 4 fails/disconnects -> NEVER marks played=true.
+    let (s3, _) = rt.addon.forward_turn_pcm(&DownlinkAudioPacket {
+        sample_rate: 24000,
+        channels: 1,
+        pcm: &[3u8; 64],
+        turn_id: Some(778),
+        channel: "wife-mobile",
+        session: "phone-relay-1",
+    });
+    let (s4, _) = rt.addon.forward_turn_pcm(&DownlinkAudioPacket {
+        sample_rate: 24000,
+        channels: 1,
+        pcm: &[4u8; 64],
+        turn_id: Some(778),
+        channel: "wife-mobile",
+        session: "phone-relay-1",
+    });
+    assert_eq!(s3, 1);
+    assert_eq!(s4, 1);
+    rt.addon.finish_relay_turn(Some(778), true);
+    let r3 = rt
+        .addon
+        .handle_rpc_for_test(
+            "wife-mobile",
+            "audio-result",
+            &json!({ "id": 3, "played": true, "samples": 32, "final": true }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(r3["played"], json!(false), "stream 3 alone cannot finalize turn 778 as full");
+    let r4 = rt
+        .addon
+        .handle_rpc_for_test(
+            "wife-mobile",
+            "audio-result",
+            &json!({ "id": 4, "played": false, "samples": 0, "final": true }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        r4["played"],
+        json!(false),
+        "failed stream 4 after played stream 3 must remain partial/not-full"
+    );
+    assert_eq!(rt.addon.active_stream_count(), 0);
+
+    // Multi-stream turn 779: stream 5 plays, then peer disconnects while stream 6 is still in flight.
+    let (s5, _) = rt.addon.forward_turn_pcm(&DownlinkAudioPacket {
+        sample_rate: 24000,
+        channels: 1,
+        pcm: &[5u8; 64],
+        turn_id: Some(779),
+        channel: "wife-mobile",
+        session: "phone-relay-1",
+    });
+    let (s6, _) = rt.addon.forward_turn_pcm(&DownlinkAudioPacket {
+        sample_rate: 24000,
+        channels: 1,
+        pcm: &[6u8; 64],
+        turn_id: Some(779),
+        channel: "wife-mobile",
+        session: "phone-relay-1",
+    });
+    assert_eq!(s5, 1);
+    assert_eq!(s6, 1);
+    rt.addon.finish_relay_turn(Some(779), true);
+    let r5 = rt
+        .addon
+        .handle_rpc_for_test(
+            "wife-mobile",
+            "audio-result",
+            &json!({ "id": 5, "played": true, "samples": 32, "final": true }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(r5["played"], json!(false));
+    assert_eq!(rt.addon.active_stream_count(), 1);
     let _ = ws.close(None).await;
+    let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while rt.addon.active_stream_count() > 0 && std::time::Instant::now() < dl {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        rt.addon.active_stream_count(),
+        0,
+        "peer disconnect must release remaining in-flight stream_turns"
+    );
+    assert_ne!(
+        rt.addon.drain_relay_turn(779, &AtomicBool::new(false)),
+        wife_services::engines::traits::Delivery::Played,
+        "mid-turn peer disconnect must never resolve turn 779 as Played"
+    );
+
     rt.stop();
 }

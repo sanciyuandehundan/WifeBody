@@ -187,6 +187,14 @@ impl AudioSink for ConfiguredAudioSink {
         }
     }
 
+    fn finish_turn(&self, turn: i64, completed: bool) {
+        if self.relay_downlink && !self.sleep_track {
+            if let Some(transport) = self.transport.read().clone() {
+                transport.finish_turn(Some(turn), completed);
+            }
+        }
+    }
+
     fn recover_device(&self, cancel: &AtomicBool) -> bool {
         let device = self.inner.read().clone();
         device.recover_device(cancel)

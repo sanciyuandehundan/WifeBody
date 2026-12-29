@@ -674,6 +674,14 @@ fn enqueue_tts_clause(
     let _ = tx.send(Some(SynthClause::Raw { display, cleaned }));
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RemotePlaybackReceipt {
+    pub turn_id: i64,
+    pub played: bool,
+    pub samples: u64,
+    pub is_final: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlaybackSettlement {
     pub status: &'static str,
@@ -1819,22 +1827,19 @@ impl VoiceOutPipeline {
 
     pub fn record_remote_receipt(
         &self,
-        turn: i64,
-        played: bool,
-        samples: u64,
-        is_final: bool,
+        receipt: RemotePlaybackReceipt,
     ) -> Option<&'static str> {
-        if !is_final && !played {
+        if !receipt.is_final {
             return None;
         }
-        let target = if played {
+        let target = if receipt.played {
             "full"
-        } else if samples > 0 {
+        } else if receipt.samples > 0 {
             "partial"
         } else {
             "failed"
         };
-        let pb = self.playback(turn)?;
+        let pb = self.playback(receipt.turn_id)?;
         let (status, notify) = pb.lock().apply_remote_receipt(target);
         notify.dispatch();
         status
@@ -3467,6 +3472,9 @@ impl VoiceOutPipeline {
                     }
                 }
                 if forwarded.get() || any_played {
+                    if turn_ended {
+                        sink.finish_turn(meta.turn_id, true);
+                    }
                     match drain() {
                         Delivery::Failed | Delivery::Skipped => any_clause_failed = true,
                         Delivery::Forwarded => no_receipt = true,
