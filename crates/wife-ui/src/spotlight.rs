@@ -43,7 +43,7 @@ pub const CORNER_DOCK_MARGIN: f32 = 4.0;
 /// Gap in logical pixels between the floating core and the right-click context menu.
 pub const CTX_MENU_GAP: f32 = 6.0;
 /// Transparent drop-shadow apron around the dedicated right-click context menu popup window.
-pub const CTX_MENU_SHADOW_PAD: f32 = 12.0;
+pub const CTX_MENU_SHADOW_PAD: f32 = 16.0;
 /// Initial logical width of the dedicated right-click context menu surface before JS measurement.
 pub const CTX_MENU_DEFAULT_WIDTH: f32 = 232.0;
 /// Initial logical height of the dedicated right-click context menu surface before JS measurement.

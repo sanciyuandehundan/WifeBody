@@ -68,6 +68,7 @@ enum UiEvent {
     },
     HitboxChanged(bool),
     DragFinished,
+    ReapplyAfterDpiChange,
     Tick,
 }
 
@@ -1342,6 +1343,70 @@ fn compute_physical_window_bounds(logical: Rect2, scale: f64) -> PhysicalWindowB
     }
 }
 
+/// Composes deferred post-`WM_DPICHANGED` bounds reapplication so `SetWindowPos` runs strictly
+/// AFTER `tao-0.38.0`'s post-callback `SetWindowPos(suggested_rect)` completes.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct PendingDpiReapply {
+    capsule_transition: Option<(f32, f32)>,
+    ctx_reposition: bool,
+}
+
+impl PendingDpiReapply {
+    /// Records a capsule `ScaleFactorChanged` event. Skips `rescale_capsule_for_dpi` while
+    /// `drag_active` is true to prevent double-scaling `anchor_pos` across a mixed-DPI seam.
+    fn record_capsule_scale_change(
+        &mut self,
+        old_scale: f32,
+        next_scale: f32,
+        drag_active: bool,
+    ) -> bool {
+        if drag_active {
+            return false;
+        }
+        let base_old = self.capsule_transition.map_or(old_scale, |(o, _)| o);
+        self.capsule_transition = Some((base_old, next_scale));
+        true
+    }
+
+    fn record_ctx_scale_change(&mut self, ctx_open: bool) -> bool {
+        if ctx_open {
+            self.ctx_reposition = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
+#[cfg(windows)]
+unsafe fn read_window_phys_bounds(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Option<PhysicalWindowBounds> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetWindowRect(hwnd, &mut rc) != 0 {
+        Some(PhysicalWindowBounds {
+            x: rc.left,
+            y: rc.top,
+            w: (rc.right - rc.left).max(1),
+            h: (rc.bottom - rc.top).max(1),
+        })
+    } else {
+        None
+    }
+}
+
 /// Pure-Rust state machine for the dedicated right-click context menu popup window.
 #[derive(Debug, Clone)]
 struct CtxMenuState {
@@ -1486,7 +1551,27 @@ fn set_native_window_bounds(
                     next_phys.h,
                     flags,
                 );
+                // If crossing a mixed-DPI monitor seam fired synchronous WM_DPICHANGED and
+                // tao overwrote the HWND with Windows's suggested_rect, immediately issue one
+                // corrective SetWindowPos on the target monitor and cache the true GetWindowRect.
+                let actual = read_window_phys_bounds(hwnd);
+                if actual.is_some_and(|a| a != next_phys) {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        next_phys.x,
+                        next_phys.y,
+                        next_phys.w,
+                        next_phys.h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    *prev_phys = read_window_phys_bounds(hwnd);
+                } else {
+                    *prev_phys = actual.or(Some(next_phys));
+                }
             }
+        } else {
+            *prev_phys = None;
         }
     }
     #[cfg(not(windows))]
@@ -1497,8 +1582,8 @@ fn set_native_window_bounds(
         if pos_changed {
             window.set_outer_position(LogicalPosition::new(next.x as f64, next.y as f64));
         }
+        *prev_phys = Some(next_phys);
     }
-    *prev_phys = Some(next_phys);
     true
 }
 
@@ -2122,6 +2207,7 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
     let mut ctx_webview = Some(ctx_webview);
     let mut modal_webview = Some(modal_webview);
     let mut ctx_state = CtxMenuState::new();
+    let mut pending_dpi = PendingDpiReapply::default();
 
     let _exit_code = event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -2316,31 +2402,29 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                 event: WindowEvent::ScaleFactorChanged { scale_factor, .. },
                 ..
             } => {
+                // Defer bounds reapplication past tao-0.38.0's post-callback
+                // WM_DPICHANGED SetWindowPos(suggested_rect) so OS never clobbers our layout.
                 if window_id == capsule_id {
                     let next_scale = scale_factor.max(0.5) as f32;
                     let old_scale = cap_ctrl.scale;
                     cap_ctrl.scale = next_scale;
                     cap_ctrl.applied_phys_bounds = None;
                     ctx_state.invalidate_bounds();
-                    if let Some(ref cw) = capsule_window {
-                        cap_ctrl.recompute_and_apply(
-                            &state,
-                            cw,
-                            &capsule_webview,
-                            Some((old_scale, next_scale)),
-                        );
+                    let mut need_reapply = pending_dpi.record_capsule_scale_change(
+                        old_scale,
+                        next_scale,
+                        cap_ctrl.drag_active,
+                    );
+                    if pending_dpi.record_ctx_scale_change(ctx_state.open) {
+                        need_reapply = true;
                     }
-                    if ctx_state.open {
-                        if let Some(ref pw) = ctx_window {
-                            position_ctx_popup(&cap_ctrl, &capsule_window, pw, &mut ctx_state);
-                        }
+                    if need_reapply {
+                        let _ = proxy.send_event(UiEvent::ReapplyAfterDpiChange);
                     }
                 } else if window_id == ctx_id {
                     ctx_state.invalidate_bounds();
-                    if ctx_state.open {
-                        if let Some(ref pw) = ctx_window {
-                            position_ctx_popup(&cap_ctrl, &capsule_window, pw, &mut ctx_state);
-                        }
+                    if pending_dpi.record_ctx_scale_change(ctx_state.open) {
+                        let _ = proxy.send_event(UiEvent::ReapplyAfterDpiChange);
                     }
                 }
             }
@@ -2350,9 +2434,12 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                 ..
             } => {
                 if window_id == capsule_id {
+                    cap_ctrl.applied_phys_bounds = None;
                     if let Some(ref cw) = capsule_window {
                         cap_ctrl.sync_hit_state(&state, cw);
                     }
+                } else if window_id == ctx_id {
+                    ctx_state.invalidate_bounds();
                 }
             }
             Event::WindowEvent {
@@ -2367,6 +2454,8 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     if let Some(ref cw) = capsule_window {
                         cap_ctrl.on_window_moved(&state, cw, phys_pos.x, phys_pos.y);
                     }
+                } else if window_id == ctx_id {
+                    ctx_state.invalidate_bounds();
                 }
             }
             Event::UserEvent(ui_ev) => match ui_ev {
@@ -2391,6 +2480,30 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                         &mut applied_ct_mode,
                         false,
                     );
+                }
+                UiEvent::ReapplyAfterDpiChange => {
+                    let pending = pending_dpi.take();
+                    if let Some(transition) = pending.capsule_transition {
+                        if !cap_ctrl.drag_active {
+                            cap_ctrl.applied_phys_bounds = None;
+                            if let Some(ref cw) = capsule_window {
+                                cap_ctrl.recompute_and_apply(
+                                    &state,
+                                    cw,
+                                    &capsule_webview,
+                                    Some(transition),
+                                );
+                            }
+                        }
+                    }
+                    if (pending.ctx_reposition || pending.capsule_transition.is_some())
+                        && ctx_state.open
+                    {
+                        ctx_state.invalidate_bounds();
+                        if let Some(ref pw) = ctx_window {
+                            position_ctx_popup(&cap_ctrl, &capsule_window, pw, &mut ctx_state);
+                        }
+                    }
                 }
                 UiEvent::SyncAll => {
                     let dark = current_dark_mode(&state.lock());
@@ -2474,15 +2587,16 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                             focus_native_window(cw);
                         }
                     }
+                    let dark = current_dark_mode(&state.lock());
                     if visible {
                         if !click_through {
                             if let Some(ref cwv) = capsule_webview {
                                 let _ = cwv.focus();
                             }
                         }
-                        let dark = current_dark_mode(&state.lock());
                         sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
                     }
+                    sync_ctx_menu(&state, &ctx_webview, dark);
                 }
                 UiEvent::ToggleRecap => {
                     close_ctx_popup(&ctx_window, &mut ctx_state);
@@ -3884,6 +3998,32 @@ mod tests {
         assert!(!cap_layout.direction.expand_left);
         assert!(!cap_layout.direction.expand_up);
         assert!((cap_layout.core_screen.x - 1284.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn deferred_dpi_reapply_composes_transitions_and_skips_rescale_while_dragging() {
+        let mut pending = PendingDpiReapply::default();
+
+        // While drag_active is true, capsule scale change MUST NOT queue rescale_capsule_for_dpi
+        assert!(!pending.record_capsule_scale_change(1.0, 1.5, true));
+        assert_eq!(pending.capsule_transition, None);
+
+        // When not dragging, consecutive DPI transitions compose preserving original old_scale
+        assert!(pending.record_capsule_scale_change(1.0, 1.25, false));
+        assert!(pending.record_capsule_scale_change(1.25, 1.5, false));
+        assert_eq!(pending.capsule_transition, Some((1.0, 1.5)));
+
+        // Hidden ctx_window does not queue ctx reposition; open ctx_window does
+        assert!(!pending.record_ctx_scale_change(false));
+        assert!(!pending.ctx_reposition);
+        assert!(pending.record_ctx_scale_change(true));
+        assert!(pending.ctx_reposition);
+
+        // take() drains cleanly and resets state
+        let drained = pending.take();
+        assert_eq!(drained.capsule_transition, Some((1.0, 1.5)));
+        assert!(drained.ctx_reposition);
+        assert_eq!(pending, PendingDpiReapply::default());
     }
 
     #[cfg(windows)]
