@@ -1681,6 +1681,8 @@ pub(crate) struct GpuCvecV2State {
     pub host_extra_weights: Vec<f32>,
 }
 
+pub const MAX_CVEC_V2_GPU_CHANNELS: usize = 64;
+
 #[cfg(not(cpu_only))]
 impl GpuCvecV2State {
     pub fn from_bundle(bundle: &W4CvV2Bundle, expected_hidden: usize) -> Result<Self> {
@@ -1693,6 +1695,12 @@ impl GpuCvecV2State {
         );
         let d = expected_hidden;
         let nc = h.num_channels as usize;
+        ensure!(
+            nc > 0 && nc <= MAX_CVEC_V2_GPU_CHANNELS,
+            ".w4cv v2 num_channels {} out of GPU kernel range 1..={}",
+            nc,
+            MAX_CVEC_V2_GPU_CHANNELS
+        );
         let nl = h.num_layers as usize;
         let mut unit_vecs = vec![0.0f32; nl * nc * d];
         for (dst, src) in unit_vecs.chunks_exact_mut(d).zip(bundle.vectors.chunks_exact(d)) {
@@ -3108,5 +3116,50 @@ ref = {
             );
         }
         Ok(())
+    }
+
+    #[cfg(not(cpu_only))]
+    #[test]
+    fn gpu_arch7_r3_cvec_v2_rejects_over_64_channels() {
+        let nc = MAX_CVEC_V2_GPU_CHANNELS + 1;
+        let d = 16usize;
+        let axis_names: Vec<String> = (0..nc).map(|i| format!("axis_{i}")).collect();
+        let vectors = vec![1.0f32; nc * d];
+        let bundle = W4CvV2Bundle {
+            header: W4CvV2Header {
+                magic: W4CV_MAGIC,
+                format_version: W4CV_V2_CONTAINER_VERSION,
+                arch_id: ARCH_ID_QWEN4_35B_A3B,
+                flags: 0,
+                layer_start: 12,
+                layer_end_inclusive: 12,
+                num_layers: 1,
+                num_channels: nc as u32,
+                hidden_size: d as u32,
+                dtype: WeightCodec::Fp32 as u16,
+                _pad0: 0,
+                default_total_l1_cap: DEFAULT_TOTAL_L1_CAP,
+                base_model_blake3: [0u8; 32],
+                names_offset: 128,
+                names_bytes: 0,
+                data_offset: PAGE_ALIGN,
+                data_bytes: (vectors.len() * 4) as u64,
+                total_file_bytes: PAGE_ALIGN + (vectors.len() * 4) as u64,
+                cvec_schema_version: W4CV_V2_SCHEMA_VERSION,
+                steering_mode: STEERING_MODE_ANGULAR_GCAD,
+                meta_bytes: 0,
+                max_angle_rad: DEFAULT_GCAD_MAX_ANGLE_RAD,
+            },
+            axis_names,
+            axis_configs: BTreeMap::new(),
+            vectors,
+        };
+        let err = GpuCvecV2State::from_bundle(&bundle, d)
+            .err()
+            .expect("num_channels == 65 must be rejected");
+        assert!(
+            err.to_string().contains("out of GPU kernel range"),
+            "unexpected error: {err}"
+        );
     }
 }

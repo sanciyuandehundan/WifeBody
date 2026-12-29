@@ -4505,6 +4505,8 @@ impl Qwen4GpuRunner {
         };
         self.stream.sync()?;
         self.arch7.seka = next;
+        self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
+        self.aux_prefix_cache.clear();
         Ok(())
     }
 
@@ -4611,6 +4613,8 @@ impl Qwen4GpuRunner {
         };
         self.stream.sync()?;
         self.arch7.mem_inception = next;
+        self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
+        self.aux_prefix_cache.clear();
         self.invalidate_all_graphs();
         Ok(())
     }
@@ -4666,12 +4670,16 @@ impl Qwen4GpuRunner {
                     self.cfg.hidden_size,
                 )?);
             }
+        } else {
+            next_v1_f16 = Some(None);
         }
         self.stream.sync()?;
         self.arch7.cvec_v2 = next_v2;
         if let Some(v1_opt) = next_v1_f16 {
             self.d_cvec_f16 = v1_opt;
         }
+        self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
+        self.aux_prefix_cache.clear();
         self.invalidate_all_graphs();
         Ok(())
     }

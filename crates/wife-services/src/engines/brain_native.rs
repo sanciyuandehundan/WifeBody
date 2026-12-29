@@ -2798,6 +2798,7 @@ mod template_tests {
                 task_id: task_id.into(),
                 layers,
                 router_bias,
+                ..Default::default()
             };
             std::fs::write(
                 tmp.join(format!("{task_id}.mask.json")),
@@ -2917,6 +2918,7 @@ mod template_tests {
                 task_id: task_id.into(),
                 layers,
                 router_bias: Some(vec![vec![bias; 256]; 40]),
+                ..Default::default()
             };
             std::fs::write(
                 dir.join(format!("{task_id}.mask.json")),
