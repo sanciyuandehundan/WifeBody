@@ -354,8 +354,10 @@ fn attach_bus_listeners_with_notifier(
         st.spotlight.update_reply_with_voice_mode(
             turn_id,
             text,
-            is_final,
-            expect_audio,
+            crate::spotlight::ReplyDelivery {
+                is_final,
+                expect_audio,
+            },
             Instant::now(),
         );
     });
@@ -596,8 +598,15 @@ fn attach_bus_listeners_with_notifier(
                         .get("error")
                         .and_then(|v| v.as_str())
                         .map(str::to_string);
+                    let outcome = if ok {
+                        crate::onboarding_modal::DownloadOutcome::Ready
+                    } else if paused {
+                        crate::onboarding_modal::DownloadOutcome::Paused
+                    } else {
+                        crate::onboarding_modal::DownloadOutcome::Failed(err.unwrap_or_default())
+                    };
                     let mut st = state.lock();
-                    st.model_catalog.apply_finished(slot_id, ok, paused, err);
+                    st.model_catalog.apply_finished(slot_id, outcome);
                     if ok {
                         st.refresh_model_catalog_status();
                     }
@@ -737,7 +746,6 @@ struct ClickThroughInputs {
     force_interactive: bool,
 }
 
-#[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CapsuleClickThroughMode {
     /// Cursor is inside the compact interactive hitbox (or focus is being acquired).
@@ -749,7 +757,6 @@ enum CapsuleClickThroughMode {
     Ghost,
 }
 
-#[cfg(windows)]
 fn resolve_click_through_mode(inputs: ClickThroughInputs) -> CapsuleClickThroughMode {
     if inputs.ghost {
         CapsuleClickThroughMode::Ghost
@@ -788,19 +795,6 @@ fn compute_capsule_ex_style_for_mode(current_ex: isize, mode: CapsuleClickThroug
             with_layered | ((WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) as isize)
         }
     }
-}
-
-#[cfg(windows)]
-#[allow(dead_code)]
-fn compute_capsule_ex_style(current_ex: isize, ignore: bool) -> isize {
-    compute_capsule_ex_style_for_mode(
-        current_ex,
-        if ignore {
-            CapsuleClickThroughMode::Ghost
-        } else {
-            CapsuleClickThroughMode::Interactive
-        },
-    )
 }
 
 /// Applies true OS-level click-through mode to the host floating companion HWND
@@ -842,44 +836,90 @@ fn apply_capsule_click_through_mode(window: &Window, mode: CapsuleClickThroughMo
 }
 
 #[cfg(not(windows))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CapsuleClickThroughMode {
-    Interactive,
-    MarginPassthrough,
-    Ghost,
-}
-
-#[cfg(not(windows))]
-fn resolve_click_through_mode(inputs: ClickThroughInputs) -> CapsuleClickThroughMode {
-    if inputs.ghost {
-        CapsuleClickThroughMode::Ghost
-    } else if inputs.force_interactive || inputs.cursor_in_hitbox {
-        CapsuleClickThroughMode::Interactive
-    } else {
-        CapsuleClickThroughMode::MarginPassthrough
-    }
-}
-
-#[cfg(not(windows))]
 fn apply_capsule_click_through_mode(window: &Window, mode: CapsuleClickThroughMode) {
     let ignore = !matches!(mode, CapsuleClickThroughMode::Interactive);
     let _ = window.set_ignore_cursor_events(ignore);
 }
 
+#[cfg(any(windows, test))]
+fn encode_clipboard_utf16_nul(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 fn copy_text_to_clipboard(text: &str) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let escaped = text.replace('\'', "''");
-        let _ = std::process::Command::new("powershell.exe")
-            .creation_flags(0x08000000)
-            .args([
-                "-NoProfile",
-                "-STA",
-                "-Command",
-                &format!("Set-Clipboard -Value '{escaped}'"),
-            ])
-            .spawn();
+        use windows_sys::Win32::Foundation::{BOOL, HANDLE, HGLOBAL, HWND};
+
+        const GMEM_MOVEABLE: u32 = 0x0002;
+        const CF_UNICODETEXT: u32 = 13;
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn OpenClipboard(hwnd_new_owner: HWND) -> BOOL;
+            fn EmptyClipboard() -> BOOL;
+            fn SetClipboardData(u_format: u32, h_mem: HANDLE) -> HANDLE;
+            fn CloseClipboard() -> BOOL;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> HGLOBAL;
+            fn GlobalLock(h_mem: HGLOBAL) -> *mut std::ffi::c_void;
+            fn GlobalUnlock(h_mem: HGLOBAL) -> BOOL;
+            fn GlobalFree(h_mem: HGLOBAL) -> HGLOBAL;
+        }
+
+        let wide = encode_clipboard_utf16_nul(text);
+        let Some(byte_len) = wide.len().checked_mul(std::mem::size_of::<u16>()) else {
+            tracing::warn!("clipboard text byte length overflow");
+            return;
+        };
+
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                tracing::warn!("GlobalAlloc failed for clipboard copy");
+                return;
+            }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                GlobalFree(hmem);
+                tracing::warn!("GlobalLock failed for clipboard copy");
+                return;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            GlobalUnlock(hmem);
+
+            let mut opened = false;
+            for attempt in 0..5 {
+                if OpenClipboard(std::ptr::null_mut()) != 0 {
+                    opened = true;
+                    break;
+                }
+                if attempt + 1 < 5 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if !opened {
+                GlobalFree(hmem);
+                tracing::warn!("OpenClipboard failed after retries");
+                return;
+            }
+
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                GlobalFree(hmem);
+                tracing::warn!("EmptyClipboard failed");
+                return;
+            }
+
+            let placed = SetClipboardData(CF_UNICODETEXT, hmem as HANDLE);
+            CloseClipboard();
+            if placed.is_null() {
+                GlobalFree(hmem);
+                tracing::warn!("SetClipboardData(CF_UNICODETEXT) failed");
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -2967,17 +3007,15 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     // 2. Subtitle hold, light-recap inactivity, and typing state tick
                     {
                         let mut st = state.lock();
-                        let was_exp = st.spotlight.is_expanded(
-                            st.policy.reply_subtitles,
-                            st.policy.voice_subtitles,
-                        );
+                        let subtitles = crate::spotlight::SubtitleVisibility {
+                            reply: st.policy.reply_subtitles,
+                            voice: st.policy.voice_subtitles,
+                        };
+                        let was_exp = st.spotlight.is_expanded(subtitles);
                         let was_typing = st.spotlight.typing_open;
                         let was_recap = st.spotlight.recap_open;
                         let _ = st.spotlight.tick(Instant::now());
-                        let now_exp = st.spotlight.is_expanded(
-                            st.policy.reply_subtitles,
-                            st.policy.voice_subtitles,
-                        );
+                        let now_exp = st.spotlight.is_expanded(subtitles);
                         if was_exp != now_exp
                             || was_typing != st.spotlight.typing_open
                             || was_recap != st.spotlight.recap_open
@@ -2991,7 +3029,10 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                             crate::state::ModalMode::Settings { tab } if tab == "perception"
                         );
                         let mob_enabled = st.config.get_bool("mobile_enabled", true);
-                        if st.mobile.tick(mob_enabled, in_perception) {
+                        if st.mobile.tick(crate::mobile_panel::MobileTickContext {
+                            enabled: mob_enabled,
+                            active_view: in_perception,
+                        }) {
                             need_mod_sync = true;
                         }
 
@@ -3423,13 +3464,13 @@ mod tests {
             WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         };
         let base = WS_EX_TOPMOST as isize;
-        let on = compute_capsule_ex_style(base, true);
+        let on = compute_capsule_ex_style_for_mode(base, CapsuleClickThroughMode::Ghost);
         assert_ne!(on & (WS_EX_LAYERED as isize), 0);
         assert_ne!(on & (WS_EX_TRANSPARENT as isize), 0);
         assert_ne!(on & (WS_EX_NOACTIVATE as isize), 0);
         assert_ne!(on & (WS_EX_TOPMOST as isize), 0);
 
-        let off = compute_capsule_ex_style(on, false);
+        let off = compute_capsule_ex_style_for_mode(on, CapsuleClickThroughMode::Interactive);
         assert_ne!(
             off & (WS_EX_LAYERED as isize),
             0,
@@ -3439,8 +3480,20 @@ mod tests {
         assert_eq!(off & (WS_EX_NOACTIVATE as isize), 0);
         assert_ne!(off & (WS_EX_TOPMOST as isize), 0);
 
-        let back_on = compute_capsule_ex_style(off, true);
+        let back_on = compute_capsule_ex_style_for_mode(off, CapsuleClickThroughMode::Ghost);
         assert_eq!(back_on, on);
+    }
+
+    #[test]
+    fn encode_clipboard_utf16_nul_preserves_quotes_newlines_and_unicode() {
+        let sample = "line1 'single' \"double\"\nline2 \\path\\to\\file";
+        let encoded = encode_clipboard_utf16_nul(sample);
+        assert_eq!(*encoded.last().unwrap(), 0);
+        let decoded = String::from_utf16(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(decoded, sample);
+
+        let empty = encode_clipboard_utf16_nul("");
+        assert_eq!(empty, vec![0u16]);
     }
 
     #[test]
@@ -3625,7 +3678,7 @@ mod tests {
         assert_eq!(s.her_reply, "LATE");
         s.tick(until);
         assert!(s.her_reply.is_empty());
-        assert!(!s.is_expanded(true, true));
+        assert!(!s.is_expanded(crate::spotlight::SubtitleVisibility::ALL));
     }
 
     #[test]

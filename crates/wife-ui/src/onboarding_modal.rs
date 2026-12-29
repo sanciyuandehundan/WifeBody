@@ -222,6 +222,14 @@ impl ModelSlotUiItem {
     }
 }
 
+/// Terminal outcome reported when a model slot download finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    Ready,
+    Paused,
+    Failed(String),
+}
+
 /// Live model catalog readiness and download progress manager.
 #[derive(Debug, Clone, Default)]
 pub struct ModelCatalogUiState {
@@ -352,24 +360,28 @@ impl ModelCatalogUiState {
         }
     }
 
-    pub fn apply_finished(&mut self, slot_id: &str, ok: bool, paused: bool, error: Option<String>) {
+    pub fn apply_finished(&mut self, slot_id: &str, outcome: DownloadOutcome) {
         if let Some(item) = self.slots.iter_mut().find(|s| s.slot_id == slot_id) {
-            if ok {
-                item.state = SlotDownloadState::Ready;
-            } else if paused {
-                if let SlotDownloadState::Downloading {
-                    downloaded_bytes,
-                    total_bytes,
-                    ..
-                } = item.state
-                {
-                    item.state = SlotDownloadState::Paused {
+            match outcome {
+                DownloadOutcome::Ready => {
+                    item.state = SlotDownloadState::Ready;
+                }
+                DownloadOutcome::Paused => {
+                    if let SlotDownloadState::Downloading {
                         downloaded_bytes,
                         total_bytes,
-                    };
+                        ..
+                    } = item.state
+                    {
+                        item.state = SlotDownloadState::Paused {
+                            downloaded_bytes,
+                            total_bytes,
+                        };
+                    }
                 }
-            } else {
-                item.state = SlotDownloadState::Error(error.unwrap_or_default());
+                DownloadOutcome::Failed(error) => {
+                    item.state = SlotDownloadState::Error(error);
+                }
             }
         }
     }

@@ -20,6 +20,7 @@ use wife_mind::reckon;
 use crate::drivers::pc_control::PcController;
 use crate::drivers::win32_window::ForegroundSnapshot;
 use crate::outputs::tools::bilibili::BilibiliClient;
+use crate::outputs::tools::browser_common::block_on_async_with_handle;
 use crate::outputs::tools::chrome_search::ChromeGoogleSearch;
 use crate::outputs::tools::her_pc::HerPc;
 use crate::outputs::tools::her_sandbox::{validate_second_batch_tool_args, HerSandbox};
@@ -134,21 +135,7 @@ impl ToolDispatcher {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        if let Some(ref handle) = self.rt_handle {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                let h = handle.clone();
-                std::thread::spawn(move || h.block_on(fut))
-                    .join()
-                    .map_err(|_| anyhow!("async tool worker panicked"))
-            } else {
-                Ok(handle.block_on(fut))
-            }
-        } else {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            Ok(rt.block_on(fut))
-        }
+        block_on_async_with_handle(self.rt_handle.as_ref(), fut)
     }
 
     fn exec_calculate(&self, req: &ToolInvocation) -> Result<ToolOutcome> {

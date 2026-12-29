@@ -43,10 +43,10 @@ final class VectorsTests: XCTestCase {
         XCTAssertNil(MailBeacon.decodeMailBeacon(key: key, dev: dev, text: mail + "x"))
         var extra = here
         extra["nodes"] = ["private"]
-        let encoded = MailBeacon.encodeMailBeacon(key: key, dev: dev, here: extra)
+        let encoded = try MailBeacon.encodeMailBeacon(key: key, dev: dev, here: extra)
         let decoded = try XCTUnwrap(MailBeacon.decodeMailBeacon(key: key, dev: dev, text: encoded))
         XCTAssertNil(decoded["nodes"])
-        let line = MailBeacon.encodeHereURI(key: key, dev: dev, here: decoded)
+        let line = try MailBeacon.encodeHereURI(key: key, dev: dev, here: decoded)
         XCTAssertEqual(MailBeacon.decodeHereURI(key: key, dev: dev, uri: line)?["find"] as? String, "mail")
     }
 
@@ -117,9 +117,9 @@ final class VectorsTests: XCTestCase {
         XCTAssertEqual(hex(Crypto.hk(hex("hk", "ikm"), hex("hk", "info"))), v["hk"]!["out"] as? String)
     }
 
-    func testSealedMessagesMatchAndOpen() {
+    func testSealedMessagesMatchAndOpen() throws {
         let json = Data((v["seal"]!["json"] as! String).utf8)
-        let sealed = Crypto.seal(hex("seal", "key"), json: json, aad: hex("seal", "aad"), nonce: hex("seal", "nonce"))
+        let sealed = try Crypto.seal(hex("seal", "key"), json: json, aad: hex("seal", "aad"), nonce: hex("seal", "nonce"))
         XCTAssertEqual(hex(sealed), v["seal"]!["out"] as? String)
         XCTAssertEqual(Crypto.open(hex("seal", "key"), sealed, aad: hex("seal", "aad"))?["type"] as? String, "where")
         XCTAssertNil(Crypto.open(hex("seal", "key"), sealed, aad: Data("WP1".utf8)))

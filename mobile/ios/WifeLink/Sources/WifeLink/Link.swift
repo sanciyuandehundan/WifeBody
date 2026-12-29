@@ -177,7 +177,10 @@ public final class Link {
         let lan = (items.first(where: { $0.name == "l" })?.value ?? "").split(separator: ",").compactMap { Endpoint(String($0)) }
         let (key, phone) = Crypto.x25519()
         let head = Data("WP1".utf8) + phone
-        let request = head + Crypto.seal(Crypto.hk(secret, Data("pair".utf8)), Crypto.stamp(["name": phoneName]), aad: head)
+        guard let sealed = try? Crypto.seal(Crypto.hk(secret, Data("pair".utf8)), Crypto.stamp(["name": phoneName]), aad: head) else {
+            return .invalidOrExpiredCode
+        }
+        let request = head + sealed
         let waitingFor = "pair:" + Crypto.b64(phone)
         wait(waitingFor)
         guard let reply = answer(waitingFor, times: 8, everyMs: 700, attempt: {
@@ -214,9 +217,10 @@ public final class Link {
     public func whereIs() {
         if socketsDead { reopen() }
         let saved = keep.load()
-        guard let key = (saved["key"] as? String).flatMap(Crypto.unb64), let dev = (saved["dev"] as? String).flatMap(Crypto.unb64)
+        guard let key = (saved["key"] as? String).flatMap(Crypto.unb64), let dev = (saved["dev"] as? String).flatMap(Crypto.unb64),
+              let sealed = try? Crypto.seal(key, Crypto.stamp(["type": "where"]), aad: head(dev))
         else { return }
-        let packet = head(dev) + Crypto.seal(key, Crypto.stamp(["type": "where"]), aad: head(dev))
+        let packet = head(dev) + sealed
         let sock = currentSockets()
         addresses(here()["lan"]).forEach { sock.send(packet, to: $0) }
     }
@@ -230,8 +234,10 @@ public final class Link {
         let sid = Crypto.bytes(4)
         let (secret, ePhone) = Crypto.x25519()
         let offer = Crypto.stamp(["type": "offer", "sid": Crypto.b64(sid), "e": Crypto.b64(ePhone), "ping": ping])
-        let packet = head(dev) + Crypto.seal(key, offer, aad: head(dev))
-        let waitingFor = "answer:" + (offer["id"] as! String)
+        guard let offerId = offer["id"] as? String,
+              let sealed = try? Crypto.seal(key, offer, aad: head(dev)) else { return nil }
+        let packet = head(dev) + sealed
+        let waitingFor = "answer:" + offerId
         wait(waitingFor)
         var reply = answer(waitingFor, times: 10, everyMs: 500) {
             let sock = currentSockets()

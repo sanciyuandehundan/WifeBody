@@ -47,16 +47,23 @@ public final class Session {
         self.pingEvery = pingEvery
     }
 
-    private static func nonce(_ counter: Data) -> ChaChaPoly.Nonce { try! ChaChaPoly.Nonce(data: Data(count: 4) + counter) }
+    private static func nonce(_ counter: Data) -> ChaChaPoly.Nonce? {
+        try? ChaChaPoly.Nonce(data: Data(count: 4) + counter)
+    }
 
     private func packet(_ kind: UInt8, _ body: Data = Data()) {
         lock.lock()
         guard !closed else { return lock.unlock() }
-        n += 1
-        sent += 1
-        let counter = withUnsafeBytes(of: n.bigEndian) { Data($0) }
+        let nextN = n + 1
+        let counter = withUnsafeBytes(of: nextN.bigEndian) { Data($0) }
         let header = Data("WC".utf8) + sid + counter
-        let box = try! ChaChaPoly.seal(Data([kind]) + body, using: sendKey, nonce: Session.nonce(counter), authenticating: header)
+        guard let nonce = Session.nonce(counter),
+              let box = try? ChaChaPoly.seal(Data([kind]) + body, using: sendKey, nonce: nonce, authenticating: header) else {
+            lock.unlock()
+            return
+        }
+        n = nextN
+        sent += 1
         let to = address
         lock.unlock()
         send(header + box.ciphertext + box.tag, to)
@@ -134,7 +141,8 @@ public final class Session {
         let counter = counterBytes.reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
         lock.lock()
         guard counter > 0, counter > top || (top - counter < 64 && !recent.contains(counter)),
-              let box = try? ChaChaPoly.SealedBox(nonce: Session.nonce(counterBytes), ciphertext: bytes[14..<(bytes.count - 16)],
+              let nonce = Session.nonce(counterBytes),
+              let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: bytes[14..<(bytes.count - 16)],
                                                   tag: bytes.suffix(16)),
               let plain = try? ChaChaPoly.open(box, using: recvKey, authenticating: header) else { return lock.unlock() }
         got += 1

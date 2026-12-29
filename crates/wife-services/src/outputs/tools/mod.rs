@@ -2,6 +2,7 @@
 //! Strictly Layer 2b: ZERO cross-output imports, ZERO imports of `mind_loop/` or `bootstrap`.
 
 pub mod bilibili;
+pub mod browser_common;
 pub mod chrome_search;
 pub mod her_pc;
 pub mod her_sandbox;
