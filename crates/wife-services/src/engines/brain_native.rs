@@ -204,13 +204,20 @@ struct Anchors {
     live_uniform: bool,
 }
 
+#[derive(Default)]
+struct PendingCvecV2State {
+    epoch: u64,
+    installed: bool,
+    weights: Option<HashMap<String, f32>>,
+}
+
 /// In-process single-organism native brain kernel implementing `wife_mind::brain::BrainClient`.
 pub struct WifeBrainKernel {
     brain: Arc<Mutex<LivingBrain>>,
     emotions: EmotionStateLink,
     gdn_surprise_drift_bits: Arc<AtomicU32>,
     cvec_v2_installed: AtomicBool,
-    pending_cvec_v2_weights: Mutex<Option<HashMap<String, f32>>>,
+    pending_cvec_v2: Mutex<PendingCvecV2State>,
     manifest: Option<BrainManifest>,
     manifest_dir: PathBuf,
     w4m_path: Option<PathBuf>,
@@ -345,7 +352,11 @@ impl WifeBrainKernel {
             emotions,
             gdn_surprise_drift_bits,
             cvec_v2_installed: AtomicBool::new(has_cvec_v2),
-            pending_cvec_v2_weights: Mutex::new(None),
+            pending_cvec_v2: Mutex::new(PendingCvecV2State {
+                epoch: 0,
+                installed: has_cvec_v2,
+                weights: None,
+            }),
             manifest: Some(manifest),
             manifest_dir,
             w4m_path: Some(w4m_path),
@@ -414,7 +425,11 @@ impl WifeBrainKernel {
             emotions,
             gdn_surprise_drift_bits,
             cvec_v2_installed: AtomicBool::new(has_cvec_v2),
-            pending_cvec_v2_weights: Mutex::new(None),
+            pending_cvec_v2: Mutex::new(PendingCvecV2State {
+                epoch: 0,
+                installed: has_cvec_v2,
+                weights: None,
+            }),
             manifest: None,
             manifest_dir: PathBuf::new(),
             w4m_path: None,
@@ -475,11 +490,27 @@ impl WifeBrainKernel {
         *self.last_prefix_key.lock() = None;
     }
 
+    fn reset_cvec_v2_epoch_and_clear_pending(&self, installed: bool) {
+        let mut st = self.pending_cvec_v2.lock();
+        st.epoch = st.epoch.wrapping_add(1);
+        st.installed = installed;
+        st.weights = None;
+        self.cvec_v2_installed.store(installed, Ordering::Release);
+    }
+
     fn flush_pending_cvec_v2_weights(&self, runner: &mut Qwen4GpuRunner) {
         if runner.is_branch_in_use() || !runner.has_cvec_v2() {
             return;
         }
-        let pending = self.pending_cvec_v2_weights.lock().take();
+        let pending = {
+            let mut st = self.pending_cvec_v2.lock();
+            if st.installed {
+                st.weights.take()
+            } else {
+                st.weights = None;
+                None
+            }
+        };
         if let Some(weights) = pending {
             if let Err(err) = runner.set_cvec_v2_axis_weights(&weights) {
                 tracing::warn!(%err, "deferred .w4cv v2 axis weight upload failed");
@@ -494,14 +525,13 @@ impl WifeBrainKernel {
         }
         let mut living = self.brain.lock();
         let Some(runner) = living.gpu_runner.as_mut() else {
-            return if bundle.is_none() {
-                Ok(())
-            } else {
-                Err("native GPU runner is not attached".into())
-            };
+            if bundle.is_none() {
+                self.invalidate_prefix_caches_for_arch7();
+                return Ok(());
+            }
+            return Err("native GPU runner is not attached".into());
         };
         runner.set_seka_bundle(bundle).map_err(|e| e.to_string())?;
-        drop(living);
         self.invalidate_prefix_caches_for_arch7();
         Ok(())
     }
@@ -510,16 +540,17 @@ impl WifeBrainKernel {
     pub fn set_qsa_pin_prefix_tokens(&self, tokens: usize) -> Result<(), String> {
         let mut living = self.brain.lock();
         let Some(runner) = living.gpu_runner.as_mut() else {
-            return if tokens == 0 {
-                Ok(())
-            } else {
-                Err("native GPU runner is not attached".into())
-            };
+            if tokens == 0 {
+                self.invalidate_prefix_caches_for_arch7();
+                return Ok(());
+            }
+            return Err("native GPU runner is not attached".into());
         };
         if runner.is_branch_in_use() {
             return Err("cannot change QSA pin prefix tokens inside an active branch".into());
         }
         runner.set_qsa_pin_prefix_tokens(tokens);
+        self.invalidate_prefix_caches_for_arch7();
         Ok(())
     }
 
@@ -536,6 +567,7 @@ impl WifeBrainKernel {
             if disable {
                 self.gdn_surprise_drift_bits
                     .store(0.0f32.to_bits(), Ordering::Release);
+                self.invalidate_prefix_caches_for_arch7();
                 return Ok(());
             }
             return Err("native GPU runner is not attached".into());
@@ -543,6 +575,7 @@ impl WifeBrainKernel {
         runner
             .set_gdn_deltas_config(cfg)
             .map_err(|e| e.to_string())?;
+        self.invalidate_prefix_caches_for_arch7();
         Ok(())
     }
 
@@ -556,16 +589,15 @@ impl WifeBrainKernel {
         }
         let mut living = self.brain.lock();
         let Some(runner) = living.gpu_runner.as_mut() else {
-            return if bank.is_none() {
-                Ok(())
-            } else {
-                Err("native GPU runner is not attached".into())
-            };
+            if bank.is_none() {
+                self.invalidate_prefix_caches_for_arch7();
+                return Ok(());
+            }
+            return Err("native GPU runner is not attached".into());
         };
         runner
             .set_memory_inception_bank(bank)
             .map_err(|e| e.to_string())?;
-        drop(living);
         self.invalidate_prefix_caches_for_arch7();
         Ok(())
     }
@@ -586,8 +618,8 @@ impl WifeBrainKernel {
         let mut living = self.brain.lock();
         let Some(runner) = living.gpu_runner.as_mut() else {
             if bundle.is_none() {
-                self.cvec_v2_installed.store(false, Ordering::Release);
-                self.pending_cvec_v2_weights.lock().take();
+                self.reset_cvec_v2_epoch_and_clear_pending(false);
+                self.invalidate_prefix_caches_for_arch7();
                 return Ok(());
             }
             return Err("native GPU runner is not attached".into());
@@ -595,44 +627,61 @@ impl WifeBrainKernel {
         runner
             .set_cvec_v2_bundle(bundle)
             .map_err(|e| e.to_string())?;
-        self.cvec_v2_installed
-            .store(runner.has_cvec_v2(), Ordering::Release);
-        self.pending_cvec_v2_weights.lock().take();
-        drop(living);
+        let installed = runner.has_cvec_v2();
+        self.reset_cvec_v2_epoch_and_clear_pending(installed);
         self.invalidate_prefix_caches_for_arch7();
         Ok(())
     }
 
     /// Opt-in Arch-7 pass-through: update functional `.w4cv v2` axis weights without blocking
-    /// active foreground decode or recapturing CUDA Graphs.
+    /// active foreground decode or recapturing CUDA Graphs. Guarded by `PendingCvecV2State::epoch`
+    /// so stale updates never overwrite a newly installed bundle or survive language/character switches.
     pub fn set_cvec_v2_axis_weights(&self, weights: &HashMap<String, f32>) -> Result<(), String> {
         for (name, &w) in weights {
             if !w.is_finite() {
                 return Err(format!("non-finite .w4cv v2 axis weight for '{name}'"));
             }
         }
-        if !self.cvec_v2_installed.load(Ordering::Acquire) {
-            return Err("no .w4cv v2 bundle installed".into());
-        }
+        let observed_epoch = {
+            let st = self.pending_cvec_v2.lock();
+            if !st.installed {
+                return Err("no .w4cv v2 bundle installed".into());
+            }
+            st.epoch
+        };
+        self.apply_or_buffer_cvec_v2_axis_weights(weights, observed_epoch)
+    }
+
+    fn apply_or_buffer_cvec_v2_axis_weights(
+        &self,
+        weights: &HashMap<String, f32>,
+        expected_epoch: u64,
+    ) -> Result<(), String> {
         if let Some(mut living) = self.brain.try_lock() {
             if let Some(runner) = living.gpu_runner.as_mut() {
                 if !runner.is_branch_in_use() {
-                    let mut merged = self
-                        .pending_cvec_v2_weights
-                        .lock()
-                        .take()
-                        .unwrap_or_default();
-                    for (k, &v) in weights {
-                        merged.insert(k.clone(), v);
-                    }
+                    let merged = {
+                        let mut st = self.pending_cvec_v2.lock();
+                        if !st.installed || st.epoch != expected_epoch {
+                            return Ok(());
+                        }
+                        let mut m = st.weights.take().unwrap_or_default();
+                        for (k, &v) in weights {
+                            m.insert(k.clone(), v);
+                        }
+                        m
+                    };
                     return runner
                         .set_cvec_v2_axis_weights(&merged)
                         .map_err(|e| e.to_string());
                 }
             }
         }
-        let mut pending = self.pending_cvec_v2_weights.lock();
-        let map = pending.get_or_insert_with(HashMap::new);
+        let mut st = self.pending_cvec_v2.lock();
+        if !st.installed || st.epoch != expected_epoch {
+            return Ok(());
+        }
+        let map = st.weights.get_or_insert_with(HashMap::new);
         for (k, &v) in weights {
             map.insert(k.clone(), v);
         }
@@ -692,6 +741,11 @@ impl WifeBrainKernel {
                 runner.retire_owner();
             }
             living.reset_character_state();
+            let has_v2 = living
+                .gpu_runner
+                .as_ref()
+                .is_some_and(Qwen4GpuRunner::has_cvec_v2);
+            self.reset_cvec_v2_epoch_and_clear_pending(has_v2);
             *self.anchors.lock() = Anchors::default();
             *self.prompt_cache.lock() = PromptCache::default();
             *self.aux_prompt_cache.lock() = AuxPromptCache::default();
@@ -736,6 +790,11 @@ impl WifeBrainKernel {
                 r.retire_owner();
             }
         }
+        let has_v2 = living
+            .gpu_runner
+            .as_ref()
+            .is_some_and(Qwen4GpuRunner::has_cvec_v2);
+        self.reset_cvec_v2_epoch_and_clear_pending(has_v2);
         *self.anchors.lock() = Anchors::default();
         *self.prompt_cache.lock() = PromptCache::default();
         *self.aux_prompt_cache.lock() = AuxPromptCache::default();
@@ -1593,6 +1652,7 @@ impl BrainClient for WifeBrainKernel {
             }
         }
         let runner=living.gpu_runner.as_mut().ok_or("missing GPU runner")?;
+        self.flush_pending_cvec_v2_weights(runner);
         let vision_len:usize=spans.iter().map(|s|s.num_tokens()+2).sum();
         let prompt_len = history.len().saturating_add(vision_len);
         let cancelled = || cancel.load(Ordering::Acquire);
@@ -1890,6 +1950,7 @@ impl BrainClient for WifeBrainKernel {
                     let mut living = self.lock_foreground();
                     if cancel.load(Ordering::Acquire) || self.delivery.lock().is_none() { return Err("cancelled".into()); }
                     let runner = living.gpu_runner.as_mut().ok_or("missing GPU runner")?;
+                    self.flush_pending_cvec_v2_weights(runner);
                     let tok = runner.sample_last_logits_gpu(&sampling, &mut rng, &history[prompt_len..], mask.as_deref()).map_err(|e| e.to_string())?;
                     if tok == tokenizer.special.im_end || tok == tokenizer.special.ple_eos { break; }
                     if let Some(f) = fsm.as_mut() {
@@ -4915,10 +4976,97 @@ with open(r"{}", "wb") as f:
         assert!(BrainClient::set_cvec_v2_axis_weights(&kernel, &good).is_err());
 
         // When cvec_v2 is active and brain mutex is contended, axis weight updates buffer non-blockingly.
-        kernel.cvec_v2_installed.store(true, Ordering::Release);
+        kernel.reset_cvec_v2_epoch_and_clear_pending(true);
+        let active_epoch = kernel.pending_cvec_v2.lock().epoch;
         let _contended = kernel.brain.lock();
         assert!(BrainClient::set_cvec_v2_axis_weights(&kernel, &good).is_ok());
-        let buffered = kernel.pending_cvec_v2_weights.lock().clone().expect("buffered weights");
+        let buffered = kernel
+            .pending_cvec_v2
+            .lock()
+            .weights
+            .clone()
+            .expect("buffered weights");
         assert_eq!(buffered.get("ja_lock"), Some(&0.5));
+
+        // Stale-epoch write (simulating TOCTOU race across set_cvec_v2_bundle) MUST be discarded!
+        let mut stale = HashMap::new();
+        stale.insert("ja_lock".to_string(), 9.9);
+        assert!(kernel
+            .apply_or_buffer_cvec_v2_axis_weights(&stale, active_epoch.wrapping_sub(1))
+            .is_ok());
+        assert_eq!(
+            kernel
+                .pending_cvec_v2
+                .lock()
+                .weights
+                .as_ref()
+                .and_then(|m| m.get("ja_lock")),
+            Some(&0.5),
+            "stale epoch update must never overwrite newer bundle weights"
+        );
+        drop(_contended);
+
+        // Switching character/language MUST bump epoch and purge pending cvec_v2 weights.
+        kernel
+            .switch_language_pair(Lang::Ja, kernel.his_language())
+            .expect("same-pair character switch");
+        {
+            let st = kernel.pending_cvec_v2.lock();
+            assert!(st.epoch > active_epoch);
+            assert!(st.weights.is_none());
+            assert!(!st.installed);
+        }
+
+        // Blocker #2 regression: EVERY Arch-7 setter MUST invalidate prefix caches & delivery
+        // while holding `living` (including `set_gdn_deltas_config`!).
+        let seed_caches = || {
+            *kernel.last_prefix_key.lock() = Some(PrefixCacheKey {
+                logical_task: "speech_ja".into(),
+                mask_key: "speech_ja".into(),
+                tier: VramMode::Daily,
+                mask_hash: 1,
+                weight_digest: [0u8; 32],
+                adapter: String::new(),
+                lora_bits: [0; 4],
+                cvec_bits: [0; 16],
+            });
+            *kernel.delivery.lock() = Some(Delivery {
+                uniform: true,
+                task: "speech_ja".into(),
+                lora: [0.0; 4],
+                cvec: [0.0; 16],
+                prompt_len: 42,
+            });
+        };
+        let assert_cleared = |label: &str| {
+            assert!(
+                kernel.last_prefix_key.lock().is_none(),
+                "{label} must clear last_prefix_key"
+            );
+            assert!(
+                kernel.delivery.lock().is_none(),
+                "{label} must clear delivery"
+            );
+        };
+
+        seed_caches();
+        BrainClient::set_gdn_deltas_config(&kernel, None).unwrap();
+        assert_cleared("set_gdn_deltas_config");
+
+        seed_caches();
+        BrainClient::set_seka_bundle(&kernel, None).unwrap();
+        assert_cleared("set_seka_bundle");
+
+        seed_caches();
+        BrainClient::set_qsa_pin_prefix_tokens(&kernel, 0).unwrap();
+        assert_cleared("set_qsa_pin_prefix_tokens");
+
+        seed_caches();
+        BrainClient::set_memory_inception_bank(&kernel, None).unwrap();
+        assert_cleared("set_memory_inception_bank");
+
+        seed_caches();
+        BrainClient::set_cvec_v2_bundle(&kernel, None).unwrap();
+        assert_cleared("set_cvec_v2_bundle");
     }
 }

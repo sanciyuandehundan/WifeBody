@@ -5,7 +5,7 @@
 //! Guarantees:
 //! - Single-owner `ContinuousMindEngine` inside the 20Hz thread (ZERO `Mutex` contention on the
 //!   hot loop; epoch resets, weight reloads, and channel purges arrive via bounded channel).
-//! - Lock-free reads of `SpatiotemporalWorld::peek_continuous_scalars()` and
+//! - Lock-free consumption of `SpatiotemporalWorld::take_continuous_scalars()` and
 //!   `BrainClient::last_gdn_surprise_drift()` (zero SQLite, zero ONNX, zero VRAM).
 //! - Continuous monotonic `Instant::elapsed()` stepping even across hours of total silence.
 //! - Non-blocking `try_send` of scalar-only `TimelineFrame`s to the dedicated `.w4tl` writer
@@ -40,7 +40,6 @@ pub const DEFAULT_TICK_INTERVAL_MS: u64 = 50;
 pub const DEFAULT_W4TL_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_W4TL_MAX_ROLLING_FILES: usize = 4;
 pub const DEFAULT_W4TL_CHANNEL_CAPACITY: usize = 512;
-pub const DEFAULT_W4TL_FLUSH_INTERVAL_FRAMES: usize = 40;
 pub const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 64;
 
 fn unix_now_secs() -> f64 {
@@ -64,6 +63,8 @@ fn sanitize_ascii_prefix(raw: &str) -> String {
 }
 
 /// Configuration for the dedicated background `.w4tl` binary timeline recorder.
+/// Writes each bounded segment once on rotation (strict O(N) SSD writes) plus final tail
+/// flush on explicit `flush_recorder()`, `Shutdown`, or sender disconnect.
 #[derive(Debug, Clone)]
 pub struct TimelineRecorderConfig {
     pub dir: PathBuf,
@@ -71,7 +72,6 @@ pub struct TimelineRecorderConfig {
     pub max_file_bytes: usize,
     pub max_rolling_files: usize,
     pub channel_capacity: usize,
-    pub flush_interval_frames: usize,
 }
 
 impl TimelineRecorderConfig {
@@ -82,7 +82,6 @@ impl TimelineRecorderConfig {
             max_file_bytes: DEFAULT_W4TL_MAX_FILE_BYTES,
             max_rolling_files: DEFAULT_W4TL_MAX_ROLLING_FILES,
             channel_capacity: DEFAULT_W4TL_CHANNEL_CAPACITY,
-            flush_interval_frames: DEFAULT_W4TL_FLUSH_INTERVAL_FRAMES,
         }
     }
 
@@ -319,7 +318,7 @@ enum RecorderMsg {
 }
 
 struct AsyncTimelineRecorderHandle {
-    tx: SyncSender<RecorderMsg>,
+    tx: Option<SyncSender<RecorderMsg>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -338,39 +337,55 @@ impl AsyncTimelineRecorderHandle {
             .spawn(move || recorder_worker_loop(cfg, rx))
             .context("failed to spawn wife-w4tl-recorder thread")?;
         Ok(Self {
-            tx,
+            tx: Some(tx),
             join: Some(join),
         })
     }
 
     #[inline]
     fn try_send_frame(&self, frame: TimelineFrame) -> bool {
-        match self.tx.try_send(RecorderMsg::Frame(frame)) {
+        let Some(ref tx) = self.tx else {
+            return false;
+        };
+        match tx.try_send(RecorderMsg::Frame(frame)) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
     fn flush_blocking(&self, timeout: Duration) -> bool {
+        let Some(ref tx) = self.tx else {
+            return false;
+        };
         let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-        if self.tx.send(RecorderMsg::Flush(Some(ack_tx))).is_err() {
+        if tx.send(RecorderMsg::Flush(Some(ack_tx))).is_err() {
             return false;
         }
         ack_rx.recv_timeout(timeout).is_ok()
     }
 
     fn shutdown(&mut self) {
-        let _ = self.tx.send(RecorderMsg::Shutdown);
+        if let Some(tx) = self.tx.take() {
+            // Try explicit shutdown first; dropping `tx` guarantees `rx.recv()` exits cleanly
+            // even if the bounded channel was saturated.
+            let _ = tx.try_send(RecorderMsg::Shutdown);
+            drop(tx);
+        }
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
     }
 }
 
+impl Drop for AsyncTimelineRecorderHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 fn recorder_worker_loop(cfg: TimelineRecorderConfig, rx: mpsc::Receiver<RecorderMsg>) {
     let prefix = sanitize_ascii_prefix(&cfg.file_prefix);
     let max_frames = cfg.max_frames_per_file();
-    let flush_every = cfg.flush_interval_frames.max(1);
     let manifest_hash = ChannelManifest::locked_v1().fnv64;
     let mut seq: u64 = find_next_rolling_seq(&cfg.dir, &prefix);
     let mut active_frames: Vec<TimelineFrame> = Vec::with_capacity(max_frames.min(4096));
@@ -396,19 +411,6 @@ fn recorder_worker_loop(cfg: TimelineRecorderConfig, rx: mpsc::Receiver<Recorder
                     }
                     active_frames.clear();
                     dirty = false;
-                } else if active_frames.len() % flush_every == 0 {
-                    if let Err(err) = write_segment_atomic(
-                        &cfg.dir,
-                        &prefix,
-                        seq,
-                        &active_frames,
-                        manifest_hash,
-                    ) {
-                        tracing::warn!(%err, seq, "w4tl periodic flush failed");
-                    } else {
-                        prune_rolling_files(&cfg.dir, &prefix, cfg.max_rolling_files);
-                        dirty = false;
-                    }
                 }
             }
             RecorderMsg::Flush(ack) => {
@@ -431,21 +433,23 @@ fn recorder_worker_loop(cfg: TimelineRecorderConfig, rx: mpsc::Receiver<Recorder
                 }
             }
             RecorderMsg::Shutdown => {
-                if dirty && !active_frames.is_empty() {
-                    if let Err(err) = write_segment_atomic(
-                        &cfg.dir,
-                        &prefix,
-                        seq,
-                        &active_frames,
-                        manifest_hash,
-                    ) {
-                        tracing::warn!(%err, seq, "w4tl shutdown flush failed");
-                    } else {
-                        prune_rolling_files(&cfg.dir, &prefix, cfg.max_rolling_files);
-                    }
-                }
                 break;
             }
+        }
+    }
+
+    // Flush any remaining dirty tail once on both explicit Shutdown and sender disconnect/unwind.
+    if dirty && !active_frames.is_empty() {
+        if let Err(err) = write_segment_atomic(
+            &cfg.dir,
+            &prefix,
+            seq,
+            &active_frames,
+            manifest_hash,
+        ) {
+            tracing::warn!(%err, seq, "w4tl final flush failed");
+        } else {
+            prune_rolling_files(&cfg.dir, &prefix, cfg.max_rolling_files);
         }
     }
 }
@@ -740,7 +744,10 @@ fn ticker_thread_main(ctx: TickerThreadContext) {
                 if handle_command(cmd, &mut state, &cfg, &mut recorder) {
                     break;
                 }
-                while let Ok(more) = cmd_rx.try_recv() {
+                while !stop_flag.load(Ordering::Acquire) {
+                    let Ok(more) = cmd_rx.try_recv() else {
+                        break;
+                    };
                     if handle_command(more, &mut state, &cfg, &mut recorder) {
                         stop_flag.store(true, Ordering::Release);
                         break;
@@ -758,7 +765,10 @@ fn ticker_thread_main(ctx: TickerThreadContext) {
         }
 
         // Drain any commands that raced right at the tick boundary before stepping.
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        while !stop_flag.load(Ordering::Acquire) {
+            let Ok(cmd) = cmd_rx.try_recv() else {
+                break;
+            };
             if handle_command(cmd, &mut state, &cfg, &mut recorder) {
                 stop_flag.store(true, Ordering::Release);
                 break;
@@ -837,8 +847,8 @@ fn run_single_tick(
         .clamp(1e-4, 86400.0);
     state.last_tick = tick_start;
 
-    // 1. Lock-free scalar world read (zero SQLite / ONNX).
-    let scalars = deps.world.peek_continuous_scalars();
+    // 1. Lock-free scalar world read-and-clear so obs_mask never latches across silent ticks.
+    let scalars = deps.world.take_continuous_scalars();
     // 2. Lock-free GDN DeltaS surprise drift read from live GPU runner.
     let gdn_drift = deps.brain.last_gdn_surprise_drift();
     let phase = deps.phase.load();
@@ -933,14 +943,21 @@ fn run_single_tick(
             state.overdue_latched = true;
             state.last_overdue_at = Some(tick_start);
             if let Some(ref cb) = deps.callbacks.on_overdue_silence {
-                cb(OverdueSilenceEvent {
+                let ev = OverdueSilenceEvent {
                     epoch: snap.epoch,
                     tick_count: snap.tick_count,
                     wait_elapsed_secs: snap.hazard.wait_elapsed_secs,
                     survival_prob: snap.hazard.survival_prob,
                     overdue_surprise: overdue,
                     gdn_surprise_drift: gdn_drift,
-                });
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(ev))).is_err() {
+                    tracing::error!(
+                        epoch = snap.epoch,
+                        tick_count = snap.tick_count,
+                        "on_overdue_silence callback panicked; isolated from 20Hz ticker"
+                    );
+                }
             }
         }
     }
@@ -957,7 +974,7 @@ fn run_single_tick(
         };
         if should_emit {
             state.last_emitted_directive = snap.action;
-            cb(ExpressionDirectiveEvent {
+            let ev = ExpressionDirectiveEvent {
                 epoch: snap.epoch,
                 tick_count: snap.tick_count,
                 phase,
@@ -965,7 +982,15 @@ fn run_single_tick(
                 surprise_scalar: snap.surprise_scalar,
                 gdn_surprise_drift: gdn_drift,
                 overdue_surprise: overdue,
-            });
+            };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(ev))).is_err() {
+                tracing::error!(
+                    epoch = snap.epoch,
+                    tick_count = snap.tick_count,
+                    action = snap.action.as_str(),
+                    "on_expression_directive callback panicked; isolated from 20Hz ticker"
+                );
+            }
         }
     }
 }
@@ -1137,7 +1162,6 @@ mod tests {
             max_file_bytes: max_bytes,
             max_rolling_files: 3,
             channel_capacity: 128,
-            flush_interval_frames: 2,
         };
 
         let world = Arc::new(SpatiotemporalWorld::new());
@@ -1191,6 +1215,166 @@ mod tests {
             total_decoded += frames.len();
         }
         assert!(total_decoded >= 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ticker_consumes_obs_mask_once_then_evolves_silence_and_fires_overdue() {
+        // Blocker #1 regression: publishing a scalar BEFORE silence MUST be consumed once
+        // (`take_continuous_scalars`) so obs_mask clears to 0 and hazard wait advances cleanly!
+        let world = Arc::new(SpatiotemporalWorld::new());
+        world.publish_continuous_scalar(ChannelId::MicVad, 0.95, 1.0);
+        assert_eq!(
+            world.peek_continuous_scalars().obs_mask[ChannelId::MicVad.index()],
+            1.0
+        );
+
+        let brain = Arc::new(MockArch8Brain::new(false, 0.2));
+        let overdue_wait = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let overdue_hits = Arc::new(AtomicUsize::new(0));
+        let overdue_wait_cb = Arc::clone(&overdue_wait);
+        let overdue_hits_cb = Arc::clone(&overdue_hits);
+
+        let mut weights =
+            ContinuousMindWeights::deterministic_seeded(32, 4, 8, 8, 20261233).unwrap();
+        weights.haz.b2.fill(20.0);
+
+        let mut cfg = ContinuousTickerConfig::default();
+        cfg.tick_interval = Duration::from_millis(15);
+        cfg.overdue_trigger_threshold = 0.70;
+        cfg.overdue_reset_threshold = 0.25;
+        cfg.overdue_cooldown = Duration::from_millis(10);
+
+        let mut ticker = ContinuousMindTicker::spawn(
+            weights,
+            ContinuousTickerDeps {
+                world: Arc::clone(&world),
+                brain,
+                phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
+                tts_speaking: Arc::new(AtomicBool::new(false)),
+                callbacks: ContinuousTickerCallbacks {
+                    on_overdue_silence: Some(Arc::new(move |ev| {
+                        overdue_wait_cb.store(ev.wait_elapsed_secs.to_bits(), Ordering::Release);
+                        overdue_hits_cb.fetch_add(1, Ordering::AcqRel);
+                    })),
+                    on_expression_directive: None,
+                },
+            },
+            cfg,
+        )
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(180));
+        // obs_mask MUST have been cleared after first consumption (zero latch!).
+        assert!(
+            world
+                .peek_continuous_scalars()
+                .obs_mask
+                .iter()
+                .all(|&m| m == 0.0),
+            "obs_mask remained latched after ticker tick"
+        );
+        let tel = ticker.telemetry();
+        assert!(
+            tel.hazard_survival < 0.30,
+            "hazard survival froze instead of decaying: {}",
+            tel.hazard_survival
+        );
+        assert_eq!(
+            overdue_hits.load(Ordering::Acquire),
+            1,
+            "overdue silence must fire after single MicVad event clears"
+        );
+        let wait_secs = f32::from_bits(overdue_wait.load(Ordering::Acquire));
+        assert!(wait_secs > 0.02, "wait_elapsed_secs failed to advance: {wait_secs}");
+        ticker.stop();
+    }
+
+    #[test]
+    fn panicking_callback_does_not_kill_ticker_or_drop_w4tl_recorder_frames() {
+        // Blocker #4 regression: a panicking callback MUST be caught so the 20Hz ticker
+        // continues running and the async .w4tl recorder joins cleanly with valid files on disk.
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wife_arch8_w4tl_panic_{stamp}"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let max_bytes = W4TL_HEADER_BYTES + 4 * W4TL_FRAME_BYTES + W4TL_FOOTER_BYTES + 32;
+        let rec_cfg = TimelineRecorderConfig {
+            dir: dir.clone(),
+            file_prefix: "panic_safe".to_string(),
+            max_file_bytes: max_bytes,
+            max_rolling_files: 3,
+            channel_capacity: 128,
+        };
+
+        let world = Arc::new(SpatiotemporalWorld::new());
+        world.publish_continuous_scalar(ChannelId::MicVad, 1.0, 1.0);
+        let brain = Arc::new(MockArch8Brain::new(false, 0.3));
+        let panic_count = Arc::new(AtomicUsize::new(0));
+        let panic_count_cb = Arc::clone(&panic_count);
+
+        let mut weights =
+            ContinuousMindWeights::deterministic_seeded(32, 4, 8, 8, 20261234).unwrap();
+        weights.haz.b2.fill(20.0);
+
+        let mut cfg = ContinuousTickerConfig::default();
+        cfg.tick_interval = Duration::from_millis(12);
+        cfg.overdue_trigger_threshold = 0.65;
+        cfg.overdue_reset_threshold = 0.20;
+        cfg.overdue_cooldown = Duration::from_millis(5);
+        cfg.recorder = Some(rec_cfg);
+
+        let mut ticker = ContinuousMindTicker::spawn(
+            weights,
+            ContinuousTickerDeps {
+                world,
+                brain,
+                phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
+                tts_speaking: Arc::new(AtomicBool::new(false)),
+                callbacks: ContinuousTickerCallbacks {
+                    on_overdue_silence: Some(Arc::new(move |_ev| {
+                        panic_count_cb.fetch_add(1, Ordering::AcqRel);
+                        panic!("simulated downstream callback failure");
+                    })),
+                    on_expression_directive: None,
+                },
+            },
+            cfg,
+        )
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(140));
+        assert_eq!(panic_count.load(Ordering::Acquire), 1);
+        let ticks_after_panic = ticker.telemetry().tick_count;
+        thread::sleep(Duration::from_millis(70));
+        assert!(
+            ticker.telemetry().tick_count > ticks_after_panic,
+            "ticker died instead of surviving panicking callback"
+        );
+
+        // Deterministic stop must flush & join recorder cleanly.
+        ticker.stop();
+        assert!(!ticker.is_running());
+
+        let segments = list_rolling_segments(&dir, "panic_safe");
+        assert!(
+            !segments.is_empty() && segments.len() <= 3,
+            "expected valid flushed w4tl segments on disk, got {}",
+            segments.len()
+        );
+        let manifest_hash = ChannelManifest::locked_v1().fnv64;
+        let mut decoded_frames = 0usize;
+        for (_, path) in &segments {
+            let raw = std::fs::read(path).unwrap();
+            assert!(raw.len() <= max_bytes);
+            let frames = decode_timeline_bytes(&raw, Some(manifest_hash)).unwrap();
+            assert!(!frames.is_empty());
+            decoded_frames += frames.len();
+        }
+        assert!(decoded_frames >= 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

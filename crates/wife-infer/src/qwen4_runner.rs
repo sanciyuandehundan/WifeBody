@@ -4141,6 +4141,7 @@ impl Qwen4GpuRunner {
         // switch_plan invalidates all graph instances and synchronizes the stream.
         self.switch_plan_with_game_plan(file, daily, game, paths)?;
         self.d_cvec_f16 = next_cvec;
+        self.arch7.cvec_v2 = None;
         self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
         self.aux_prefix_cache.clear();
         Ok(())
