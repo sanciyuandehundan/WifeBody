@@ -3,8 +3,8 @@ use crate::core_types::emotion_constants::{canonical_emotion_name, FeelingId};
 use crate::core_types::sanitize::{clean_model_text, sanitize_untrusted_external_text};
 use crate::core_types::spec::MindSpec;
 use crate::domain::lived_attitudes::{
-    current_surprise_momentum, list_scoped_attitudes, normalize_scope_key,
-    update_surprise_momentum, SurpriseObservation, SurpriseUpdate,
+    list_scoped_attitudes, normalize_scope_key, update_surprise_momentum, SurpriseObservation,
+    SurpriseUpdate,
 };
 use crate::storage::db::{
     Database, MemoryLinkWrite, ReconsolidationDbUpdate, VerbatimWindow,
@@ -1975,12 +1975,11 @@ impl Memory {
             .chain(req.source_event_ids.iter())
             .any(|&eid| eid > 0 && self.db.event(eid).is_some_and(|e| !e.reliable()));
         if !self.enabled || unreliable_source {
-            let cur_mom = current_surprise_momentum(&self.db, &scope_key);
-            let sample_count = self
+            let (cur_mom, sample_count) = self
                 .db
                 .load_surprise_state(&scope_key)
-                .map(|s| s.sample_count)
-                .unwrap_or(0);
+                .map(|s| (s.momentum.clamp(0.0, 1.0), s.sample_count))
+                .unwrap_or((0.0, 0));
             return Ok(SurpriseRememberOutcome {
                 action: SurpriseEncodingAction::Skipped,
                 surprise: SurpriseUpdate {

@@ -1483,7 +1483,8 @@ fn regression_r3_b2_unicode_japanese_targets_isolated_in_surprise_state() {
     assert_eq!(key_a, key_a_pad);
     assert_ne!(key_a, key_b);
 
-    // Long ASCII keys sharing >48-char prefix must also stay collision-free.
+    // Long ASCII keys sharing >48-char prefix must also stay collision-free,
+    // and 31-char underscore-boundary inputs must be strictly idempotent with zero double underscores.
     let long_a = normalize_scope_key(
         "attitude_very_long_shared_prefix_for_companion_scope_isolation_alpha",
     );
@@ -1491,6 +1492,20 @@ fn regression_r3_b2_unicode_japanese_targets_isolated_in_surprise_state() {
         "attitude_very_long_shared_prefix_for_companion_scope_isolation_beta",
     );
     assert_ne!(long_a, long_b);
+    for boundary_case in [
+        "attitude_late_night::abcdefghij_extra",
+        "attitude_very_long_shared_pref_x_and_more_chars_past_48",
+        "_______________________________extra_long_underscores",
+        long_a.as_str(),
+        key_a.as_str(),
+        key_b.as_str(),
+    ] {
+        let k1 = normalize_scope_key(boundary_case);
+        let k2 = normalize_scope_key(&k1);
+        assert_eq!(k1, k2, "normalize_scope_key must be idempotent for {boundary_case}");
+        assert!(!k1.contains("__"), "normalized key must not contain '__': {k1}");
+        assert!(k1.len() <= 48, "normalized key must stay <= 48 chars: {k1}");
+    }
 
     // Record repeated exposures to Japanese target A in "late_night" scope, then first exposure to target B.
     let v_a = unit_axis(8, 0);

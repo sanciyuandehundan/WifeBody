@@ -2104,8 +2104,8 @@ impl Database {
     /// `temp.hot_revision` (incremented by triggers on all hot-index source tables), and the
     /// in-process `hot_index_gen` counter. Zero write locks, zero side effects.
     pub fn hot_index_revision(&self) -> (i64, i64, u64) {
-        let gen = self.hot_index_gen.load(Ordering::Acquire);
         let guard = self.conn.lock();
+        let gen = self.hot_index_gen.load(Ordering::Acquire);
         let external: i64 = guard
             .query_row("PRAGMA main.data_version", [], |r| r.get(0))
             .unwrap_or(0);

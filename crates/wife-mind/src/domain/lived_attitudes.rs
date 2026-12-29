@@ -154,7 +154,8 @@ pub fn normalize_scope_key(scope: &str) -> String {
         }
     }
     let digest = fnv1a64_hex(&canonical);
-    let prefix: String = trimmed.chars().take(31).collect();
+    let raw_prefix: String = trimmed.chars().take(31).collect();
+    let prefix = raw_prefix.trim_end_matches('_');
     if prefix.is_empty() {
         format!("u_{digest}")
     } else {
