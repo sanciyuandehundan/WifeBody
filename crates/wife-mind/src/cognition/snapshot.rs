@@ -2884,6 +2884,8 @@ pub struct CurrentTurnInput<'a> {
 /// Typed 1-parameter request struct for `assemble_5layer_messages`.
 pub struct Assemble5LayerRequest<'a> {
     pub her: &'a wife_i18n::HerLocale<'a>,
+    /// Active user language (`his_lang`); gates the `P3` `zh -> ja` tail bridge strictly to `his_lang == Lang::Zh`.
+    pub his_lang: wife_i18n::Lang,
     pub caps: &'a CapabilitySet,
     pub slots: &'a SensorySlotStore,
     pub epoch: &'a ContextEpochState,
@@ -3210,24 +3212,36 @@ pub fn assemble_5layer_messages(req: &Assemble5LayerRequest<'_>) -> Assembled5La
         }
     }
 
-    let beat_line = match turn.beat_mode {
-        BeatMode::Single => format!(
-            "{} {}",
-            her.text(PromptKey::BeatSingle).as_str(),
-            her.text(PromptKey::CoreJsonSingleVoice).as_str()
-        ),
-        BeatMode::Double => her.text(PromptKey::CoreJsonDoubleVoice).into_string(),
-        BeatMode::Silent => her.text(PromptKey::BeatSilent).into_string(),
-        BeatMode::Continue => format!(
-            "{} {}",
-            her.text(PromptKey::BeatContinue).as_str(),
-            her.text(PromptKey::CoreJsonSingleVoice).as_str()
-        ),
-        BeatMode::Proactive => format!(
-            "{} {}",
-            her.text(PromptKey::BeatProactive).as_str(),
-            her.text(PromptKey::CoreJsonProactiveVoice).as_str()
-        ),
+    let use_zh_to_ja_bridge =
+        her.lang() == wife_i18n::Lang::Ja && req.his_lang == wife_i18n::Lang::Zh;
+    let beat_line = if use_zh_to_ja_bridge {
+        match turn.beat_mode {
+            BeatMode::Single => her.text(PromptKey::BeatZhBridgeSingle).into_string(),
+            BeatMode::Double => her.text(PromptKey::BeatZhBridgeDouble).into_string(),
+            BeatMode::Silent => her.text(PromptKey::BeatZhBridgeSilent).into_string(),
+            BeatMode::Continue => her.text(PromptKey::BeatZhBridgeContinue).into_string(),
+            BeatMode::Proactive => her.text(PromptKey::BeatZhBridgeProactive).into_string(),
+        }
+    } else {
+        match turn.beat_mode {
+            BeatMode::Single => format!(
+                "{} {}",
+                her.text(PromptKey::BeatSingle).as_str(),
+                her.text(PromptKey::CoreJsonSingleVoice).as_str()
+            ),
+            BeatMode::Double => her.text(PromptKey::CoreJsonDoubleVoice).into_string(),
+            BeatMode::Silent => her.text(PromptKey::BeatSilent).into_string(),
+            BeatMode::Continue => format!(
+                "{} {}",
+                her.text(PromptKey::BeatContinue).as_str(),
+                her.text(PromptKey::CoreJsonSingleVoice).as_str()
+            ),
+            BeatMode::Proactive => format!(
+                "{} {}",
+                her.text(PromptKey::BeatProactive).as_str(),
+                her.text(PromptKey::CoreJsonProactiveVoice).as_str()
+            ),
+        }
     };
     l5_sections.push(format!(
         "[{}] {beat_line}",
@@ -3328,6 +3342,7 @@ mod tests {
             };
             let out = assemble_5layer_messages(&Assemble5LayerRequest {
                 her: &her,
+                his_lang: Lang::Zh,
                 caps: &caps,
                 slots: &slots,
                 epoch: &epoch,
@@ -3348,40 +3363,109 @@ mod tests {
             }
             assert!(!ref_l1.contains("follow_beat"));
             assert!(!ref_l1.contains("interpretation"));
-            let beat_header = her.text(PromptKey::SectionBeat);
-            let beat_line = out
+            let beat_header = format!("[{}]", her.text(PromptKey::SectionBeat).as_str());
+            let beat_pos = out
                 .current_user_content
-                .lines()
-                .find(|l| l.starts_with(&format!("[{}]", beat_header.as_str())))
-                .expect("L5 must include [beat] line");
+                .find(&beat_header)
+                .expect("L5 must include [beat] section");
+            let beat_block = &out.current_user_content[beat_pos..];
+            let schema_start = beat_block.find('{').expect("beat JSON example");
+            let schema_tail = &beat_block[schema_start..];
             match mode {
                 BeatMode::Single | BeatMode::Continue => {
-                    let p_t = beat_line.find("inner_thought").expect("thought in beat");
-                    let p_b = beat_line.find("\"body\"").expect("body in beat");
-                    let p_s = beat_line.find("\"voice\"").expect("voice in beat");
-                    assert!(p_t < p_b && p_b < p_s, "expected inner_thought < body < voice: {beat_line}");
-                    assert!(!beat_line.contains("interpretation"));
-                    assert!(!beat_line.contains("follow_beat"));
+                    let p_t = schema_tail.find("inner_thought").expect("thought in beat");
+                    let p_b = schema_tail.find("\"body\"").expect("body in beat");
+                    let p_s = schema_tail.find("\"voice\"").expect("voice in beat");
+                    assert!(p_t < p_b && p_b < p_s, "expected inner_thought < body < voice: {schema_tail}");
+                    assert!(!beat_block.contains("interpretation"));
+                    assert!(!beat_block.contains("follow_beat"));
                 }
                 BeatMode::Double => {
-                    let p_s = beat_line.find("\"voice\"").expect("voice in double beat");
-                    let p_f = beat_line.find("follow_beat").expect("follow_beat in double beat");
-                    let p_t = beat_line.rfind("inner_thought").expect("thought in double beat");
+                    let p_s = schema_tail.find("\"voice\"").expect("voice in double beat");
+                    let p_f = schema_tail.find("follow_beat").expect("follow_beat in double beat");
+                    let p_t = schema_tail.rfind("inner_thought").expect("thought in double beat");
                     assert!(p_s < p_f && p_f < p_t);
                 }
                 BeatMode::Proactive => {
-                    let p_i = beat_line.find("interpretation").expect("interpretation in beat");
-                    let p_t = beat_line.find("inner_thought").expect("thought in beat");
-                    let p_b = beat_line.find("\"body\"").expect("body in proactive beat");
-                    let p_s = beat_line.find("\"voice\"").expect("voice in beat");
+                    let p_i = schema_tail.find("interpretation").expect("interpretation in beat");
+                    let p_t = schema_tail.find("inner_thought").expect("thought in beat");
+                    let p_b = schema_tail.find("\"body\"").expect("body in proactive beat");
+                    let p_s = schema_tail.find("\"voice\"").expect("voice in beat");
                     assert!(p_i < p_t && p_t < p_b && p_b < p_s);
                 }
                 BeatMode::Silent => {
-                    let p_i = beat_line.find("interpretation").expect("interpretation in silent beat");
-                    let p_t = beat_line.find("inner_thought").expect("thought in silent beat");
+                    let p_i = schema_tail.find("interpretation").expect("interpretation in silent beat");
+                    let p_t = schema_tail.find("inner_thought").expect("thought in silent beat");
                     assert!(p_i < p_t);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn p3_zh_to_ja_tail_bridge_gates_strictly_on_his_lang_zh() {
+        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let her = ctx.her();
+        let caps = CapabilitySet::new([false; 19], empty_gate());
+        let slots = SensorySlotStore::default();
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-23".into());
+        let card = CharacterCardV6View {
+            name: "Hana".into(),
+            ..Default::default()
+        };
+        let beat_prefix = format!("[{}] ", her.text(PromptKey::SectionBeat).as_str());
+        for (mode, bridge_key) in [
+            (BeatMode::Single, PromptKey::BeatZhBridgeSingle),
+            (BeatMode::Continue, PromptKey::BeatZhBridgeContinue),
+            (BeatMode::Proactive, PromptKey::BeatZhBridgeProactive),
+            (BeatMode::Silent, PromptKey::BeatZhBridgeSilent),
+            (BeatMode::Double, PromptKey::BeatZhBridgeDouble),
+        ] {
+            let turn = CurrentTurnInput {
+                now: 100.0,
+                user_text: if matches!(mode, BeatMode::Proactive | BeatMode::Continue) { "" } else { "hi" },
+                beat_mode: mode,
+                ..Default::default()
+            };
+            let run = |his_lang: Lang| {
+                assemble_5layer_messages(&Assemble5LayerRequest {
+                    her: &her,
+                    his_lang,
+                    caps: &caps,
+                    slots: &slots,
+                    epoch: &epoch,
+                    card: &card,
+                    user_understanding: &[],
+                    requirements_her_text: &[],
+                    relationship_stage: 2,
+                    lived_attitudes: &[],
+                    self_narrative: &[],
+                    turn: &turn,
+                    attention_focus_slots: None,
+                    spatiotemporal_cues: Vec::new(),
+                })
+            };
+            let zh = run(Lang::Zh);
+            let en = run(Lang::En);
+            let ja = run(Lang::Ja);
+
+            // L1 system message stays byte-identical regardless of his_lang.
+            assert_eq!(zh.system_l1, en.system_l1);
+            assert_eq!(zh.system_l1, ja.system_l1);
+
+            let expected_bridge = format!("{beat_prefix}{}", her.text(bridge_key).as_str());
+            assert!(
+                zh.current_user_content.ends_with(&expected_bridge),
+                "his_lang=zh must emit exact P3 bridge tail for {mode:?}"
+            );
+            // Non-Chinese his_lang (en / ja) must NEVER receive the Chinese bridge tail.
+            assert_eq!(en.current_user_content, ja.current_user_content);
+            assert_ne!(en.current_user_content, zh.current_user_content);
+            let bridge_text = her.text(bridge_key).into_string();
+            let bridge_lines: Vec<&str> = bridge_text.lines().collect();
+            assert_eq!(bridge_lines.len(), 3, "P3 bridge must have 3 lines (JA spec + ZH lock + JA trigger)");
+            assert!(!en.current_user_content.contains(bridge_lines[1]));
+            assert!(!ja.current_user_content.contains(bridge_lines[1]));
         }
     }
 
@@ -3416,6 +3500,7 @@ mod tests {
 
         let turn1 = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &her_ja,
+            his_lang: Lang::Zh,
             caps: &caps,
             slots: &slots,
             epoch: &epoch,
@@ -3457,6 +3542,7 @@ mod tests {
 
         let turn2 = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &her_ja,
+            his_lang: Lang::Zh,
             caps: &caps,
             slots: &slots,
             epoch: &epoch,
@@ -3524,6 +3610,7 @@ mod tests {
         ] {
             let a = assemble_5layer_messages(&Assemble5LayerRequest {
                 her: &ctx.her(),
+                his_lang: Lang::En,
                 caps: &caps,
                 slots: &slots,
                 epoch: &epoch,
@@ -3611,6 +3698,7 @@ mod tests {
         };
         let s1 = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &ctx.her(),
+            his_lang: Lang::En,
             caps: &caps,
             slots: &slots,
             epoch: &epoch,
@@ -3626,6 +3714,7 @@ mod tests {
         });
         let s2 = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &ctx.her(),
+            his_lang: Lang::En,
             caps: &caps,
             slots: &slots,
             epoch: &epoch,
@@ -3684,6 +3773,7 @@ mod tests {
 
         let daily = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &her,
+            his_lang: Lang::Zh,
             caps: &caps,
             slots: &SensorySlotStore::default(),
             epoch: &epoch,
@@ -3706,6 +3796,7 @@ mod tests {
 
         let mutual = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &her,
+            his_lang: Lang::Zh,
             caps: &caps,
             slots: &SensorySlotStore::default(),
             epoch: &epoch,
@@ -3737,6 +3828,7 @@ mod tests {
         );
         let dedup = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &her,
+            his_lang: Lang::Zh,
             caps: &caps,
             slots: &with_slot,
             epoch: &epoch,
@@ -3820,6 +3912,7 @@ mod tests {
             let attitudes = vec![att_line];
             let assembled = assemble_5layer_messages(&Assemble5LayerRequest {
                 her: &her,
+                his_lang: lang,
                 caps: &caps,
                 slots: &slots,
                 epoch: &epoch,
@@ -3891,6 +3984,7 @@ mod tests {
         };
         let full = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &her,
+            his_lang: Lang::Zh,
             caps: &caps,
             slots: &slots,
             epoch: &epoch,
@@ -3906,6 +4000,7 @@ mod tests {
         });
         let focused = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &her,
+            his_lang: Lang::Zh,
             caps: &caps,
             slots: &slots,
             epoch: &epoch,

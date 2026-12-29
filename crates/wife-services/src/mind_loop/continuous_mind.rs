@@ -2115,6 +2115,7 @@ impl ContinuousMind {
             task_id: "subtitle".to_string(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         }
     }
 
@@ -2483,6 +2484,7 @@ impl ContinuousMind {
 
         let assembled = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &her,
+            his_lang,
             caps: &caps,
             slots: &slots,
             epoch: &snap.epoch,
@@ -2526,6 +2528,7 @@ impl ContinuousMind {
             let bumped_cues = attention.spatiotemporal_cues();
             assemble_5layer_messages(&Assemble5LayerRequest {
                 her: &her,
+                his_lang,
                 caps: &caps,
                 slots: &slots,
                 epoch: &snap.epoch,
@@ -2572,6 +2575,7 @@ impl ContinuousMind {
             task_id,
             images,
             epoch_checkpoint_id: Some(epoch_id),
+            assistant_prefill: Some(beat_mode.assistant_prefill().to_string()),
         };
 
         let gate = caps.body_gate();
@@ -3934,6 +3938,7 @@ impl ContinuousMind {
                     task_id: "reflect".into(),
                     images: Vec::new(),
                     epoch_checkpoint_id: None,
+                    assistant_prefill: None,
                 };
                 if let Ok(raw) = brain.adapter_call(&req, &owner.cancelled) {
                     let Ok(_commit) = owner.commit() else {
@@ -4028,6 +4033,7 @@ impl ContinuousMind {
             task_id: "profile".into(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
         let raw = brain
             .adapter_call(&req, &owner.cancelled)
@@ -4660,6 +4666,7 @@ fn schedule_epoch_compaction_with(job: EpochCompactionJob<'_>) {
             task_id: "reflect".into(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
         let raw_res = brain.adapter_call(&req, &owner.cancelled);
         let Ok(_commit) = owner.commit() else {
@@ -4758,6 +4765,7 @@ fn submit_post_turn_job(job: PostTurnJob<'_>) {
                 task_id: "listen".into(),
                 images: Vec::new(),
                 epoch_checkpoint_id: None,
+                assistant_prefill: None,
             };
             if let Ok(raw) = brain.adapter_call(&req, &owner.cancelled) {
                 let Ok(_commit) = owner.commit() else {
@@ -4908,6 +4916,7 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) {
             task_id: "act".into(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
         let Ok(raw) = brain.adapter_call(&act_req, cancel) else {
             break;
@@ -4997,6 +5006,7 @@ fn execute_consolidation_with_brain(
         task_id: "reflect".into(),
         images: Vec::new(),
         epoch_checkpoint_id: None,
+        assistant_prefill: None,
     };
     let raw = brain
         .adapter_call(&req, cancel)

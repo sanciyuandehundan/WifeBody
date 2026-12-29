@@ -72,6 +72,215 @@ pub const DEFAULT_GCAD_MAX_DELTA_RATIO: f32 = 0.35;
 pub const DEFAULT_GCAD_CROP_COS_MIN: f32 = 0.55;
 pub const DEFAULT_GCAD_CROP_COS_MAX: f32 = 0.90;
 
+/// Default PASTA pre-softmax additive QK logit boost for L1 system tokens (`I2b_qsa_pin_pasta05`).
+pub const DEFAULT_PASTA_ALPHA: f32 = 0.5;
+
+/// Configurable zero-weight QSA L1 prefix pinning + PASTA attention reweighting (`I2b`).
+///
+/// Active whenever `l1_token_end > 0`:
+/// - All QSA blocks overlapping `[0, l1_token_end)` are force-pinned via additive union
+///   (never evicted even when `l1_token_end > qsa_budget`, e.g. 964-tok natural L1 > 512).
+/// - All key positions `k < l1_token_end` receive `+pasta_alpha` (`+0.5`) pre-softmax QK bias.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct L1PrefixPinConfig {
+    pub l1_token_end: usize,
+    pub pasta_alpha: f32,
+}
+
+impl Default for L1PrefixPinConfig {
+    fn default() -> Self {
+        Self {
+            l1_token_end: 0,
+            pasta_alpha: DEFAULT_PASTA_ALPHA,
+        }
+    }
+}
+
+impl L1PrefixPinConfig {
+    pub const fn disabled() -> Self {
+        Self {
+            l1_token_end: 0,
+            pasta_alpha: 0.0,
+        }
+    }
+
+    pub const fn new(l1_token_end: usize) -> Self {
+        Self {
+            l1_token_end,
+            pasta_alpha: DEFAULT_PASTA_ALPHA,
+        }
+    }
+
+    pub const fn with_alpha(l1_token_end: usize, pasta_alpha: f32) -> Self {
+        Self {
+            l1_token_end,
+            pasta_alpha,
+        }
+    }
+
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        self.l1_token_end > 0
+    }
+
+    #[inline]
+    pub fn pin_blocks(&self, compress_ratio: usize) -> i32 {
+        if self.l1_token_end == 0 || compress_ratio == 0 {
+            0
+        } else {
+            self.l1_token_end.div_ceil(compress_ratio) as i32
+        }
+    }
+
+    #[inline]
+    pub fn effective_pasta_alpha(&self) -> f32 {
+        if self.l1_token_end > 0 && self.pasta_alpha.is_finite() && self.pasta_alpha >= 0.0 {
+            self.pasta_alpha
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn sanitized(self) -> Self {
+        if self.l1_token_end == 0 {
+            Self::disabled()
+        } else {
+            Self {
+                l1_token_end: self.l1_token_end,
+                pasta_alpha: self.effective_pasta_alpha(),
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.pasta_alpha.is_finite() && self.pasta_alpha >= 0.0,
+            "pasta_alpha must be finite and >= 0.0, got {}",
+            self.pasta_alpha
+        );
+        Ok(())
+    }
+}
+
+/// CPU parity reference inputs for QSA L1 prefix pinning + PASTA attention reweighting.
+pub struct QsaPinPastaCpuInput<'a> {
+    /// `[m, nh, 2 * d]` interleaved `[q_head (d), gate (d)]` per query token and head.
+    pub q_and_gate: &'a [f32],
+    /// `[total_kv, nk, d]` FP32 keys (or FP16-rounded keys for exact GPU KV parity).
+    pub k_rows: &'a [f32],
+    /// `[total_kv, nk, d]` FP32 values.
+    pub v_rows: &'a [f32],
+    /// Optional `[m, stride]` block scores for sparse selection (`None` runs dense causal attention).
+    pub block_scores: Option<&'a [f32]>,
+    pub m: usize,
+    pub seq_pos_base: usize,
+    pub nh: usize,
+    pub nk: usize,
+    pub d: usize,
+    pub compress_ratio: usize,
+    pub keep_blocks: usize,
+    pub score_stride: usize,
+    pub config: L1PrefixPinConfig,
+}
+
+/// Deterministic CPU reference matching QSA additive-union L1 pinning + PASTA `+alpha`
+/// across both dense causal prefill and sparse prefill/decode.
+pub fn qsa_attention_l1_pin_pasta_cpu(input: &QsaPinPastaCpuInput<'_>) -> Result<Vec<f32>> {
+    ensure!(input.m > 0 && input.nh > 0 && input.nk > 0 && input.d > 0);
+    ensure!(input.nh % input.nk == 0);
+    ensure!(input.compress_ratio > 0 && input.keep_blocks > 0);
+    input.config.validate()?;
+
+    let gqa = input.nh / input.nk;
+    let inv_sqrt_d = 1.0f32 / (input.d as f32).sqrt();
+    let pin_blocks = input.config.pin_blocks(input.compress_ratio) as usize;
+    let pasta_end = if input.config.is_enabled() {
+        input.config.l1_token_end
+    } else {
+        0
+    };
+    let pasta_alpha = input.config.effective_pasta_alpha();
+
+    let mut out = vec![0.0f32; input.m * input.nh * input.d];
+    for row in 0..input.m {
+        let n = input.seq_pos_base + row + 1;
+        let full = n / input.compress_ratio;
+        let mut attended: Vec<usize> = Vec::new();
+        if let Some(scores_all) = input.block_scores {
+            if full <= pin_blocks + input.keep_blocks {
+                attended.extend(0..n);
+            } else {
+                let row_scores = &scores_all[row * input.score_stride..row * input.score_stride + full];
+                for tok in 0..(pin_blocks * input.compress_ratio) {
+                    attended.push(tok);
+                }
+                let mut candidates: Vec<(usize, u32)> = (pin_blocks..full)
+                    .map(|b| (b, row_scores[b].to_bits()))
+                    .collect();
+                candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                for &(blk, _) in candidates.iter().take(input.keep_blocks) {
+                    let base = blk * input.compress_ratio;
+                    for off in 0..input.compress_ratio {
+                        attended.push(base + off);
+                    }
+                }
+                for tok in (full * input.compress_ratio)..n {
+                    attended.push(tok);
+                }
+            }
+        } else {
+            attended.extend(0..n);
+        }
+
+        for h in 0..input.nh {
+            let kvh = h / gqa;
+            let q_off = (row * input.nh + h) * 2 * input.d;
+            let q = &input.q_and_gate[q_off..q_off + input.d];
+            let gate = &input.q_and_gate[q_off + input.d..q_off + 2 * input.d];
+
+            let mut logits = Vec::with_capacity(attended.len());
+            let mut peak = f32::NEG_INFINITY;
+            for &tok in &attended {
+                let k_off = (tok * input.nk + kvh) * input.d;
+                let k = &input.k_rows[k_off..k_off + input.d];
+                let mut dot = 0.0f32;
+                for j in 0..input.d {
+                    dot += q[j] * k[j];
+                }
+                let mut sc = dot * inv_sqrt_d;
+                if tok < pasta_end {
+                    sc += pasta_alpha;
+                }
+                if sc > peak {
+                    peak = sc;
+                }
+                logits.push(sc);
+            }
+
+            let mut sum = 0.0f32;
+            let mut acc = vec![0.0f32; input.d];
+            for (&tok, &sc) in attended.iter().zip(&logits) {
+                let w = (sc - peak).exp();
+                sum += w;
+                let v_off = (tok * input.nk + kvh) * input.d;
+                let v = &input.v_rows[v_off..v_off + input.d];
+                for j in 0..input.d {
+                    acc[j] += w * v[j];
+                }
+            }
+
+            let out_off = (row * input.nh + h) * input.d;
+            let inv_sum = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            for j in 0..input.d {
+                let sig = 1.0f32 / (1.0f32 + (-gate[j]).exp());
+                out[out_off + j] = acc[j] * inv_sum * sig;
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub const JA_LOCK_AXIS: &str = "ja_lock";
 pub const ANTI_ASSISTANT_AXIS: &str = "anti_assistant_axis";
 
@@ -1805,7 +2014,7 @@ impl GpuCvecV2State {
 #[derive(Default)]
 pub(crate) struct Arch7RuntimeState {
     pub seka: Option<GpuSekaState>,
-    pub qsa_pin_prefix_tokens: usize,
+    pub l1_prefix_pin: L1PrefixPinConfig,
     pub gdn_deltas: Option<GpuGdnDeltaSState>,
     pub mem_inception: Option<GpuMemInceptionState>,
     pub cvec_v2: Option<GpuCvecV2State>,
@@ -1825,24 +2034,20 @@ pub(crate) struct QsaOptsContext {
     pub kv_idx: usize,
     pub compress_ratio: usize,
     pub mode: QsaPassMode,
-    pub allow_deltas: bool,
+    pub isolated: bool,
 }
 
 #[cfg(not(cpu_only))]
 impl Arch7RuntimeState {
     #[inline]
     pub fn qsa_pin_blocks(&self, compress_ratio: usize) -> i32 {
-        if self.qsa_pin_prefix_tokens == 0 || compress_ratio == 0 {
-            0
-        } else {
-            self.qsa_pin_prefix_tokens.div_ceil(compress_ratio) as i32
-        }
+        self.l1_prefix_pin.pin_blocks(compress_ratio)
     }
 
     #[inline]
     pub fn has_any_qsa_hook(&self) -> bool {
         self.seka.is_some()
-            || self.qsa_pin_prefix_tokens > 0
+            || self.l1_prefix_pin.is_enabled()
             || self.gdn_deltas.as_ref().is_some_and(|g| g.config.enabled)
             || self.mem_inception.is_some()
     }
@@ -1877,13 +2082,17 @@ impl Arch7RuntimeState {
             }
         }
 
-        let pin_blocks = self.qsa_pin_blocks(ctx.compress_ratio);
-        if pin_blocks > 0 {
-            opts.pin_prefix_blocks = pin_blocks;
-            active = true;
+        if !ctx.isolated && self.l1_prefix_pin.is_enabled() {
+            let pin_blocks = self.qsa_pin_blocks(ctx.compress_ratio);
+            if pin_blocks > 0 {
+                opts.pin_prefix_blocks = pin_blocks;
+                opts.pasta_token_end = self.l1_prefix_pin.l1_token_end as i32;
+                opts.pasta_alpha = self.l1_prefix_pin.effective_pasta_alpha();
+                active = true;
+            }
         }
 
-        if ctx.allow_deltas {
+        if !ctx.isolated {
             if let Some(ref gdn) = self.gdn_deltas {
                 if gdn.config.enabled && ctx.kv_idx < gdn.qsa_block_drift.len() {
                     opts.gdn_block_drift = gdn.qsa_block_drift[ctx.kv_idx].as_ptr();
@@ -2717,6 +2926,30 @@ ref = {
         Ok(())
     }
 
+    #[test]
+    fn l1_prefix_pin_config_sanitizes_negative_and_non_finite_alpha() {
+        let neg = L1PrefixPinConfig::with_alpha(964, -0.5);
+        assert_eq!(neg.effective_pasta_alpha(), 0.0);
+        assert!(neg.validate().is_err());
+        let san = neg.sanitized();
+        assert_eq!(san.l1_token_end, 964);
+        assert_eq!(san.pasta_alpha, 0.0);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1e-4] {
+            let cfg = L1PrefixPinConfig::with_alpha(512, bad);
+            assert_eq!(cfg.effective_pasta_alpha(), 0.0);
+            assert_eq!(cfg.sanitized().pasta_alpha, 0.0);
+        }
+
+        let dis = L1PrefixPinConfig::with_alpha(0, 0.5);
+        assert_eq!(dis.effective_pasta_alpha(), 0.0);
+        assert_eq!(dis.sanitized(), L1PrefixPinConfig::disabled());
+
+        let valid = L1PrefixPinConfig::new(964);
+        assert_eq!(valid.effective_pasta_alpha(), DEFAULT_PASTA_ALPHA);
+        assert_eq!(valid.sanitized(), valid);
+    }
+
     #[cfg(not(cpu_only))]
     #[test]
     fn gpu_arch7_r2_dynamic_sp_qsa_pin_overrides_static_capture() -> Result<()> {
@@ -2726,8 +2959,10 @@ ref = {
         let n_blocks = 64usize;
         let ratio = 4i32;
         let keep = 8usize;
-        // Distractor blocks [20..30) score much higher than L1 prefix blocks [0..6).
         let mut scores = vec![0.05f32; n_blocks];
+        for b in 0..5 {
+            scores[b] = 50.0 + (b as f32);
+        }
         for b in 20..30 {
             scores[b] = 10.0 + (b as f32) * 0.1;
         }
@@ -2758,27 +2993,407 @@ ref = {
             d_ids.to_vec()
         };
 
-        // Case A: Graph captured with static pin_override=128, later dynamically disabled (sp->qsa_pin_blocks=0).
         let ids_off = run_select(0, 128)?;
-        assert!(
-            ids_off.iter().all(|&b| (20..30).contains(&(b as usize))),
-            "sp->qsa_pin_blocks=0 must override static pin_override=128: ids={ids_off:?}"
-        );
+        for b in 0..5i32 {
+            assert!(
+                ids_off.contains(&b),
+                "sp->qsa_pin_blocks=0 must override static pin_override=128: ids={ids_off:?}"
+            );
+        }
 
-        // Case B: Graph captured with static pin_override=0, later dynamically enabled (sp->qsa_pin_blocks=3).
         let ids_on = run_select(3, 0)?;
-        assert_eq!(
-            &ids_on[..3],
-            &[0, 1, 2],
-            "sp->qsa_pin_blocks=3 must override static pin_override=0: ids={ids_on:?}"
+        assert!(
+            ids_on.iter().all(|&b| b >= 3),
+            "sp->qsa_pin_blocks=3 must exclude directly-pinned [0..3) from ids: ids={ids_on:?}"
+        );
+        assert!(ids_on.contains(&3) && ids_on.contains(&4), "ids={ids_on:?}");
+
+        let ids_resized = run_select(5, 3)?;
+        assert!(
+            ids_resized.iter().all(|&b| (20..30).contains(&(b as usize))),
+            "sp->qsa_pin_blocks=5 must override static pin_override=3: ids={ids_resized:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(cpu_only))]
+    #[test]
+    fn gpu_i2b_qsa_l1_pin_gt_512_tokens_and_pasta05_decode_and_prefill_parity() -> Result<()> {
+        use crate::cuda_ffi::*;
+
+        let stream = CudaStream::new_non_blocking()?;
+        let nh = 4usize;
+        let nk = 2usize;
+        let d = 256usize;
+        let ratio = 4usize;
+        let keep = 128usize;
+        let l1_token_end = 605usize;
+        let pasta_alpha = DEFAULT_PASTA_ALPHA;
+        let cfg = L1PrefixPinConfig::with_alpha(l1_token_end, pasta_alpha);
+        let pin_blocks = cfg.pin_blocks(ratio) as usize;
+        assert_eq!(pin_blocks, 152);
+
+        let total_seq = 1538usize;
+        let full_blocks = total_seq / ratio;
+        let kv_row_elems = 2 * nk * d;
+
+        let mut kv_host_f16 = vec![0u16; total_seq * kv_row_elems];
+        let mut k_ref_f32 = vec![0.0f32; total_seq * nk * d];
+        let mut v_ref_f32 = vec![0.0f32; total_seq * nk * d];
+        for tok in 0..total_seq {
+            let row_base = tok * kv_row_elems;
+            for h in 0..nk {
+                for j in 0..d {
+                    let seed_k = ((tok * 13 + h * 7 + j * 3) as f32 * 0.017).sin() * 0.35;
+                    let seed_v = if tok < l1_token_end {
+                        0.6 + ((tok * 5 + j) as f32 * 0.011).cos() * 0.15
+                    } else {
+                        -0.4 + ((tok * 7 + j) as f32 * 0.013).sin() * 0.15
+                    };
+                    let kh = f32_to_f16(seed_k);
+                    let vh = f32_to_f16(seed_v);
+                    kv_host_f16[row_base + h * d + j] = kh;
+                    kv_host_f16[row_base + nk * d + h * d + j] = vh;
+                    k_ref_f32[(tok * nk + h) * d + j] = f16_to_f32(kh);
+                    v_ref_f32[(tok * nk + h) * d + j] = f16_to_f32(vh);
+                }
+            }
+        }
+        let d_kv_backing = DeviceBuffer::from_slice(&kv_host_f16)?;
+        let row_ptrs: Vec<u64> = (0..total_seq)
+            .map(|t| unsafe { (d_kv_backing.as_ptr() as *mut u16).add(t * kv_row_elems) as u64 })
+            .collect();
+        let d_row_ptrs = DeviceBuffer::from_slice(&row_ptrs)?;
+        let row_table_ptr = d_row_ptrs.as_ptr() as *const *mut u16;
+
+        let q_dec: Vec<f32> = (0..nh * 2 * d)
+            .map(|i| ((i as f32) * 0.031).cos() * 0.4)
+            .collect();
+        let mut block_scores = vec![0.01f32; full_blocks];
+        for b in 200..360 {
+            block_scores[b] = 5.0 + (b as f32) * 0.02;
+        }
+        let d_q_dec = DeviceBuffer::from_slice(&q_dec)?;
+        let d_scores = DeviceBuffer::from_slice(&block_scores)?;
+        let mut d_ids = DeviceBuffer::<i32>::alloc(keep)?;
+        let split_stride = (d + 5) & !3;
+        let mut d_split_ws = DeviceBuffer::<f32>::alloc(nh * 8 * split_stride)?;
+        let mut d_ctx_split = DeviceBuffer::<f32>::alloc(nh * d)?;
+        let mut d_ctx_single = DeviceBuffer::<f32>::alloc(nh * d)?;
+
+        let mut sp = Qwen4StepParams::default();
+        sp.seq_pos = (total_seq - 1) as i32;
+        sp.qsa_pin_blocks = pin_blocks as i32;
+        sp.qsa_l1_token_end = l1_token_end as i32;
+        sp.qsa_pasta_alpha = pasta_alpha;
+        let d_sp = DeviceBuffer::from_slice(&[sp])?;
+
+        check_rt(
+            unsafe {
+                qwen4_qsa_l1_pin_pasta_decode_test(
+                    d_q_dec.as_ptr(),
+                    row_table_ptr,
+                    d_scores.as_ptr(),
+                    d_ids.as_mut_ptr(),
+                    d_split_ws.as_mut_ptr(),
+                    d_ctx_split.as_mut_ptr(),
+                    d_ctx_single.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    d_sp.as_ptr(),
+                    Qwen4QsaPinPastaTestParams {
+                        m: 1,
+                        seq_pos_base: (total_seq - 1) as i32,
+                        layer: 0,
+                        nh: nh as i32,
+                        nk: nk as i32,
+                        d: d as i32,
+                        ratio: ratio as i32,
+                        keep: keep as i32,
+                        stride: full_blocks as i32,
+                        pin_blocks: 0,
+                        pasta_token_end: 0,
+                        pasta_alpha: 0.0,
+                    },
+                    stream.raw(),
+                )
+            },
+            "qsa_l1_pin_pasta_decode_test",
+        )?;
+        stream.sync()?;
+
+        let selected_ids = d_ids.to_vec()?;
+        assert_eq!(selected_ids.len(), keep);
+        assert!(
+            selected_ids.iter().all(|&b| (b as usize) >= pin_blocks),
+            "non-pinned top-k ids must be disjoint from pinned L1 [0..{pin_blocks})"
         );
 
-        // Case C: Graph captured with static pin_override=3, later resized dynamically to 5.
-        let ids_resized = run_select(5, 3)?;
-        assert_eq!(
-            &ids_resized[..5],
-            &[0, 1, 2, 3, 4],
-            "sp->qsa_pin_blocks=5 must override static pin_override=3: ids={ids_resized:?}"
+        let cpu_dec = qsa_attention_l1_pin_pasta_cpu(&QsaPinPastaCpuInput {
+            q_and_gate: &q_dec,
+            k_rows: &k_ref_f32,
+            v_rows: &v_ref_f32,
+            block_scores: Some(&block_scores),
+            m: 1,
+            seq_pos_base: total_seq - 1,
+            nh,
+            nk,
+            d,
+            compress_ratio: ratio,
+            keep_blocks: keep,
+            score_stride: full_blocks,
+            config: cfg,
+        })?;
+        let gpu_split = d_ctx_split.to_vec()?;
+        let gpu_single = d_ctx_single.to_vec()?;
+        let diff_split = gpu_split
+            .iter()
+            .zip(&cpu_dec)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let diff_single = gpu_single
+            .iter()
+            .zip(&cpu_dec)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_split < 1e-4, "decode split-KV L1-pin+PASTA diff={diff_split}");
+        assert!(diff_single < 1e-4, "decode single-warp L1-pin+PASTA diff={diff_single}");
+
+        let cpu_pin_only = qsa_attention_l1_pin_pasta_cpu(&QsaPinPastaCpuInput {
+            q_and_gate: &q_dec,
+            k_rows: &k_ref_f32,
+            v_rows: &v_ref_f32,
+            block_scores: Some(&block_scores),
+            m: 1,
+            seq_pos_base: total_seq - 1,
+            nh,
+            nk,
+            d,
+            compress_ratio: ratio,
+            keep_blocks: keep,
+            score_stride: full_blocks,
+            config: L1PrefixPinConfig::with_alpha(l1_token_end, 0.0),
+        })?;
+        let cpu_no_pin = qsa_attention_l1_pin_pasta_cpu(&QsaPinPastaCpuInput {
+            q_and_gate: &q_dec,
+            k_rows: &k_ref_f32,
+            v_rows: &v_ref_f32,
+            block_scores: Some(&block_scores),
+            m: 1,
+            seq_pos_base: total_seq - 1,
+            nh,
+            nk,
+            d,
+            compress_ratio: ratio,
+            keep_blocks: keep,
+            score_stride: full_blocks,
+            config: L1PrefixPinConfig::disabled(),
+        })?;
+        let pasta_delta = gpu_split
+            .iter()
+            .zip(&cpu_pin_only)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let pin_delta = gpu_split
+            .iter()
+            .zip(&cpu_no_pin)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(pasta_delta > 1e-2, "PASTA +0.5 must measurably boost L1 weights: delta={pasta_delta}");
+        assert!(pin_delta > 0.1, "L1 pinning must rescue evicted L1 blocks: delta={pin_delta}");
+
+        let m_sp = 4usize;
+        let sp_base = total_seq - m_sp;
+        let q_sp: Vec<f32> = (0..m_sp * nh * 2 * d)
+            .map(|i| ((i as f32) * 0.023).sin() * 0.35)
+            .collect();
+        let mut sp_scores = vec![0.01f32; m_sp * full_blocks];
+        for r in 0..m_sp {
+            for b in 200..360 {
+                sp_scores[r * full_blocks + b] = 5.0 + (b as f32) * 0.02 + (r as f32) * 0.001;
+            }
+        }
+        let d_q_sp = DeviceBuffer::from_slice(&q_sp)?;
+        let d_sp_scores = DeviceBuffer::from_slice(&sp_scores)?;
+        let mut d_sp_ids = DeviceBuffer::<i32>::alloc(m_sp * keep)?;
+        let mut d_ctx_sparse = DeviceBuffer::<f32>::alloc(m_sp * nh * d)?;
+        check_rt(
+            unsafe {
+                qwen4_qsa_l1_pin_pasta_prefill_test(
+                    d_q_sp.as_ptr(),
+                    row_table_ptr,
+                    d_sp_scores.as_ptr(),
+                    d_sp_ids.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    d_ctx_sparse.as_mut_ptr(),
+                    m_sp as i32,
+                    sp_base as i32,
+                    0,
+                    nh as i32,
+                    nk as i32,
+                    d as i32,
+                    ratio as i32,
+                    keep as i32,
+                    full_blocks as i32,
+                    pin_blocks as i32,
+                    l1_token_end as i32,
+                    pasta_alpha,
+                    stream.raw(),
+                )
+            },
+            "qsa_l1_pin_pasta_prefill_sparse_tc",
+        )?;
+        stream.sync()?;
+        let cpu_sparse = qsa_attention_l1_pin_pasta_cpu(&QsaPinPastaCpuInput {
+            q_and_gate: &q_sp,
+            k_rows: &k_ref_f32,
+            v_rows: &v_ref_f32,
+            block_scores: Some(&sp_scores),
+            m: m_sp,
+            seq_pos_base: sp_base,
+            nh,
+            nk,
+            d,
+            compress_ratio: ratio,
+            keep_blocks: keep,
+            score_stride: full_blocks,
+            config: cfg,
+        })?;
+        let gpu_sparse = d_ctx_sparse.to_vec()?;
+        let diff_sparse = gpu_sparse
+            .iter()
+            .zip(&cpu_sparse)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_sparse < 1e-4, "prefill sparse TC L1-pin+PASTA diff={diff_sparse}");
+
+        let m_fa = 16usize;
+        let fa_base = 64usize;
+        let fa_l1_end = 45usize;
+        let q_fa: Vec<f32> = (0..m_fa * nh * 2 * d)
+            .map(|i| ((i as f32) * 0.029).cos() * 0.35)
+            .collect();
+        let d_q_fa = DeviceBuffer::from_slice(&q_fa)?;
+        let mut d_ctx_fa2 = DeviceBuffer::<f32>::alloc(m_fa * nh * d)?;
+        let mut d_ctx_dense = DeviceBuffer::<f32>::alloc(m_fa * nh * d)?;
+        check_rt(
+            unsafe {
+                qwen4_qsa_l1_pin_pasta_prefill_test(
+                    d_q_fa.as_ptr(),
+                    row_table_ptr,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    d_ctx_fa2.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    m_fa as i32,
+                    fa_base as i32,
+                    0,
+                    nh as i32,
+                    nk as i32,
+                    d as i32,
+                    ratio as i32,
+                    keep as i32,
+                    0,
+                    0,
+                    fa_l1_end as i32,
+                    pasta_alpha,
+                    stream.raw(),
+                )
+            },
+            "qsa_l1_pin_pasta_prefill_fa2",
+        )?;
+        check_rt(
+            unsafe {
+                qwen4_qsa_l1_pin_pasta_decode_test(
+                    d_q_fa.as_ptr(),
+                    row_table_ptr,
+                    d_scores.as_ptr(),
+                    d_ids.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    d_ctx_dense.as_mut_ptr(),
+                    d_sp.as_ptr(),
+                    Qwen4QsaPinPastaTestParams {
+                        m: m_fa as i32,
+                        seq_pos_base: fa_base as i32,
+                        layer: 0,
+                        nh: nh as i32,
+                        nk: nk as i32,
+                        d: d as i32,
+                        ratio: ratio as i32,
+                        keep: keep as i32,
+                        stride: 0,
+                        pin_blocks: 0,
+                        pasta_token_end: fa_l1_end as i32,
+                        pasta_alpha,
+                    },
+                    stream.raw(),
+                )
+            },
+            "qsa_l1_pin_pasta_dense_prefill",
+        )?;
+        stream.sync()?;
+        let cpu_dense = qsa_attention_l1_pin_pasta_cpu(&QsaPinPastaCpuInput {
+            q_and_gate: &q_fa,
+            k_rows: &k_ref_f32,
+            v_rows: &v_ref_f32,
+            block_scores: None,
+            m: m_fa,
+            seq_pos_base: fa_base,
+            nh,
+            nk,
+            d,
+            compress_ratio: ratio,
+            keep_blocks: keep,
+            score_stride: 0,
+            config: L1PrefixPinConfig::with_alpha(fa_l1_end, pasta_alpha),
+        })?;
+        let gpu_fa2 = d_ctx_fa2.to_vec()?;
+        let gpu_dense = d_ctx_dense.to_vec()?;
+        let diff_fa2 = gpu_fa2
+            .iter()
+            .zip(&cpu_dense)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let diff_dense = gpu_dense
+            .iter()
+            .zip(&cpu_dense)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_fa2 < 1e-4, "prefill FA2 PASTA +0.5 diff={diff_fa2}");
+        assert!(diff_dense < 1e-4, "prefill dense_prefill_context PASTA +0.5 diff={diff_dense}");
+
+        let mut arch7 = Arch7RuntimeState::default();
+        arch7.l1_prefix_pin = cfg;
+        assert!(
+            arch7
+                .build_qsa_opts(QsaOptsContext {
+                    layer_idx: 3,
+                    kv_idx: 0,
+                    compress_ratio: ratio,
+                    mode: QsaPassMode::Decode,
+                    isolated: true,
+                })
+                .is_none(),
+            "isolated Aux branch must never inherit main L1 pin / PASTA"
+        );
+        let main_opts = arch7
+            .build_qsa_opts(QsaOptsContext {
+                layer_idx: 3,
+                kv_idx: 0,
+                compress_ratio: ratio,
+                mode: QsaPassMode::Decode,
+                isolated: false,
+            })
+            .expect("main stream should build L1 pin + PASTA opts");
+        assert_eq!(main_opts.pin_prefix_blocks, pin_blocks as i32);
+        assert_eq!(main_opts.pasta_token_end, l1_token_end as i32);
+        assert!((main_opts.pasta_alpha - pasta_alpha).abs() < 1e-6);
+
+        println!(
+            "[I2b-CUDA-PARITY] l1_end={} (pin_blocks={}>keep={}), seq={}, diff_split={:.2e}, diff_single={:.2e}, diff_sparse_tc={:.2e}, diff_fa2={:.2e}, diff_dense={:.2e}, pasta_delta={:.4}, pin_delta={:.4}",
+            l1_token_end, pin_blocks, keep, total_seq,
+            diff_split, diff_single, diff_sparse, diff_fa2, diff_dense, pasta_delta, pin_delta
         );
         Ok(())
     }
@@ -2808,27 +3423,27 @@ ref = {
         let mut arch7 = Arch7RuntimeState::default();
         arch7.gdn_deltas = Some(gdn);
 
-        // 1. In isolated Aux branch (allow_deltas = false), build_qsa_opts must NEVER expose
+        // 1. In isolated Aux branch (isolated = true), build_qsa_opts must NEVER expose
         //    main's gdn_block_drift pointer or non-zero weight_cap.
         let aux_opts = arch7.build_qsa_opts(QsaOptsContext {
             layer_idx: 3,
             kv_idx: 0,
             compress_ratio: ratio,
             mode: QsaPassMode::Decode,
-            allow_deltas: false,
+            isolated: true,
         });
         assert!(
             aux_opts.is_none() || aux_opts.unwrap().gdn_block_drift.is_null(),
             "isolated Aux branch must not read main GDN block drift"
         );
-        // Main path (allow_deltas = true) still sees live drift buffer.
+        // Main path (isolated = false) still sees live drift buffer.
         let main_opts = arch7
             .build_qsa_opts(QsaOptsContext {
                 layer_idx: 3,
                 kv_idx: 0,
                 compress_ratio: ratio,
                 mode: QsaPassMode::Decode,
-                allow_deltas: true,
+                isolated: false,
             })
             .expect("main path should see active GDN DeltaS opts");
         assert!(!main_opts.gdn_block_drift.is_null());
@@ -2978,7 +3593,7 @@ ref = {
                 kv_idx: 0,
                 compress_ratio: 4,
                 mode: QsaPassMode::Prefill,
-                allow_deltas: true,
+                isolated: false,
             })
             .unwrap();
         assert_eq!(prefill_opts.seka_prefix_tokens, 2);
@@ -2993,7 +3608,7 @@ ref = {
                 kv_idx: 0,
                 compress_ratio: 4,
                 mode: QsaPassMode::Decode,
-                allow_deltas: true,
+                isolated: false,
             })
             .unwrap();
         assert_eq!(

@@ -130,6 +130,10 @@ pub struct TurnRequest {
     pub images: Vec<BrainImageRef>,
     /// Current dialogue epoch anchor ID used by the kernel to validate incremental consciousness-stream consistency.
     pub epoch_checkpoint_id: Option<u64>,
+    /// Optional structured assistant opening prefix (`I1_prefill4`) prefilled after
+    /// `<|im_start|>assistant\n<think></think>` and emitted verbatim ahead of sampled tokens.
+    /// Honored strictly on unconstrained dialogue channels (`schema.is_none()` && dialogue task).
+    pub assistant_prefill: Option<String>,
 }
 
 /// Speculative GPU work uses the system message and confirmed history.

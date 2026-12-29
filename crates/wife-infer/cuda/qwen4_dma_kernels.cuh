@@ -35,7 +35,9 @@ struct alignas(64) Qwen4StepParams {
     int32_t  cvec_v2_num_channels;  // 220..224
     float    cvec_v2_global_max_rad;// 224..228
     float    cvec_v2_total_l1_cap;  // 228..232
-    int32_t  _pad[6];               // 232..256
+    int32_t  qsa_l1_token_end;      // 232..236 (exact L1 token end for PASTA; 0 disables)
+    float    qsa_pasta_alpha;       // 236..240 (pre-softmax QK logit boost for k < qsa_l1_token_end)
+    int32_t  _pad[4];               // 240..256
 };
 
 // Projection adapters store B transposed at load time, so a warp reads
@@ -654,6 +656,35 @@ int qwen4_select_blocks_dynamic_sp_test(
     int ratio,
     int keep,
     int pin_override,
+    cudaStream_t stream
+);
+
+struct Qwen4QsaPinPastaTestParams {
+    int32_t m;
+    int32_t seq_pos_base;
+    int32_t layer;
+    int32_t nh;
+    int32_t nk;
+    int32_t d;
+    int32_t ratio;
+    int32_t keep;
+    int32_t stride;
+    int32_t pin_blocks;
+    int32_t pasta_token_end;
+    float   pasta_alpha;
+};
+
+int qwen4_qsa_l1_pin_pasta_decode_test(
+    const float* q,
+    __half* const* kv_rows,
+    const float* scores,
+    int* ids,
+    float* split_ws,
+    float* ctx_split,
+    float* ctx_single,
+    float* ctx_dense,
+    const Qwen4StepParams* sp,
+    Qwen4QsaPinPastaTestParams p,
     cudaStream_t stream
 );
 

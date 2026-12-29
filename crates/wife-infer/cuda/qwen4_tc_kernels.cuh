@@ -304,4 +304,26 @@ int qwen4_tc_qsa_prefill_fa2_arch7(
     cudaStream_t stream
 );
 
+int qwen4_qsa_l1_pin_pasta_prefill_test(
+    const float* q_all,
+    __half* const* kv_rows,
+    const float* scores,
+    int* ids,
+    float* ctx_fa2,
+    float* ctx_sparse,
+    int m,
+    int seq_pos_base,
+    int layer,
+    int nh,
+    int nk,
+    int d,
+    int ratio,
+    int keep,
+    int stride,
+    int pin_blocks,
+    int pasta_token_end,
+    float pasta_alpha,
+    cudaStream_t stream
+);
+
 }  // extern "C"

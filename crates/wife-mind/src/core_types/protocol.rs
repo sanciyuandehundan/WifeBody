@@ -1714,6 +1714,19 @@ impl Default for BeatMode {
     }
 }
 
+impl BeatMode {
+    /// Canonical 4-token structured assistant JSON opening prefix (`I1_prefill4`).
+    /// Applied strictly to unconstrained dialogue channels (`speech`, `vision`, `blind`);
+    /// never applied to JSON Schema FSM auxiliary tasks or `subtitle`.
+    pub const fn assistant_prefill(self) -> &'static str {
+        match self {
+            Self::Single | Self::Continue => "{\"inner_thought\":\"",
+            Self::Proactive | Self::Silent => "{\"interpretation\":\"",
+            Self::Double => "{\"voice\":\"",
+        }
+    }
+}
+
 /// Derived from the live scene actually sent to the main brain. The same constraints govern streaming decoding, host rendering, and offline checks.
 #[derive(Debug, Clone, Copy)]
 pub struct SpeechContract {

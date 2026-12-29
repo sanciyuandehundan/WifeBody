@@ -4142,6 +4142,7 @@ impl Qwen4GpuRunner {
         self.switch_plan_with_game_plan(file, daily, game, paths)?;
         self.d_cvec_f16 = next_cvec;
         self.arch7.cvec_v2 = None;
+        self.arch7.l1_prefix_pin = crate::arch7_seka::L1PrefixPinConfig::disabled();
         self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
         self.aux_prefix_cache.clear();
         Ok(())
@@ -4618,17 +4619,34 @@ impl Qwen4GpuRunner {
         Ok(())
     }
 
-    /// Opt-in Arch-7: pin the first `tokens` L1 prefix tokens in QSA sparse block selection.
-    /// Zero CUDA Graph recaptures (`Qwen4StepParams` carries `qsa_pin_blocks`).
+    /// Opt-in I2b: pin `[0, l1_token_end)` L1 prefix blocks in QSA sparse selection and apply
+    /// `+pasta_alpha` (default `+0.5`) pre-softmax QK attention bias for key positions `k < l1_token_end`.
+    /// Zero CUDA Graph recaptures (`Qwen4StepParams` carries `qsa_pin_blocks`, `qsa_l1_token_end`, `qsa_pasta_alpha`).
+    pub fn set_l1_prefix_pin(&mut self, cfg: crate::arch7_seka::L1PrefixPinConfig) {
+        if self.branch_in_use {
+            return;
+        }
+        self.arch7.l1_prefix_pin = cfg.sanitized();
+    }
+
+    pub fn l1_prefix_pin(&self) -> crate::arch7_seka::L1PrefixPinConfig {
+        self.arch7.l1_prefix_pin
+    }
+
+    /// Opt-in Arch-7: pin the first `tokens` L1 prefix tokens with default PASTA `+0.5`.
     pub fn set_qsa_pin_prefix_tokens(&mut self, tokens: usize) {
         if self.branch_in_use {
             return;
         }
-        self.arch7.qsa_pin_prefix_tokens = tokens;
+        self.arch7.l1_prefix_pin = if tokens > 0 {
+            crate::arch7_seka::L1PrefixPinConfig::new(tokens)
+        } else {
+            crate::arch7_seka::L1PrefixPinConfig::disabled()
+        };
     }
 
     pub fn qsa_pin_prefix_tokens(&self) -> usize {
-        self.arch7.qsa_pin_prefix_tokens
+        self.arch7.l1_prefix_pin.l1_token_end
     }
 
     /// Opt-in Arch-7: enable or disable 30L GDN 64K DeltaS/DASC on-device bounded surprise prior.
@@ -5638,6 +5656,7 @@ impl Qwen4GpuRunner {
 
     pub fn retire_owner(&mut self) {
         self.memory.retire_owner();
+        self.arch7.l1_prefix_pin = crate::arch7_seka::L1PrefixPinConfig::disabled();
         self.checkpoint_epoch = std::sync::Arc::new(());
         self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
         self.aux_prefix_cache.clear();
@@ -6180,7 +6199,7 @@ impl Qwen4GpuRunner {
                         kv_idx: ki,
                         compress_ratio: c.qsa_compress_ratio,
                         mode: crate::arch7_seka::QsaPassMode::Decode,
-                        allow_deltas: !self.isolated,
+                        isolated: self.isolated,
                     },
                 );
                 let arch7_ptr = arch7_opts
@@ -7189,7 +7208,7 @@ impl Qwen4GpuRunner {
                             kv_idx: ki,
                             compress_ratio: c.qsa_compress_ratio,
                             mode: crate::arch7_seka::QsaPassMode::Decode,
-                            allow_deltas: !self.isolated,
+                            isolated: self.isolated,
                         },
                     );
                     let arch7_ptr = arch7_opts
@@ -7460,14 +7479,25 @@ impl Qwen4GpuRunner {
     }
 
     fn populate_arch7_step_params(&self, sp: &mut Qwen4StepParams) {
-        sp.qsa_pin_blocks = self.arch7.qsa_pin_blocks(self.cfg.qsa_compress_ratio);
         if !self.isolated {
+            if self.arch7.l1_prefix_pin.is_enabled() {
+                sp.qsa_pin_blocks = self.arch7.qsa_pin_blocks(self.cfg.qsa_compress_ratio);
+                sp.qsa_l1_token_end = self.arch7.l1_prefix_pin.l1_token_end as i32;
+                sp.qsa_pasta_alpha = self.arch7.l1_prefix_pin.effective_pasta_alpha();
+            } else {
+                sp.qsa_pin_blocks = 0;
+                sp.qsa_l1_token_end = 0;
+                sp.qsa_pasta_alpha = 0.0;
+            }
             if let Some(ref gdn) = self.arch7.gdn_deltas {
                 sp.deltas_enabled = i32::from(gdn.config.enabled);
                 sp.deltas_weight_cap = gdn.config.weight_cap();
                 sp.deltas_inv_scale = gdn.config.inv_scale();
             }
         } else {
+            sp.qsa_pin_blocks = 0;
+            sp.qsa_l1_token_end = 0;
+            sp.qsa_pasta_alpha = 0.0;
             sp.deltas_enabled = 0;
         }
         if let Some(ref cv2) = self.arch7.cvec_v2 {
@@ -8738,7 +8768,7 @@ impl Qwen4GpuRunner {
                                 kv_idx: ki,
                                 compress_ratio: c.qsa_compress_ratio,
                                 mode: crate::arch7_seka::QsaPassMode::Prefill,
-                                allow_deltas: !self.isolated,
+                                isolated: self.isolated,
                             },
                         );
                         let arch7_ptr = arch7_opts

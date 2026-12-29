@@ -435,7 +435,7 @@ __global__ void select_blocks(const float* scores, int* ids, const Qwen4StepPara
     int ti, int ratio, int keep, int pin_override) {
     int n=(sp->seq_pos+ti+1)/ratio;
     int pin = (sp != nullptr) ? sp->qsa_pin_blocks : pin_override;
-    select_qsa_blocks_256_pinned(scores, ids, n, keep, pin);
+    select_qsa_blocks_256_after_pin(scores, ids, n, keep, pin);
 }
 
 // Fast FlashDecoding Split-KV sparse attention (16 heads x 8 splits = 128 CTAs filling 66 SMs!)
@@ -447,13 +447,17 @@ __device__ __forceinline__ void context_partial(
     const float* q, __half* const* rows, int layer, const int* ids,
     float* out_p, int pos, int nh, int nk, int d, int ratio, int keep,
     int split_id, int lane,
+    int pin_blocks, int pasta_token_end, float pasta_alpha,
     const float* mem_k_rot, const float* mem_v, int mem_num_slots, float mem_log_scale
 ) {
     const int h = blockIdx.x;
     const int n = pos + 1;
     const int full = n / ratio;
-    const int selected = min(full, keep) * ratio;
-    const int total = Dense ? n : selected + n % ratio;
+    const int p = (pin_blocks > 0) ? pin_blocks : 0;
+    const bool full_dense = Dense || (full <= p + keep);
+    const int pinned_toks = full_dense ? 0 : (p * ratio);
+    const int selected_toks = full_dense ? 0 : (keep * ratio);
+    const int total = full_dense ? n : (pinned_toks + selected_toks + (n % ratio));
     const int chunk = (total + QSA_KV_SPLITS - 1) / QSA_KV_SPLITS;
     const int start = split_id * chunk;
     const int end = min(start + chunk, total);
@@ -481,7 +485,15 @@ __device__ __forceinline__ void context_partial(
         const size_t kv_head_off = static_cast<size_t>(kvh) * d + d0;
 
         for (int i = start; i < end; ++i) {
-            int tok = (Dense || full <= keep) ? i : ((i < selected) ? (ids[i / ratio] * ratio + i % ratio) : (full * ratio + i - selected));
+            int tok;
+            if (full_dense || i < pinned_toks) {
+                tok = i;
+            } else if (i < pinned_toks + selected_toks) {
+                const int si = i - pinned_toks;
+                tok = ids[si / ratio] * ratio + (si % ratio);
+            } else {
+                tok = full * ratio + (i - pinned_toks - selected_toks);
+            }
             const __half* kc = rows[tok] + kv_layer_off;
             const __half* vc = kc + static_cast<size_t>(nk) * d;
             uint4 kr = __ldg(reinterpret_cast<const uint4*>(kc + kv_head_off));
@@ -493,6 +505,7 @@ __device__ __forceinline__ void context_partial(
             float dot = fmaf(q0.x, k0.x, fmaf(q0.y, k0.y, fmaf(q0.z, k1.x, fmaf(q0.w, k1.y,
                         fmaf(q1.x, k2.x, fmaf(q1.y, k2.y, fmaf(q1.z, k3.x, q1.w * k3.y)))))));
             float score = warp_reduce_sum(dot) * inv_sqrt_d;
+            if (tok < pasta_token_end) score += pasta_alpha;
             float next = fmaxf(peak, score);
             float alpha = (peak == -FLT_MAX) ? 0.0f : expf(peak - next);
             float beta = expf(score - next);
@@ -549,13 +562,22 @@ __device__ __forceinline__ void context_partial(
         float acc[8] = {};
         float sum = 0.0f, peak = -FLT_MAX;
         for (int i = start; i < end; ++i) {
-            int tok = (Dense || full <= keep) ? i : ((i < selected) ? (ids[i / ratio] * ratio + i % ratio) : (full * ratio + i - selected));
+            int tok;
+            if (full_dense || i < pinned_toks) {
+                tok = i;
+            } else if (i < pinned_toks + selected_toks) {
+                const int si = i - pinned_toks;
+                tok = ids[si / ratio] * ratio + (si % ratio);
+            } else {
+                tok = full * ratio + (i - pinned_toks - selected_toks);
+            }
             const __half* kc = rows[tok] + static_cast<size_t>(layer) * 2 * nk * d;
             const __half* vc = kc + static_cast<size_t>(nk) * d;
             size_t off = static_cast<size_t>(kvh) * d;
             float dot = 0.0f;
             for (int j = lane; j < d; j += 32) dot += qh[j] * __half2float(__ldg(&kc[off + j]));
             float score = warp_reduce_sum(dot) * inv_sqrt_d;
+            if (tok < pasta_token_end) score += pasta_alpha;
             float next = fmaxf(peak, score);
             float alpha = (peak == -FLT_MAX) ? 0.0f : expf(peak - next);
             float beta = expf(score - next);
@@ -589,12 +611,17 @@ __global__ void sparse_context_split_kv_kernel(
     const float* q, __half* const* rows, int layer, const int* ids,
     float* split_ws, const Qwen4StepParams* sp, int direct_pos, int ti,
     int nh, int nk, int d, int ratio, int keep,
+    int pin_override, int pasta_end_override, float pasta_alpha_override,
     const float* mem_k_rot, const float* mem_v, int mem_num_slots, float mem_log_scale
 ) {
     const int stride = (d + 5) & ~3;
     const int pos = direct_pos >= 0 ? direct_pos : sp->seq_pos + ti;
+    const int pin_blocks = (sp != nullptr) ? sp->qsa_pin_blocks : pin_override;
+    const int pasta_end = (sp != nullptr) ? sp->qsa_l1_token_end : pasta_end_override;
+    const float pasta_alpha = (sp != nullptr) ? sp->qsa_pasta_alpha : pasta_alpha_override;
     float* part = split_ws + (size_t(blockIdx.x) * QSA_KV_SPLITS + blockIdx.y) * stride;
     context_partial<false>(q, rows, layer, ids, part, pos, nh, nk, d, ratio, keep, blockIdx.y, threadIdx.x,
+        pin_blocks, pasta_end, pasta_alpha,
         mem_k_rot, mem_v, mem_num_slots, mem_log_scale);
 }
 
@@ -640,6 +667,7 @@ __global__ void sparse_context_reduce_kernel(
 __global__ void dense_prefill_context(
     const float* q, __half* const* rows, int layer, float* ctx,
     int seq_base, int nh, int nk, int d,
+    int pasta_token_end, float pasta_alpha,
     const float* mem_k_rot, const float* mem_v, int mem_num_slots, float mem_log_scale
 ) {
     __shared__ __align__(16) float parts[QSA_KV_SPLITS * 260];
@@ -649,6 +677,7 @@ __global__ void dense_prefill_context(
     const float* query = q + 2 * offset;
     context_partial<true>(query, rows, layer, nullptr, parts + split * stride,
         seq_base + int(blockIdx.y), nh, nk, d, 1, 0, split, threadIdx.x % 32,
+        0, pasta_token_end, pasta_alpha,
         mem_k_rot, mem_v, mem_num_slots, mem_log_scale);
     __syncthreads();
     context_reduce(query, parts, ctx + offset, d, stride);
@@ -916,25 +945,45 @@ __global__ void qsa_qkv_proj_q8_kernel(
 __global__ void sparse_context(const float* q, __half* const* rows, int layer,
     const int* ids, float* ctx, const Qwen4StepParams* sp, int ti, int nh, int nk,
     int d, int ratio, int keep,
+    int pin_override, int pasta_end_override, float pasta_alpha_override,
     const float* mem_k_rot, const float* mem_v, int mem_num_slots, float mem_log_scale) {
-    int n=sp->seq_pos+ti+1, full=n/ratio, selected=min(full,keep)*ratio;
-    int h=blockIdx.x, kvh=h/(nh/nk), lane=threadIdx.x;
-    q+=h*2*d;
-    float acc[8]={}, sum=0, peak=-FLT_MAX;
+    const int n = sp->seq_pos + ti + 1;
+    const int full = n / ratio;
+    const int pin_blocks = (sp != nullptr) ? sp->qsa_pin_blocks : pin_override;
+    const int pasta_end = (sp != nullptr) ? sp->qsa_l1_token_end : pasta_end_override;
+    const float pasta_alpha = (sp != nullptr) ? sp->qsa_pasta_alpha : pasta_alpha_override;
+    const int p = (pin_blocks > 0) ? pin_blocks : 0;
+    const bool full_dense = (full <= p + keep);
+    const int pinned_toks = full_dense ? 0 : (p * ratio);
+    const int selected_toks = full_dense ? 0 : (keep * ratio);
+    const int total = full_dense ? n : (pinned_toks + selected_toks + (n % ratio));
+    int h = blockIdx.x, kvh = h / (nh / nk), lane = threadIdx.x;
+    q += h * 2 * d;
+    float acc[8] = {}, sum = 0, peak = -FLT_MAX;
     const float inv_sqrt_d = rsqrtf(float(d));
-    for (int i=0;i<selected+n%ratio;++i) {
-        int tok=full<=keep ? i : (i<selected ? ids[i/ratio]*ratio+i%ratio : full*ratio+i-selected);
-        const __half* kc=rows[tok]+size_t(layer)*2*nk*d;
-        const __half* vc=kc+nk*d;
-        size_t off=size_t(kvh)*d;
-        float dot=0;
-        for (int j=lane;j<d;j+=32) dot+=q[j]*__half2float(kc[off+j]);
-        float score=warp_reduce_sum(dot)*inv_sqrt_d;
-        float next=fmaxf(peak,score);
-        float alpha=expf(peak-next), beta=expf(score-next);
-        sum=sum*alpha+beta;
-        for (int j=lane;j<d;j+=32) acc[j/32]=acc[j/32]*alpha+beta*__half2float(vc[off+j]);
-        peak=next;
+    for (int i = 0; i < total; ++i) {
+        int tok;
+        if (full_dense || i < pinned_toks) {
+            tok = i;
+        } else if (i < pinned_toks + selected_toks) {
+            const int si = i - pinned_toks;
+            tok = ids[si / ratio] * ratio + (si % ratio);
+        } else {
+            tok = full * ratio + (i - pinned_toks - selected_toks);
+        }
+        const __half* kc = rows[tok] + size_t(layer) * 2 * nk * d;
+        const __half* vc = kc + nk * d;
+        size_t off = size_t(kvh) * d;
+        float dot = 0;
+        for (int j = lane; j < d; j += 32) dot += q[j] * __half2float(kc[off + j]);
+        float score = warp_reduce_sum(dot) * inv_sqrt_d;
+        if (tok < pasta_end) score += pasta_alpha;
+        float next = fmaxf(peak, score);
+        float alpha = (peak == -FLT_MAX) ? 0.0f : expf(peak - next);
+        float beta = expf(score - next);
+        sum = sum * alpha + beta;
+        for (int j = lane; j < d; j += 32) acc[j / 32] = acc[j / 32] * alpha + beta * __half2float(vc[off + j]);
+        peak = next;
     }
     if (mem_num_slots > 0 && mem_k_rot != nullptr && mem_v != nullptr) {
         for (int ms = 0; ms < mem_num_slots; ++ms) {
@@ -2884,7 +2933,7 @@ int qwen4_qsa_step_kv_f16(
             nullptr, 0.0f, 1.0f);
         select_blocks<<<1,256,0,stream>>>(scores,ids,sp,i,compress_ratio,keep,0);
         sparse_context<<<n_heads,32,0,stream>>>(q,kv_rows,layer,ids,ctx,sp,i,n_heads,
-            n_kv_heads,head_dim,compress_ratio,keep, nullptr, nullptr, 0, 0.0f);
+            n_kv_heads,head_dim,compress_ratio,keep, 0, 0, 0.0f, nullptr, nullptr, 0, 0.0f);
         rc=qwen4_project(w_o,ctx,y_out+size_t(i)*hidden,sp,1,qd,hidden,stream);
         if (rc) return rc;
     }
@@ -2962,6 +3011,8 @@ int qwen4_qsa_step_kv_f16_fast_arch7(
     const float deltas_wcap = arch7 ? arch7->deltas_weight_cap : 0.0f;
     const float deltas_invs = arch7 ? arch7->deltas_inv_scale : 1.0f;
     const int pin_override = arch7 ? arch7->pin_prefix_blocks : 0;
+    const int pasta_end_override = arch7 ? arch7->pasta_token_end : 0;
+    const float pasta_alpha_override = arch7 ? arch7->pasta_alpha : 0.0f;
     const int mem_slots = (arch7 && arch7->mem_num_slots > 0 && arch7->mem_v_slots) ? arch7->mem_num_slots : 0;
     const float mem_log_scale = (mem_slots > 0 && arch7->mem_attn_scale > 0.0f) ? logf(arch7->mem_attn_scale) : 0.0f;
 
@@ -3044,12 +3095,15 @@ int qwen4_qsa_step_kv_f16_fast_arch7(
         if (split_ws != nullptr) {
             sparse_context_split_kv_kernel<<<dim3(n_heads, QSA_KV_SPLITS), 32, 0, stream>>>(
                 q, kv_rows, layer, ids, split_ws, sp, -1, i, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+                pin_override, pasta_end_override, pasta_alpha_override,
                 mem_k_use, mem_v_use, mem_slots, mem_log_scale
             );
             sparse_context_reduce_kernel<<<n_heads, head_dim, 0, stream>>>(q, split_ws, ctx, head_dim);
         } else {
             sparse_context<<<n_heads,32,0,stream>>>(q,kv_rows,layer,ids,ctx,sp,i,n_heads,
-                n_kv_heads,head_dim,compress_ratio,keep, mem_k_use, mem_v_use, mem_slots, mem_log_scale);
+                n_kv_heads,head_dim,compress_ratio,keep,
+                pin_override, pasta_end_override, pasta_alpha_override,
+                mem_k_use, mem_v_use, mem_slots, mem_log_scale);
         }
         int rc;
         if (ctx_q8 != nullptr && w_o.q6 && !w_o.count && (qd & 255) == 0) {
@@ -3167,6 +3221,8 @@ int qwen4_qsa_step_kv_f16_fast_m2_snap_arch7(
     const float deltas_wcap = arch7 ? arch7->deltas_weight_cap : 0.0f;
     const float deltas_invs = arch7 ? arch7->deltas_inv_scale : 1.0f;
     const int pin_override = arch7 ? arch7->pin_prefix_blocks : 0;
+    const int pasta_end_override = arch7 ? arch7->pasta_token_end : 0;
+    const float pasta_alpha_override = arch7 ? arch7->pasta_alpha : 0.0f;
     const int mem_slots = (arch7 && arch7->mem_num_slots > 0 && arch7->mem_v_slots) ? arch7->mem_num_slots : 0;
     const float mem_log_scale = (mem_slots > 0 && arch7->mem_attn_scale > 0.0f) ? logf(arch7->mem_attn_scale) : 0.0f;
 
@@ -3248,12 +3304,14 @@ int qwen4_qsa_step_kv_f16_fast_m2_snap_arch7(
         if (split_ws != nullptr) {
             sparse_context_split_kv_kernel<<<dim3(n_heads, QSA_KV_SPLITS), 32, 0, stream>>>(
                 q, kv_rows, layer, ids, split_ws, sp, -1, i, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+                pin_override, pasta_end_override, pasta_alpha_override,
                 mem_k_use, mem_v_use, mem_slots, mem_log_scale
             );
             sparse_context_reduce_kernel<<<n_heads, head_dim, 0, stream>>>(q, split_ws, ctx, head_dim);
         } else {
             sparse_context<<<n_heads, 32, 0, stream>>>(
                 q, kv_rows, layer, ids, ctx, sp, i, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+                pin_override, pasta_end_override, pasta_alpha_override,
                 mem_k_use, mem_v_use, mem_slots, mem_log_scale
             );
         }
@@ -3405,6 +3463,8 @@ int qwen4_qsa_prefill_kv_f16_fast_arch7(
             );
             if (rc) return rc;
         }
+        const int pasta_end = arch7 ? arch7->pasta_token_end : 0;
+        const float pasta_alpha = arch7 ? arch7->pasta_alpha : 0.0f;
         const int mem_slots = (arch7 && arch7->mem_num_slots > 0 && arch7->mem_k_virt_rot && arch7->mem_v_slots)
             ? arch7->mem_num_slots : 0;
         const float* mem_k = mem_slots > 0 ? arch7->mem_k_virt_rot : nullptr;
@@ -3412,6 +3472,7 @@ int qwen4_qsa_prefill_kv_f16_fast_arch7(
         const float mem_log_scale = (mem_slots > 0 && arch7->mem_attn_scale > 0.0f) ? logf(arch7->mem_attn_scale) : 0.0f;
         dense_prefill_context<<<dim3(n_heads,m),32*QSA_KV_SPLITS,0,stream>>>(
             q_all,kv_rows,layer,ctx_all,seq_pos_base,n_heads,n_kv_heads,head_dim,
+            pasta_end, pasta_alpha,
             mem_k, mem_v, mem_slots, mem_log_scale);
     }
     rc=qwen4_project(w_o,ctx_all,y_out,sp,m,qd,hidden,stream);
@@ -3996,6 +4057,48 @@ int qwen4_select_blocks_dynamic_sp_test(
 ) {
     if (!scores || !ids || !sp || ratio <= 0 || keep <= 0) return cudaErrorInvalidValue;
     select_blocks<<<1, 256, 0, stream>>>(scores, ids, sp, ti, ratio, keep, pin_override);
+    return check_cuda(cudaGetLastError());
+}
+
+int qwen4_qsa_l1_pin_pasta_decode_test(
+    const float* q,
+    __half* const* kv_rows,
+    const float* scores,
+    int* ids,
+    float* split_ws,
+    float* ctx_split,
+    float* ctx_single,
+    float* ctx_dense,
+    const Qwen4StepParams* sp,
+    Qwen4QsaPinPastaTestParams p,
+    cudaStream_t stream
+) {
+    if (!q || !kv_rows || !scores || !ids || !sp || p.ratio <= 0 || p.keep <= 0 || p.nh <= 0 || p.nk <= 0 || p.d <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    select_blocks<<<1, 256, 0, stream>>>(scores, ids, sp, 0, p.ratio, p.keep, p.pin_blocks);
+    if (ctx_split != nullptr && split_ws != nullptr) {
+        sparse_context_split_kv_kernel<<<dim3(p.nh, QSA_KV_SPLITS), 32, 0, stream>>>(
+            q, kv_rows, p.layer, ids, split_ws, sp, -1, 0, p.nh, p.nk, p.d, p.ratio, p.keep,
+            p.pin_blocks, p.pasta_token_end, p.pasta_alpha,
+            nullptr, nullptr, 0, 0.0f
+        );
+        sparse_context_reduce_kernel<<<p.nh, p.d, 0, stream>>>(q, split_ws, ctx_split, p.d);
+    }
+    if (ctx_single != nullptr) {
+        sparse_context<<<p.nh, 32, 0, stream>>>(
+            q, kv_rows, p.layer, ids, ctx_single, sp, 0, p.nh, p.nk, p.d, p.ratio, p.keep,
+            p.pin_blocks, p.pasta_token_end, p.pasta_alpha,
+            nullptr, nullptr, 0, 0.0f
+        );
+    }
+    if (ctx_dense != nullptr) {
+        dense_prefill_context<<<dim3(p.nh, p.m), 32 * QSA_KV_SPLITS, 0, stream>>>(
+            q, kv_rows, p.layer, ctx_dense, p.seq_pos_base, p.nh, p.nk, p.d,
+            p.pasta_token_end, p.pasta_alpha,
+            nullptr, nullptr, 0, 0.0f
+        );
+    }
     return check_cuda(cudaGetLastError());
 }
 

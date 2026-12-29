@@ -34,12 +34,13 @@ pub use arch7_seka::{
     compute_bounded_surprise_prior_cpu, compute_dasc_layer_horizon,
     compute_gcad_adaptive_angle_cpu, default_axis_gcad_config, load_memory_inception_binary,
     load_seka_binary, load_w4cv_v2, memory_inception_positions, parse_memory_inception_bytes,
-    parse_seka_bytes, parse_w4cv_v2_bytes, rotate_memory_inception_keys_cpu,
-    serialize_memory_inception_bytes, serialize_seka_bytes, serialize_w4cv_v2_bytes,
-    GcadAxisConfig, GdnDeltaSConfig, GdnHorizonLayer, MemRopeCpuParams, MemoryAnchorMode,
-    MemoryInceptionBank, MemoryInceptionLayer, SekaBundle, SekaEditRange, SekaLayerSpec,
-    W4CvV2Bundle, W4CvV2Header, ANTI_ASSISTANT_AXIS, DEFAULT_GCAD_CROP_COS_MAX,
-    DEFAULT_GCAD_CROP_COS_MIN, DEFAULT_GCAD_MAX_ANGLE_RAD, DEFAULT_GCAD_MAX_DELTA_RATIO,
+    parse_seka_bytes, parse_w4cv_v2_bytes, qsa_attention_l1_pin_pasta_cpu,
+    rotate_memory_inception_keys_cpu, serialize_memory_inception_bytes, serialize_seka_bytes,
+    serialize_w4cv_v2_bytes, GcadAxisConfig, GdnDeltaSConfig, GdnHorizonLayer, L1PrefixPinConfig,
+    MemRopeCpuParams, MemoryAnchorMode, MemoryInceptionBank, MemoryInceptionLayer,
+    QsaPinPastaCpuInput, SekaBundle, SekaEditRange, SekaLayerSpec, W4CvV2Bundle, W4CvV2Header,
+    ANTI_ASSISTANT_AXIS, DEFAULT_GCAD_CROP_COS_MAX, DEFAULT_GCAD_CROP_COS_MIN,
+    DEFAULT_GCAD_MAX_ANGLE_RAD, DEFAULT_GCAD_MAX_DELTA_RATIO, DEFAULT_PASTA_ALPHA,
     GATE_MODE_ABOVE_COS, GATE_MODE_ALWAYS, GATE_MODE_BELOW_COS, JA_LOCK_AXIS,
     MEM_INCEPTION_FLAG_NEAR_QUERY, MEM_INCEPTION_FORMAT_VERSION, MEM_INCEPTION_MAGIC,
     MEM_INCEPTION_MAX_BYTES, SEKA_FORMAT_VERSION, SEKA_MAGIC, STEERING_MODE_ANGULAR_GCAD,
@@ -73,7 +74,7 @@ pub use dma_pipeline::{
 pub use dma_pipeline::{DmaFeeder, ProMoECleanOffloadEngine, ProMoELayerOffloadBinding};
 pub use engine::{
     ActiveLoraSlot, ActiveLoraSlots, BranchAuxResult, BranchHandle, ContextLayer,
-    EmotionStateLink, LivingBrain, LivingBrainConfig, LivingStream, VramMode,
+    EmotionStateLink, LivingBrain, LivingBrainConfig, LivingStream, SpeechStreamRequest, VramMode,
 };
 pub use grammar::{
     FsmCheckpoint, JsonFieldRegionCheckpoint, JsonFieldRegionTracker, JsonSchemaFsm,
