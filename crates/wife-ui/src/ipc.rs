@@ -924,6 +924,7 @@ pub fn handle_ui_command(
                 fx.close_ctx_menu = true;
                 fx.click_through_changed = true;
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::CollapseCapsule => {
@@ -2490,6 +2491,12 @@ mod tests {
             false,
         );
         assert!(fx_submit.sync_ctx_menu);
+        let fx_repo = handle_ui_command(&state, UiCommand::SetRepositionMode { active: true }, false);
+        assert!(fx_repo.sync_ctx_menu);
+        assert!(fx_repo.close_ctx_menu);
+        let fx_repo_off =
+            handle_ui_command(&state, UiCommand::SetRepositionMode { active: false }, false);
+        assert!(fx_repo_off.sync_ctx_menu);
 
         // 8. Re-enabling mouse_invisible closes popup cleanly
         let fx_reghost = handle_ui_command(

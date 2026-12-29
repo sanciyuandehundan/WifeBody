@@ -1377,6 +1377,14 @@ impl PendingDpiReapply {
         }
     }
 
+    fn is_pending(&self) -> bool {
+        self.capsule_transition.is_some() || self.ctx_reposition
+    }
+
+    fn take_capsule_transition(&mut self) -> Option<(f32, f32)> {
+        self.capsule_transition.take()
+    }
+
     fn take(&mut self) -> Self {
         std::mem::take(self)
     }
@@ -2780,21 +2788,59 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                                 }
                             }
                             if let Some((w, h)) = fx.resize_capsule {
-                                if let Some(ref cw) = capsule_window {
-                                    let idle_side = state.lock().spotlight.idle_core_size().w;
-                                    cap_ctrl.req = CapsuleLayoutRequest {
-                                        idle_core_side: idle_side,
-                                        capsule_w: w.max(idle_side),
-                                        capsule_h: h.max(idle_side),
-                                        expanded: resize_meta
-                                            .expanded
-                                            .unwrap_or(w > idle_side + 1.0 || h > idle_side + 1.0),
-                                    };
-                                    cap_ctrl.recompute_and_apply(&state, cw, &capsule_webview, None);
+                                let idle_side = state.lock().spotlight.idle_core_size().w;
+                                cap_ctrl.req = CapsuleLayoutRequest {
+                                    idle_core_side: idle_side,
+                                    capsule_w: w.max(idle_side),
+                                    capsule_h: h.max(idle_side),
+                                    expanded: resize_meta
+                                        .expanded
+                                        .unwrap_or(w > idle_side + 1.0 || h > idle_side + 1.0),
+                                };
+                                if !cap_ctrl.drag_active {
+                                    if let Some(ref cw) = capsule_window {
+                                        let dpi_tr = pending_dpi.take_capsule_transition();
+                                        cap_ctrl.recompute_and_apply(
+                                            &state,
+                                            cw,
+                                            &capsule_webview,
+                                            dpi_tr,
+                                        );
+                                        if dpi_tr.is_some() && ctx_state.open {
+                                            ctx_state.invalidate_bounds();
+                                            if let Some(ref pw) = ctx_window {
+                                                position_ctx_popup(
+                                                    &cap_ctrl,
+                                                    &capsule_window,
+                                                    pw,
+                                                    &mut ctx_state,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
-                            } else if is_appearance_change || is_capsule_ready {
+                            } else if (is_appearance_change || is_capsule_ready)
+                                && !cap_ctrl.drag_active
+                            {
                                 if let Some(ref cw) = capsule_window {
-                                    cap_ctrl.recompute_and_apply(&state, cw, &capsule_webview, None);
+                                    let dpi_tr = pending_dpi.take_capsule_transition();
+                                    cap_ctrl.recompute_and_apply(
+                                        &state,
+                                        cw,
+                                        &capsule_webview,
+                                        dpi_tr,
+                                    );
+                                    if dpi_tr.is_some() && ctx_state.open {
+                                        ctx_state.invalidate_bounds();
+                                        if let Some(ref pw) = ctx_window {
+                                            position_ctx_popup(
+                                                &cap_ctrl,
+                                                &capsule_window,
+                                                pw,
+                                                &mut ctx_state,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             if fx.click_through_changed || is_capsule_ready || fx.focus_capsule {
@@ -2980,12 +3026,15 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     let modal_open = state.lock().is_modal_open();
                     // Re-clamp stationary dock anchor if active monitor topology or taskbar work areas changed
                     // (e.g. fullscreen game exit, monitor disconnect, display resolution change).
-                    if let Some(ref cw) = capsule_window {
-                        let scale = cw.scale_factor().max(0.5);
-                        let cur_areas = available_monitor_work_areas_at_scale(cw, scale);
-                        if !cur_areas.is_empty() && cur_areas != cap_ctrl.monitor_areas {
-                            close_ctx_popup(&ctx_window, &mut ctx_state);
-                            cap_ctrl.recompute_and_apply(&state, cw, &capsule_webview, None);
+                    // Never fire mid-drag across a mixed-DPI seam or ahead of a queued DPI reapply.
+                    if !cap_ctrl.drag_active && !pending_dpi.is_pending() {
+                        if let Some(ref cw) = capsule_window {
+                            let scale = cw.scale_factor().max(0.5);
+                            let cur_areas = available_monitor_work_areas_at_scale(cw, scale);
+                            if !cur_areas.is_empty() && cur_areas != cap_ctrl.monitor_areas {
+                                close_ctx_popup(&ctx_window, &mut ctx_state);
+                                cap_ctrl.recompute_and_apply(&state, cw, &capsule_webview, None);
+                            }
                         }
                     }
                     if state.lock().spotlight.effective_click_through() && ctx_state.open {
@@ -4005,11 +4054,14 @@ mod tests {
         let mut pending = PendingDpiReapply::default();
 
         // While drag_active is true, capsule scale change MUST NOT queue rescale_capsule_for_dpi
+        assert!(!pending.is_pending());
         assert!(!pending.record_capsule_scale_change(1.0, 1.5, true));
         assert_eq!(pending.capsule_transition, None);
+        assert!(!pending.is_pending());
 
         // When not dragging, consecutive DPI transitions compose preserving original old_scale
         assert!(pending.record_capsule_scale_change(1.0, 1.25, false));
+        assert!(pending.is_pending());
         assert!(pending.record_capsule_scale_change(1.25, 1.5, false));
         assert_eq!(pending.capsule_transition, Some((1.0, 1.5)));
 
@@ -4018,11 +4070,19 @@ mod tests {
         assert!(!pending.ctx_reposition);
         assert!(pending.record_ctx_scale_change(true));
         assert!(pending.ctx_reposition);
+        assert!(pending.is_pending());
 
-        // take() drains cleanly and resets state
+        // If an earlier IPC recompute drains capsule_transition ahead of ReapplyAfterDpiChange,
+        // subsequent ReapplyAfterDpiChange sees None (zero double-shrink!) while preserving ctx_reposition.
+        assert_eq!(pending.take_capsule_transition(), Some((1.0, 1.5)));
+        assert_eq!(pending.take_capsule_transition(), None);
+        assert!(pending.is_pending());
+
+        // take() drains remaining ctx_reposition cleanly and resets state
         let drained = pending.take();
-        assert_eq!(drained.capsule_transition, Some((1.0, 1.5)));
+        assert_eq!(drained.capsule_transition, None);
         assert!(drained.ctx_reposition);
+        assert!(!pending.is_pending());
         assert_eq!(pending, PendingDpiReapply::default());
     }
 
