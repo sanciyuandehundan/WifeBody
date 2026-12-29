@@ -37,18 +37,27 @@ pub fn fixed_expert_slab_bytes(codec: crate::w4m::WeightCodec, hidden: usize, in
             dn_rows * (inter / 32) * 12,
             0usize,
         ),
+        WeightCodec::HuffQ4 | WeightCodec::FixedQ4 => (
+            gu_rows * (hidden / 32) * 16,
+            0usize,
+            dn_rows * (inter / 32) * 16,
+            0usize,
+        ),
         WeightCodec::HuffQ5MagSign | WeightCodec::FixedQ5 => (
             gu_rows * (hidden / 32) * 16,
             gu_rows * (hidden / 32) * 4,
             dn_rows * (inter / 32) * 16,
             dn_rows * (inter / 32) * 4,
         ),
-        _ => (
-            gu_rows * (hidden / 32) * 16,
-            0usize,
-            dn_rows * (inter / 32) * 16,
-            0usize,
-        ),
+        WeightCodec::MarlinW4 | WeightCodec::MarlinW5 => {
+            panic!("unsupported retired expert codec {:?}", codec);
+        }
+        other => {
+            panic!(
+                "unsupported non-expert codec {:?} for fixed_expert_slab_bytes",
+                other
+            );
+        }
     };
     let mut off = 64usize;
     off = align_up_usize(off + gu_sc, 16);
@@ -1208,5 +1217,40 @@ mod gpu_tests {
             )
             .unwrap();
         assert_eq!(guard.layout_mode(), VramLayoutMode::Game);
+    }
+}
+
+#[cfg(test)]
+mod fixed_slab_tests {
+    use super::fixed_expert_slab_bytes;
+    use crate::w4m::WeightCodec;
+
+    #[test]
+    fn fixed_expert_slab_bytes_matches_supported_codecs() {
+        let q3 = fixed_expert_slab_bytes(WeightCodec::HuffQ3, 2048, 512);
+        let q4 = fixed_expert_slab_bytes(WeightCodec::HuffQ4, 2048, 512);
+        let q5 = fixed_expert_slab_bytes(WeightCodec::HuffQ5MagSign, 2048, 512);
+        assert_eq!(q3, fixed_expert_slab_bytes(WeightCodec::FixedQ3, 2048, 512));
+        assert_eq!(q4, fixed_expert_slab_bytes(WeightCodec::FixedQ4, 2048, 512));
+        assert_eq!(q5, fixed_expert_slab_bytes(WeightCodec::FixedQ5, 2048, 512));
+        assert!(q3 > 0 && q3 < q4 && q4 < q5);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported retired expert codec MarlinW4")]
+    fn fixed_expert_slab_bytes_rejects_retired_marlin_w4() {
+        let _ = fixed_expert_slab_bytes(WeightCodec::MarlinW4, 2048, 512);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported retired expert codec MarlinW5")]
+    fn fixed_expert_slab_bytes_rejects_retired_marlin_w5() {
+        let _ = fixed_expert_slab_bytes(WeightCodec::MarlinW5, 2048, 512);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported non-expert codec PrunedDead")]
+    fn fixed_expert_slab_bytes_rejects_non_expert_codec() {
+        let _ = fixed_expert_slab_bytes(WeightCodec::PrunedDead, 2048, 512);
     }
 }
