@@ -1140,6 +1140,7 @@ pub fn compile_character_card(
             break;
         };
 
+        anyhow::ensure!(!cancel.load(std::sync::atomic::Ordering::Acquire), "card compilation cancelled");
         // Re-read fresh profile from disk before committing to eliminate TOCTOU lost updates.
         let mut latest = load_profile(char_dir)?;
         if !profile_needs_card_compile(&latest) {

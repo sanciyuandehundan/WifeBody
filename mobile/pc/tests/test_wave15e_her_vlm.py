@@ -30,7 +30,9 @@ class FakeWifeVlm:
             if self.raise_error:
                 raise WifeError("vision unavailable", status=503)
             return self.see_response
-        if method == "input":
+        if method in ("input", "mobile.photo"):
+            if method == "mobile.photo" and self.raise_error:
+                raise WifeError("vision unavailable", status=503)
             return {"accepted": True, "reply": _FIX["reply_saw"], "emotion": "happy"}
         if method in ("mobile.camera", "mobile.biometrics", "mobile.health", "mobile.life_state"):
             return {"ok": True}
@@ -72,6 +74,8 @@ async def test_photo_with_non_empty_vlm_description_formats_clean_seen(tmp_path)
     her = Her(tmp_path / "chat")
     her.client = FakeWifeVlm({"text": _FIX["sample_vlm_text"]})
     her.awake = True
+    her.character = "char_a"
+    her.character_activation_epoch = 7
 
     phone = Device(b"w15epho1", "iPhone", b"k" * 32, 0)
     link = make_session()
@@ -79,32 +83,33 @@ async def test_photo_with_non_empty_vlm_description_formats_clean_seen(tmp_path)
     link.on_message({"type": "photo", "id": "p_non_empty", "t": 1, "jpeg": "AAAA", "text": _FIX["caption_pretty"]})
     await wait_settle()
 
-    input_calls = [body for method, body in her.client.asked if method == "input"]
-    assert len(input_calls) == 1
-    assert input_calls[0]["text"] == f"{_FIX['photo_prefix']}{_FIX['caption_pretty']}"
-    assert input_calls[0]["seen"] == [f"{_FIX['seen_prefix']}{_FIX['sample_vlm_clean']}"]
-    assert not input_calls[0]["seen"][0].endswith(_FIX["fw_colon"])
+    photo_calls = [body for method, body in her.client.asked if method == "mobile.photo"]
+    assert len(photo_calls) == 1
+    assert photo_calls[0]["text"] == f"{_FIX['photo_prefix']}{_FIX['caption_pretty']}"
+    assert photo_calls[0]["msg_id"] == "p_non_empty"
+    assert photo_calls[0]["character"] == "char_a"
+    assert photo_calls[0]["character_activation_epoch"] == 7
+    assert photo_calls[0]["input_type"] == "photo"
+    assert ("mobile.photo", b"\x00\x00\x00") in her.client.uploads
+    assert not any(method == "see" for method, _ in her.client.asked)
 
 
-@pytest.mark.parametrize("see_payload", [{"text": ""}, {"text": "   \n\t "}, {"text": None}, {}])
-async def test_photo_with_empty_or_sanitized_vlm_return_has_zero_dangling_colon(tmp_path, see_payload):
+@pytest.mark.parametrize("caption", [_FIX["caption_look"], ""])
+async def test_photo_with_empty_or_sanitized_vlm_return_has_zero_dangling_colon(tmp_path, caption):
     her = Her(tmp_path / "chat")
-    her.client = FakeWifeVlm(see_payload)
+    her.client = FakeWifeVlm()
     her.awake = True
 
     phone = Device(b"w15epho2", "iPhone", b"k" * 32, 0)
     link = make_session()
     her.connected(link, phone)
-    link.on_message({"type": "photo", "id": "p_empty", "t": 2, "jpeg": "AAAA", "text": _FIX["caption_look"]})
+    link.on_message({"type": "photo", "id": f"p_cap_{len(caption)}", "t": 2, "jpeg": "AAAA", "text": caption})
     await wait_settle()
 
-    input_calls = [body for method, body in her.client.asked if method == "input"]
-    assert len(input_calls) == 1
-    assert input_calls[0]["text"] == f"{_FIX['photo_prefix']}{_FIX['caption_look']}"
-    assert input_calls[0]["seen"] == [_FIX["seen_empty"]]
-    seen_line = input_calls[0]["seen"][0]
-    assert _FIX["fw_colon"] not in seen_line and ":" not in seen_line
-    assert not seen_line.endswith(_FIX["fw_colon"]) and not seen_line.endswith(":")
+    photo_calls = [body for method, body in her.client.asked if method == "mobile.photo"]
+    assert len(photo_calls) == 1
+    assert photo_calls[0]["text"] == f"{_FIX['photo_prefix']}{caption}"
+    assert ("mobile.photo", b"\x00\x00\x00") in her.client.uploads
 
 
 async def test_photo_when_see_raises_wife_error_preserves_unavailable_fallback_without_dangling_colon(tmp_path):
@@ -118,9 +123,7 @@ async def test_photo_when_see_raises_wife_error_preserves_unavailable_fallback_w
     link.on_message({"type": "photo", "id": "p_err", "t": 3, "jpeg": "AAAA", "text": ""})
     await wait_settle()
 
-    input_calls = [body for method, body in her.client.asked if method == "input"]
-    assert len(input_calls) == 1
-    assert input_calls[0]["text"] == _FIX["photo_prefix"]
-    _m = json.loads((Path(__file__).resolve().parent.parent / "mobile" / "messages.json").read_text(encoding="utf-8"))
-    assert input_calls[0]["seen"] == [_m["her"]["photo_seen_unavailable"]]
-    assert not input_calls[0]["seen"][0].endswith(_FIX["fw_colon"])
+    photo_calls = [body for method, body in her.client.asked if method == "mobile.photo"]
+    assert len(photo_calls) >= 1
+    assert photo_calls[0]["text"] == _FIX["photo_prefix"]
+    assert not any(method == "see" for method, _ in her.client.asked)

@@ -196,6 +196,10 @@ pub trait BrainClient: Send + Sync {
     fn switch_language(&self, _lang: wife_i18n::Lang) -> Result<(), String> {
         Ok(())
     }
+    /// Candidate mappings are estimates. Free memory comes from a live driver sample.
+    fn tier_residency(&self) -> Option<wife_infer::vram_guard::TierResidency> {
+        None
+    }
     /// Switches VRAM tier (`true` = Game 40K, `false` = Daily 144K).
     fn set_vram_mode(&self, _game_mode: bool) -> Result<(), String> {
         Ok(())
@@ -247,7 +251,7 @@ pub fn next_turn_id() -> i64 {
 }
 
 /// Device session where speech is played out. Headset wearing and audio routing are maintained by device events.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TurnRoute {
     pub channel: String,
     pub session: String,

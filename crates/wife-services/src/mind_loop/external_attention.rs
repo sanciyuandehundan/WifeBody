@@ -140,6 +140,31 @@ pub struct AttentionSelectRequest<'a> {
     pub now: f64,
 }
 
+#[derive(Clone, Default)]
+struct Features {
+    vector: Option<Arc<[f32]>>,
+    intuition: Option<f32>,
+}
+
+#[derive(Default)]
+struct SceneCache {
+    generation: u64,
+    entries: HashMap<String, Features>,
+}
+
+struct Scene {
+    query: Option<Arc<[f32]>>,
+    entries: HashMap<String, Features>,
+}
+
+impl Scene {
+    fn similarity(&self, text: &str) -> Option<f32> {
+        let query = self.query.as_deref()?;
+        let vector = self.entries.get(text.trim())?.vector.as_deref()?;
+        Some(((cosine_similarity_f32(query, vector) + 1.0) * 0.5).clamp(0.0, 1.0))
+    }
+}
+
 /// 0-VRAM cross-modal external attention & salience router.
 pub struct ExternalAttention {
     world: Arc<LiveWorld>,
@@ -147,6 +172,7 @@ pub struct ExternalAttention {
     intuition: Option<Arc<SensoryIntuition>>,
     spec: ExternalAttentionSpec,
     last_proactive_wake_at: Mutex<Option<f64>>,
+    features: Mutex<SceneCache>,
 }
 
 impl ExternalAttention {
@@ -175,6 +201,7 @@ impl ExternalAttention {
             intuition,
             spec,
             last_proactive_wake_at: Mutex::new(None),
+            features: Mutex::new(SceneCache::default()),
         }
     }
 
@@ -188,6 +215,9 @@ impl ExternalAttention {
     /// Clears proactive cooldown state (called on character switch to prevent cross-character leak).
     pub fn reset_proactive_cooldown(&self) {
         *self.last_proactive_wake_at.lock() = None;
+        let mut cache = self.features.lock();
+        cache.generation += 1;
+        cache.entries.clear();
     }
 
     /// Computes a budgeted `AttentionSelection` across all active sensory slots,
@@ -208,7 +238,7 @@ impl ExternalAttention {
         }
 
         let query_ctx = build_query_context(req.query_text, req.trigger_note, req.recalled_memories);
-        let query_vec = self.embed_single(&query_ctx);
+        let mut candidates = Vec::new();
 
         let mut essential_slots = Vec::new();
         let mut candidate_slots = Vec::new();
@@ -222,13 +252,22 @@ impl ExternalAttention {
                 continue;
             }
             let rendered = render_slot_value(req.her, val).into_string();
+            candidates.push((entry, val, rendered));
+        }
+        let observations: Vec<_> = active_st.into_iter().map(|obs| {
+            let rendered = obs.render_for_her(req.her);
+            (obs, rendered)
+        }).collect();
+        let texts = candidates.iter().map(|(_, _, text)| text.as_str())
+            .chain(observations.iter().map(|(_, text)| text.as_str()));
+        let scene = self.scene(&query_ctx, texts);
+        for (entry, val, rendered) in candidates {
             let scored = self.score_slot_entry(&SlotScoreContext {
                 entry,
                 value: val,
                 rendered: &rendered,
                 epoch: req.epoch,
-                query_ctx: &query_ctx,
-                query_vec: query_vec.as_deref(),
+                scene: &scene,
                 subconscious: req.subconscious,
                 db: req.db,
                 domain_st_peak: &domain_st_peak,
@@ -255,15 +294,13 @@ impl ExternalAttention {
             }
         }
 
-        let mut scored_st: Vec<ScoredSpatiotemporal> = active_st
+        let mut scored_st: Vec<ScoredSpatiotemporal> = observations
             .into_iter()
-            .map(|obs| {
-                let rendered = obs.render_for_her(req.her);
+            .map(|(obs, rendered)| {
                 let salience = self.score_spatiotemporal_obs(&ObsScoreContext {
                     obs: &obs,
                     rendered: &rendered,
-                    query_ctx: &query_ctx,
-                    query_vec: query_vec.as_deref(),
+                    scene: &scene,
                     sub: req.subconscious,
                     now,
                 });
@@ -303,43 +340,68 @@ impl ExternalAttention {
         }
     }
 
-    fn embed_single(&self, text: &str) -> Option<Vec<f32>> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return None;
+    // Retain only this selection's rendered values. Never hold the cache mutex
+    // through an encoder call or reuse time-dependent salience and policy scores.
+    fn scene<'a>(&self, query: &str, texts: impl Iterator<Item = &'a str>) -> Scene {
+        let query = query.trim();
+        let mut unique = HashSet::new();
+        let candidates: Vec<_> = texts.map(str::trim)
+            .filter(|text| !text.is_empty() && unique.insert(*text)).collect();
+        let mut keys = candidates.clone();
+        if !query.is_empty() && unique.insert(query) {
+            keys.push(query);
         }
-        self.embedder
-            .as_ref()
-            .and_then(|e| e.embed_texts(&[trimmed.to_string()]).ok())
-            .and_then(|mut v| v.pop())
-    }
-
-    fn text_similarity(&self, query_ctx: &str, query_vec: Option<&[f32]>, candidate: &str) -> f32 {
-        let cand = candidate.trim();
-        if query_ctx.trim().is_empty() || cand.is_empty() {
-            return 0.0;
-        }
-        if let (Some(qv), Some(cv)) = (query_vec, self.embed_single(cand)) {
-            return ((cosine_similarity_f32(qv, &cv) + 1.0) * 0.5).clamp(0.0, 1.0);
-        }
-        char_trigram_jaccard(query_ctx, cand)
-    }
-
-    fn intuition_strength(&self, text: &str, sub: &SubconsciousSnapshot, at: f64) -> f32 {
-        let mut peak = sub
-            .live_emotions
-            .iter()
-            .copied()
-            .fold(0.0f32, f32::max)
-            * self.spec.live_emotion_intuition_scale;
-        if let Some(ref intui) = self.intuition {
-            if !text.trim().is_empty() {
-                if let Some(hit) = intui.react(text, "", None, None, Some(at)) {
-                    peak = peak.max((hit.strength as f32).clamp(0.0, 1.0));
+        let mut entries = HashMap::with_capacity(keys.len());
+        let generation = {
+            let cache = self.features.lock();
+            for &key in &keys {
+                entries.insert(key.to_owned(), cache.entries.get(key).cloned().unwrap_or_default());
+            }
+            cache.generation
+        };
+        if let Some(encoder) = self.embedder.as_ref().filter(|_| !query.is_empty()) {
+            let missing: Vec<String> = keys.iter().filter(|key| entries[**key].vector.is_none())
+                .map(|key| key.to_string()).collect();
+            if !missing.is_empty() {
+                match encoder.embed_texts(&missing) {
+                    Ok(vectors) if vectors.len() == missing.len() => {
+                        for (key, vector) in missing.iter().zip(vectors) {
+                            if !vector.is_empty() {
+                                entries.get_mut(key).unwrap().vector = Some(vector.into());
+                            }
+                        }
+                    }
+                    Ok(_) => tracing::warn!("Incomplete attention embedding batch"),
+                    Err(err) => tracing::warn!("Attention embeddings unavailable: {err}"),
                 }
             }
         }
-        peak.clamp(0.0, 1.0)
+        if let Some(intuition) = &self.intuition {
+            let missing: Vec<_> = candidates.into_iter().filter(|key| entries[*key].intuition.is_none()).collect();
+            if !missing.is_empty() {
+                match intuition.match_texts(&missing, "") {
+                    Ok(hits) => {
+                        for (key, hit) in missing.into_iter().zip(hits) {
+                            entries.get_mut(key).unwrap().intuition = Some(hit.map_or(0.0, |h| h.strength as f32));
+                        }
+                    }
+                    Err(err) => tracing::warn!("Attention intuition unavailable: {err}"),
+                }
+            }
+        }
+        let query = entries.get(query).and_then(|f| f.vector.clone());
+        let mut cache = self.features.lock();
+        if cache.generation == generation {
+            cache.entries = entries.clone();
+        }
+        Scene { query, entries }
+    }
+
+    fn intuition_strength(&self, text: &str, sub: &SubconsciousSnapshot, scene: &Scene) -> f32 {
+        let peak = sub.live_emotions.iter().copied().fold(0.0f32, f32::max)
+            * self.spec.live_emotion_intuition_scale;
+        let strength = scene.entries.get(text.trim()).and_then(|f| f.intuition).unwrap_or_default();
+        peak.max(strength).clamp(0.0, 1.0)
     }
 
     fn score_slot_entry(&self, ctx: &SlotScoreContext<'_>) -> ScoredSlot {
@@ -396,14 +458,9 @@ impl ExternalAttention {
             }
         }
 
-        let has_query = !ctx.query_ctx.trim().is_empty();
-        let sem_sim = if has_query {
-            Some(self.text_similarity(ctx.query_ctx, ctx.query_vec, ctx.rendered))
-        } else {
-            None
-        };
+        let sem_sim = ctx.scene.similarity(ctx.rendered);
         let intuition_delta = self
-            .intuition_strength(ctx.rendered, ctx.subconscious, ctx.now)
+            .intuition_strength(ctx.rendered, ctx.subconscious, ctx.scene)
             .max(slot_affective_prior(&self.spec, ctx.value));
         let care_priority = slot_care_priority(&self.spec, ctx.entry.id, ctx.value)
             .max(domain_boost * self.spec.domain_care_boost_scale);
@@ -436,16 +493,9 @@ impl ExternalAttention {
             .max(self.spec.st_recency_half_life_min_secs);
         let recency = (-std::f64::consts::LN_2 * (age / half_life)).exp() as f32;
         let persistence_curve = ctx.obs.salience.clamp(0.0, 1.0);
-        let sem_sim = if ctx.query_ctx.trim().is_empty() {
-            None
-        } else {
-            Some(
-                self.text_similarity(ctx.query_ctx, ctx.query_vec, ctx.rendered)
-                    .max(self.spec.st_query_sim_floor),
-            )
-        };
+        let sem_sim = ctx.scene.similarity(ctx.rendered).map(|sim| sim.max(self.spec.st_query_sim_floor));
         let intuition_delta = self
-            .intuition_strength(ctx.rendered, ctx.sub, ctx.now)
+            .intuition_strength(ctx.rendered, ctx.sub, ctx.scene)
             .max(ctx.obs.care_priority * self.spec.st_care_intuition_scale);
         let care_priority = ctx.obs.care_priority.clamp(0.0, 1.0);
 
@@ -578,8 +628,7 @@ struct SlotScoreContext<'a> {
     value: &'a SlotValue,
     rendered: &'a str,
     epoch: Option<&'a ContextEpochState>,
-    query_ctx: &'a str,
-    query_vec: Option<&'a [f32]>,
+    scene: &'a Scene,
     subconscious: &'a SubconsciousSnapshot,
     db: Option<&'a Arc<Database>>,
     domain_st_peak: &'a HashMap<SenseDomain, f32>,
@@ -589,8 +638,7 @@ struct SlotScoreContext<'a> {
 struct ObsScoreContext<'a> {
     obs: &'a SpatiotemporalObservation,
     rendered: &'a str,
-    query_ctx: &'a str,
-    query_vec: Option<&'a [f32]>,
+    scene: &'a Scene,
     sub: &'a SubconsciousSnapshot,
     now: f64,
 }
@@ -714,42 +762,6 @@ fn build_query_context(
     parts.join(" ")
 }
 
-fn char_trigram_jaccard(a: &str, b: &str) -> f32 {
-    let ga = char_trigrams(a);
-    let gb = char_trigrams(b);
-    if ga.is_empty() || gb.is_empty() {
-        return 0.0;
-    }
-    let inter = ga.intersection(&gb).count() as f32;
-    let union = ga.union(&gb).count() as f32;
-    if union <= 0.0 {
-        0.0
-    } else {
-        (inter / union).clamp(0.0, 1.0)
-    }
-}
-
-fn char_trigrams(s: &str) -> HashSet<[char; 3]> {
-    let chars: Vec<char> = s
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let mut set = HashSet::new();
-    if chars.len() < 3 {
-        if !chars.is_empty() {
-            let c0 = chars[0];
-            let c1 = *chars.get(1).unwrap_or(&c0);
-            set.insert([c0, c1, c0]);
-        }
-        return set;
-    }
-    for w in chars.windows(3) {
-        set.insert([w[0], w[1], w[2]]);
-    }
-    set
-}
-
 fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
     if a.is_empty() || a.len() != b.len() {
         return 0.0;
@@ -777,6 +789,31 @@ mod tests {
     use super::*;
     use wife_i18n::{Lang, LocaleContext};
     use wife_mind::slots::{EarbudStateKind, InputKind, MotionKind, PostureKind, StepsActivity};
+
+    #[test]
+    fn attention_batches_unique_misses_and_reuses_unchanged_slots() {
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<Vec<String>>>);
+        impl MultimodalEmbedder for Recorder {
+            fn embed_texts(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+                self.0.lock().push(texts.to_vec());
+                Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+            }
+            fn embed_image_rgb(&self, _: &crate::engines::traits::RgbFrame) -> anyhow::Result<Vec<f32>> {
+                unreachable!()
+            }
+        }
+        let encoder = Arc::new(Recorder::default());
+        let attn = ExternalAttention::new(Arc::new(LiveWorld::new()), Some(encoder.clone()), None);
+        let first = attn.scene("query", ["one", "two", "one"].into_iter());
+        assert_eq!(first.similarity("one"), Some(1.0));
+        attn.scene("query", ["one", "two"].into_iter());
+        attn.scene("query", ["one", "changed"].into_iter());
+        assert_eq!(encoder.0.lock().as_slice(), &[vec!["one", "two", "query"], vec!["changed"]]);
+        attn.reset_proactive_cooldown();
+        attn.scene("query", ["one", "changed"].into_iter());
+        assert_eq!(encoder.0.lock().len(), 3);
+    }
 
     #[test]
     fn runtime_spec_external_attention_section_deserializes() {

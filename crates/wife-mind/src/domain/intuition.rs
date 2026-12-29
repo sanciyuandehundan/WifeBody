@@ -765,28 +765,45 @@ impl SensoryIntuition {
     }
 
     pub fn match_text(&self, text: &str, foreground: &str) -> Option<FeelingMatch> {
-        let clean = text.trim();
-        if !clean.chars().any(|c| c.is_alphanumeric()) {
-            return None;
+        self.match_texts(&[text], foreground).ok()?.pop()?
+    }
+
+    /// Score a window without firing impulses again when the same scene is re-ranked.
+    pub fn match_texts(&self, texts: &[&str], foreground: &str) -> anyhow::Result<Vec<Option<FeelingMatch>>> {
+        let mut out = (0..texts.len()).map(|_| None).collect::<Vec<_>>();
+        let Some(emb) = self.ready_embedder() else { return Ok(out) };
+        let mut indices = Vec::new();
+        let mut batch = Vec::new();
+        for (i, text) in texts.iter().enumerate() {
+            let clean = text.trim();
+            if clean.chars().any(|c| c.is_alphanumeric()) {
+                indices.push(i);
+                batch.push(clean.chars().take(300).collect::<String>());
+            }
         }
-        let emb = self.ready_embedder()?;
-        let clipped: String = clean.chars().take(300).collect();
+        if batch.is_empty() {
+            return Ok(out);
+        }
+        let vectors = emb.embed_classify(&batch)?;
+        anyhow::ensure!(vectors.len() == batch.len(), "Incomplete intuition embedding batch");
         let mut st = self.state.lock();
-        Self::ensure_prototypes(&mut st, emb.as_ref()).ok()?;
-        let vec = emb.embed_classify(&[clipped]).ok()?.into_iter().next()?;
-        let protos = st.proto_mat.as_deref()?;
+        Self::ensure_prototypes(&mut st, emb.as_ref())?;
+        let Some(protos) = st.proto_mat.as_deref() else { return Ok(out) };
         let neutral = st.neutral_mat.as_deref().unwrap_or(&[]);
-        Self::rank_vector(&RankVectorQuery {
-            names: &st.proto_names,
-            protos,
-            neutral,
-            vec: &vec,
-            min_score: self.min_score(),
-            min_margin: self.min_margin,
-            neutral_margin: self.neutral_margin,
-            foreground,
-            text: clean,
-        })
+        for (i, vec) in indices.into_iter().zip(vectors) {
+            out[i] = Self::rank_vector(&RankVectorQuery {
+                names: &st.proto_names,
+                protos,
+                neutral,
+                vec: &vec,
+                min_score: self.min_score(),
+                min_margin: self.min_margin,
+                neutral_margin: self.neutral_margin,
+                foreground,
+                text: texts[i].trim(),
+            });
+        }
+        Ok(out)
     }
 
     pub fn match_sound_vector(&self, vec: &[f32], foreground: &str) -> Option<FeelingMatch> {

@@ -20,7 +20,9 @@ pub use drivers::pc_control;
 pub use drivers::wasapi_endpoint;
 pub use drivers::wasapi_in as voice_in;
 pub use drivers::waveout_sink as audio_player;
+#[cfg(not(cpu_only))]
 pub use engines::brain_native;
+pub use engines::native;
 pub use engines::ced_audio;
 pub use engines::emotion2vec;
 pub use engines::gemma4_e4b as e4b_audio;

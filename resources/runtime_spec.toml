@@ -184,6 +184,8 @@ habituation_arousal_floor = 0.08
 
 [mind_loop]
 post_turn_max_concurrency = 2
+live_frame_max_age_secs = 2.0
+final_voice_capacity = 16
 post_turn_queue_cap = 32
 proactive_tick_secs = 5.0
 reflection_check_secs = 60.0

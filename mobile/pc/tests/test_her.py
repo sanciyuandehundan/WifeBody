@@ -40,7 +40,7 @@ class Wife:
         self.asked.append((method, body))
         if upload is not None:
             self.uploads.append((method, upload))
-        if method == "input":
+        if method in ("input", "mobile.photo"):
             return {"accepted": True, "reply": _FIX["welcome_back"], "emotion": "happy", "sleep_active": self.sleeping}
         if method == "stt":
             return {"text": self.heard, "master": self.master}
@@ -358,9 +358,14 @@ async def test_a_photo_is_described_to_her(her):
     her.connected(link, phone)
     link.on_message({"type": "photo", "id": "p1", "t": 1, "jpeg": "AAAA", "text": _FIX["my_dinner"]})
     await settle()
-    # the data-flow check, 2026-11-09 (issue 17): what she saw is her perception, not part of his words
-    assert her.client.asked[-1][1]["text"] == _FIX["photo_dinner"]
-    assert her.client.asked[-1][1]["seen"] == [_FIX["seen_ramen"]]
+    # Direct raw photo upload via mobile.photo avoids secondary see -> input round-trips and keeps pixels intact.
+    method, body = her.client.asked[-1]
+    assert method == "mobile.photo"
+    assert body["text"] == _FIX["photo_dinner"]
+    assert body["msg_id"] == "p1"
+    assert body["input_type"] == "photo"
+    assert ("mobile.photo", b"\x00\x00\x00") in her.client.uploads
+    assert not any(m == "see" for m, _ in her.client.asked)
 
 
 async def test_while_he_is_away_what_she_says_goes_to_every_phone_with_her_voice(her):

@@ -404,24 +404,28 @@ fn continuous_living_mind_camera_third_person_privacy_and_images() {
     });
     cm.set_his_lang(wife_i18n::Lang::En);
 
-    // 1. Camera observes a third person behind him.
+    // 1. Camera observes a third person behind him with a live timestamp.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
     let frame = make_bright_frame(96, 64);
     camera
         .observe_frame(CameraFrameInput {
             frame,
             raw_vlm_json: None,
             third_person_detected: true,
-            at: 100.0,
+            at: now,
         })
         .expect("camera observation succeeds");
 
     // 2. Drain pulses into SubconsciousAttention.
     let mut last_snap = sub.snapshot();
     while let Ok(pulse) = pulse_rx.try_recv() {
-        last_snap = sub.absorb_pulse(&pulse, Some(&mind.db), Some(&mind.memory), 100.0);
+        last_snap = sub.absorb_pulse(&pulse, Some(&mind.db), Some(&mind.memory), now);
     }
     assert!(last_snap.privacy_guarded, "subconscious must engage privacy guard");
-    assert!(world.third_person_present(100.0), "LiveWorld must mark third-person presence");
+    assert!(world.third_person_present(now), "LiveWorld must mark third-person presence");
 
     let aroused_idx = emotion_dim_index("aroused").unwrap();
     let shy_idx = emotion_dim_index("shy").unwrap();
@@ -435,14 +439,20 @@ fn continuous_living_mind_camera_third_person_privacy_and_images() {
         "subconscious must raise shy via lock-free set_live_emotion: {pushes:?}"
     );
 
-    // 3. Conscious turn automatically receives the queued zero-copy Arc<RgbFrame> in TurnRequest.images.
+    // 3. Conscious turn with attach_camera receives the live zero-copy Arc<RgbFrame> in TurnRequest.images.
     let outcome = cm
-        .handle_user_input("hey", UserInputOptions::default())
+        .handle_user_input(
+            "hey",
+            UserInputOptions {
+                attach_camera: true,
+                ..Default::default()
+            },
+        )
         .expect("conscious turn succeeds");
     assert!(!outcome.reply.is_empty());
     let seen_imgs = brain.seen_image_counts.lock().clone();
-    assert_eq!(seen_imgs, vec![1], "TurnRequest.images must receive the subconscious camera frame directly");
-    assert!(world.snapshot_slots().get(SlotId::CameraScene, 100.0).is_some());
+    assert_eq!(seen_imgs, vec![1], "TurnRequest.images must receive the live camera frame directly");
+    assert!(world.snapshot_slots().get(SlotId::CameraScene, now).is_some());
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -4079,6 +4089,7 @@ async fn spatiotemporal_external_attention_and_dynamic_l5_end_to_end() {
             attach_screen: sel_before.proactive_wake.attach_screen,
             route: None,
             voice: false,
+            ..Default::default()
         })
         .is_err());
     assert!(
@@ -4103,6 +4114,7 @@ async fn spatiotemporal_external_attention_and_dynamic_l5_end_to_end() {
             attach_screen: sel.proactive_wake.attach_screen,
             route: None,
             voice: false,
+            ..Default::default()
         })
         .expect("proactive turn succeeds");
 
@@ -4270,6 +4282,7 @@ async fn silent_beat_does_not_consume_spatiotemporal_topic_cooldown() {
             attach_screen: false,
             route: None,
             voice: false,
+            ..Default::default()
         })
         .expect("silent turn succeeds");
 
@@ -4456,4 +4469,398 @@ async fn addon_ws_disconnect_fires_on_addon_disconnected_and_clears_game_world()
         &["touhou-little-maid".to_string()]
     );
     server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p0_1_character_store_shared_across_desktop_and_runtime() {
+    use wife_services::bootstrap::{WifeRuntime, WifeRuntimeConfig};
+
+    let root = setup_temp_app_home("p0_1_store");
+    let brain = Arc::new(FullTraceBrain::new(
+        r#"{"inner_thought":"ok","voice":"hi"}"#.to_string(),
+    ));
+    let rt = WifeRuntime::bootstrap_with_brain(
+        WifeRuntimeConfig {
+            project_root: root.clone(),
+            character_id: Some("char_a".into()),
+            brain_manifest: None,
+            enable_tts: false,
+            addon_port: 0,
+            rt_handle: tokio::runtime::Handle::current(),
+            bus: None,
+        },
+        Some(brain as Arc<dyn BrainClient>),
+    )
+    .unwrap();
+
+    for name in ["char_a", "char_b"] {
+        if name == "char_b" {
+            rt.switch_character(name).unwrap();
+        }
+        let active = rt.coordinator.active_mind();
+        let desktop = Database::open(active.character.db_path()).unwrap();
+        desktop.set_kv("desktop_marker", &json!(name));
+        active.db.set_kv("host_marker", &json!(name));
+        assert_eq!(active.db.get_kv("desktop_marker"), Some(json!(name)));
+        assert_eq!(desktop.get_kv("host_marker"), Some(json!(name)));
+    }
+    // Verify strict isolation between char_a and char_b after restart.
+    rt.switch_character("char_a").unwrap();
+    assert_eq!(
+        rt.coordinator.active_mind().db.get_kv("desktop_marker"),
+        Some(json!("char_a"))
+    );
+    rt.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p0_2_and_p1_1_input_dedup_epoch_and_visual_routing() {
+    use wife_services::bootstrap::{WifeRuntime, WifeRuntimeConfig};
+
+    let root = setup_temp_app_home("p0_2_input");
+    let brain = Arc::new(FullTraceBrain::new(
+        r#"{"inner_thought":"ok","voice":"hi"}"#.to_string(),
+    ));
+    let rt = WifeRuntime::bootstrap_with_brain(
+        WifeRuntimeConfig {
+            project_root: root,
+            character_id: Some("char_a".into()),
+            brain_manifest: None,
+            enable_tts: false,
+            addon_port: 0,
+            rt_handle: tokio::runtime::Handle::current(),
+            bus: None,
+        },
+        Some(brain.clone() as Arc<dyn BrainClient>),
+    )
+    .unwrap();
+    rt.coordinator.set_sync_post_turn(true);
+
+    let epoch_a1 = rt.coordinator.activation().character_activation_epoch;
+    let packet = json!({
+        "text": "review-input",
+        "msg_id": "abc123",
+        "session": "test",
+        "input_type": "photo",
+        "character": "char_a",
+        "character_activation_epoch": epoch_a1,
+        "voice": false,
+        "seen": ["SEEN_SENTINEL_3741"]
+    });
+    let one = rt
+        .addon
+        .handle_rpc_for_test("wife-mobile", "input", &packet, None)
+        .unwrap();
+    let two = rt
+        .addon
+        .handle_rpc_for_test("wife-mobile", "input", &packet, None)
+        .unwrap();
+    assert_eq!(one["turn_id"], two["turn_id"], "retried msg_id must replay original outcome");
+    let requests_after_dedup = brain.seen_requests.lock().len();
+    assert!(
+        brain.seen_requests.lock()[0]
+            .messages
+            .iter()
+            .any(|(_, msg)| msg.contains("SEEN_SENTINEL_3741")),
+        "seen observation must reach model prompt"
+    );
+    assert_eq!(
+        brain.seen_requests.lock()[0].task_id,
+        "blind_ja",
+        "photo request without pixels must route to blind_ja"
+    );
+    assert_eq!(
+        rt.coordinator
+            .active_mind()
+            .db
+            .events(Some(&["user"]), 0, 0.0, 10, None)
+            .len(),
+        1
+    );
+
+    // Same msg_id with different content must error explicitly.
+    let conflict = json!({
+        "text": "different-content",
+        "msg_id": "abc123",
+        "session": "test",
+        "input_type": "text",
+        "character": "char_a",
+        "voice": false,
+    });
+    assert!(
+        rt.addon
+            .handle_rpc_for_test("wife-mobile", "input", &conflict, None)
+            .is_err(),
+        "reusing msg_id with different content must return an error"
+    );
+    assert_eq!(brain.seen_requests.lock().len(), requests_after_dedup);
+
+    // Direct image request routes to vision_ja.
+    let opts = UserInputOptions {
+        extra_images: vec![make_bright_frame(128, 128)],
+        voice: false,
+        ..Default::default()
+    };
+    rt.coordinator.handle_user_input("look at this", opts).unwrap();
+    let image_req = brain.seen_requests.lock().last().unwrap().clone();
+    assert_eq!(image_req.task_id, "vision_ja");
+    assert_eq!(image_req.images.len(), 1);
+
+    // Plain text request without image routes to speech_ja.
+    rt.coordinator
+        .handle_user_input("just chatting", UserInputOptions { voice: false, ..Default::default() })
+        .unwrap();
+    let speech_req = brain.seen_requests.lock().last().unwrap().clone();
+    assert_eq!(speech_req.task_id, "speech_ja");
+    assert!(speech_req.images.is_empty());
+
+    // Direct mobile.photo upload carries raw pixels into vision_ja without a secondary see call.
+    let mut png_bytes = Vec::new();
+    let img = image::RgbImage::from_pixel(16, 16, image::Rgb([180, 160, 140]));
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    let photo_res = rt
+        .addon
+        .handle_rpc_for_test(
+            "wife-mobile",
+            "mobile.photo",
+            &json!({
+                "text": "dinner photo",
+                "msg_id": "photo-1",
+                "session": "test",
+                "character": "char_a",
+                "voice": false,
+            }),
+            Some(png_bytes),
+        )
+        .unwrap();
+    assert_eq!(photo_res["accepted"], json!(true));
+    let mobile_photo_req = brain.seen_requests.lock().last().unwrap().clone();
+    assert_eq!(mobile_photo_req.task_id, "vision_ja");
+    assert_eq!(mobile_photo_req.images.len(), 1);
+
+    // Switching to char_b rejects char_a packets; switching back to char_a rejects old epoch_a1.
+    rt.switch_character("char_b").unwrap();
+    let stale_b = rt
+        .addon
+        .handle_rpc_for_test("wife-mobile", "input", &packet, None);
+    assert!(stale_b.is_err());
+    assert_eq!(
+        rt.coordinator
+            .active_mind()
+            .db
+            .events(Some(&["user"]), 0, 0.0, 10, None)
+            .len(),
+        0
+    );
+    rt.switch_character("char_a").unwrap();
+    let epoch_a2 = rt.coordinator.activation().character_activation_epoch;
+    assert!(epoch_a2 > epoch_a1);
+    let stale_epoch_a1 = rt
+        .addon
+        .handle_rpc_for_test("wife-mobile", "input", &packet, None);
+    assert!(
+        stale_epoch_a1.is_err(),
+        "packet pinned to pre-switch A epoch must expire after A -> B -> A"
+    );
+    rt.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p0_2_stale_visual_frame_invalidated_and_user_photo_exempt() {
+    use wife_services::bootstrap::{WifeRuntime, WifeRuntimeConfig};
+    use wife_services::senses::world_state::{FrameSource, SensoryPulse};
+
+    let root = setup_temp_app_home("p0_2_stale_frame");
+    let brain = Arc::new(FullTraceBrain::new(
+        r#"{"inner_thought":"ok","voice":"hi"}"#.to_string(),
+    ));
+    let rt = WifeRuntime::bootstrap_with_brain(
+        WifeRuntimeConfig {
+            project_root: root,
+            character_id: Some("char_a".into()),
+            brain_manifest: None,
+            enable_tts: false,
+            addon_port: 0,
+            rt_handle: tokio::runtime::Handle::current(),
+            bus: None,
+        },
+        Some(brain.clone() as Arc<dyn BrainClient>),
+    )
+    .unwrap();
+    rt.coordinator.set_sync_post_turn(true);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let old_frame = make_bright_frame(123, 101);
+    rt.coordinator.subconscious().absorb_pulse(
+        &SensoryPulse::CameraFrame {
+            frame: old_frame.clone(),
+            description: String::new(),
+            third_person_detected: false,
+            at: now - 3600.0,
+        },
+        None,
+        None,
+        now - 3600.0,
+    );
+    rt.world.clear_latest_camera_frame();
+    rt.switch_character("char_b").unwrap();
+    rt.coordinator
+        .handle_user_input(
+            "test",
+            UserInputOptions {
+                voice: false,
+                attach_camera: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let req = brain.seen_requests.lock().last().unwrap().clone();
+    assert!(!req.images.iter().any(|im| Arc::ptr_eq(&im.rgb, &old_frame.rgb)));
+
+    // 2s freshness rule on live frames + permission revocation invalidation.
+    let fresh = make_bright_frame(64, 64);
+    rt.world.set_latest_camera_frame(fresh.clone(), now - 3.0);
+    assert!(rt.world.live_frame(FrameSource::Camera, now).is_none());
+    rt.world.set_latest_camera_frame(fresh.clone(), now - 0.5);
+    assert!(rt.world.live_frame(FrameSource::Camera, now).is_some());
+    rt.world.set_source_enabled(FrameSource::Camera, false);
+    assert!(rt.world.live_frame(FrameSource::Camera, now).is_none());
+
+    // User-attached photo bound to message is exempt from live-frame 2s expiry and camera permission.
+    let user_photo = make_bright_frame(96, 96);
+    rt.coordinator
+        .handle_user_input(
+            "attached photo",
+            UserInputOptions {
+                voice: false,
+                extra_images: vec![user_photo.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let photo_req = brain.seen_requests.lock().last().unwrap().clone();
+    assert_eq!(photo_req.task_id, "vision_ja");
+    assert!(photo_req.images.iter().any(|im| Arc::ptr_eq(&im.rgb, &user_photo.rgb)));
+
+    rt.stop();
+}
+
+#[test]
+fn p1_2_vram_auto_switcher_downshifts_under_driver_free_deficit() {
+    use wife_services::drivers::vram_nvml::{VramAutoSwitcher, VramModeSetting, VramSample};
+
+    let sample = VramSample {
+        total_mib: Some(16_376),
+        free_mib: Some(512),
+        own_mib: Some(15_000),
+        in_game: false,
+    };
+    let mut sw = VramAutoSwitcher::new(VramModeSetting::Auto, false);
+    assert!(sw.evaluate(sample, 1.0).is_none());
+    let next = sw.evaluate(sample, 65.0);
+    assert!(next.is_some_and(|d| d.low_vram));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p0_3_mobile_relay_audio_result_releases_stream_and_never_regresses() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    use wife_services::bootstrap::{WifeRuntime, WifeRuntimeConfig};
+    use wife_services::outputs::{DownlinkAudioPacket, DownlinkAudioTransport};
+    use wife_services::outputs::addons::{ADDON_PROTOCOL_VERSION, ADDON_WS_PATH};
+
+    let root = setup_temp_app_home("p0_3_relay_receipt");
+    let brain = Arc::new(FullTraceBrain::new(
+        r#"{"inner_thought":"ok","voice":"hi"}"#.to_string(),
+    ));
+    let rt = WifeRuntime::bootstrap_with_brain(
+        WifeRuntimeConfig {
+            project_root: root,
+            character_id: Some("char_a".into()),
+            brain_manifest: None,
+            enable_tts: false,
+            addon_port: 0,
+            rt_handle: tokio::runtime::Handle::current(),
+            bus: None,
+        },
+        Some(brain as Arc<dyn BrainClient>),
+    )
+    .unwrap();
+    let phone = rt
+        .addon
+        .auth()
+        .pair_phone("phone-relay", "RelayPhone", Some("relay-secret".into()));
+    let url = format!("ws://{}{ADDON_WS_PATH}", rt.bound_addon_addr);
+    let (mut ws, _) = connect_async(&url).await.unwrap();
+    ws.send(Message::Text(
+        json!({
+            "type": "hello",
+            "version": ADDON_PROTOCOL_VERSION,
+            "addon_id": "wife-mobile",
+            "token": phone.pair_token,
+            "session": "phone-relay-1"
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+    ws.send(Message::Text(
+        json!({
+            "type": "request",
+            "id": "sub-1",
+            "method": "subscribe",
+            "body": { "topics": ["audio.downlink"], "audio": true, "audio_owner": true, "session": "phone-relay-1" }
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+
+    let (sent, mute_local) = rt.addon.forward_turn_pcm(&DownlinkAudioPacket {
+        sample_rate: 24000,
+        channels: 1,
+        pcm: &[1u8; 64],
+        turn_id: Some(777),
+        channel: "wife-mobile",
+        session: "phone-relay-1",
+    });
+    assert_eq!(sent, 1);
+    assert!(mute_local);
+    assert_eq!(rt.addon.active_stream_count(), 1);
+    assert_eq!(rt.addon.turn_id_for_stream(1), Some(777));
+
+    // Confirm playback via audio-result -> releases stream mapping and records played=true.
+    let ok_res = rt
+        .addon
+        .handle_rpc_for_test(
+            "wife-mobile",
+            "audio-result",
+            &json!({ "id": 1, "played": true, "samples": 32, "final": true }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(ok_res["turn_id"], json!(777));
+    assert_eq!(ok_res["played"], json!(true));
+    assert_eq!(rt.addon.active_stream_count(), 0);
+
+    // Late duplicate failure receipt for the same turn must never regress played=true.
+    let late_res = rt
+        .addon
+        .handle_rpc_for_test(
+            "wife-mobile",
+            "audio-result",
+            &json!({ "turn_id": 777, "played": false, "samples": 0, "final": true }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(late_res["played"], json!(true));
+
+    let _ = ws.close(None).await;
+    rt.stop();
 }

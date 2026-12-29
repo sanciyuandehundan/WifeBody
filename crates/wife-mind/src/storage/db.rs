@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
 CREATE INDEX IF NOT EXISTS events_input_id ON events(json_extract(meta,'$.msg_id'))
     WHERE kind='user' AND json_valid(meta) AND json_extract(meta,'$.msg_id') IS NOT NULL;
+CREATE TABLE IF NOT EXISTS message_replies(
+    event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    outcome TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS thoughts(
     id INTEGER PRIMARY KEY, at REAL NOT NULL, trigger TEXT NOT NULL, event_id INTEGER,
     speak INTEGER NOT NULL, strategy TEXT NOT NULL, reply TEXT NOT NULL,
@@ -360,6 +363,9 @@ impl Database {
         let media_root = if !is_mem {
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent)?;
+                if p.file_name().is_some_and(|name| name == "wife.db") {
+                    super::character_store::prepare(&p)?;
+                }
                 let canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
                 let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 Some(canon.join("media").join(stem))
@@ -510,18 +516,18 @@ impl Database {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
         let old = tx.query_row(
-            "SELECT id,text,json_extract(meta,'$.input_type') FROM events
+            "SELECT id,text,json_extract(meta,'$.input_type'),json_extract(meta,'$.content_id') FROM events
              WHERE kind='user' AND json_valid(meta) AND json_extract(meta,'$.msg_id')=?1
              AND json_extract(meta,'$.channel')=json_extract(?2,'$.channel')
              AND json_extract(meta,'$.session') IS json_extract(?2,'$.session') LIMIT 1",
             params![id, encoded],
-            |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?)),
+            |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,Option<String>>(3)?)),
         ).optional()?;
-        if let Some((eid, previous, kind)) = old {
+        if let Some((eid, previous, kind, content)) = old {
             anyhow::ensure!(
-                previous == text && kind.as_deref() == meta["input_type"].as_str(),
-                "{}",
-                wife_i18n::his().error(wife_i18n::ErrKey::ErrorMindEventIdMismatch)
+                previous == text && kind.as_deref() == meta["input_type"].as_str()
+                    && content.as_deref().is_none_or(|old| Some(old) == meta["content_id"].as_str()),
+                "message ID reused with different content"
             );
             return Ok((eid, false));
         }
@@ -532,6 +538,23 @@ impl Database {
         drop(conn);
         self.notify_changed();
         Ok((eid, true))
+    }
+
+    /// Input acceptance and successful generation are different durable facts.
+    /// Only the latter is replayable. The reply is not evidence of delivery.
+    pub fn message_reply(&self, event_id: i64) -> anyhow::Result<Option<String>> {
+        Ok(self.conn.lock().query_row(
+            "SELECT outcome FROM message_replies WHERE event_id=?",
+            [event_id], |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub fn complete_message(&self, event_id: i64, outcome: &str) -> anyhow::Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO message_replies(event_id,outcome) VALUES(?,?)",
+            params![event_id, outcome],
+        )?;
+        Ok(())
     }
 
     /// Updates the most recent matching `master` user event's transcript when an off-hot-path

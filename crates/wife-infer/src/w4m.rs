@@ -778,16 +778,17 @@ impl LoraFamily {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TaskId(pub String);
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DialogueVisual {
+    pub requested: bool,
+    pub seen: bool,
+}
+
 impl TaskId {
     /// Routing depends on the current visual input, never on natural-language content.
-    pub fn dialogue(her: &str, visual_requested: bool, visual_seen: bool) -> Self {
-        Self(if visual_seen {
-            "vision".into()
-        } else if visual_requested {
-            "blind".into()
-        } else {
-            format!("speech_{her}")
-        })
+    pub fn dialogue(her: &str, input: DialogueVisual) -> Self {
+        let task = if input.seen { "vision" } else if input.requested { "blind" } else { "speech" };
+        Self(format!("{task}_{her}"))
     }
 
     pub fn family(&self) -> TaskFamily {

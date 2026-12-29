@@ -5,7 +5,9 @@
 
 pub mod asr_guard;
 pub mod brain_cloud;
+#[cfg(not(cpu_only))]
 pub mod brain_native;
+pub mod native;
 pub mod ced_audio;
 pub mod emotion2vec;
 pub mod gemma4_e4b;

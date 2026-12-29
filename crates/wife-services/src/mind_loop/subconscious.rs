@@ -8,10 +8,9 @@
 //! and pushes lock-free `BrainClient::set_live_emotion(dim, value)` directly into `hc_combine`
 //! even mid-utterance, while raising organic attention tension without hardcoded trigger rules.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use wife_mind::brain::BrainClient;
 use wife_mind::db::Database;
 use wife_mind::emotion_constants::FeelingId;
@@ -22,7 +21,7 @@ use wife_mind::slots::Degree;
 
 use crate::engines::rgb_frame::RgbFrame;
 use crate::engines::traits::{MultimodalEmbedder, ServicesSpec};
-use crate::senses::world_state::{LiveWorld, SensoryPulse};
+use crate::senses::world_state::{FrameSource, LiveWorld, SensoryPulse};
 
 /// Map canonical emotion name to its 0..15 index in the 16D lock-free `EmotionStateLink`.
 pub fn emotion_dim_index(feeling: &str) -> Option<usize> {
@@ -57,7 +56,6 @@ pub struct SubconsciousAttention {
     embedder: Option<Arc<dyn MultimodalEmbedder>>,
     intuition: Option<Arc<SensoryIntuition>>,
     state: RwLock<SubconsciousSnapshot>,
-    pending_frames: Mutex<VecDeque<Arc<RgbFrame>>>,
 }
 
 impl SubconsciousAttention {
@@ -73,7 +71,6 @@ impl SubconsciousAttention {
             embedder,
             intuition,
             state: RwLock::new(SubconsciousSnapshot::default()),
-            pending_frames: Mutex::new(VecDeque::with_capacity(4)),
         }
     }
 
@@ -93,17 +90,18 @@ impl SubconsciousAttention {
         self.intuition.as_ref().map(Arc::clone)
     }
 
-    /// Drain queued salient visual frames so `ContinuousMind` can attach them directly to `TurnRequest.images`.
-    pub fn take_attention_frames(&self, max_frames: usize) -> Vec<Arc<RgbFrame>> {
-        let mut q = self.pending_frames.lock();
-        let mut out = Vec::with_capacity(max_frames.min(q.len()));
-        while out.len() < max_frames {
-            let Some(f) = q.pop_front() else {
-                break;
-            };
-            out.push(f);
+    pub fn reset(&self) {
+        *self.state.write() = SubconsciousSnapshot::default();
+        let brain = self.brain.read();
+        for dim in 0..16 {
+            brain.set_live_emotion(dim, 0.0);
         }
-        out
+    }
+
+    // Reject stale, disabled-source, or superseded visual pulses. The source owns its live frame
+    // in LiveWorld; SubconsciousAttention never queues or republishes frames for TurnRequest.
+    fn current_frame(&self, source: FrameSource, frame: &Arc<RgbFrame>, at: f64, now: f64) -> bool {
+        self.world.accepts_frame_pulse(source, frame, at, now)
     }
 
     /// Decay attention tension after the conscious mind attends to an event.
@@ -152,12 +150,8 @@ impl SubconsciousAttention {
                 third_person_detected,
                 at,
             } => {
-                {
-                    let mut q = self.pending_frames.lock();
-                    if q.len() >= 4 {
-                        q.pop_front();
-                    }
-                    q.push_back(Arc::clone(frame));
+                if !self.current_frame(FrameSource::Camera, frame, *at, now) {
+                    return self.snapshot();
                 }
                 if *third_person_detected {
                     self.world
@@ -211,12 +205,8 @@ impl SubconsciousAttention {
                 ocr,
                 at,
             } => {
-                {
-                    let mut q = self.pending_frames.lock();
-                    if q.len() >= 4 {
-                        q.pop_front();
-                    }
-                    q.push_back(Arc::clone(frame));
+                if !self.current_frame(FrameSource::Screen, frame, *at, now) {
+                    return self.snapshot();
                 }
                 let cue = format!("{process} {title} {ocr}");
                 self.evaluate_cue_text(&cue, Some(frame), db, memory, *at);

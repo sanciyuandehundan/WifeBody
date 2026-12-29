@@ -26,7 +26,7 @@ use crate::engines::rgb_frame::{RgbFrame, THUMB_H, THUMB_W};
 use crate::engines::traits::{CapabilityHealth, ImageSemantic, ServicesSpec, TextCondenser};
 use crate::senses::spatiotemporal::{SenseDomain, TextSemanticCheckpointInput};
 use crate::senses::text_sanitize::{clamp_chars, clean_sensor_line};
-use crate::senses::world_state::{LiveWorld, SensoryPulse};
+use crate::senses::world_state::{FrameSource, LiveWorld, SensoryPulse};
 use crate::senses::{SenseId, SenseSocket};
 
 pub const FRAME_CHANGE_THRESHOLD: f32 = 12.0;
@@ -884,10 +884,12 @@ impl ScreenCore {
             self.clear_stale_screen_state();
             return Ok(VisionGlance::skipped("sees_screen_off"));
         }
+        let stamp = self.world.start_capture(FrameSource::Screen);
         let glance = self
             .pipeline
             .lock()
-            .glance(policy, &snap.process, &snap.title, explicit_request)?;
+            .glance(policy, &snap.process, &snap.title, explicit_request)
+            .inspect_err(|_| self.world.clear_latest_screen_frame())?;
         if let Some(reason) = glance.skipped_reason {
             if reason == "static_frame" {
                 if self.world.is_user_active(at) {
@@ -905,7 +907,9 @@ impl ScreenCore {
             return Ok(glance);
         };
         let frame_arc = Arc::new(frame.clone());
-        self.world.set_latest_screen_frame(Arc::clone(&frame_arc), at);
+        if !self.world.store_frame(stamp, Arc::clone(&frame_arc), at) {
+            return Ok(VisionGlance::skipped("capture_invalidated"));
+        }
 
         let ocr_budget = ServicesSpec::global().screen.vlm_budget_chars;
         if let Some(clean_ocr) = clean_sensor_line(&glance.ocr_text) {

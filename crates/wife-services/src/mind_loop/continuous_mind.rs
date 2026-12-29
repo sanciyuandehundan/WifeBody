@@ -85,9 +85,11 @@ use crate::outputs::voice::sleep_ambience_dsp::{
     BedtimePhase, BedtimeSignals, BedtimeStateMachine,
 };
 use crate::outputs::voice::spatial_presence::{BodyPlanInput, Presence};
-use crate::outputs::voice::voice_out::{TranslationCommit, VoiceOutPipeline};
+use crate::outputs::voice::voice_out::{PlaybackSettlement, TranslationCommit, VoiceOutPipeline};
 use crate::outputs::{ExpressionEvent, OutputRegistry};
-use crate::senses::world_state::{HerBodyStateInput, LiveWorld, SleepCompanionState};
+use crate::senses::world_state::{Activation, FrameSource, HerBodyStateInput, LiveWorld, SleepCompanionState};
+use crate::mind_loop::inbox::Inbox;
+use wife_infer::w4m::{DialogueVisual, TaskId};
 
 fn unix_now() -> f64 {
     SystemTime::now()
@@ -162,6 +164,9 @@ pub struct UserInputOptions {
     pub double_beat: Option<bool>,
     pub recipient: Option<String>,
     pub msg_id: Option<String>,
+    pub character_activation_epoch: Option<u64>,
+    pub visual_requested: bool,
+    pub seen: Vec<String>,
 }
 
 impl Default for UserInputOptions {
@@ -180,6 +185,9 @@ impl Default for UserInputOptions {
             double_beat: None,
             recipient: None,
             msg_id: None,
+            character_activation_epoch: None,
+            visual_requested: false,
+            seen: Vec::new(),
         }
     }
 }
@@ -216,6 +224,15 @@ impl UserInputOptions {
             input_kind,
             about,
             double_beat,
+            recipient: body.get("character").and_then(Value::as_str).map(str::to_owned),
+            msg_id: body.get("msg_id").and_then(Value::as_str).map(str::to_owned),
+            character_activation_epoch: body.get("character_activation_epoch").and_then(Value::as_u64),
+            attach_camera: body.get("attach_camera").and_then(Value::as_bool).unwrap_or(false),
+            attach_screen: body.get("attach_screen").and_then(Value::as_bool).unwrap_or(false),
+            visual_requested: input_kind == InputKind::Photo
+                || body.get("visual_requested").and_then(Value::as_bool).unwrap_or(false),
+            seen: body.get("seen").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(Value::as_str).map(str::to_owned).collect(),
             ..Default::default()
         }
     }
@@ -231,6 +248,8 @@ pub struct ProactiveTurnRequest {
     pub attach_screen: bool,
     pub route: Option<TurnRoute>,
     pub voice: bool,
+    pub pending_care: Option<daily_slices::PendingCareFollowup>,
+    pub expected_owner: Option<Arc<Activation>>,
 }
 
 impl Default for ProactiveTurnRequest {
@@ -243,12 +262,14 @@ impl Default for ProactiveTurnRequest {
             attach_screen: false,
             route: None,
             voice: true,
+            pending_care: None,
+            expected_owner: None,
         }
     }
 }
 
 /// Terminal outcome of one conscious turn.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TurnOutcome {
     pub route: TurnRoute,
     pub turn_id: i64,
@@ -257,6 +278,8 @@ pub struct TurnOutcome {
     pub reply: String,
     pub follow_beat: Option<String>,
     pub played: String,
+    pub emotion: String,
+    pub voice_allowed: bool,
     pub interrupted: bool,
     pub has_addon: bool,
     pub listen_result: Option<Value>,
@@ -297,10 +320,11 @@ pub fn aligned_mind_call(
 }
 
 /// Bounded asynchronous post-turn executor for `listen`, `act`, `reflect`, `profile`, `consolidation`, and `archive`.
+#[derive(Clone)]
 pub struct PostTurnExecutor {
     rt: tokio::runtime::Handle,
     permits: Arc<Semaphore>,
-    sync_mode: AtomicBool,
+    sync_mode: Arc<AtomicBool>,
 }
 
 impl PostTurnExecutor {
@@ -312,7 +336,7 @@ impl PostTurnExecutor {
         Self {
             rt,
             permits: Arc::new(Semaphore::new(cap)),
-            sync_mode: AtomicBool::new(false),
+            sync_mode: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -344,6 +368,7 @@ impl PostTurnExecutor {
 
 /// Single-owner serialized inner state for `ContinuousMind` (eliminating the legacy 25-lock god-struct).
 struct MindLoopState {
+    owner: Arc<Activation>,
     mind: Arc<Mind>,
     epoch: ContextEpochState,
     route: TurnRoute,
@@ -357,12 +382,13 @@ struct MindLoopState {
 }
 
 impl MindLoopState {
-    fn new(mind: Arc<Mind>, n_ctx: usize) -> Self {
+    fn new(mind: Arc<Mind>, n_ctx: usize, owner: Arc<Activation>) -> Self {
         let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
         let day_key = local_day_key_for(unix_now(), mind.tz);
         let tier = ContextTier::from_n_ctx(n_ctx);
         let epoch = ContextEpochState::load_from_db(&mind.db, tier, her_lang, day_key);
         Self {
+            owner,
             mind,
             epoch,
             route: TurnRoute::default(),
@@ -412,6 +438,7 @@ struct BodyDirectiveInput<'a> {
 }
 
 struct PreparedTurn {
+    owner: Arc<Activation>,
     mind: Arc<Mind>,
     req: TurnRequest,
     turn: Turn,
@@ -425,8 +452,14 @@ struct PreparedTurn {
     emitted_revisions: Vec<(SlotId, u64)>,
     emitted_memory_ids: Vec<i64>,
     surfaced_spatiotemporal: Vec<(SenseDomain, String)>,
+    pending_care: Option<daily_slices::PendingCareFollowup>,
     approx_total_tokens: usize,
     is_proactive: bool,
+}
+
+enum PrepareUserResult {
+    Replayed(TurnOutcome),
+    Ready(PreparedTurn),
 }
 
 struct ActiveTurnGuard<'a> {
@@ -451,6 +484,7 @@ impl Drop for ActiveTurnGuard<'_> {
 }
 
 struct InterruptedTurnInput<'a> {
+    owner: &'a Arc<Activation>,
     mind: &'a Arc<Mind>,
     brain: &'a Arc<dyn BrainClient>,
     turn: &'a Turn,
@@ -459,12 +493,47 @@ struct InterruptedTurnInput<'a> {
     is_proactive: bool,
 }
 
-struct ImageAttachFlags {
-    attach_camera: bool,
-    attach_screen: bool,
+struct TurnSnapshot {
+    mind: Arc<Mind>,
+    epoch: ContextEpochState,
+    base_epoch_id: u64,
+    route: TurnRoute,
+}
+
+#[derive(Default)]
+struct VisualInput {
+    photos: Vec<Arc<RgbFrame>>,
+    camera: bool,
+    screen: bool,
+    requested: bool,
+    seen: Vec<String>,
+}
+
+impl VisualInput {
+    fn images(&self, world: &LiveWorld, now: f64) -> Vec<BrainImageRef> {
+        let mut frames = self.photos.clone();
+        if frames.is_empty() {
+            for (enabled, source) in [(self.camera, FrameSource::Camera), (self.screen, FrameSource::Screen)] {
+                if enabled {
+                    if let Some(frame) = world.live_frame(source, now) {
+                        frames.push(frame);
+                    }
+                }
+            }
+        }
+        frames.iter().map(|f| BrainImageRef::from_rgb(f.width, f.height, f.rgb.clone())).collect()
+    }
+
+    fn route(&self, language: Lang, images: &[BrainImageRef]) -> String {
+        TaskId::dialogue(language.code(), DialogueVisual {
+            requested: self.requested || !self.photos.is_empty(),
+            seen: !images.is_empty(),
+        }).0
+    }
 }
 
 struct BilingualSubtitleJob<'a> {
+    owner: &'a Arc<Activation>,
     mind: &'a Arc<Mind>,
     brain: &'a Arc<dyn BrainClient>,
     turn: &'a Turn,
@@ -499,12 +568,189 @@ struct ConsolidationRunInput<'a> {
 }
 
 struct PostTurnPayload {
+    owner: Arc<Activation>,
     mind: Arc<Mind>,
     turn_id: i64,
     user_event_id: Option<i64>,
     user_text: String,
     her_reply: String,
     now: f64,
+}
+
+struct DeliveryCommitState {
+    committed_epoch: bool,
+    consumed_cooldowns: bool,
+    scheduled_post_turn: bool,
+    committed_len: usize,
+}
+
+struct PendingDeliveryCommit {
+    owner: Arc<Activation>,
+    mind: Arc<Mind>,
+    brain: Arc<dyn BrainClient>,
+    state: Arc<Mutex<MindLoopState>>,
+    world: Arc<LiveWorld>,
+    external_attention: Arc<ExternalAttention>,
+    epoch_counter: Arc<AtomicU64>,
+    post_turn: PostTurnExecutor,
+    tools: Arc<dyn ToolExecutorBackend>,
+    tool_ctx: ToolContext,
+    outputs: Arc<OutputRegistry>,
+    his_lang: Lang,
+    turn_id: i64,
+    user_event_id: Option<i64>,
+    user_text: String,
+    full_spoken: String,
+    raw_stream: String,
+    current_user_content: String,
+    emitted_revisions: Vec<(SlotId, u64)>,
+    emitted_memory_ids: Vec<i64>,
+    surfaced_spatiotemporal: Vec<(SenseDomain, String)>,
+    pending_care: Option<daily_slices::PendingCareFollowup>,
+    approx_total_tokens: usize,
+    is_proactive: bool,
+    first_event_id: Option<i64>,
+    now: f64,
+    progress: Mutex<DeliveryCommitState>,
+}
+
+impl PendingDeliveryCommit {
+    fn apply(&self, settlement: PlaybackSettlement) {
+        let Ok(_commit_permit) = self.owner.commit() else {
+            return;
+        };
+        let confirmed = settlement.confirmed_text.trim();
+        if confirmed.is_empty() {
+            return;
+        }
+        let full_delivery = matches!(settlement.status, "full" | "text");
+        let (should_commit_epoch, should_consume_cooldowns, should_schedule_post_turn, is_partial_now) = {
+            let mut p = self.progress.lock();
+            if confirmed.len() < p.committed_len {
+                return;
+            }
+            if confirmed.len() > p.committed_len {
+                p.committed_len = confirmed.len();
+            }
+            let commit_epoch = !p.committed_epoch;
+            if commit_epoch {
+                p.committed_epoch = true;
+            }
+            let consume_cooldowns = full_delivery && !p.consumed_cooldowns;
+            if consume_cooldowns {
+                p.consumed_cooldowns = true;
+            }
+            let schedule_post = !self.is_proactive && !p.scheduled_post_turn;
+            if schedule_post {
+                p.scheduled_post_turn = true;
+            }
+            (commit_epoch, consume_cooldowns, schedule_post, !full_delivery)
+        };
+
+        if is_partial_now {
+            self.brain.commit_delivered_text(&self.full_spoken, confirmed);
+            let unspoken = self
+                .full_spoken
+                .strip_prefix(confirmed)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !unspoken.is_empty() {
+                self.world.record_interrupted_unsaid(unspoken, self.now);
+            }
+        }
+
+        if should_consume_cooldowns {
+            for (domain, key) in &self.surfaced_spatiotemporal {
+                self.world.spatiotemporal().mark_delivered(*domain, key, self.now);
+            }
+            if self.is_proactive {
+                self.external_attention.record_proactive_wake(self.now);
+            }
+            if let Some(ref care) = self.pending_care {
+                let tz_offset = self.mind.tz.local_minus_utc();
+                daily_slices::mark_care_followed_up(&self.mind.db, care, self.now, tz_offset);
+            }
+        }
+
+        if should_commit_epoch {
+            let assistant_wire = if full_delivery {
+                self.raw_stream.clone()
+            } else {
+                serde_json::json!({ "voice": confirmed, "interrupted": true }).to_string()
+            };
+            let need_archive_prep = {
+                let mut st = self.state.lock();
+                if !Arc::ptr_eq(&st.owner, &self.owner) {
+                    false
+                } else {
+                    for &(slot_id, rev) in &self.emitted_revisions {
+                        st.epoch.record_emitted_rev(slot_id, rev);
+                    }
+                    st.epoch.mark_memories_injected(&self.emitted_memory_ids);
+                    let is_epoch_head = st.epoch.turns.is_empty();
+                    st.epoch.append_turn(HistoryTurn::new(HistoryTurnInput {
+                        event_id: self.first_event_id,
+                        ts: self.now,
+                        user_msg_content: self.current_user_content.clone(),
+                        assistant_raw_json: assistant_wire,
+                        memory_ids: self.emitted_memory_ids.clone(),
+                        approx_tokens: (self.user_text.len() + self.raw_stream.len()) / 4 + 16,
+                        is_topic_boundary: false,
+                        is_epoch_head,
+                    }));
+                    if st
+                        .epoch
+                        .try_commit_pending_to_db(&self.mind.db, false, self.approx_total_tokens)
+                        .is_some()
+                    {
+                        self.epoch_counter
+                            .store(st.epoch.epoch_id.max(1), Ordering::Release);
+                    }
+                    st.epoch.save_to_db(&self.mind.db);
+                    let prep =
+                        !st.archiving && st.epoch.should_prepare_archive(self.approx_total_tokens);
+                    if prep {
+                        st.archiving = true;
+                    }
+                    prep
+                }
+            };
+            if need_archive_prep {
+                schedule_epoch_compaction_with(
+                    Arc::clone(&self.owner),
+                    Arc::clone(&self.mind),
+                    Arc::clone(&self.brain),
+                    Arc::clone(&self.state),
+                    Arc::clone(&self.epoch_counter),
+                    &self.post_turn,
+                    self.his_lang,
+                    self.now,
+                );
+            }
+        }
+
+        if should_schedule_post_turn {
+            submit_post_turn_job(
+                &self.post_turn,
+                Arc::clone(&self.brain),
+                Arc::clone(&self.tools),
+                self.tool_ctx.clone(),
+                Arc::clone(&self.outputs),
+                Arc::clone(&self.world),
+                self.his_lang,
+                PostTurnPayload {
+                    owner: Arc::clone(&self.owner),
+                    mind: Arc::clone(&self.mind),
+                    turn_id: self.turn_id,
+                    user_event_id: self.user_event_id,
+                    user_text: self.user_text.clone(),
+                    her_reply: confirmed.to_string(),
+                    now: self.now,
+                },
+            );
+        }
+    }
 }
 
 struct SpeechBackground {
@@ -559,6 +805,8 @@ impl SpeechBackground {
 pub struct ContinuousMind {
     /// Serialized conscious turn mutex (single owner of KV stream & epoch state).
     turn_lock: Mutex<()>,
+    switch_lock: Mutex<()>,
+    inbox: Inbox,
     /// Serializes automatic Schema v6 card compilation against foreground turns & background compiles.
     card_compile_lock: Mutex<()>,
     state: Arc<Mutex<MindLoopState>>,
@@ -588,7 +836,8 @@ pub type ConversationCoordinator = ContinuousMind;
 impl ContinuousMind {
     pub fn new(cfg: ContinuousMindConfig) -> Self {
         let n_ctx = cfg.brain.slot_context().unwrap_or(131_072);
-        let state = MindLoopState::new(cfg.mind, n_ctx);
+        let owner = cfg.world.activate(&cfg.mind.character.id);
+        let state = MindLoopState::new(cfg.mind, n_ctx, owner);
         let init_epoch = state.epoch.epoch_id.max(1);
         let external_attention = Arc::new(ExternalAttention::new(
             Arc::clone(&cfg.world),
@@ -597,6 +846,8 @@ impl ContinuousMind {
         ));
         Self {
             turn_lock: Mutex::new(()),
+            switch_lock: Mutex::new(()),
+            inbox: Inbox::default(),
             card_compile_lock: Mutex::new(()),
             state: Arc::new(Mutex::new(state)),
             brain: RwLock::new(cfg.brain),
@@ -710,7 +961,7 @@ impl ContinuousMind {
         let active = self.active_mind();
         let inputs = TurnInputPresence {
             photo_now: false,
-            screen_now: self.world.latest_screen_frame(30.0, now).is_some(),
+            screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
         self.derive_capability_set(&active, policy, inputs, now, false)
     }
@@ -815,22 +1066,36 @@ impl ContinuousMind {
         }
     }
 
+    pub fn activation(&self) -> Arc<Activation> {
+        self.state.lock().owner.clone()
+    }
+
+    pub fn active_snapshot(&self) -> (Arc<Activation>, Arc<Mind>) {
+        let st = self.state.lock();
+        (st.owner.clone(), st.mind.clone())
+    }
+
     pub fn set_mind(&self, new_mind: Arc<Mind>) {
-        let mut st = self.state.lock();
-        if let Some(cancel) = st.active_cancel.take() {
-            cancel.store(true, Ordering::Release);
-        }
-        let her_lang = wife_core::character::parse_her_lang(&new_mind.character.primary_language);
-        let day_key = local_day_key_for(unix_now(), new_mind.tz);
-        let tier = st.epoch.tier;
-        st.epoch = ContextEpochState::load_from_db(&new_mind.db, tier, her_lang, day_key);
-        st.archiving = false;
-        st.mind = new_mind;
-        st.pending_voice = None;
-        st.presence = Presence::new(20261228);
+        self.replace_mind(new_mind, || {});
+    }
+
+    pub(crate) fn replace_mind(&self, new_mind: Arc<Mind>, switch_outputs: impl FnOnce()) {
+        let _switch = self.switch_lock.lock();
+        self.activation().retire();
+        self.interrupt_active_turn(None);
         self.external_attention.reset_proactive_cooldown();
-        self.epoch_counter
-            .store(st.epoch.epoch_id.max(1), Ordering::Release);
+        self.subconscious.reset();
+        switch_outputs();
+        let tier = self.context_tier();
+        let n_ctx = match tier {
+            ContextTier::Game32K => wife_infer::vram_guard::GAME_SLOT_CTX,
+            ContextTier::Daily131K => wife_infer::vram_guard::DAILY_SLOT_CTX,
+        };
+        let owner = self.world.activate(&new_mind.character.id);
+        let next = MindLoopState::new(new_mind, n_ctx, owner);
+        let mut st = self.state.lock();
+        *st = next;
+        self.epoch_counter.fetch_add(1, Ordering::AcqRel);
     }
 
     fn reload_active_character_from_disk(&self) -> Result<bool> {
@@ -902,8 +1167,13 @@ impl ContinuousMind {
     /// Schema v6 card before any greeting or turn runs. Serialized via `card_compile_lock`
     /// so background compilation and foreground turns never duplicate LLM work.
     pub fn ensure_active_card_compiled(&self) -> Result<bool> {
+        self.compile_card_for(&self.activation())
+    }
+
+    fn compile_card_for(&self, owner: &Activation) -> Result<bool> {
         let _compile_guard = self.card_compile_lock.lock();
         let active = self.active_mind();
+        owner.check()?;
         let Some(char_dir) = active.character.profile_path.parent() else {
             return Ok(false);
         };
@@ -926,9 +1196,10 @@ impl ContinuousMind {
                 "status": "compiling",
             }),
         );
-        let cancel = AtomicBool::new(false);
         let brain = self.brain();
-        match crate::mind_loop::characters::compile_character_card(&*brain, char_dir, &cancel) {
+        let compiled = crate::mind_loop::characters::compile_character_card(&*brain, char_dir, &owner.cancelled);
+        owner.check()?;
+        match compiled {
             Ok(true) => {
                 let _ = self.reload_active_character_from_disk();
                 self.bus.post(
@@ -998,7 +1269,7 @@ impl ContinuousMind {
     /// Triggers asynchronous background compilation of the active character's pure-Japanese
     /// Schema v6 card when `needs_card_compile == true` (used on hot create/edit while awake).
     pub fn spawn_card_compile_if_needed(self: &Arc<Self>) {
-        let active = self.active_mind();
+        let (owner, active) = self.active_snapshot();
         let needs = crate::mind_loop::characters::profile_needs_card_compile(&active.character.profile)
             || active
                 .character
@@ -1012,7 +1283,7 @@ impl ContinuousMind {
         let cm = Arc::clone(self);
         self.post_turn.rt.spawn_blocking(move || {
             for _ in 0..3 {
-                match cm.ensure_active_card_compiled() {
+                match cm.compile_card_for(&owner) {
                     Ok(true) => break,
                     Ok(false) => {
                         let active = cm.active_mind();
@@ -1077,17 +1348,18 @@ impl ContinuousMind {
         {
             return;
         }
-        let cm = Arc::downgrade(self);
+        let cm = Arc::clone(self);
+        let owner = self.activation();
         self.post_turn.rt.spawn_blocking(move || {
-            let Some(cm) = cm.upgrade() else { return };
             struct Done<'a>(&'a AtomicBool);
             impl Drop for Done<'_> {
                 fn drop(&mut self) { self.0.store(false, Ordering::Release); }
             }
             let _done = Done(&cm.preparing_voice);
-            if !Arc::ptr_eq(&cm.brain(), &brain) || cm.is_busy() { return; }
+            if !owner.is_current() || !Arc::ptr_eq(&cm.brain(), &brain) || cm.is_busy() { return; }
             let Some(cache) = brain.speech_prefix_cache() else { return };
             let Some(request) = cm.voice_prefix() else { return };
+            if !owner.is_current() { return; }
             if let Err(err) = cache.prepare(request) {
                 tracing::debug!(%err, "initial speech context not staged");
             }
@@ -1099,7 +1371,7 @@ impl ContinuousMind {
             let st = self.state.try_lock()?;
             if st.active_turn_id.is_some() || st.archiving { return None; }
             let prior = st.epoch.turns.last().map(|turn| turn.assistant_raw_json.clone());
-            (Arc::clone(&st.mind), st.epoch.epoch_id.max(1), st.epoch.episodic_bridge.clone(), prior)
+            (Arc::clone(&st.mind), self.epoch_counter.load(Ordering::Acquire), st.epoch.episodic_bridge.clone(), prior)
         };
         let now = unix_now();
         let lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
@@ -1107,7 +1379,7 @@ impl ContinuousMind {
         let her = locale.for_lang(lang);
         let policy = PreferencePolicy::from_db(&mind.db);
         let inputs = TurnInputPresence {
-            photo_now: false, screen_now: self.world.latest_screen_frame(30.0, now).is_some(),
+            photo_now: false, screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
         let caps = self.derive_capability_set(&mind, &policy, inputs, now, true);
         let bg = SpeechBackground::read(&mind, &policy, &her);
@@ -1130,12 +1402,18 @@ impl ContinuousMind {
     }
 
     /// Stage a voice transcript awaiting user edit/confirmation (when push-to-confirm is active).
-    pub fn stage_pending_voice(&self, text: String, opts: UserInputOptions) {
+    pub fn stage_pending_voice(&self, text: String, mut opts: UserInputOptions) {
         let unsure = !opts.alt_hint.trim().is_empty();
-        let char_id = self.active_mind().character.id.clone();
-        self.voice_out
-            .post_pending_confirm(&text, None, unsure, &char_id);
-        self.state.lock().pending_voice = Some((text, opts));
+        let owner = self.activation();
+        if !owner.is_current() || opts.character_activation_epoch.is_some_and(|e| e != owner.character_activation_epoch) {
+            return;
+        }
+        opts.character_activation_epoch = Some(owner.character_activation_epoch);
+        let mut st = self.state.lock();
+        if !owner.is_current() { return; }
+        st.pending_voice = Some((text.clone(), opts));
+        drop(st);
+        self.voice_out.post_pending_confirm(&text, None, unsure, &owner.character_id);
     }
 
     pub fn confirm_pending_voice(&self, edited: Option<&str>) -> Result<Option<TurnOutcome>> {
@@ -1228,6 +1506,18 @@ impl ContinuousMind {
         }
     }
 
+    /// Record a monotonic remote playback receipt (from mobile bridge `audio-result`) for `turn_id`.
+    pub fn record_remote_playback_receipt(
+        &self,
+        turn_id: i64,
+        played: bool,
+        samples: u64,
+        is_final: bool,
+    ) -> Option<&'static str> {
+        self.voice_out
+            .record_remote_receipt(turn_id, played, samples, is_final)
+    }
+
     pub fn handle_user_input(
         &self,
         text: &str,
@@ -1243,15 +1533,46 @@ impl ContinuousMind {
         opts: UserInputOptions,
         expected_owner: Option<&Arc<Mind>>,
     ) -> Result<TurnOutcome> {
-        let _serial_guard = self.turn_lock.lock();
-        let _busy_guard = BusyFlagGuard::enter(&self.busy);
-        if let Err(err) = self.ensure_active_card_compiled() {
-            tracing::warn!("character card compilation before user turn failed: {err}");
+        let (owner, active_mind) = self.active_snapshot();
+        if let Some(expected) = expected_owner {
+            let same_owner = Arc::ptr_eq(expected, &active_mind)
+                || (expected.character.id == active_mind.character.id
+                    && Arc::ptr_eq(&expected.db, &active_mind.db));
+            if !same_owner {
+                bail!("stale turn owner: character switched before turn started");
+            }
         }
-        let now = unix_now();
-
-        let prepared = self.prepare_user_turn(text, opts, expected_owner, now)?;
-        self.execute_turn_stream(prepared)
+        if let Some(ref target_id) = opts.recipient {
+            if !target_id.is_empty() && target_id != &owner.character_id {
+                bail!(
+                    "recipient mismatch: expected {:?}, active {:?}",
+                    target_id,
+                    owner.character_id
+                );
+            }
+        }
+        if let Some(expected_epoch) = opts.character_activation_epoch {
+            if expected_epoch != owner.character_activation_epoch {
+                bail!(
+                    "stale character activation epoch: expected {}, active {}",
+                    expected_epoch,
+                    owner.character_activation_epoch
+                );
+            }
+        }
+        self.inbox.submit(&owner, text, &opts, |content_id| {
+            let _serial_guard = self.turn_lock.lock();
+            let _busy_guard = BusyFlagGuard::enter(&self.busy);
+            owner.check()?;
+            if let Err(err) = self.compile_card_for(&owner) {
+                tracing::warn!("character card compilation before user turn failed: {err}");
+            }
+            let now = unix_now();
+            match self.prepare_user_turn(&owner, text, opts.clone(), content_id, now)? {
+                PrepareUserResult::Replayed(outcome) => Ok(outcome),
+                PrepareUserResult::Ready(prepared) => self.execute_turn_stream(prepared),
+            }
+        })
     }
 
     /// Execute a dedicated proactive/silent conscious turn WITHOUT inserting any bogus empty `"user"` row
@@ -1259,11 +1580,21 @@ impl ContinuousMind {
     pub fn run_proactive_turn(&self, mut req: ProactiveTurnRequest) -> Result<TurnOutcome> {
         let _serial_guard = self.turn_lock.lock();
         let _busy_guard = BusyFlagGuard::enter(&self.busy);
-        if let Err(err) = self.ensure_active_card_compiled() {
+        let (active_owner, active) = self.active_snapshot();
+        let owner = match req.expected_owner.take() {
+            Some(expected) => {
+                expected.check()?;
+                if !Arc::ptr_eq(&expected, &active_owner) {
+                    bail!("stale character activation for proactive turn");
+                }
+                expected
+            }
+            None => active_owner,
+        };
+        if let Err(err) = self.compile_card_for(&owner) {
             tracing::warn!("character card compilation before proactive turn failed: {err}");
         }
         let now = unix_now();
-        let active = self.active_mind();
         let privacy_guarded =
             self.world.third_person_present(now) || self.subconscious.snapshot().privacy_guarded;
         if privacy_guarded {
@@ -1286,6 +1617,8 @@ impl ContinuousMind {
                     reply: String::new(),
                     follow_beat: None,
                     played: String::new(),
+                    emotion: String::new(),
+                    voice_allowed: false,
                     interrupted: false,
                     has_addon: false,
                     listen_result: None,
@@ -1294,7 +1627,7 @@ impl ContinuousMind {
             }
         }
 
-        let prepared = self.prepare_proactive_turn(req, now)?;
+        let prepared = self.prepare_proactive_turn(&owner, req, now)?;
         self.execute_turn_stream(prepared)
     }
 
@@ -1313,6 +1646,7 @@ impl ContinuousMind {
             attach_screen: true,
             route: None,
             voice: true,
+            ..Default::default()
         })?;
         self.subconscious.relax_tension(0.25);
         Ok(Some(outcome))
@@ -1335,7 +1669,7 @@ impl ContinuousMind {
             .is_empty();
         let camera_connected = is_active("sense.camera")
             || self.world.get_slot(SlotId::CameraScene, now).is_some()
-            || self.world.latest_camera_frame(60.0, now).is_some();
+            || self.world.live_frame(FrameSource::Camera, now).is_some();
         let mobile_active = is_active("sense.mobile");
         let heart_rate_connected =
             self.world.get_slot(SlotId::Hr, now).is_some() || (mobile_active && policy.heart_rate_enabled);
@@ -1392,14 +1726,15 @@ impl ContinuousMind {
 
     fn assemble_turn_request(
         &self,
-        st: &mut MindLoopState,
+        snap: &mut TurnSnapshot,
         turn: &Turn,
         beat_mode: BeatMode,
         trigger_note: Option<&str>,
+        visual: &VisualInput,
         images: Vec<BrainImageRef>,
     ) -> AssembledTurnRequest {
         let now = unix_now();
-        let mind = Arc::clone(&st.mind);
+        let mind = Arc::clone(&snap.mind);
         let policy = PreferencePolicy::from_db(&mind.db);
         let tz_offset = mind.tz.local_minus_utc();
         let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
@@ -1409,7 +1744,7 @@ impl ContinuousMind {
 
         let inputs = TurnInputPresence {
             photo_now: turn.kind == "user" && !images.is_empty(),
-            screen_now: self.world.latest_screen_frame(30.0, now).is_some(),
+            screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
         let caps = self.derive_capability_set(&mind, &policy, inputs, now, false);
         let slots = self.world.snapshot_slots();
@@ -1418,7 +1753,7 @@ impl ContinuousMind {
         } = SpeechBackground::read(&mind, &policy, &her);
 
         // Full WifeMemory v2 structured recall (with timestamps & felt_note!).
-        let recent_ctx: Vec<String> = st
+        let recent_ctx: Vec<String> = snap
             .epoch
             .turns
             .iter()
@@ -1447,15 +1782,21 @@ impl ContinuousMind {
         };
         let recalled_memories = format_recalled_memories(&recalled_raw, mind.tz);
 
-        // L5 transient events: today_slices + open_threads + superseded facts.
-        let transient_events = collect_transient_events(&mind, now, tz_offset);
+        // L5 transient events: today_slices + open_threads + superseded facts + untrusted visual seen notes.
+        let mut transient_events = collect_transient_events(&mind, now, tz_offset);
+        for item in &visual.seen {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() {
+                transient_events.push(format!("visual_observation: {trimmed}"));
+            }
+        }
         let time_anchor = format_time_anchor(now, mind.tz);
 
         // Check if session/capability/L3/day changed and needs an epoch bump before assembling.
         let day_key = local_day_key_for(now, mind.tz);
         if !turn.route().session.is_empty() {
             let n_ctx = self.brain.read().slot_context().unwrap_or(131_072);
-            st.epoch
+            snap.epoch
                 .handoff_session_with_db(&mind.db, &turn.route().session, n_ctx);
         }
 
@@ -1476,7 +1817,7 @@ impl ContinuousMind {
                 now,
             })
         };
-        let mut attention = select_attention(&st.epoch);
+        let mut attention = select_attention(&snap.epoch);
         let focus_slots = attention.focused_slot_ids();
         let st_cues = attention.spatiotemporal_cues();
 
@@ -1484,7 +1825,7 @@ impl ContinuousMind {
             her: &her,
             caps: &caps,
             slots: &slots,
-            epoch: &st.epoch,
+            epoch: &snap.epoch,
             card: &card,
             user_understanding: &user_understanding,
             requirements_her_text: &requirements_her_text,
@@ -1505,7 +1846,7 @@ impl ContinuousMind {
             spatiotemporal_cues: st_cues,
         });
 
-        let final_assembled = if st
+        let final_assembled = if snap
             .epoch
             .check_external_bump(
                 assembled.capabilities_hash,
@@ -1516,16 +1857,16 @@ impl ContinuousMind {
             .is_some()
         {
             self.epoch_counter
-                .store(st.epoch.epoch_id.max(1), Ordering::Release);
+                .store(snap.epoch.epoch_id.max(1), Ordering::Release);
             // Re-evaluate external attention against the bumped epoch (`needs_full_snapshot = true`).
-            attention = select_attention(&st.epoch);
+            attention = select_attention(&snap.epoch);
             let bumped_focus = attention.focused_slot_ids();
             let bumped_cues = attention.spatiotemporal_cues();
             assemble_5layer_messages(&Assemble5LayerRequest {
                 her: &her,
                 caps: &caps,
                 slots: &slots,
-                epoch: &st.epoch,
+                epoch: &snap.epoch,
                 card: &card,
                 user_understanding: &user_understanding,
                 requirements_her_text: &requirements_her_text,
@@ -1551,9 +1892,9 @@ impl ContinuousMind {
         let surfaced_spatiotemporal = attention.surfaced_spatiotemporal_keys();
 
         let control_vectors = self.compute_control_vectors(&mind, stage, now);
-        let epoch_id = st.epoch.epoch_id.max(1);
+        let epoch_id = snap.epoch.epoch_id.max(1);
         self.epoch_counter.store(epoch_id, Ordering::Release);
-        let task_id = format!("speech_{}", her_lang.code());
+        let task_id = visual.route(her_lang, &images);
         let turn_req = TurnRequest {
             cloud_scope: None,
             messages: final_assembled.messages,
@@ -1589,75 +1930,32 @@ impl ContinuousMind {
         }
     }
 
-    fn collect_turn_images(
-        &self,
-        extra: &[Arc<RgbFrame>],
-        flags: ImageAttachFlags,
-        now: f64,
-    ) -> Vec<BrainImageRef> {
-        let mut images = Vec::new();
-        for f in extra {
-            images.push(BrainImageRef::from_rgb(
-                f.width,
-                f.height,
-                Arc::clone(&f.rgb),
-            ));
+    fn take_turn_snapshot(&self, owner: &Arc<Activation>) -> Result<TurnSnapshot> {
+        let st = self.state.lock();
+        owner.check()?;
+        if !Arc::ptr_eq(&st.owner, owner) {
+            bail!("stale character activation");
         }
-        for f in self.subconscious.take_attention_frames(2usize.saturating_sub(images.len())) {
-            images.push(BrainImageRef::from_rgb(
-                f.width,
-                f.height,
-                Arc::clone(&f.rgb),
-            ));
-        }
-        if flags.attach_camera && images.len() < 2 {
-            if let Some(f) = self.world.latest_camera_frame(30.0, now) {
-                images.push(BrainImageRef::from_rgb(
-                    f.width,
-                    f.height,
-                    Arc::clone(&f.rgb),
-                ));
-            }
-        }
-        if flags.attach_screen && images.len() < 2 {
-            if let Some(f) = self.world.latest_screen_frame(30.0, now) {
-                images.push(BrainImageRef::from_rgb(
-                    f.width,
-                    f.height,
-                    Arc::clone(&f.rgb),
-                ));
-            }
-        }
-        images
+        Ok(TurnSnapshot {
+            mind: Arc::clone(&st.mind),
+            epoch: st.epoch.clone(),
+            base_epoch_id: st.epoch.epoch_id,
+            route: st.route.clone(),
+        })
     }
 
     fn prepare_user_turn(
         &self,
+        owner: &Arc<Activation>,
         text: &str,
         opts: UserInputOptions,
-        expected_owner: Option<&Arc<Mind>>,
+        content_id: Option<&str>,
         now: f64,
-    ) -> Result<PreparedTurn> {
-        let mut st = self.state.lock();
-        if let Some(owner) = expected_owner {
-            let same_owner = Arc::ptr_eq(owner, &st.mind)
-                || (owner.character.id == st.mind.character.id
-                    && Arc::ptr_eq(&owner.db, &st.mind.db));
-            if !same_owner {
-                bail!("stale turn owner: character switched before turn started");
-            }
-        }
-        if let Some(ref target_id) = opts.recipient {
-            if !target_id.is_empty() && target_id != &st.mind.character.id {
-                bail!(
-                    "recipient mismatch: expected {:?}, active {:?}",
-                    target_id,
-                    st.mind.character.id
-                );
-            }
-        }
-        st.route = opts.route.clone();
-        let mind = Arc::clone(&st.mind);
+    ) -> Result<PrepareUserResult> {
+        // Take a brief read-only snapshot under `self.state.lock()`, then run all slow DB,
+        // recall, external-attention, and prompt-assembly work completely outside the lock.
+        let mut snap = self.take_turn_snapshot(owner)?;
+        let mind = Arc::clone(&snap.mind);
 
         self.world
             .record_input_mode(opts.input_kind.to_slot_kind(), now);
@@ -1676,25 +1974,35 @@ impl ContinuousMind {
         }
         let control = default_control(&mind, &[]);
 
-        // Record lossless user event into SQLite event ledger (deduplicated by msg_id on retry).
+        // Record lossless user event into SQLite event ledger (strict dedup by msg_id + content_id).
         let mut meta = serde_json::Map::new();
         meta.insert("channel".into(), json!(opts.route.channel));
         if !opts.route.session.is_empty() {
             meta.insert("session".into(), json!(opts.route.session));
         }
         meta.insert("input_type".into(), json!(opts.input_kind.as_str()));
+        if let Some(cid) = content_id {
+            meta.insert("content_id".into(), json!(cid));
+        }
         let msg_id = opts.msg_id.as_deref().unwrap_or("");
-        let (event_id, is_new) = match mind.db.add_message_once(msg_id, text, now, meta) {
-            Ok((eid, created)) => (Some(eid), created),
-            Err(_) => (None, false),
-        };
-        turn.event_id = event_id;
-        if is_new {
-            if let Some(eid) = event_id {
+        let (event_id, is_new) = {
+            let _commit = owner.commit()?;
+            let (eid, created) = mind.db.add_message_once(msg_id, text, now, meta)?;
+            if !created {
+                if let Some(stored) = mind.db.message_reply(eid)? {
+                    if let Ok(replayed) = serde_json::from_str::<TurnOutcome>(&stored) {
+                        return Ok(PrepareUserResult::Replayed(replayed));
+                    }
+                }
+            }
+            if created {
                 let tz = mind.tz.local_minus_utc();
                 daily_slices::record_user(&mind.db, Some(&mind.memory), eid, "", tz);
             }
-        }
+            (Some(eid), created)
+        };
+        let _ = is_new;
+        turn.event_id = event_id;
 
         let beat_mode = match opts.double_beat {
             Some(true) => BeatMode::Double,
@@ -1702,24 +2010,38 @@ impl ContinuousMind {
             None if opts.input_kind == InputKind::Voice => BeatMode::Double,
             None => BeatMode::Single,
         };
-        let images = self.collect_turn_images(
-            &opts.extra_images,
-            ImageAttachFlags {
-                attach_camera: opts.attach_camera,
-                attach_screen: opts.attach_screen,
-            },
-            now,
-        );
-        let assembled = self.assemble_turn_request(&mut st, &turn, beat_mode, None, images);
+        let visual = VisualInput {
+            photos: opts.extra_images,
+            camera: opts.attach_camera,
+            screen: opts.attach_screen,
+            requested: opts.visual_requested,
+            seen: opts.seen,
+        };
+        let images = visual.images(&self.world, now);
+        let assembled =
+            self.assemble_turn_request(&mut snap, &turn, beat_mode, None, &visual, images);
         if let Ok(mut ctx) = turn.context.lock() {
             ctx.insert("her_lang".into(), json!(assembled.her_lang.code()));
         }
 
-        st.active_cancel = Some(Arc::clone(&turn.cancel));
-        st.active_turn_id = Some(turn.id);
-        st.last_turn_at = now;
+        // Brief commit lock: validate activation didn't change during slow assembly.
+        {
+            let mut st = self.state.lock();
+            owner.check()?;
+            if !Arc::ptr_eq(&st.owner, owner) {
+                bail!("stale character activation during turn preparation");
+            }
+            if st.epoch.epoch_id == snap.base_epoch_id {
+                st.epoch = snap.epoch;
+            }
+            st.route = opts.route;
+            st.active_cancel = Some(Arc::clone(&turn.cancel));
+            st.active_turn_id = Some(turn.id);
+            st.last_turn_at = now;
+        }
 
-        Ok(PreparedTurn {
+        Ok(PrepareUserResult::Ready(PreparedTurn {
+            owner: Arc::clone(owner),
             mind,
             req: assembled.req,
             turn,
@@ -1733,20 +2055,21 @@ impl ContinuousMind {
             emitted_revisions: assembled.emitted_revisions,
             emitted_memory_ids: assembled.emitted_memory_ids,
             surfaced_spatiotemporal: assembled.surfaced_spatiotemporal,
+            pending_care: None,
             approx_total_tokens: assembled.approx_total_tokens,
             is_proactive: false,
-        })
+        }))
     }
 
     fn prepare_proactive_turn(
         &self,
+        owner: &Arc<Activation>,
         req_in: ProactiveTurnRequest,
         now: f64,
     ) -> Result<PreparedTurn> {
-        let mut st = self.state.lock();
-        let mind = Arc::clone(&st.mind);
-        let route = req_in.route.unwrap_or_else(|| st.route.clone());
-        st.route = route.clone();
+        let mut snap = self.take_turn_snapshot(owner)?;
+        let mind = Arc::clone(&snap.mind);
+        let route = req_in.route.unwrap_or_else(|| snap.route.clone());
 
         let mut turn = Turn::new("auto", "");
         turn.reason = req_in.reason.clone();
@@ -1764,25 +2087,39 @@ impl ContinuousMind {
             BeatMode::Continue => BeatMode::Continue,
             _ => BeatMode::Proactive,
         };
-        let images = self.collect_turn_images(
-            &[],
-            ImageAttachFlags {
-                attach_camera: req_in.attach_camera,
-                attach_screen: req_in.attach_screen,
-            },
-            now,
-        );
-        let trigger_note = (!req_in.trigger_note.trim().is_empty()).then_some(req_in.trigger_note.as_str());
-        let assembled = self.assemble_turn_request(&mut st, &turn, beat_mode, trigger_note, images);
+        let visual = VisualInput {
+            photos: Vec::new(),
+            camera: req_in.attach_camera,
+            screen: req_in.attach_screen,
+            requested: false,
+            seen: Vec::new(),
+        };
+        let images = visual.images(&self.world, now);
+        let trigger_note =
+            (!req_in.trigger_note.trim().is_empty()).then_some(req_in.trigger_note.as_str());
+        let assembled =
+            self.assemble_turn_request(&mut snap, &turn, beat_mode, trigger_note, &visual, images);
         if let Ok(mut ctx) = turn.context.lock() {
             ctx.insert("her_lang".into(), json!(assembled.her_lang.code()));
         }
 
-        st.active_cancel = Some(Arc::clone(&turn.cancel));
-        st.active_turn_id = Some(turn.id);
-        st.last_turn_at = now;
+        {
+            let mut st = self.state.lock();
+            owner.check()?;
+            if !Arc::ptr_eq(&st.owner, owner) {
+                bail!("stale character activation during proactive preparation");
+            }
+            if st.epoch.epoch_id == snap.base_epoch_id {
+                st.epoch = snap.epoch;
+            }
+            st.route = route;
+            st.active_cancel = Some(Arc::clone(&turn.cancel));
+            st.active_turn_id = Some(turn.id);
+            st.last_turn_at = now;
+        }
 
         Ok(PreparedTurn {
+            owner: Arc::clone(owner),
             mind,
             req: assembled.req,
             turn,
@@ -1796,6 +2133,7 @@ impl ContinuousMind {
             emitted_revisions: assembled.emitted_revisions,
             emitted_memory_ids: assembled.emitted_memory_ids,
             surfaced_spatiotemporal: assembled.surfaced_spatiotemporal,
+            pending_care: req_in.pending_care,
             approx_total_tokens: assembled.approx_total_tokens,
             is_proactive: true,
         })
@@ -1972,29 +2310,34 @@ impl ContinuousMind {
         };
 
         let now = unix_now();
-        // P0-7 / P1-NEW-2: Pass plain spoken text (NEVER raw JSON!) into commit_delivered_text,
-        // write the UNSPOKEN remainder into SlotId::InterruptedUnsaid, and persist any actually
-        // heard prefix with explicit `interrupted: true` metadata.
-        input
-            .brain
-            .commit_delivered_text(input.planned_spoken, &actually_heard);
-        self.world
-            .record_interrupted_unsaid(unspoken_remainder, now);
-        if !actually_heard.trim().is_empty() {
-            let mut self_meta = serde_json::Map::new();
-            self_meta.insert("turn_id".into(), json!(input.turn.id));
-            self_meta.insert("interrupted".into(), json!(true));
-            self_meta.insert("played".into(), json!("interrupted"));
-            if input.is_proactive {
-                self_meta.insert("proactive".into(), json!(true));
+        // Only commit interrupted delivery if the character activation is still current.
+        if let Ok(_commit_permit) = input.owner.commit() {
+            input
+                .brain
+                .commit_delivered_text(input.planned_spoken, &actually_heard);
+            self.world
+                .record_interrupted_unsaid(unspoken_remainder, now);
+            let already_linked = self
+                .voice_out
+                .playback(input.turn.id)
+                .is_some_and(|pb| !pb.lock().confirmed_text().is_empty());
+            if !actually_heard.trim().is_empty() && !already_linked {
+                let mut self_meta = serde_json::Map::new();
+                self_meta.insert("turn_id".into(), json!(input.turn.id));
+                self_meta.insert("interrupted".into(), json!(true));
+                self_meta.insert("played".into(), json!("interrupted"));
+                self_meta.insert("audio_status".into(), json!("partial"));
+                if input.is_proactive {
+                    self_meta.insert("proactive".into(), json!(true));
+                }
+                let _ = input.mind.db.add_event(
+                    "self",
+                    &actually_heard,
+                    "self",
+                    Some(now),
+                    self_meta,
+                );
             }
-            let _ = input.mind.db.add_event(
-                "self",
-                &actually_heard,
-                "self",
-                Some(now),
-                self_meta,
-            );
         }
         self.outputs.abort_all(input.turn.id);
         let _ = self.outputs.emit_all(&ExpressionEvent::TurnAborted {
@@ -2009,6 +2352,8 @@ impl ContinuousMind {
             reply: actually_heard,
             follow_beat: None,
             played: "interrupted".into(),
+            emotion: String::new(),
+            voice_allowed: false,
             interrupted: true,
             has_addon: input.turn.route().channel == "addon",
             listen_result: None,
@@ -2018,6 +2363,7 @@ impl ContinuousMind {
 
     fn execute_turn_stream(&self, prep: PreparedTurn) -> Result<TurnOutcome> {
         let PreparedTurn {
+            owner,
             mind,
             req,
             turn,
@@ -2031,6 +2377,7 @@ impl ContinuousMind {
             emitted_revisions,
             emitted_memory_ids,
             surfaced_spatiotemporal,
+            pending_care,
             approx_total_tokens,
             is_proactive,
         } = prep;
@@ -2151,8 +2498,9 @@ impl ContinuousMind {
             brain.stream_turn(&req, &turn.cancel, &mut receive)
         });
 
-        if turn.cancel.load(Ordering::Acquire) {
+        if turn.cancel.load(Ordering::Acquire) || !owner.is_current() {
             return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {
+                owner: &owner,
                 mind: &mind,
                 brain: &brain,
                 turn: &turn,
@@ -2248,9 +2596,11 @@ impl ContinuousMind {
                         .set_follow_beat_kana(turn.id, decoded.follow_voice_kana());
                     if !self.voice_out.open_beat_gap(turn.id)
                         || turn.cancel.load(Ordering::Acquire)
+                        || !owner.is_current()
                     {
                         turn.cancel.store(true, Ordering::Release);
                         return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {
+                            owner: &owner,
                             mind: &mind,
                             brain: &brain,
                             turn: &turn,
@@ -2262,8 +2612,9 @@ impl ContinuousMind {
                     let deadline = std::time::Instant::now()
                         + std::time::Duration::from_millis(pause_ms.min(5000));
                     while std::time::Instant::now() < deadline {
-                        if turn.cancel.load(Ordering::Acquire) {
+                        if turn.cancel.load(Ordering::Acquire) || !owner.is_current() {
                             return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {
+                                owner: &owner,
                                 mind: &mind,
                                 brain: &brain,
                                 turn: &turn,
@@ -2275,8 +2626,9 @@ impl ContinuousMind {
                         let rem = deadline.saturating_duration_since(std::time::Instant::now());
                         std::thread::sleep(rem.min(std::time::Duration::from_millis(15)));
                     }
-                    if turn.cancel.load(Ordering::Acquire) {
+                    if turn.cancel.load(Ordering::Acquire) || !owner.is_current() {
                         return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {
+                            owner: &owner,
                             mind: &mind,
                             brain: &brain,
                             turn: &turn,
@@ -2287,8 +2639,9 @@ impl ContinuousMind {
                     }
                     self.voice_out.begin_follow_beat(turn.id, pause_ms);
                     self.voice_out.deliver_follow_beat(&turn, &tail);
-                } else if turn.cancel.load(Ordering::Acquire) {
+                } else if turn.cancel.load(Ordering::Acquire) || !owner.is_current() {
                     return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {
+                        owner: &owner,
                         mind: &mind,
                         brain: &brain,
                         turn: &turn,
@@ -2297,8 +2650,9 @@ impl ContinuousMind {
                         is_proactive,
                     }));
                 }
-                if turn.cancel.load(Ordering::Acquire) {
+                if turn.cancel.load(Ordering::Acquire) || !owner.is_current() {
                     return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {
+                        owner: &owner,
                         mind: &mind,
                         brain: &brain,
                         turn: &turn,
@@ -2325,8 +2679,9 @@ impl ContinuousMind {
             _ => main_spoken.clone(),
         };
 
-        if turn.cancel.load(Ordering::Acquire) {
+        if turn.cancel.load(Ordering::Acquire) || !owner.is_current() {
             return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {
+                owner: &owner,
                 mind: &mind,
                 brain: &brain,
                 turn: &turn,
@@ -2338,19 +2693,13 @@ impl ContinuousMind {
 
         active_turn_guard.clear();
 
-        if sink_started {
-            self.voice_out.end(&turn);
-        }
-
         // Bilingual Route-B subtitle translation (`her_lang != his_lang`).
-        // In sync mode, translate synchronously before TurnEnded; in live async mode, emit TurnEnded
-        // with `subtitle_pending: true` first and spawn async translation right after so AddonOutputSink
-        // emits exactly ONE `reply.final` carrying the translated `his_lang` subtitle.
         let mut delivered_display = full_spoken.clone();
         let async_bilingual_pending =
             needs_subtitle_translation && !full_spoken.trim().is_empty() && !self.post_turn.is_sync_mode();
         if needs_subtitle_translation && !full_spoken.trim().is_empty() && self.post_turn.is_sync_mode() {
             let translated = self.run_bilingual_subtitle_translation(&BilingualSubtitleJob {
+                owner: &owner,
                 mind: &mind,
                 brain: &brain,
                 turn: &turn,
@@ -2365,67 +2714,192 @@ impl ContinuousMind {
         }
 
         let now = unix_now();
-        let mut self_meta = serde_json::Map::new();
-        self_meta.insert("turn_id".into(), json!(turn.id));
-        if is_proactive {
-            self_meta.insert("proactive".into(), json!(true));
-        }
-        let self_event_id = mind
-            .db
-            .add_event("self", &delivered_display, "self", Some(now), self_meta)
-            .ok();
+        let has_spoken_output = beat_mode != BeatMode::Silent && !delivered_display.trim().is_empty();
+        let playback_handle = is_voiced
+            .then(|| self.voice_out.playback(turn.id))
+            .flatten();
 
-        // Consume spatiotemporal AND global proactive anti-nagging cooldowns ONLY after successful
-        // non-Silent delivery with actual spoken/displayed output (never on Silent privacy turns,
-        // queue drop, inference failure, cancellation, or policy suppression).
-        let actually_delivered =
-            beat_mode != BeatMode::Silent && !delivered_display.trim().is_empty();
-        if actually_delivered {
-            for (domain, key) in surfaced_spatiotemporal {
-                self.world.spatiotemporal().mark_delivered(domain, &key, now);
-            }
+        let played_status = if is_voiced && has_spoken_output && playback_handle.is_some() {
+            let pb = playback_handle.unwrap();
+            let _commit_permit = owner.commit()?;
+            let mut first_meta = serde_json::Map::new();
+            first_meta.insert("turn_id".into(), json!(turn.id));
+            first_meta.insert("played".into(), json!("queued"));
+            first_meta.insert("audio_status".into(), json!("queued"));
             if is_proactive {
-                self.external_attention.record_proactive_wake(now);
+                first_meta.insert("proactive".into(), json!(true));
             }
-        }
+            if delivered_display != full_spoken {
+                first_meta.insert("her_text".into(), json!(main_spoken));
+            }
+            let first_text = if follow_beat_text.is_some() && delivered_display == full_spoken {
+                main_spoken.as_str()
+            } else {
+                delivered_display.as_str()
+            };
+            let first_eid = mind
+                .db
+                .add_event("output", first_text, "self", Some(now), first_meta)
+                .ok();
+            let tail_eid = if let Some(ref tail) = follow_beat_text {
+                let mut tail_meta = serde_json::Map::new();
+                tail_meta.insert("turn_id".into(), json!(turn.id));
+                tail_meta.insert("played".into(), json!("queued"));
+                tail_meta.insert("audio_status".into(), json!("queued"));
+                tail_meta.insert("follow_beat".into(), json!(true));
+                if is_proactive {
+                    tail_meta.insert("proactive".into(), json!(true));
+                }
+                mind.db
+                    .add_event("output", tail, "self", Some(now), tail_meta)
+                    .ok()
+            } else {
+                None
+            };
 
-        // Record emitted_revisions & emitted_memory_ids, append turn, persist ContextEpochState,
-        // and check if soft/hard watermark archival is needed.
-        let need_archive_prep = {
-            let mut st = self.state.lock();
-            for (slot_id, rev) in emitted_revisions {
-                st.epoch.record_emitted_rev(slot_id, rev);
+            let commit = Arc::new(PendingDeliveryCommit {
+                owner: Arc::clone(&owner),
+                mind: Arc::clone(&mind),
+                brain: Arc::clone(&brain),
+                state: Arc::clone(&self.state),
+                world: Arc::clone(&self.world),
+                external_attention: Arc::clone(&self.external_attention),
+                epoch_counter: Arc::clone(&self.epoch_counter),
+                post_turn: self.post_turn.clone(),
+                tools: Arc::clone(&self.tools.read()),
+                tool_ctx: self.tool_ctx.read().clone(),
+                outputs: Arc::clone(&self.outputs),
+                his_lang,
+                turn_id: turn.id,
+                user_event_id,
+                user_text: turn.text.clone(),
+                full_spoken: full_spoken.clone(),
+                raw_stream: raw_stream.clone(),
+                current_user_content: current_user_content.clone(),
+                emitted_revisions: emitted_revisions.clone(),
+                emitted_memory_ids: emitted_memory_ids.clone(),
+                surfaced_spatiotemporal: surfaced_spatiotemporal.clone(),
+                pending_care: pending_care.clone(),
+                approx_total_tokens,
+                is_proactive,
+                first_event_id: first_eid,
+                now,
+                progress: Mutex::new(DeliveryCommitState {
+                    committed_epoch: false,
+                    consumed_cooldowns: false,
+                    scheduled_post_turn: false,
+                    committed_len: 0,
+                }),
+            });
+            let commit_cb = Arc::clone(&commit);
+            let immediate_settlement = {
+                let mut guard = pb.lock();
+                if let Some(eid) = first_eid {
+                    guard.link(Arc::clone(&mind.db), eid, false);
+                }
+                if let Some(eid) = tail_eid {
+                    guard.link(Arc::clone(&mind.db), eid, true);
+                }
+                guard.on_settle(Arc::new(move |s| commit_cb.apply(s)))
+            };
+            drop(_commit_permit);
+            if let Some(s) = immediate_settlement {
+                commit.apply(s);
             }
-            st.epoch.mark_memories_injected(&emitted_memory_ids);
-            let is_epoch_head = st.epoch.turns.is_empty();
-            st.epoch.append_turn(HistoryTurn::new(HistoryTurnInput {
-                event_id: self_event_id,
-                ts: now,
-                user_msg_content: current_user_content,
-                assistant_raw_json: raw_stream.clone(),
-                memory_ids: emitted_memory_ids,
-                approx_tokens: (turn.text.len() + raw_stream.len()) / 4 + 16,
-                is_topic_boundary: false,
-                is_epoch_head,
-            }));
-            // Commit any previously staged ready archive if we hit hard watermark.
-            if st
-                .epoch
-                .try_commit_pending_to_db(&mind.db, false, approx_total_tokens)
-                .is_some()
-            {
-                self.epoch_counter
-                    .store(st.epoch.epoch_id.max(1), Ordering::Release);
+            if sink_started {
+                self.voice_out.end(&turn);
             }
-            st.epoch.save_to_db(&mind.db);
-            let prep = !st.archiving && st.epoch.should_prepare_archive(approx_total_tokens);
-            if prep {
-                st.archiving = true;
+            self.voice_out.playback_state(turn.id).to_string()
+        } else {
+            if sink_started {
+                self.voice_out.end(&turn);
             }
-            prep
+            if has_spoken_output {
+                let _commit_permit = owner.commit()?;
+                let mut self_meta = serde_json::Map::new();
+                self_meta.insert("turn_id".into(), json!(turn.id));
+                self_meta.insert("played".into(), json!("text"));
+                self_meta.insert("text_delivered".into(), json!(true));
+                if delivered_display != full_spoken {
+                    self_meta.insert("her_text".into(), json!(full_spoken));
+                }
+                if is_proactive {
+                    self_meta.insert("proactive".into(), json!(true));
+                }
+                let self_event_id = mind
+                    .db
+                    .add_event("self", &delivered_display, "self", Some(now), self_meta)
+                    .ok();
+                for (domain, key) in surfaced_spatiotemporal {
+                    self.world.spatiotemporal().mark_delivered(domain, &key, now);
+                }
+                if is_proactive {
+                    self.external_attention.record_proactive_wake(now);
+                }
+                if let Some(ref care) = pending_care {
+                    let tz_offset = mind.tz.local_minus_utc();
+                    daily_slices::mark_care_followed_up(&mind.db, care, now, tz_offset);
+                }
+                let need_archive_prep = {
+                    let mut st = self.state.lock();
+                    if !Arc::ptr_eq(&st.owner, &owner) {
+                        false
+                    } else {
+                        for (slot_id, rev) in emitted_revisions {
+                            st.epoch.record_emitted_rev(slot_id, rev);
+                        }
+                        st.epoch.mark_memories_injected(&emitted_memory_ids);
+                        let is_epoch_head = st.epoch.turns.is_empty();
+                        st.epoch.append_turn(HistoryTurn::new(HistoryTurnInput {
+                            event_id: self_event_id,
+                            ts: now,
+                            user_msg_content: current_user_content,
+                            assistant_raw_json: raw_stream.clone(),
+                            memory_ids: emitted_memory_ids,
+                            approx_tokens: (turn.text.len() + raw_stream.len()) / 4 + 16,
+                            is_topic_boundary: false,
+                            is_epoch_head,
+                        }));
+                        if st
+                            .epoch
+                            .try_commit_pending_to_db(&mind.db, false, approx_total_tokens)
+                            .is_some()
+                        {
+                            self.epoch_counter
+                                .store(st.epoch.epoch_id.max(1), Ordering::Release);
+                        }
+                        st.epoch.save_to_db(&mind.db);
+                        let prep =
+                            !st.archiving && st.epoch.should_prepare_archive(approx_total_tokens);
+                        if prep {
+                            st.archiving = true;
+                        }
+                        prep
+                    }
+                };
+                if need_archive_prep {
+                    self.schedule_epoch_compaction(Arc::clone(&owner), Arc::clone(&mind), now);
+                }
+                if !is_proactive {
+                    self.schedule_post_turn(PostTurnPayload {
+                        owner: Arc::clone(&owner),
+                        mind: Arc::clone(&mind),
+                        turn_id: turn.id,
+                        user_event_id,
+                        user_text: turn.text.clone(),
+                        her_reply: delivered_display.clone(),
+                        now,
+                    });
+                }
+                "text".to_string()
+            } else if beat_mode == BeatMode::Silent {
+                "silent".to_string()
+            } else {
+                String::new()
+            }
         };
 
-        // P1-1 / P1-B / P1-3 / P2 #3: Emit TurnEnded BEFORE epoch compaction & async bilingual subtitle!
+        // Emit TurnEnded BEFORE async bilingual subtitle so AddonOutputSink can coalesce cleanly.
         let route_snap = turn.route();
         let _ = self.outputs.emit_all(&ExpressionEvent::TurnEnded {
             turn_id: turn.id,
@@ -2440,6 +2914,7 @@ impl ContinuousMind {
 
         if async_bilingual_pending {
             let _ = self.run_bilingual_subtitle_translation(&BilingualSubtitleJob {
+                owner: &owner,
                 mind: &mind,
                 brain: &brain,
                 turn: &turn,
@@ -2450,35 +2925,32 @@ impl ContinuousMind {
             });
         }
 
-        if need_archive_prep {
-            self.schedule_epoch_compaction(Arc::clone(&mind), now);
-        }
-
-        // Schedule bounded post-turn work (`listen` + `listening::apply`, `acting`, `consolidation`).
-        if !is_proactive {
-            self.schedule_post_turn(PostTurnPayload {
-                mind,
-                turn_id: turn.id,
-                user_event_id,
-                user_text: turn.text.clone(),
-                her_reply: delivered_display.clone(),
-                now,
-            });
-        }
-
-        Ok(TurnOutcome {
+        let outcome = TurnOutcome {
             route: turn.route(),
             turn_id: turn.id,
             kind: turn.kind.clone(),
             reason: turn.reason.clone(),
             reply: delivered_display,
             follow_beat: follow_beat_text,
-            played: if sink_started { "played" } else { "text" }.into(),
+            played: played_status,
+            emotion: control.tts_emotion.clone(),
+            voice_allowed: self.voice_out.may_synthesize(Some(turn.id)),
             interrupted: false,
             has_addon: turn.route().channel == "addon",
             listen_result: None,
             act_result: None,
-        })
+        };
+        if !is_proactive {
+            if let Some(eid) = user_event_id {
+                if let Ok(_commit_permit) = owner.commit() {
+                    if let Ok(encoded) = serde_json::to_string(&outcome) {
+                        let _ = mind.db.complete_message(eid, &encoded);
+                    }
+                }
+            }
+        }
+
+        Ok(outcome)
     }
 
     fn run_bilingual_subtitle_translation(
@@ -2486,6 +2958,7 @@ impl ContinuousMind {
         job: &BilingualSubtitleJob<'_>,
     ) -> Option<String> {
         let BilingualSubtitleJob {
+            owner,
             mind,
             brain,
             turn,
@@ -2505,6 +2978,7 @@ impl ContinuousMind {
             voice_text,
             cloud_scope: None,
         });
+        let owner_c = Arc::clone(owner);
         let brain_c = Arc::clone(brain);
         let outputs_c = Arc::clone(&self.outputs);
         let voice_out_c = Arc::clone(&self.voice_out);
@@ -2513,7 +2987,13 @@ impl ContinuousMind {
         let orig = voice_text.to_string();
 
         if self.post_turn.is_sync_mode() {
+            if !owner_c.is_current() {
+                return None;
+            }
             let raw = brain_c.subtitle_call(&sub_req, &cancel_c).ok()?;
+            if !owner_c.is_current() {
+                return None;
+            }
             let sub = wife_mind::protocol::task_object(&raw)
                 .and_then(|v| v.get("subtitle").and_then(Value::as_str).map(str::to_string))?;
             if !sub.trim().is_empty() {
@@ -2538,10 +3018,11 @@ impl ContinuousMind {
             return None;
         }
 
-        // Non-blocking async bilingual subtitle translation in live mode: emits `is_final: true`
-        // once completed (with guaranteed fallback to `orig` if `subtitle_call` errors/returns empty)
-        // so both DesktopUiSink and AddonOutputSink emit exactly one finalized reply!
+        // Non-blocking async bilingual subtitle translation in live mode.
         self.post_turn.submit(move || {
+            if !owner_c.is_current() {
+                return;
+            }
             let translated = brain_c
                 .subtitle_call(&sub_req, &cancel_c)
                 .ok()
@@ -2554,7 +3035,7 @@ impl ContinuousMind {
                             .map(str::to_string)
                     })
                 });
-            if cancel_c.load(Ordering::Acquire) {
+            if cancel_c.load(Ordering::Acquire) || !owner_c.is_current() {
                 return;
             }
             let final_text = translated.clone().unwrap_or_else(|| orig.clone());
@@ -2578,249 +3059,37 @@ impl ContinuousMind {
         None
     }
 
-    fn schedule_epoch_compaction(&self, mind: Arc<Mind>, now: f64) {
-        let brain = self.brain();
-        let target_char_id = mind.character.id.clone();
-        let state_snapshot = {
-            let st = self.state.lock();
-            if st.mind.character.id != target_char_id {
-                return;
-            }
-            let expected_epoch_id = st.epoch.epoch_id;
-            let cut = st.epoch.select_natural_cut_index(300.0);
-            cut.map(|idx| {
-                (
-                    idx,
-                    expected_epoch_id,
-                    st.epoch.slice_for_archive(idx).to_vec(),
-                )
-            })
-        };
-        let Some((cut_index, expected_epoch_id, slice)) = state_snapshot else {
-            let mut st = self.state.lock();
-            if st.mind.character.id == target_char_id {
-                st.archiving = false;
-            }
-            return;
-        };
-        if slice.is_empty() {
-            let mut st = self.state.lock();
-            if st.mind.character.id == target_char_id {
-                st.archiving = false;
-            }
-            return;
-        }
-        let state_arc = Arc::clone(&self.state);
-        let epoch_counter = Arc::clone(&self.epoch_counter);
-        let his_lang = *self.his_lang.read();
-        self.post_turn.submit(move || {
-            let transcript: String = slice
-                .iter()
-                .map(|t| format!("U: {}\nA: {}", t.user_msg_content, t.assistant_raw_json))
-                .collect::<Vec<_>>()
-                .join("\n---\n");
-            let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
-            let locale_ctx = LocaleContext::new(her_lang, his_lang);
-            let sys_prompt = reflection::system_prompt(&locale_ctx.her());
-            let req = TurnRequest {
-                cloud_scope: None,
-                messages: vec![("system".into(), sys_prompt), ("user".into(), transcript)],
-                schema: Some(ContextEpochState::bridge_json_schema()),
-                max_tokens: wife_mind::brain::production_max_tokens("reflect"),
-                think: false,
-                think_budget: None,
-                sampling: SamplingParams::for_task("reflect"),
-                adapter: "reflect".into(),
-                control_vectors: Vec::new(),
-                task_id: "reflect".into(),
-                images: Vec::new(),
-                epoch_checkpoint_id: None,
-            };
-            let cancel = AtomicBool::new(false);
-            let raw_res = brain.adapter_call(&req, &cancel);
-            let mut st = state_arc.lock();
-            if st.mind.character.id != target_char_id || st.epoch.epoch_id != expected_epoch_id {
-                return;
-            }
-            st.archiving = false;
-            if let Ok(raw) = raw_res {
-                if let Some((bridge_text, entities, open_threads)) =
-                    ContextEpochState::parse_bridge_response(&raw)
-                {
-                    let staged = st.epoch.stage_archive_ready(StageArchiveInput {
-                        cut_index,
-                        bridge_text,
-                        entities,
-                        open_threads,
-                        embedded_ok: true,
-                        now,
-                    });
-                    if staged {
-                        let _ = st.epoch.try_commit_pending_to_db(&mind.db, true, 0);
-                        st.epoch.save_to_db(&mind.db);
-                        epoch_counter.store(st.epoch.epoch_id.max(1), Ordering::Release);
-                    }
-                }
-            }
-        });
+    fn schedule_epoch_compaction(&self, owner: Arc<Activation>, mind: Arc<Mind>, now: f64) {
+        schedule_epoch_compaction_with(
+            owner,
+            mind,
+            self.brain(),
+            Arc::clone(&self.state),
+            Arc::clone(&self.epoch_counter),
+            &self.post_turn,
+            *self.his_lang.read(),
+            now,
+        );
     }
 
     fn schedule_post_turn(&self, payload: PostTurnPayload) {
-        let brain = self.brain();
-        let tools = Arc::clone(&self.tools.read());
-        let tool_ctx = self.tool_ctx.read().clone();
-        let outputs = Arc::clone(&self.outputs);
-        let world = Arc::clone(&self.world);
-        let his_lang = *self.his_lang.read();
-
-        self.post_turn.submit(move || {
-            let cancel = AtomicBool::new(false);
-            let PostTurnPayload {
-                mind,
-                turn_id,
-                user_event_id,
-                user_text,
-                her_reply,
-                now,
-            } = payload;
-            let tz = mind.tz;
-            let tz_offset = tz.local_minus_utc();
-            let policy = PreferencePolicy::from_db(&mind.db);
-            let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
-            let locale_ctx = LocaleContext::new(her_lang, his_lang);
-            let her = locale_ctx.for_lang(her_lang);
-
-            // 1. Real `listen` pass with active preferences -> `listening::apply`!
-            let mut action_need = String::from("none");
-            if !user_text.trim().is_empty() {
-                let prefs: Vec<String> = mind
-                    .db
-                    .active_preferences()
-                    .into_iter()
-                    .map(|p| format!("[P{}] {}", p.id, p.content))
-                    .collect();
-                let open_threads = mind.threads.view(Some(now));
-                let src = json!({
-                    "his_utterance": user_text,
-                    "preferences": prefs,
-                    "open_threads": open_threads,
-                });
-                let rendered = listening::render(&src, &her_reply);
-                let listen_msgs = listening::feedback_messages_with_locale(
-                    &locale_ctx,
-                    his_lang,
-                    rendered,
-                    world.get_slot(SlotId::IntimatePhase, now).is_some(),
-                );
-                let req = TurnRequest {
-                    cloud_scope: None,
-                    messages: listen_msgs,
-                    schema: Some(listening::schema()),
-                    max_tokens: wife_mind::brain::production_max_tokens("listen"),
-                    think: false,
-                    think_budget: None,
-                    sampling: SamplingParams::for_task("listen"),
-                    adapter: "listen".into(),
-                    control_vectors: Vec::new(),
-                    task_id: "listen".into(),
-                    images: Vec::new(),
-                    epoch_checkpoint_id: None,
-                };
-                if let Ok(raw) = brain.adapter_call(&req, &cancel) {
-                    if let Some(obj) = listening::parse(&raw)
-                        .or_else(|| listening::read_signals(&raw))
-                        .or_else(|| wife_mind::protocol::task_object(&raw))
-                    {
-                        if let Some(eid) = user_event_id {
-                            let _ = listening::record_turn_signals(&mind.db, eid, &obj);
-                        }
-                        let hands = policy.his_pc_control_allowed || policy.her_pc_enabled;
-                        listening::apply(&ListenApplyRequest {
-                            db: &mind.db,
-                            memory: &mind.memory,
-                            emotions: &mind.emotions,
-                            threads: &mind.threads,
-                            tz_offset_secs: tz_offset,
-                            got: &obj,
-                            text: &user_text,
-                            event_id: user_event_id,
-                            now: Some(now),
-                            hands,
-                        });
-                        if let Some(need) = obj.get("action_need").and_then(Value::as_str) {
-                            action_need = need.to_string();
-                        }
-                        // Record lived_attitudes exposure on salient affective events.
-                        if let Some(impact) = obj
-                            .get("feeling_impact")
-                            .and_then(Value::as_str)
-                            .filter(|s| *s != "none" && !s.is_empty())
-                        {
-                            let target = obj
-                                .get("content")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or(&user_text);
-                            let dom = match impact {
-                                "affection" | "intimate" | "praise" | "spoil" => "happy",
-                                "scold" => "sad",
-                                "unwell" => "worried",
-                                _ => "gentle",
-                            };
-                            let _ = record_exposure(
-                                &mind.db,
-                                &ExposureInput {
-                                    target,
-                                    arousal_intensity: 0.65,
-                                    valence_bias: if impact == "scold" { -0.45 } else { 0.55 },
-                                    dominant_emotion: dom,
-                                    attitude_summary: target,
-                                    source_event_id: user_event_id,
-                                    embedding: None,
-                                    now: Some(now),
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-
-            // 2. Real `acting` tool loop when `listen` flags an actionable need!
-            if action_need != "none" && !action_need.trim().is_empty() {
-                run_acting_loop(&ActingLoopInput {
-                    mind: &mind,
-                    brain: &brain,
-                    tools: &tools,
-                    tool_ctx: &tool_ctx,
-                    outputs: &outputs,
-                    her: &her,
-                    policy: &policy,
-                    turn_id,
-                    user_text: &user_text,
-                    action_need: &action_need,
-                    now,
-                    cancel: &cancel,
-                });
-            }
-
-            // 3. Check offline CLS consolidation using `consolidation_schema()`.
-            let _ = execute_consolidation_with_brain(&ConsolidationRunInput {
-                mind: &mind,
-                brain: &brain,
-                tz,
-                now,
-                force: false,
-                cancel: &cancel,
-            });
-        });
+        submit_post_turn_job(
+            &self.post_turn,
+            self.brain(),
+            Arc::clone(&self.tools.read()),
+            self.tool_ctx.read().clone(),
+            Arc::clone(&self.outputs),
+            Arc::clone(&self.world),
+            *self.his_lang.read(),
+            payload,
+        );
     }
 
     /// Execute one real `reflection` pass over unreflected dialogue (`reflection::talks` -> brain
     /// with `reflection::answer_schema()` -> `reflection::apply_output`).
     pub fn run_reflection_pass(&self, now: f64) -> Result<usize> {
-        let mind = self.active_mind();
+        let (owner, mind) = self.active_snapshot();
         let brain = self.brain();
-        let cancel = AtomicBool::new(false);
         let tz = mind.tz;
         let last_id = mind
             .db
@@ -2839,6 +3108,9 @@ impl ContinuousMind {
         let mut max_seen = last_id;
 
         for talk in talk_groups {
+            if !owner.is_current() {
+                return Ok(total_kept);
+            }
             let talk_max = talk.iter().map(|e| e.id).max().unwrap_or(max_seen);
             if talk.len() < reflection::LEAST {
                 max_seen = max_seen.max(talk_max);
@@ -2846,6 +3118,9 @@ impl ContinuousMind {
             }
             let known = reflection::known_summary(&mind.db, now);
             for (lines, his_map) in reflection::parts(&talk, tz) {
+                if !owner.is_current() {
+                    return Ok(total_kept);
+                }
                 let prompt = reflection::build_reflection_prompt(
                     &mind.character.name,
                     &mind.character.address,
@@ -2870,7 +3145,10 @@ impl ContinuousMind {
                     images: Vec::new(),
                     epoch_checkpoint_id: None,
                 };
-                if let Ok(raw) = brain.adapter_call(&req, &cancel) {
+                if let Ok(raw) = brain.adapter_call(&req, &owner.cancelled) {
+                    let Ok(_commit) = owner.commit() else {
+                        return Ok(total_kept);
+                    };
                     if let Some(parsed) = wife_mind::protocol::task_object(&raw) {
                         if let Some(kept) = reflection::apply_output(&ApplyReflectionRequest {
                             db: &mind.db,
@@ -2889,7 +3167,9 @@ impl ContinuousMind {
             max_seen = max_seen.max(talk_max);
         }
         if max_seen > last_id {
-            mind.db.set_kv("last_reflected_event_id", &json!(max_seen));
+            if let Ok(_commit) = owner.commit() {
+                mind.db.set_kv("last_reflected_event_id", &json!(max_seen));
+            }
         }
         Ok(total_kept)
     }
@@ -2897,9 +3177,8 @@ impl ContinuousMind {
     /// Execute one real `profile` understanding pass (`build_profile_pass1_prompt_with_limits` ->
     /// brain with `profile_ops_schema()` -> `ProfilePass1Batch::apply_with_locale`).
     pub fn run_profile_pass(&self, now: f64) -> Result<usize> {
-        let mind = self.active_mind();
+        let (owner, mind) = self.active_snapshot();
         let brain = self.brain();
-        let cancel = AtomicBool::new(false);
         let tz = mind.tz;
         let since_event_id = mind
             .db
@@ -2961,8 +3240,11 @@ impl ContinuousMind {
             epoch_checkpoint_id: None,
         };
         let raw = brain
-            .adapter_call(&req, &cancel)
+            .adapter_call(&req, &owner.cancelled)
             .map_err(|e| anyhow!("profile call failed: {e}"))?;
+        let Ok(_commit) = owner.commit() else {
+            return Ok(0);
+        };
         let Some(parsed) = wife_mind::protocol::task_object(&raw) else {
             return Ok(0);
         };
@@ -2991,16 +3273,18 @@ impl ContinuousMind {
         now: f64,
         force: bool,
     ) -> Result<Option<ConsolidationReport>> {
-        let mind = self.active_mind();
+        let (owner, mind) = self.active_snapshot();
         let brain = self.brain();
-        let cancel = AtomicBool::new(false);
+        let Ok(_commit) = owner.commit() else {
+            return Ok(None);
+        };
         execute_consolidation_with_brain(&ConsolidationRunInput {
             mind: &mind,
             brain: &brain,
             tz: mind.tz,
             now,
             force,
-            cancel: &cancel,
+            cancel: &owner.cancelled,
         })
     }
 
@@ -3436,6 +3720,259 @@ pub fn build_declared_tools(
     list
 }
 
+fn schedule_epoch_compaction_with(
+    owner: Arc<Activation>,
+    mind: Arc<Mind>,
+    brain: Arc<dyn BrainClient>,
+    state_arc: Arc<Mutex<MindLoopState>>,
+    epoch_counter: Arc<AtomicU64>,
+    post_turn: &PostTurnExecutor,
+    his_lang: Lang,
+    now: f64,
+) {
+    let state_snapshot = {
+        let st = state_arc.lock();
+        if !Arc::ptr_eq(&st.owner, &owner) {
+            return;
+        }
+        let expected_epoch_id = st.epoch.epoch_id;
+        let cut = st.epoch.select_natural_cut_index(300.0);
+        cut.map(|idx| {
+            (
+                idx,
+                expected_epoch_id,
+                st.epoch.slice_for_archive(idx).to_vec(),
+            )
+        })
+    };
+    let Some((cut_index, expected_epoch_id, slice)) = state_snapshot else {
+        let mut st = state_arc.lock();
+        if Arc::ptr_eq(&st.owner, &owner) {
+            st.archiving = false;
+        }
+        return;
+    };
+    if slice.is_empty() {
+        let mut st = state_arc.lock();
+        if Arc::ptr_eq(&st.owner, &owner) {
+            st.archiving = false;
+        }
+        return;
+    }
+    post_turn.submit(move || {
+        if !owner.is_current() {
+            return;
+        }
+        let transcript: String = slice
+            .iter()
+            .map(|t| format!("U: {}\nA: {}", t.user_msg_content, t.assistant_raw_json))
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
+        let locale_ctx = LocaleContext::new(her_lang, his_lang);
+        let sys_prompt = reflection::system_prompt(&locale_ctx.her());
+        let req = TurnRequest {
+            cloud_scope: None,
+            messages: vec![("system".into(), sys_prompt), ("user".into(), transcript)],
+            schema: Some(ContextEpochState::bridge_json_schema()),
+            max_tokens: wife_mind::brain::production_max_tokens("reflect"),
+            think: false,
+            think_budget: None,
+            sampling: SamplingParams::for_task("reflect"),
+            adapter: "reflect".into(),
+            control_vectors: Vec::new(),
+            task_id: "reflect".into(),
+            images: Vec::new(),
+            epoch_checkpoint_id: None,
+        };
+        let raw_res = brain.adapter_call(&req, &owner.cancelled);
+        let Ok(_commit) = owner.commit() else {
+            return;
+        };
+        let mut st = state_arc.lock();
+        if !Arc::ptr_eq(&st.owner, &owner) || st.epoch.epoch_id != expected_epoch_id {
+            return;
+        }
+        st.archiving = false;
+        if let Ok(raw) = raw_res {
+            if let Some((bridge_text, entities, open_threads)) =
+                ContextEpochState::parse_bridge_response(&raw)
+            {
+                let staged = st.epoch.stage_archive_ready(StageArchiveInput {
+                    cut_index,
+                    bridge_text,
+                    entities,
+                    open_threads,
+                    embedded_ok: true,
+                    now,
+                });
+                if staged {
+                    let _ = st.epoch.try_commit_pending_to_db(&mind.db, true, 0);
+                    st.epoch.save_to_db(&mind.db);
+                    epoch_counter.store(st.epoch.epoch_id.max(1), Ordering::Release);
+                }
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_post_turn_job(
+    post_turn: &PostTurnExecutor,
+    brain: Arc<dyn BrainClient>,
+    tools: Arc<dyn ToolExecutorBackend>,
+    tool_ctx: ToolContext,
+    outputs: Arc<OutputRegistry>,
+    world: Arc<LiveWorld>,
+    his_lang: Lang,
+    payload: PostTurnPayload,
+) {
+    post_turn.submit(move || {
+        let PostTurnPayload {
+            owner,
+            mind,
+            turn_id,
+            user_event_id,
+            user_text,
+            her_reply,
+            now,
+        } = payload;
+        if !owner.is_current() {
+            return;
+        }
+        let tz = mind.tz;
+        let tz_offset = tz.local_minus_utc();
+        let policy = PreferencePolicy::from_db(&mind.db);
+        let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
+        let locale_ctx = LocaleContext::new(her_lang, his_lang);
+        let her = locale_ctx.for_lang(her_lang);
+
+        let mut action_need = String::from("none");
+        if !user_text.trim().is_empty() {
+            let prefs: Vec<String> = mind
+                .db
+                .active_preferences()
+                .into_iter()
+                .map(|p| format!("[P{}] {}", p.id, p.content))
+                .collect();
+            let open_threads = mind.threads.view(Some(now));
+            let src = json!({
+                "his_utterance": user_text,
+                "preferences": prefs,
+                "open_threads": open_threads,
+            });
+            let rendered = listening::render(&src, &her_reply);
+            let listen_msgs = listening::feedback_messages_with_locale(
+                &locale_ctx,
+                his_lang,
+                rendered,
+                world.get_slot(SlotId::IntimatePhase, now).is_some(),
+            );
+            let req = TurnRequest {
+                cloud_scope: None,
+                messages: listen_msgs,
+                schema: Some(listening::schema()),
+                max_tokens: wife_mind::brain::production_max_tokens("listen"),
+                think: false,
+                think_budget: None,
+                sampling: SamplingParams::for_task("listen"),
+                adapter: "listen".into(),
+                control_vectors: Vec::new(),
+                task_id: "listen".into(),
+                images: Vec::new(),
+                epoch_checkpoint_id: None,
+            };
+            if let Ok(raw) = brain.adapter_call(&req, &owner.cancelled) {
+                let Ok(_commit) = owner.commit() else {
+                    return;
+                };
+                if let Some(obj) = listening::parse(&raw)
+                    .or_else(|| listening::read_signals(&raw))
+                    .or_else(|| wife_mind::protocol::task_object(&raw))
+                {
+                    if let Some(eid) = user_event_id {
+                        let _ = listening::record_turn_signals(&mind.db, eid, &obj);
+                    }
+                    let hands = policy.his_pc_control_allowed || policy.her_pc_enabled;
+                    listening::apply(&ListenApplyRequest {
+                        db: &mind.db,
+                        memory: &mind.memory,
+                        emotions: &mind.emotions,
+                        threads: &mind.threads,
+                        tz_offset_secs: tz_offset,
+                        got: &obj,
+                        text: &user_text,
+                        event_id: user_event_id,
+                        now: Some(now),
+                        hands,
+                    });
+                    if let Some(need) = obj.get("action_need").and_then(Value::as_str) {
+                        action_need = need.to_string();
+                    }
+                    if let Some(impact) = obj
+                        .get("feeling_impact")
+                        .and_then(Value::as_str)
+                        .filter(|s| *s != "none" && !s.is_empty())
+                    {
+                        let target = obj
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&user_text);
+                        let dom = match impact {
+                            "affection" | "intimate" | "praise" | "spoil" => "happy",
+                            "scold" => "sad",
+                            "unwell" => "worried",
+                            _ => "gentle",
+                        };
+                        let _ = record_exposure(
+                            &mind.db,
+                            &ExposureInput {
+                                target,
+                                arousal_intensity: 0.65,
+                                valence_bias: if impact == "scold" { -0.45 } else { 0.55 },
+                                dominant_emotion: dom,
+                                attitude_summary: target,
+                                source_event_id: user_event_id,
+                                embedding: None,
+                                now: Some(now),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        if owner.is_current() && action_need != "none" && !action_need.trim().is_empty() {
+            run_acting_loop(&ActingLoopInput {
+                mind: &mind,
+                brain: &brain,
+                tools: &tools,
+                tool_ctx: &tool_ctx,
+                outputs: &outputs,
+                her: &her,
+                policy: &policy,
+                turn_id,
+                user_text: &user_text,
+                action_need: &action_need,
+                now,
+                cancel: &owner.cancelled,
+            });
+        }
+
+        if let Ok(_commit) = owner.commit() {
+            let _ = execute_consolidation_with_brain(&ConsolidationRunInput {
+                mind: &mind,
+                brain: &brain,
+                tz,
+                now,
+                force: false,
+                cancel: &owner.cancelled,
+            });
+        };
+    });
+}
+
 fn run_acting_loop(input: &ActingLoopInput<'_>) {
     let ActingLoopInput {
         mind,
@@ -3504,6 +4041,9 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) {
         let Some(action) = plan.get("action").and_then(Value::as_str) else {
             break;
         };
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
         let args = plan.get("args").cloned().unwrap_or_else(|| json!({}));
         match tools.execute(&ToolInvocation {
             tool_name: action.to_string(),
@@ -3896,7 +4436,7 @@ mod tests {
         };
 
         // Start Character A's async compaction on the background post_turn pool.
-        cm.schedule_epoch_compaction(Arc::clone(&mind_a), now + 2400.0);
+        cm.schedule_epoch_compaction(cm.activation(), Arc::clone(&mind_a), now + 2400.0);
 
         // Wait until Character A's compaction is guaranteed in-flight inside adapter_call.
         entered_rx
@@ -4790,5 +5330,328 @@ mod tests {
         );
 
         bus.stop();
+    }
+
+    #[test]
+    fn p0_3_rejected_playback_does_not_commit_shared_experience_or_care() {
+        struct RejectSink;
+        impl crate::drivers::waveout_sink::AudioSink for RejectSink {
+            fn play_chunk(&self, _: &AudioChunk, _: &AtomicBool) -> anyhow::Result<bool> {
+                Ok(false)
+            }
+            fn stop(&self) {}
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_p0_3_reject_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mind = make_test_mind(&tmp, "char_voice", "Aoi");
+        let bus = Bus::new();
+        let mock = TTSClient::with_mock(Arc::new(|_, _, send| {
+            send(AudioChunk {
+                pcm: vec![1u8; 4096],
+                sample_rate: 24000,
+                channels: 1,
+                spatial: None,
+                scene: None,
+            })
+        }));
+        let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: Some(mock),
+            sink: Arc::new(RejectSink),
+            ref_audio_path: "ref.wav".into(),
+            speak_enabled: Arc::new(AtomicBool::new(true)),
+            rt_handle: rt.handle().clone(),
+        }));
+        struct DualModeMockBrain(std::sync::atomic::AtomicUsize);
+        impl BrainClient for DualModeMockBrain {
+            fn stream_turn(
+                &self,
+                _req: &TurnRequest,
+                _cancel: &AtomicBool,
+                on_piece: &mut dyn FnMut(&str),
+            ) -> Result<(), String> {
+                let idx = self.0.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    on_piece(r#"{"inner_thought":"ok","voice":"Hello."}"#);
+                } else {
+                    on_piece(r#"{"interpretation":"ok","inner_thought":"care","voice":"Take care."}"#);
+                }
+                Ok(())
+            }
+            fn adapter_call(&self, _: &TurnRequest, _: &AtomicBool) -> Result<String, String> {
+                Ok("{}".into())
+            }
+            fn base_call(&self, _: &TurnRequest, _: &AtomicBool) -> Result<String, String> {
+                Ok("{}".into())
+            }
+        }
+        let brain = Arc::new(DualModeMockBrain(std::sync::atomic::AtomicUsize::new(0)));
+        let cm = ContinuousMind::with_client(
+            mind.clone(),
+            brain,
+            voice.clone(),
+            bus.clone(),
+            rt.handle().clone(),
+        );
+        cm.set_his_lang(Lang::Ja);
+
+        // Seed a pinned daily care item that must remain unconsumed if playback fails.
+        let now = unix_now();
+        let tz_offset = mind.tz.local_minus_utc();
+        let care_eid = mind
+            .db
+            .add_event("user", "My head hurts today.", "master", Some(now - 3600.0), serde_json::Map::new())
+            .unwrap();
+        daily_slices::record_user(&mind.db, Some(&mind.memory), care_eid, "Headache", tz_offset);
+        daily_slices::apply_attention(&mind.db, care_eid, true, &[], tz_offset);
+        let care = daily_slices::peek_pending_care_followup(&mind.db, now, tz_offset, 0)
+            .expect("pinned care should be pending before playback");
+
+        // 1. User voiced turn with rejected sink: never reports "played", never writes self or epoch.
+        let opts = UserInputOptions {
+            voice: true,
+            input_kind: InputKind::Voice,
+            double_beat: Some(false),
+            ..Default::default()
+        };
+        let outcome = cm.handle_user_input("test", opts).unwrap();
+        let channel = voice.playback(outcome.turn_id).expect("voiced").lock().completion();
+        let status = channel.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let self_count = mind.db.events(Some(&["self"]), 0, 0.0, 10, None).len();
+        let epoch_count = cm.state.lock().epoch.turns.len();
+        assert_ne!(status, "full");
+        assert_ne!(outcome.played, "played");
+        assert_eq!(self_count, 0, "rejected audio must not create a self event");
+        assert_eq!(epoch_count, 0, "rejected audio must not append to context epoch");
+
+        // 2. Proactive care turn with rejected sink: pinned_care must remain unconsumed for retry.
+        let care_out = cm
+            .run_proactive_turn(ProactiveTurnRequest {
+                beat_mode: BeatMode::Proactive,
+                trigger_note: care.text.clone(),
+                reason: "pinned_care".into(),
+                voice: true,
+                pending_care: Some(care),
+                ..Default::default()
+            })
+            .unwrap();
+        let care_ch = voice
+            .playback(care_out.turn_id)
+            .expect("care voiced")
+            .lock()
+            .completion();
+        let care_status = care_ch.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_ne!(care_status, "full");
+        assert!(
+            daily_slices::peek_pending_care_followup(&mind.db, now + 10.0, tz_offset, 0).is_some(),
+            "failed care playback must NOT consume pinned_care follow-up"
+        );
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p0_3_remote_receipt_promotes_once_and_never_regresses() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_p0_3_remote_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mind = make_test_mind(&tmp, "char_remote", "Aoi");
+        let bus = Bus::new();
+        struct ForwardOnlySink;
+        impl crate::drivers::waveout_sink::AudioSink for ForwardOnlySink {
+            fn play_chunk(&self, _: &AudioChunk, _: &AtomicBool) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            fn play_for(
+                &self,
+                _: &AudioChunk,
+                _: &AtomicBool,
+                _: i64,
+                _: &TurnRoute,
+            ) -> anyhow::Result<crate::engines::traits::Delivery> {
+                Ok(crate::engines::traits::Delivery::Forwarded)
+            }
+            fn drain(&self, _: i64, _: &AtomicBool) -> crate::engines::traits::Delivery {
+                crate::engines::traits::Delivery::Forwarded
+            }
+            fn stop(&self) {}
+        }
+        let mock = TTSClient::with_mock(Arc::new(|_, _, send| {
+            send(AudioChunk {
+                pcm: vec![1u8; 4096],
+                sample_rate: 24000,
+                channels: 1,
+                spatial: None,
+                scene: None,
+            })
+        }));
+        let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: Some(mock),
+            sink: Arc::new(ForwardOnlySink),
+            ref_audio_path: "ref.wav".into(),
+            speak_enabled: Arc::new(AtomicBool::new(true)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let brain = Arc::new(RecordingFollowBeatBrain {
+            reply_json: r#"{"inner_thought":"ok","voice":"Forwarded line."}"#.to_string(),
+            delivered_commits: Mutex::new(Vec::new()),
+        });
+        let cm = ContinuousMind::with_client(
+            mind.clone(),
+            brain,
+            voice.clone(),
+            bus.clone(),
+            rt.handle().clone(),
+        );
+        cm.set_his_lang(Lang::Ja);
+
+        let opts = UserInputOptions {
+            voice: true,
+            input_kind: InputKind::Voice,
+            double_beat: Some(false),
+            route: TurnRoute::new("wife-mobile", "phone-1"),
+            ..Default::default()
+        };
+        let outcome = cm.handle_user_input("hello", opts).unwrap();
+        let ch = voice.playback(outcome.turn_id).expect("voiced").lock().completion();
+        let status = ch.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(status, "forwarded");
+        assert_eq!(
+            mind.db.events(Some(&["self"]), 0, 0.0, 10, None).len(),
+            0,
+            "unconfirmed forwarded audio must stay pending"
+        );
+        assert_eq!(cm.state.lock().epoch.turns.len(), 0);
+
+        // Mobile confirms playback -> promotes to self and commits epoch once.
+        let upgraded = cm.record_remote_playback_receipt(outcome.turn_id, true, 2048, true);
+        assert_eq!(upgraded, Some("full"));
+        assert_eq!(mind.db.events(Some(&["self"]), 0, 0.0, 10, None).len(), 1);
+        assert_eq!(cm.state.lock().epoch.turns.len(), 1);
+
+        // Late/duplicate failure receipt must NOT regress confirmed playback or duplicate epoch.
+        let late = cm.record_remote_playback_receipt(outcome.turn_id, false, 0, true);
+        assert_eq!(late, Some("full"));
+        assert_eq!(mind.db.events(Some(&["self"]), 0, 0.0, 10, None).len(), 1);
+        assert_eq!(cm.state.lock().epoch.turns.len(), 1);
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p1_2_final_voice_queue_delivers_reliably_and_drops_stale_epoch() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_p1_2_voice_q_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mind_a = make_test_mind(&tmp.join("a"), "char_a", "Aoi");
+        let mind_b = make_test_mind(&tmp.join("b"), "char_b", "Rei");
+        let bus = Bus::new();
+        let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: "ref.wav".into(),
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let brain = Arc::new(RecordingFollowBeatBrain {
+            reply_json: r#"{"inner_thought":"ok","voice":"Heard you."}"#.to_string(),
+            delivered_commits: Mutex::new(Vec::new()),
+        });
+        let cm = Arc::new(ContinuousMind::with_client(
+            mind_a.clone(),
+            brain,
+            voice,
+            bus.clone(),
+            rt.handle().clone(),
+        ));
+        cm.set_his_lang(Lang::Ja);
+        let world = cm.world();
+        let sub = cm.subconscious();
+        let pump = crate::mind_loop::schedulers::SubconsciousPump::start(
+            Arc::clone(&world),
+            Arc::clone(sub),
+            Arc::clone(&cm),
+            rt.handle(),
+        );
+
+        let owner_a = cm.activation();
+        world.emit_owned(
+            Arc::clone(&owner_a),
+            crate::senses::world_state::SensoryPulse::UserVoice {
+                timing: None,
+                text: "first voice line".into(),
+                alt_hint: String::new(),
+                prosody: String::new(),
+                route: TurnRoute::default(),
+                at: unix_now(),
+            },
+        );
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while mind_a.db.events(Some(&["user"]), 0, 0.0, 10, None).is_empty()
+            && std::time::Instant::now() < dl
+        {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(mind_a.db.events(Some(&["user"]), 0, 0.0, 10, None).len(), 1);
+
+        // Switch A -> B -> A: epoch advances monotonically; pulses bound to old owner_a are dropped.
+        let epoch_a1 = owner_a.character_activation_epoch;
+        cm.set_mind(mind_b.clone());
+        let epoch_b = cm.activation().character_activation_epoch;
+        cm.set_mind(mind_a.clone());
+        let epoch_a2 = cm.activation().character_activation_epoch;
+        assert!(epoch_a1 < epoch_b && epoch_b < epoch_a2);
+
+        world.emit_owned(
+            owner_a,
+            crate::senses::world_state::SensoryPulse::UserVoice {
+                timing: None,
+                text: "stale voice from old A".into(),
+                alt_hint: String::new(),
+                prosody: String::new(),
+                route: TurnRoute::default(),
+                at: unix_now(),
+            },
+        );
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert_eq!(
+            mind_a.db.events(Some(&["user"]), 0, 0.0, 10, None).len(),
+            1,
+            "stale activation voice pulse must be dropped after A -> B -> A"
+        );
+
+        pump.stop();
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

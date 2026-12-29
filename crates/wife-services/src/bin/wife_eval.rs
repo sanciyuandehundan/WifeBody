@@ -15,8 +15,8 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use wife_i18n::Lang;
-use wife_mind::brain::{production_max_tokens, BrainClient, SamplingParams, TurnRequest};
-use wife_services::brain_native::WifeBrainKernel;
+use wife_mind::brain::{production_max_tokens, SamplingParams, TurnRequest};
+use wife_services::native;
 use wife_services::models_shelf::read_manifest;
 
 const DEFAULT_SEED: u64 = 20261224;
@@ -247,7 +247,7 @@ fn main() -> Result<()> {
 
     let load_t0 = Instant::now();
     let manifest = read_manifest(&args.manifest)?;
-    let kernel = WifeBrainKernel::from_manifest(
+    let kernel = native::open(
         &args.manifest,
         manifest,
         args.her_lang,

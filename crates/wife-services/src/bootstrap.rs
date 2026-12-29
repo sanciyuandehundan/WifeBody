@@ -45,7 +45,7 @@ use crate::drivers::wasapi_in::{encode_wav_pcm16, VoiceInputGate};
 use crate::drivers::waveout_sink::{AudioSink, NullAudioSink, WaveOutPlayer};
 use crate::drivers::win32_screen::Win32GdiCapturer;
 use crate::engines::brain_cloud::CloudBrainClient;
-use crate::engines::brain_native::WifeBrainKernel;
+use crate::engines::native::{self, NativeKernel};
 use crate::engines::ced_audio::CedAudioTagger;
 use crate::engines::gemma4_e4b::E4bAudioFrontend;
 use crate::engines::memory_cache::EmbeddingCache;
@@ -110,7 +110,7 @@ use crate::senses::mic_voice::{
 use crate::senses::mobile::MobileSense;
 use crate::senses::pc_audio::{LoopbackSegmentConfig, PcAudioConfig, PcAudioSense};
 use crate::senses::screen::{ScreenSense, ScreenSenseConfig, VisionPipeline};
-use crate::senses::world_state::LiveWorld;
+use crate::senses::world_state::{FrameSource, LiveWorld};
 use crate::senses::SenseRegistry;
 
 pub use crate::engines::traits::{scale_pcm16_le, stereo_f32_block_to_pcm16};
@@ -384,7 +384,7 @@ impl InboundSenseSink for BootstrapInboundSink {
     }
 
     fn character_info_snapshot(&self) -> Option<Value> {
-        let m = self.mind.active_mind();
+        let (owner, m) = self.mind.active_snapshot();
         let avatar_id = self
             .avatar_cache
             .lock()
@@ -394,6 +394,7 @@ impl InboundSenseSink for BootstrapInboundSink {
         Some(json!({
             "id": m.character.id,
             "character": m.character.id,
+            "character_activation_epoch": owner.character_activation_epoch,
             "name": m.character.name,
             "address": m.character.address,
             "primary_language": m.character.primary_language,
@@ -423,16 +424,31 @@ impl InboundSenseSink for BootstrapInboundSink {
         let outcome = self
             .mind
             .handle_user_input(text, opts)
-            .map_err(|e| (503, e.to_string()))?;
-        let expr = self.expression_snapshot();
+            .map_err(|e| {
+                let msg = e.to_string();
+                let code = if msg.contains("recipient mismatch")
+                    || msg.contains("stale character activation")
+                    || msg.contains("message ID reused")
+                {
+                    409
+                } else {
+                    503
+                };
+                (code, msg)
+            })?;
+        let emotion = if !outcome.emotion.is_empty() {
+            outcome.emotion.clone()
+        } else {
+            self.expression_snapshot().voice_emotion
+        };
         Ok(json!({
             "accepted": true,
             "turn_id": outcome.turn_id,
             "reply": outcome.reply,
             "played": outcome.played,
-            "emotion": expr.voice_emotion,
+            "emotion": emotion,
             "cancelled": outcome.interrupted,
-            "voice_allowed": self.voice_out.may_synthesize(Some(outcome.turn_id)),
+            "voice_allowed": outcome.voice_allowed,
             "subtitle_unavailable": false,
         }))
     }
@@ -453,21 +469,40 @@ impl InboundSenseSink for BootstrapInboundSink {
             RgbFrame::new(img.width(), img.height(), img.into_raw())
                 .map_err(|e| (400, format!("invalid rgb frame: {e}")))?,
         );
-        let now = unix_now();
-        self.world.set_latest_camera_frame(Arc::clone(&frame), now);
-
         let caption = body.get("text").and_then(Value::as_str).unwrap_or("");
         let mut opts = UserInputOptions::from_packet(addon_id, body);
         opts.input_kind = InputKind::Photo;
+        opts.visual_requested = true;
         opts.extra_images.push(frame);
         let outcome = self
             .mind
             .handle_user_input(caption, opts)
-            .map_err(|e| (503, e.to_string()))?;
+            .map_err(|e| {
+                let msg = e.to_string();
+                let code = if msg.contains("recipient mismatch")
+                    || msg.contains("stale character activation")
+                    || msg.contains("message ID reused")
+                {
+                    409
+                } else {
+                    503
+                };
+                (code, msg)
+            })?;
+        let emotion = if !outcome.emotion.is_empty() {
+            outcome.emotion.clone()
+        } else {
+            self.expression_snapshot().voice_emotion
+        };
         Ok(json!({
             "accepted": true,
             "turn_id": outcome.turn_id,
             "reply": outcome.reply,
+            "played": outcome.played,
+            "emotion": emotion,
+            "cancelled": outcome.interrupted,
+            "voice_allowed": outcome.voice_allowed,
+            "subtitle_unavailable": false,
         }))
     }
 
@@ -476,7 +511,10 @@ impl InboundSenseSink for BootstrapInboundSink {
         bytes: Vec<u8>,
         body: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
+        let stamp = self.world.start_capture(FrameSource::Camera);
+        let captured_at = unix_now();
         if is_dark_image_bytes(&bytes) {
+            self.world.clear_latest_camera_frame();
             return Ok(json!({ "dark_frame": true, "persisted": false }));
         }
         let img = image::load_from_memory(&bytes)
@@ -492,7 +530,7 @@ impl InboundSenseSink for BootstrapInboundSink {
             .unwrap_or(false);
         let obs = self
             .camera
-            .observe_frame(CameraFrameInput {
+            .observe_captured(stamp, CameraFrameInput {
                 frame,
                 raw_vlm_json: body
                     .get("description")
@@ -500,7 +538,7 @@ impl InboundSenseSink for BootstrapInboundSink {
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string),
                 third_person_detected: third_person,
-                at: unix_now(),
+                at: captured_at,
             })
             .map_err(|e| (503, format!("capability_unavailable: {e}")))?;
         Ok(json!({
@@ -834,7 +872,19 @@ impl InboundSenseSink for BootstrapInboundSink {
         _addon_id: &str,
         body: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
-        Ok(json!({ "ok": true, "turn_id": body.get("turn_id").cloned().unwrap_or(Value::Null) }))
+        let turn_id = body.get("turn_id").and_then(Value::as_i64);
+        let played = body.get("played").and_then(Value::as_bool).unwrap_or(false);
+        let samples = body.get("samples").and_then(Value::as_u64).unwrap_or(0);
+        let is_final = body.get("final").and_then(Value::as_bool).unwrap_or(true);
+        let status = turn_id.and_then(|tid| {
+            self.mind
+                .record_remote_playback_receipt(tid, played, samples, is_final)
+        });
+        Ok(json!({
+            "ok": true,
+            "turn_id": turn_id,
+            "status": status,
+        }))
     }
 
     fn on_context(&self, body: &Value) -> std::result::Result<Value, (u16, String)> {
@@ -938,6 +988,7 @@ impl InboundSenseSink for BootstrapInboundSink {
     }
 
     fn on_mobile_peer_disconnected(&self, peer_id: u64) {
+        self.world.clear_latest_camera_frame();
         self.mic_voice.clear_mobile_uplink_peer(peer_id);
     }
 
@@ -950,7 +1001,7 @@ struct BrainSelection {
     client: Arc<dyn BrainClient>,
     condenser: Option<Arc<dyn TextCondenser>>,
     image_semantic: Option<Arc<dyn ImageSemantic>>,
-    kernel: Option<Arc<WifeBrainKernel>>,
+    kernel: Option<Arc<dyn NativeKernel>>,
     cloud: Option<Arc<CloudBrainClient>>,
     control_vectors: Vec<wife_mind::steering::ControlVectorEntry>,
     total_l1_cap: Option<f64>,
@@ -1201,7 +1252,7 @@ pub struct WifeRuntime {
     pub vram_watcher: Option<VramModeWatcher>,
     policy: Arc<RwLock<PreferencePolicy>>,
     embed_cache: Option<Arc<EmbeddingCache>>,
-    brain_kernel: Option<Arc<WifeBrainKernel>>,
+    brain_kernel: Option<Arc<dyn NativeKernel>>,
     cloud_client: Option<Arc<CloudBrainClient>>,
     voice_out: Arc<VoiceOutPipeline>,
     mic_voice: Arc<MicVoiceSense>,
@@ -1248,11 +1299,11 @@ impl WifeRuntime {
             load_character(&override_cfg)
                 .with_context(|| format!("load character {char_id:?}"))?
         };
-        let db = Arc::new(Database::open(
-            character.state_dir.join("mind.db").to_string_lossy().as_ref(),
-        )?);
+        let db = Arc::new(Database::open(character.db_path())?);
         db.configure_desktop(&wife_cfg);
         let policy = Arc::new(RwLock::new(PreferencePolicy::from_db(&db)));
+        world.set_source_enabled(FrameSource::Camera, policy.read().camera_enabled);
+        world.set_source_enabled(FrameSource::Screen, policy.read().sees_screen);
         let tz = FixedOffset::east_opt(chrono::Local::now().offset().local_minus_utc())
             .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
 
@@ -1327,12 +1378,12 @@ impl WifeRuntime {
             let control_vectors = manifest.control_vectors.clone();
             let total_l1_cap = manifest.total_l1_cap;
             let her_lang = wife_core::character::parse_her_lang(&character.primary_language);
-            let kernel = Arc::new(WifeBrainKernel::from_manifest(
+            let kernel = native::open(
                 &manifest_path,
                 manifest,
                 her_lang,
                 initial_low_vram,
-            )?);
+            )?;
             world.set_health("engine.brain", CapabilityHealth::Active);
             BrainSelection {
                 client: Arc::clone(&kernel) as Arc<dyn BrainClient>,
@@ -2062,6 +2113,8 @@ impl WifeRuntime {
         active.db.configure_desktop(&wife_cfg);
         let next = PreferencePolicy::from_db(&active.db);
         let live_caps = self.coordinator.derive_live_capabilities(&next, unix_now());
+        self.world.set_source_enabled(FrameSource::Camera, next.camera_enabled);
+        self.world.set_source_enabled(FrameSource::Screen, next.sees_screen);
         self.world.apply_capabilities(&live_caps);
         *self.policy.write() = next.clone();
         *self.voice_in_gate.write() = VoiceInputGate::from_policy(&next);
@@ -2083,9 +2136,7 @@ impl WifeRuntime {
             .values
             .insert("active_character_profile".into(), json!(resolved_profile));
         let character = load_character(&wife_cfg)?;
-        let db = Arc::new(Database::open(
-            character.state_dir.join("mind.db").to_string_lossy().as_ref(),
-        )?);
+        let db = Arc::new(Database::open(character.db_path())?);
         db.configure_desktop(&wife_cfg);
         let tz = self.coordinator.tz();
         let char_leanings = wife_mind::emotions::leaning(&character.profile["runtime_persona"]);
@@ -2109,45 +2160,50 @@ impl WifeRuntime {
             tz,
         });
 
-        // Hot-switch brain language pair & cloud DB handle.
-        let new_her_lang = wife_core::character::parse_her_lang(&character.primary_language);
-        let his_lang = wife_i18n::global().his().lang();
-        if let Some(ref kernel) = self.brain_kernel {
-            if let Err(e) = kernel.switch_language_pair(new_her_lang, his_lang) {
-                tracing::warn!(char_id, "brain switch_language_pair failed: {e}");
+        self.coordinator.replace_mind(new_mind, || {
+            // Hot-switch brain language pair & cloud DB handle.
+            let new_her_lang = wife_core::character::parse_her_lang(&character.primary_language);
+            let his_lang = wife_i18n::global().his().lang();
+            if let Some(ref kernel) = self.brain_kernel {
+                if let Err(e) = kernel.switch_language_pair(new_her_lang, his_lang) {
+                    tracing::warn!(char_id, "brain switch_language_pair failed: {e}");
+                }
             }
-        }
-        if let Some(ref cc) = self.cloud_client {
-            cc.set_db(Arc::clone(&db));
-        }
+            if let Some(ref cc) = self.cloud_client {
+                cc.set_db(Arc::clone(&db));
+            }
 
-        // Refresh active character voice directory & reference audio.
-        let active_voice_dir = resolve_active_voice_dir(&character.voice_dir, &character.id);
-        let ref_audio_path = resolve_ref_audio_in_dir(&active_voice_dir);
-        self.voice_out
-            .set_voice_dir(active_voice_dir.to_string_lossy().to_string());
-        self.voice_out.set_ref_audio(ref_audio_path);
-        self.voice_out.set_db(Arc::clone(&db));
+            // Refresh active character voice directory & reference audio.
+            let active_voice_dir = resolve_active_voice_dir(&character.voice_dir, &character.id);
+            let ref_audio_path = resolve_ref_audio_in_dir(&active_voice_dir);
+            self.voice_out
+                .set_voice_dir(active_voice_dir.to_string_lossy().to_string());
+            self.voice_out.set_ref_audio(ref_audio_path);
+            self.voice_out.set_db(Arc::clone(&db));
 
-        // Clear stale character-scoped slots in LiveWorld & reset PcAudio rolling stream.
-        for slot in [
-            SlotId::HerMood,
-            SlotId::HerBody,
-            SlotId::HerSomatic,
-            SlotId::IntimatePhase,
-            SlotId::SleepCompanion,
-            SlotId::InterruptedUnsaid,
-            SlotId::PcAudio,
-        ] {
-            self.world.clear_slot(slot);
-        }
-        self.pc_audio.reset_stream();
-        self.world.clear_latest_refined_asr();
-        self.world.spatiotemporal().reset_observations_and_cooldowns();
-        self.mic_voice
-            .set_high_accuracy_hotwords(&format_character_hotwords(&character));
+            // Clear stale character-scoped slots in LiveWorld & reset PcAudio rolling stream.
+            for slot in [
+                SlotId::HerMood,
+                SlotId::HerBody,
+                SlotId::HerSomatic,
+                SlotId::IntimatePhase,
+                SlotId::SleepCompanion,
+                SlotId::InterruptedUnsaid,
+                SlotId::PcAudio,
+            ] {
+                self.world.clear_slot(slot);
+            }
+            self.pc_audio.reset_stream();
+            self.world.clear_latest_refined_asr();
+            self.world.spatiotemporal().reset_observations_and_cooldowns();
+            self.mic_voice
+                .set_high_accuracy_hotwords(&format_character_hotwords(&character));
 
-        self.coordinator.set_mind(new_mind);
+            let next = PreferencePolicy::from_db(&db);
+            self.world.set_source_enabled(FrameSource::Camera, next.camera_enabled);
+            self.world.set_source_enabled(FrameSource::Screen, next.sees_screen);
+            *self.policy.write() = next;
+        });
         self.reload_policy()?;
         self.coordinator.spawn_card_compile_if_needed();
         let active_after = self.coordinator.active_mind();

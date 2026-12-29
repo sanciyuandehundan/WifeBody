@@ -163,6 +163,8 @@ fn main() {
         || env::var("CUDA_VISIBLE_DEVICES").as_deref() == Ok("-1");
 
     let cuda_path = if forced_cpu { None } else { find_cuda_path() };
+    // Propagate the actual compiler decision, including implicit CUDA discovery.
+    println!("cargo:cpu_only={}", cuda_path.is_none());
     let Some(cuda_path) = cuda_path else {
         println!("cargo:rustc-cfg=cpu_only");
         if !forced_cpu { println!("cargo:warning=CUDA unavailable, building wife-infer in cpu_only mode"); }

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+blake3 = "1.8.9"
 chrono.workspace = true
 image = { workspace = true, features = ["webp"] }
 futures-util.workspace = true

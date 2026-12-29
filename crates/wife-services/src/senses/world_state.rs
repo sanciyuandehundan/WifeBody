@@ -7,7 +7,8 @@
 //! Permanently eradicates legacy `compose_his_state_with_tz` (331L) and all positional bool runs.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -186,20 +187,131 @@ pub struct RefinedUserTranscript {
     pub at: f64,
 }
 
+/// A lease lasts exactly one activation, independent of context compaction,
+/// card reloads, session handoff, and the identity of the database handle.
+#[derive(Debug)]
+pub struct Activation {
+    pub character_id: String,
+    pub character_activation_epoch: u64,
+    pub(crate) cancelled: AtomicBool,
+    commits: RwLock<()>,
+}
+
+impl Activation {
+    fn new(character_id: &str, epoch: u64) -> Self {
+        Self {
+            character_id: character_id.into(),
+            character_activation_epoch: epoch,
+            cancelled: AtomicBool::new(false),
+            commits: RwLock::new(()),
+        }
+    }
+
+    pub fn is_current(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.is_current(), "stale character activation");
+        Ok(())
+    }
+
+    /// Hold only over a commit. Never span inference or an external tool call.
+    pub(crate) fn commit(&self) -> anyhow::Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        let permit = self.commits.read_recursive();
+        self.check()?;
+        Ok(permit)
+    }
+
+    pub(crate) fn retire(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        drop(self.commits.write());
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct OwnedPulse {
+    pub owner: Arc<Activation>,
+    pub pulse: SensoryPulse,
+}
+
+pub struct PulseReceiver(broadcast::Receiver<OwnedPulse>);
+
+impl PulseReceiver {
+    pub async fn recv(&mut self) -> Result<SensoryPulse, broadcast::error::RecvError> {
+        self.0.recv().await.map(|p| p.pulse)
+    }
+
+    pub fn try_recv(&mut self) -> Result<SensoryPulse, broadcast::error::TryRecvError> {
+        self.0.try_recv().map(|p| p.pulse)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameSource {
+    Camera,
+    Screen,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureStamp {
+    source: FrameSource,
+    owner: Arc<Activation>,
+    permission_revision: u64,
+}
+
+#[derive(Clone)]
+struct LiveFrame {
+    capture: CaptureStamp,
+    frame: Arc<RgbFrame>,
+    at: f64,
+}
+
+struct FrameSlot {
+    enabled: bool,
+    revision: u64,
+    latest: Option<LiveFrame>,
+}
+
+impl FrameSlot {
+    fn open() -> Self {
+        Self { enabled: true, revision: 0, latest: None }
+    }
+
+    fn invalidate(&mut self) {
+        self.revision += 1;
+        self.latest = None;
+    }
+}
+
+struct CaptureState {
+    owner: Arc<Activation>,
+    slots: [FrameSlot; 2],
+}
+
+impl CaptureState {
+    fn valid(&self, stamp: &CaptureStamp) -> bool {
+        let slot = &self.slots[stamp.source as usize];
+        slot.enabled && stamp.permission_revision == slot.revision
+            && stamp.owner.is_current() && Arc::ptr_eq(&self.owner, &stamp.owner)
+    }
+}
+
 /// Shared living world state holding all 38/38 `SlotId`s, zero-copy visual frame refs,
 /// explicit `CapabilityHealth` registry, and the `SensoryPulse` broadcast bus.
 pub struct LiveWorld {
     slots: RwLock<SensorySlotStore>,
     spatiotemporal: Arc<SpatiotemporalWorld>,
     health: RwLock<HashMap<String, CapabilityHealth>>,
-    latest_screen_frame: RwLock<Option<(Arc<RgbFrame>, f64)>>,
-    latest_camera_frame: RwLock<Option<(Arc<RgbFrame>, f64)>>,
+    capture: RwLock<CaptureState>,
+    voice_sender: RwLock<Option<SyncSender<OwnedPulse>>>,
+    voice_backpressure: AtomicU64,
     latest_refined_asr: RwLock<Option<RefinedUserTranscript>>,
     third_person_until: RwLock<f64>,
     last_user_active_at: RwLock<Option<(bool, f64)>>,
     active_user_state: RwLock<String>,
     watching_video: AtomicBool,
-    pulses: broadcast::Sender<SensoryPulse>,
+    pulses: broadcast::Sender<OwnedPulse>,
 }
 
 impl Default for LiveWorld {
@@ -215,8 +327,12 @@ impl LiveWorld {
             slots: RwLock::new(SensorySlotStore::new()),
             spatiotemporal: Arc::new(SpatiotemporalWorld::new()),
             health: RwLock::new(HashMap::new()),
-            latest_screen_frame: RwLock::new(None),
-            latest_camera_frame: RwLock::new(None),
+            capture: RwLock::new(CaptureState {
+                owner: Arc::new(Activation::new("", 0)),
+                slots: [FrameSlot::open(), FrameSlot::open()],
+            }),
+            voice_sender: RwLock::new(None),
+            voice_backpressure: AtomicU64::new(0),
             latest_refined_asr: RwLock::new(None),
             third_person_until: RwLock::new(0.0),
             last_user_active_at: RwLock::new(None),
@@ -280,17 +396,89 @@ impl LiveWorld {
         self.watching_video.load(Ordering::Acquire)
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<SensoryPulse> {
+    pub fn activation(&self) -> Arc<Activation> {
+        self.capture.read().owner.clone()
+    }
+
+    pub(crate) fn activate(&self, id: &str) -> Arc<Activation> {
+        self.activation().retire();
+        let mut state = self.capture.write();
+        let epoch = state.owner.character_activation_epoch.checked_add(1).expect("activation exhausted");
+        state.owner = Arc::new(Activation::new(id, epoch));
+        for slot in &mut state.slots {
+            slot.invalidate();
+        }
+        state.owner.clone()
+    }
+
+    pub fn subscribe(&self) -> PulseReceiver {
+        PulseReceiver(self.pulses.subscribe())
+    }
+
+    pub(crate) fn subscribe_owned(&self) -> broadcast::Receiver<OwnedPulse> {
         self.pulses.subscribe()
     }
 
+    pub(crate) fn subscribe_voice(&self) -> mpsc::Receiver<OwnedPulse> {
+        let capacity = ServicesSpec::global().mind_loop.final_voice_capacity.max(1);
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        *self.voice_sender.write() = Some(sender);
+        receiver
+    }
+
+    pub(crate) fn close_voice_queue(&self) {
+        self.voice_sender.write().take();
+    }
+
+    pub fn voice_backpressure_count(&self) -> u64 {
+        self.voice_backpressure.load(Ordering::Relaxed)
+    }
+
     pub fn emit_pulse(&self, pulse: SensoryPulse) {
-        let _ = self.pulses.send(pulse);
+        self.emit_owned(self.activation(), pulse);
+    }
+
+    pub(crate) fn emit_owned(&self, owner: Arc<Activation>, pulse: SensoryPulse) {
+        if !owner.is_current() {
+            return;
+        }
+        let input = OwnedPulse { owner, pulse };
+        if matches!(input.pulse, SensoryPulse::UserVoice { .. }) {
+            // The capture producer has a dedicated consumer. A stalled brain
+            // cannot displace finalized speech with later broadcast traffic.
+            let sender = self.voice_sender.read().clone();
+            if let Some(sender) = sender {
+                match sender.try_send(input.clone()) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(pending)) => {
+                        let count = self.voice_backpressure.fetch_add(1, Ordering::Relaxed) + 1;
+                        tracing::warn!(count, "Final voice queue full, applying backpressure");
+                        if sender.send(pending).is_err() {
+                            tracing::error!("Final voice receiver closed during backpressure");
+                            return;
+                        }
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        tracing::error!("Final voice receiver disconnected");
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = self.pulses.send(input);
     }
 
     /// Record explicit runtime health for any sense, engine, or output capability.
     pub fn set_health(&self, key: impl Into<String>, status: CapabilityHealth) {
-        self.health.write().insert(key.into(), status);
+        let key = key.into();
+        if !matches!(status, CapabilityHealth::Active) {
+            match key.as_str() {
+                "sense.camera" => self.clear_latest_camera_frame(),
+                "sense.screen" => self.clear_latest_screen_frame(),
+                _ => {}
+            }
+        }
+        self.health.write().insert(key, status);
     }
 
     pub fn health_of(&self, key: &str) -> Option<CapabilityHealth> {
@@ -363,40 +551,99 @@ impl LiveWorld {
         self.slots.read().get(id, now).cloned()
     }
 
+    pub fn set_source_enabled(&self, source: FrameSource, enabled: bool) {
+        let mut state = self.capture.write();
+        let slot = &mut state.slots[source as usize];
+        if enabled != slot.enabled {
+            slot.invalidate();
+            slot.enabled = enabled;
+        }
+    }
+
+    pub fn start_capture(&self, source: FrameSource) -> CaptureStamp {
+        let state = self.capture.read();
+        CaptureStamp {
+            source,
+            owner: state.owner.clone(),
+            permission_revision: state.slots[source as usize].revision,
+        }
+    }
+
+    pub fn store_frame(&self, capture: CaptureStamp, frame: Arc<RgbFrame>, at: f64) -> bool {
+        let mut state = self.capture.write();
+        if !state.valid(&capture) || !at.is_finite() {
+            return false;
+        }
+        let slot = &mut state.slots[capture.source as usize];
+        if slot.latest.as_ref().is_some_and(|previous| previous.at > at) {
+            return false;
+        }
+        slot.latest = Some(LiveFrame { capture, frame, at });
+        true
+    }
+
+    pub fn live_frame(&self, source: FrameSource, now: f64) -> Option<Arc<RgbFrame>> {
+        self.latest_frame(source, ServicesSpec::global().mind_loop.live_frame_max_age_secs, now)
+    }
+
+    /// Validates whether a sensory frame pulse is fresh, permitted, and not superseded by a newer capture.
+    pub fn accepts_frame_pulse(
+        &self,
+        source: FrameSource,
+        frame: &Arc<RgbFrame>,
+        at: f64,
+        now: f64,
+    ) -> bool {
+        let max_age = ServicesSpec::global().mind_loop.live_frame_max_age_secs;
+        if !at.is_finite() || !(0.0..=max_age).contains(&(now - at)) {
+            return false;
+        }
+        let state = self.capture.read();
+        let slot = &state.slots[source as usize];
+        if !slot.enabled {
+            return false;
+        }
+        match slot.latest.as_ref() {
+            Some(latest) => {
+                if Arc::ptr_eq(&latest.frame, frame) {
+                    state.valid(&latest.capture)
+                } else {
+                    latest.at <= at
+                }
+            }
+            None => true,
+        }
+    }
+
+    fn latest_frame(&self, source: FrameSource, max_age: f64, now: f64) -> Option<Arc<RgbFrame>> {
+        let state = self.capture.read();
+        let latest = state.slots[source as usize].latest.as_ref()?;
+        (state.valid(&latest.capture) && (0.0..=max_age).contains(&(now - latest.at)))
+            .then(|| latest.frame.clone())
+    }
+
     pub fn set_latest_screen_frame(&self, frame: Arc<RgbFrame>, at: f64) {
-        *self.latest_screen_frame.write() = Some((frame, at));
+        self.store_frame(self.start_capture(FrameSource::Screen), frame, at);
     }
 
     pub fn clear_latest_screen_frame(&self) {
-        *self.latest_screen_frame.write() = None;
+        self.capture.write().slots[FrameSource::Screen as usize].invalidate();
     }
 
     pub fn latest_screen_frame(&self, max_age_secs: f64, now: f64) -> Option<Arc<RgbFrame>> {
-        let guard = self.latest_screen_frame.read();
-        let (frame, at) = guard.as_ref()?;
-        if now - *at <= max_age_secs {
-            Some(Arc::clone(frame))
-        } else {
-            None
-        }
+        self.latest_frame(FrameSource::Screen, max_age_secs, now)
     }
 
     pub fn set_latest_camera_frame(&self, frame: Arc<RgbFrame>, at: f64) {
-        *self.latest_camera_frame.write() = Some((frame, at));
+        self.store_frame(self.start_capture(FrameSource::Camera), frame, at);
     }
 
     pub fn clear_latest_camera_frame(&self) {
-        *self.latest_camera_frame.write() = None;
+        self.capture.write().slots[FrameSource::Camera as usize].invalidate();
     }
 
     pub fn latest_camera_frame(&self, max_age_secs: f64, now: f64) -> Option<Arc<RgbFrame>> {
-        let guard = self.latest_camera_frame.read();
-        let (frame, at) = guard.as_ref()?;
-        if now - *at <= max_age_secs {
-            Some(Arc::clone(frame))
-        } else {
-            None
-        }
+        self.latest_frame(FrameSource::Camera, max_age_secs, now)
     }
 
     pub fn mark_third_person_present(&self, hold_secs: f64, at: f64) {

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use wife_core::config::WifeConfig;
+use wife_infer::vram_guard::{TierResidency, DAILY_FREE_BYTES, GAME_FREE_BYTES};
 use wife_mind::brain::BrainClient;
 
 use crate::engines::traits::SERVICES_SPEC_TOML;
@@ -94,16 +95,22 @@ fn signal_stop(stop: &AtomicBool, wake: &WakePair) {
     wake.1.notify_all();
 }
 
-fn vram_pressure_free_mib(total_mib: u64) -> u64 {
-    (total_mib.saturating_mul(3) / 64).max(256)
+const MIB: usize = 1 << 20;
+const DAILY_FREE_MIB: u64 = (DAILY_FREE_BYTES / MIB) as u64;
+const GAME_FREE_MIB: u64 = (GAME_FREE_BYTES / MIB) as u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierBudget {
+    pub driver_free_mib: u64,
+    pub estimated_resident_mib: Option<u64>,
+    pub projected_free_mib: u64,
+    pub required_free_mib: u64,
 }
 
-fn vram_pressure_available_mib(total_mib: u64) -> u64 {
-    total_mib / 2
-}
-
-fn vram_recover_available_mib(total_mib: u64) -> u64 {
-    total_mib.saturating_mul(9) / 16
+impl TierBudget {
+    pub fn fits(self) -> bool {
+        self.projected_free_mib >= self.required_free_mib
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +148,26 @@ pub struct VramSample {
 }
 
 impl VramSample {
+    /// Only release pages the runner will actually replace. Round claims up
+    /// and releases down, even when the driver reports less than a nominal card.
+    pub fn budget(self, plan: TierResidency, low: bool) -> Option<TierBudget> {
+        let total = self.total_mib?;
+        let free = self.free_mib?.min(total);
+        let mapped = (plan.mapped_bytes / MIB) as u64;
+        let target = if low { plan.game_bytes } else { plan.daily_bytes };
+        let target = target.div_ceil(MIB) as u64;
+        let used = total - free;
+        let own = self.own_mib.map(|own| own.min(used));
+        let reclaim = mapped.min(own.unwrap_or(used));
+        let estimated_resident_mib = own.map(|n| n - reclaim + target);
+        Some(TierBudget {
+            driver_free_mib: free,
+            estimated_resident_mib,
+            projected_free_mib: (free + reclaim).saturating_sub(target),
+            required_free_mib: if low { GAME_FREE_MIB } else { DAILY_FREE_MIB },
+        })
+    }
+
     /// Total VRAM in use (Wife plus external processes).
     pub fn total_used_mib(&self) -> Option<u64> {
         Some(self.total_mib?.saturating_sub(self.free_mib?))
@@ -169,6 +196,8 @@ pub struct VramSwitchDecision {
 pub struct VramAutoSwitcher {
     setting: VramModeSetting,
     current_low: bool,
+    residency: Option<TierResidency>,
+    observed_daily_mib: Option<u64>,
     last_switch_at: Option<f64>,
     game_since: Option<f64>,
     pressure_since: Option<f64>,
@@ -180,6 +209,8 @@ impl VramAutoSwitcher {
         Self {
             setting,
             current_low: initial_low,
+            residency: None,
+            observed_daily_mib: None,
             last_switch_at: None,
             game_since: None,
             pressure_since: None,
@@ -193,17 +224,27 @@ impl VramAutoSwitcher {
             VramModeSetting::Low => true,
             VramModeSetting::Full => false,
             VramModeSetting::Auto => {
-                sample.in_game
-                    || sample.total_mib.is_some_and(|total| {
-                        let recover = vram_recover_available_mib(total);
-                        match sample.available_for_wife_mib() {
-                            Some(avail) => avail < recover,
-                            // Fall back to total free VRAM when per-process telemetry is unavailable
-                            // (Wife has not loaded models yet at startup).
-                            None => sample.free_mib.is_some_and(|free| free < recover),
-                        }
-                    })
+                sample.in_game || sample.free_mib.is_some_and(|free| free < DAILY_FREE_MIB)
             }
+        }
+    }
+
+    pub fn observe_residency(&mut self, plan: TierResidency) {
+        self.residency = Some(plan);
+    }
+
+    fn daily_fits(&self, sample: VramSample) -> Option<bool> {
+        let free = sample.free_mib?;
+        if let Some(plan) = self.residency {
+            return sample.budget(plan, false).map(TierBudget::fits);
+        }
+        // Without runner geometry a previously observed Daily footprint is a
+        // lower bound for admission. Missing telemetry cannot authorize recovery.
+        match self.observed_daily_mib {
+            Some(daily) => Some(sample.available_for_wife_mib().unwrap_or(free)
+                >= daily.saturating_add(DAILY_FREE_MIB)),
+            None if self.current_low => None,
+            None => Some(free >= DAILY_FREE_MIB),
         }
     }
 
@@ -259,14 +300,11 @@ impl VramAutoSwitcher {
                     } else {
                         self.game_since = None;
                     }
-                    // Only react to external VRAM pressure relative to live GPU total VRAM.
-                    // Wife's own VRAM usage never triggers downshift; missing own telemetry holds steady.
-                    let pressure = match (sample.total_mib, sample.free_mib, sample.available_for_wife_mib()) {
-                        (Some(total), Some(free), Some(avail)) => {
-                            free < vram_pressure_free_mib(total) && avail < vram_pressure_available_mib(total)
-                        }
-                        _ => false,
-                    };
+                    if let Some(own) = sample.own_mib {
+                        self.observed_daily_mib = Some(own);
+                    }
+                    let pressure = sample.free_mib.is_some_and(|free| free < DAILY_FREE_MIB)
+                        || self.daily_fits(sample) == Some(false);
                     if pressure {
                         self.pressure_since.get_or_insert(now);
                     } else {
@@ -298,17 +336,8 @@ impl VramAutoSwitcher {
                 } else {
                     self.game_since = None;
                     self.pressure_since = None;
-                    // Recovery also tracks external usage scaled to live GPU total VRAM.
-                    let vram_ok = match sample.total_mib {
-                        Some(total) => {
-                            let recover = vram_recover_available_mib(total);
-                            match sample.available_for_wife_mib() {
-                                Some(avail) => avail >= recover,
-                                None => sample.free_mib.is_none_or(|free| free >= recover),
-                            }
-                        }
-                        None => true,
-                    };
+                    let vram_ok = sample.free_mib.is_some_and(|free| free >= GAME_FREE_MIB)
+                        && self.daily_fits(sample) == Some(true);
                     if !sample.in_game && vram_ok {
                         self.recover_since.get_or_insert(now);
                     } else {
@@ -509,6 +538,28 @@ pub struct VramModeWatcher {
     sampler: Arc<dyn Fn() -> VramSample + Send + Sync>,
 }
 
+fn evaluate_live(
+    switcher: &Mutex<VramAutoSwitcher>,
+    brain: &dyn BrainClient,
+    sample: VramSample,
+    now: f64,
+) -> Option<VramSwitchDecision> {
+    let plan = brain.tier_residency();
+    let mut state = switcher.lock();
+    if let Some(plan) = plan {
+        state.observe_residency(plan);
+        for low in [false, true] {
+            if let Some(budget) = sample.budget(plan, low) {
+                tracing::debug!(?budget, low, "VRAM tier budget");
+            }
+        }
+    }
+    if state.current_low() && sample.free_mib.is_some_and(|free| free < GAME_FREE_MIB) {
+        tracing::warn!(?sample, "Game VRAM reserve below target");
+    }
+    state.evaluate(sample, now)
+}
+
 impl VramModeWatcher {
     /// Start watcher with default NVML/game sampler and live startup game probe.
     pub fn start(brain: Arc<dyn BrainClient>, setting: VramModeSetting) -> Self {
@@ -528,24 +579,27 @@ impl VramModeWatcher {
             .sampler
             .unwrap_or_else(|| Arc::new(sample_vram_and_game));
         let initial_sample = sampler();
-        let initial_low = VramAutoSwitcher::initial_low_vram(cfg.setting, initial_sample);
-
-        if initial_low {
-            let busy_now = cfg
-                .is_busy
-                .as_ref()
-                .is_some_and(|b| b.load(Ordering::Acquire));
-            if !busy_now {
-                if let Err(e) = cfg.brain.set_vram_mode(true) {
-                    tracing::warn!("initial low-VRAM switch failed: {e}");
-                }
+        let plan = cfg.brain.tier_residency();
+        let mut initial_low = plan.is_some_and(|plan| plan.in_game);
+        let requested_low = VramAutoSwitcher::initial_low_vram(cfg.setting, initial_sample)
+            || (cfg.setting == VramModeSetting::Auto && initial_low);
+        if requested_low != initial_low
+            && !cfg.is_busy.as_ref().is_some_and(|busy| busy.load(Ordering::Acquire))
+        {
+            match cfg.brain.set_vram_mode(requested_low) {
+                Ok(()) => initial_low = requested_low,
+                Err(e) => tracing::warn!("Initial VRAM switch failed: {e}"),
             }
         }
         if let Some(ref cb) = cfg.on_tier_changed {
             cb(initial_low);
         }
 
-        let switcher = Arc::new(Mutex::new(VramAutoSwitcher::new(cfg.setting, initial_low)));
+        let mut initial = VramAutoSwitcher::new(cfg.setting, initial_low);
+        if let Some(plan) = cfg.brain.tier_residency() {
+            initial.observe_residency(plan);
+        }
+        let switcher = Arc::new(Mutex::new(initial));
         let stop = Arc::new(AtomicBool::new(false));
         let wake = new_wake_pair();
         let sw_c = Arc::clone(&switcher);
@@ -564,7 +618,7 @@ impl VramModeWatcher {
                 while !stop_c.load(Ordering::Acquire) {
                     let now = start.elapsed().as_secs_f64();
                     let sample = sampler_c();
-                    let decision = sw_c.lock().evaluate(sample, now);
+                    let decision = evaluate_live(&sw_c, brain_c.as_ref(), sample, now);
                     if let Some(dec) = decision {
                         let busy = busy_c
                             .as_ref()
@@ -603,7 +657,7 @@ impl VramModeWatcher {
     /// Deterministically run a single evaluation step (respecting `is_busy` and notifying `on_tier_changed`).
     pub fn poll_once(&self, now: f64) -> Option<VramSwitchDecision> {
         let sample = (self.sampler)();
-        let dec = self.switcher.lock().evaluate(sample, now)?;
+        let dec = evaluate_live(&self.switcher, self.brain.as_ref(), sample, now)?;
         let busy = self
             .is_busy
             .as_ref()
@@ -692,6 +746,50 @@ mod tests {
             self.calls.lock().push(low_vram);
             Ok(())
         }
+    }
+
+    #[test]
+    fn low_driver_free_downshifts_even_when_wife_owns_most_resident_memory() {
+        let sample = VramSample {
+            total_mib: Some(16_376), free_mib: Some(512), own_mib: Some(15_000), in_game: false,
+        };
+        for own_mib in [sample.own_mib, None] {
+            let mut sw = VramAutoSwitcher::new(VramModeSetting::Auto, false);
+            let pressure = VramSample { own_mib, ..sample };
+            assert!(sw.evaluate(pressure, 1.0).is_none());
+            assert!(sw.poll(pressure, 65.0, false).unwrap().low_vram);
+            assert!(sw.evaluate(pressure, 130.0).is_none());
+        }
+    }
+
+    #[test]
+    fn recovery_accounts_for_external_usage_and_candidate_residency() {
+        let mut sw = VramAutoSwitcher::new(VramModeSetting::Auto, true);
+        let plan = TierResidency {
+            mapped_bytes: 6000 * MIB, daily_bytes: 13_000 * MIB, game_bytes: 6000 * MIB, in_game: true,
+        };
+        sw.observe_residency(plan);
+        let sample = VramSample {
+            total_mib: Some(16_376), free_mib: Some(8192), own_mib: Some(8000), in_game: false,
+        };
+        let game = sample.budget(plan, true).unwrap();
+        assert!(game.fits());
+        assert_eq!(game.projected_free_mib, 8192);
+        let daily = sample.budget(plan, false).unwrap();
+        assert_eq!(daily.estimated_resident_mib, Some(15_000));
+        assert_eq!(daily.driver_free_mib, 8192);
+        assert_eq!(daily.projected_free_mib, 1192);
+        let too_large = TierResidency { daily_bytes: 13_169 * MIB + 1, ..plan };
+        assert!(!sample.budget(too_large, false).unwrap().fits());
+        sw.observe_residency(too_large);
+        assert!(sw.evaluate(sample, 1.0).is_none());
+        assert!(sw.evaluate(sample, 65.0).is_none());
+        sw.observe_residency(plan);
+        assert!(sw.evaluate(sample, 66.0).is_none());
+        assert!(!sw.evaluate(sample, 100.0).unwrap().low_vram);
+        let pressure = VramSample { free_mib: Some(8191), ..sample };
+        assert!(!pressure.budget(plan, true).unwrap().fits());
+        assert!(sw.evaluate(pressure, 101.0).is_none());
     }
 
     #[test]

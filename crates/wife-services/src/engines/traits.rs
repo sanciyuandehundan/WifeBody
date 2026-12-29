@@ -633,6 +633,8 @@ pub struct SubconsciousSpec {
 #[derive(Debug, Clone)]
 pub struct MindLoopSpec {
     pub post_turn_max_concurrency: usize,
+    pub live_frame_max_age_secs: f64,
+    pub final_voice_capacity: usize,
     pub post_turn_queue_cap: usize,
     pub proactive_tick_secs: f64,
     pub reflection_check_secs: f64,
@@ -968,6 +970,8 @@ impl ServicesSpec {
                 ),
             },
             mind_loop: MindLoopSpec {
+                live_frame_max_age_secs: get_f64(&m, "mind_loop.live_frame_max_age_secs", 2.0),
+                final_voice_capacity: get_usize(&m, "mind_loop.final_voice_capacity", 16),
                 post_turn_max_concurrency: get_usize(
                     &m,
                     "mind_loop.post_turn_max_concurrency",

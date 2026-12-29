@@ -18,7 +18,7 @@ use wife_mind::snapshot::{
     assemble_5layer_messages, Assemble5LayerRequest, BeatMode, CharacterCardV6View,
     CurrentTurnInput,
 };
-use wife_services::brain_native::WifeBrainKernel;
+use wife_services::native::{self, NativeKernel};
 use wife_services::runtime::{default_manifest_path, WifeRuntime, WifeRuntimeConfig};
 use wife_services::conversation::UserInputOptions;
 use wife_mind::brain::{BrainClient, TurnRequest};
@@ -42,10 +42,10 @@ struct EngineFlags {
 }
 
 impl EngineFlags {
-    fn backend(&self, home: &wife_core::home::AppHome) -> Result<(PathBuf, WifeBrainKernel)> {
+    fn backend(&self, home: &wife_core::home::AppHome) -> Result<(PathBuf, Arc<dyn NativeKernel>)> {
         let path = resolve_manifest(home, self.manifest.clone())?;
         let manifest = wife_services::models_shelf::read_manifest(&path)?;
-        let kernel = WifeBrainKernel::from_manifest(&path, manifest, wife_i18n::Lang::Ja, false)?;
+        let kernel = native::open(&path, manifest, wife_i18n::Lang::Ja, false)?;
         Ok((path, kernel))
     }
 }
@@ -1335,7 +1335,7 @@ fn main() -> Result<()> {
         } => {
             let (mpath, kernel) = ef.backend(&home)?;
             println!("Loading {}", mpath.display());
-            chat(adapter, use_json, max_tokens, |req| native_generate(&kernel, req))?;
+            chat(adapter, use_json, max_tokens, |req| native_generate(kernel.as_ref(), req))?;
         }
         Cmd::Verify { engine: ef } | Cmd::Bench { engine: ef } => {
             let (_, kernel) = ef.backend(&home)?;
@@ -1343,9 +1343,9 @@ fn main() -> Result<()> {
             let req = diagnostic_turn("speech", probe.messages, None, wife_mind::brain::RUNAWAY_MAX_TOKENS);
             let tokens = kernel.count_messages_tokens(&req.messages);
             println!("brain input {tokens} tokens");
-            native_generate(&kernel, &req)?;
+            native_generate(kernel.as_ref(), &req)?;
             if bench {
-                native_generate(&kernel, &req)?;
+                native_generate(kernel.as_ref(), &req)?;
             }
         }
         Cmd::Golden => {
@@ -1461,7 +1461,7 @@ fn diagnostic_turn(
     }
 }
 
-fn native_generate(kernel: &WifeBrainKernel, turn: &TurnRequest) -> Result<String> {
+fn native_generate(kernel: &dyn BrainClient, turn: &TurnRequest) -> Result<String> {
     let start = Instant::now();
     let mut first = None;
     let mut out = String::new();

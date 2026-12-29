@@ -5,7 +5,6 @@
 use anyhow::{bail, Result};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
@@ -19,7 +18,7 @@ use crate::senses::spatiotemporal::{
     CameraPhysicalInput, CameraSemanticCheckpointInput, SenseDomain,
 };
 use crate::senses::text_sanitize::{clean_sensor_line, sanitize_sensor_output};
-use crate::senses::world_state::{LiveWorld, SensoryPulse};
+use crate::senses::world_state::{CaptureStamp, FrameSource, LiveWorld, SensoryPulse};
 use crate::senses::{SenseId, SenseSocket};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,7 +237,7 @@ pub struct CameraFrameInput {
 }
 
 struct CameraQueueState {
-    pending: VecDeque<CameraFrameInput>,
+    pending: Option<(CaptureStamp, CameraFrameInput)>,
     explicit_poll: bool,
 }
 
@@ -270,7 +269,7 @@ impl CameraCore {
             .map_or(true, |p| p.read().camera_enabled)
     }
 
-    fn observe_frame(&self, input: CameraFrameInput) -> Result<Option<Observation>> {
+    fn observe_frame(&self, stamp: CaptureStamp, input: CameraFrameInput) -> Result<Option<Observation>> {
         if !self.running.load(Ordering::Acquire) {
             bail!("camera sense stopped");
         }
@@ -279,6 +278,7 @@ impl CameraCore {
             return Ok(None);
         }
         if CameraSense::is_dark_rgb_frame(&input.frame) {
+            self.clear_stale_camera_state();
             return Ok(None);
         }
         let raw_json = match input.raw_vlm_json {
@@ -316,8 +316,9 @@ impl CameraCore {
                 .as_ref()
                 .is_some_and(|det| det(&input.frame, &desc));
 
-        self.world
-            .set_latest_camera_frame(Arc::clone(&input.frame), input.at);
+        if !self.camera_allowed() || !self.world.store_frame(stamp, Arc::clone(&input.frame), input.at) {
+            return Ok(None);
+        }
         if !desc.is_empty() {
             self.world.set_slot(
                 SlotId::CameraScene,
@@ -415,19 +416,22 @@ impl CameraCore {
         let Some(ref src) = self.frame_source else {
             return;
         };
+        let stamp = self.world.start_capture(FrameSource::Camera);
+        let at = camera_unix_now();
         match src.capture_frame() {
             Ok(Some(frame)) => {
-                if let Err(e) = self.observe_frame(CameraFrameInput {
+                if let Err(e) = self.observe_frame(stamp, CameraFrameInput {
                     frame,
                     raw_vlm_json: None,
                     third_person_detected: false,
-                    at: camera_unix_now(),
+                    at,
                 }) {
                     tracing::warn!("camera worker observe_frame failed: {e:#}");
                 }
             }
-            Ok(None) => {}
+            Ok(None) => self.clear_stale_camera_state(),
             Err(e) => {
+                self.clear_stale_camera_state();
                 tracing::warn!("camera frame capture failed: {e:#}");
             }
         }
@@ -481,7 +485,7 @@ impl CameraSense {
             core,
             queue: Arc::new((
                 StdMutex::new(CameraQueueState {
-                    pending: VecDeque::with_capacity(8),
+                    pending: None,
                     explicit_poll: false,
                 }),
                 Condvar::new(),
@@ -521,10 +525,10 @@ impl CameraSense {
     /// Enqueue a mobile/desktop camera frame for asynchronous observation by the worker thread.
     pub fn submit_frame(&self, input: CameraFrameInput) {
         if let Ok(mut q) = self.queue.0.lock() {
-            while q.pending.len() >= 8 {
-                q.pending.pop_front();
+            if q.pending.as_ref().is_some_and(|(_, prev)| prev.at > input.at) {
+                return;
             }
-            q.pending.push_back(input);
+            q.pending = Some((self.core.world.start_capture(FrameSource::Camera), input));
             self.queue.1.notify_all();
         }
     }
@@ -540,7 +544,11 @@ impl CameraSense {
     /// Ingest a camera RGB frame; updates `LiveWorld` (`CameraScene`, `MicroExpr`, third-person hold)
     /// and emits zero-copy `SensoryPulse::CameraFrame` (and `ThirdPersonVisual` if another person is behind him).
     pub fn observe_frame(&self, input: CameraFrameInput) -> Result<Option<Observation>> {
-        self.core.observe_frame(input)
+        self.observe_captured(self.core.world.start_capture(FrameSource::Camera), input)
+    }
+
+    pub(crate) fn observe_captured(&self, stamp: CaptureStamp, input: CameraFrameInput) -> Result<Option<Observation>> {
+        self.core.observe_frame(stamp, input)
     }
 }
 
@@ -581,13 +589,13 @@ impl SenseSocket for CameraSense {
                         let Ok(mut st) = queue.0.lock() else {
                             break;
                         };
-                        if st.pending.is_empty() && !st.explicit_poll {
+                        if st.pending.is_none() && !st.explicit_poll {
                             let Ok((next, _)) = queue.1.wait_timeout_while(
                                 st,
                                 core.poll_interval,
                                 |s| {
                                     core.running.load(Ordering::Acquire)
-                                        && s.pending.is_empty()
+                                        && s.pending.is_none()
                                         && !s.explicit_poll
                                 },
                             ) else {
@@ -598,10 +606,10 @@ impl SenseSocket for CameraSense {
                         if !core.running.load(Ordering::Acquire) {
                             break;
                         }
-                        (st.pending.pop_front(), std::mem::take(&mut st.explicit_poll))
+                        (st.pending.take(), std::mem::take(&mut st.explicit_poll))
                     };
-                    if let Some(frame_in) = queued {
-                        if let Err(e) = core.observe_frame(frame_in) {
+                    if let Some((stamp, frame_in)) = queued {
+                        if let Err(e) = core.observe_frame(stamp, frame_in) {
                             tracing::warn!("camera queued frame observation failed: {e:#}");
                         }
                     } else {
@@ -620,7 +628,7 @@ impl SenseSocket for CameraSense {
     fn stop(&self) {
         self.core.running.store(false, Ordering::Release);
         if let Ok(mut st) = self.queue.0.lock() {
-            st.pending.clear();
+            st.pending = None;
             st.explicit_poll = false;
         }
         self.queue.1.notify_all();

@@ -880,12 +880,10 @@ use crate::vmm::{VmmPool, VMM_CHUNK_BYTES};
 #[cfg(not(cpu_only))]
 use crate::w4m::append_ple_ngram_rows;
 
-// Daily mode uses the card's full live VRAM without an artificial cap or safety pad.
-// Game mode derives headroom dynamically from live DXGI `budget - current_usage` rather than
-// a static fraction of total VRAM.
+/// Driver-reported capacity, including the desktop reserve even without DXGI.
 #[inline]
 pub fn daily_vram_budget_bytes(total_vram: usize) -> usize {
-    total_vram
+    total_vram.saturating_sub(crate::vram_guard::DAILY_FREE_BYTES)
 }
 
 #[inline]
@@ -894,7 +892,11 @@ pub fn game_min_free_bytes(total_vram: usize) -> usize {
         total_vram,
         crate::vram_guard::query_dxgi_video_memory_info(),
         0,
-    )
+    ).max(crate::vram_guard::GAME_FREE_BYTES)
+}
+
+fn daily_residency(free: usize, reclaim: usize, local: Option<(u64, u64)>) -> usize {
+    residency_limit(free, reclaim, local).min(daily_vram_budget_bytes(free.saturating_add(reclaim)))
 }
 
 // CUDA can report allocations that would already page under the current
@@ -943,7 +945,6 @@ pub struct DecodeProfile {
     pub moe_host_misses: u32,
 }
 
-#[cfg(not(cpu_only))]
 #[derive(Clone, Debug)]
 pub struct RunnerVramTelemetry {
     pub cuda_used_bytes: usize,
@@ -1130,7 +1131,7 @@ impl TieredExpertLayout {
             if flexible {
                 let (free, _) = VmmPool::query_vram_info()?;
                 let local = crate::vram_guard::query_dxgi_video_memory_info();
-                let bytes = residency_limit(free, 0, local);
+                let bytes = daily_residency(free, 0, local);
                 end = end.min(start.saturating_add(bytes / gran * gran));
                 if profile { eprintln!("[TIER] start={start} end={end} free={free} local={local:?}"); }
                 if end <= start { break; }
@@ -2491,7 +2492,7 @@ impl Qwen4GpuRunner {
             .sum();
         let (free_after_dense, total_vram) = VmmPool::query_vram_info()?;
         let local = crate::vram_guard::query_dxgi_video_memory_info();
-        let daily_expert_budget = residency_limit(free_after_dense, 0, local).saturating_sub(daily_init_kv_bytes);
+        let daily_expert_budget = daily_residency(free_after_dense, 0, local).saturating_sub(daily_init_kv_bytes);
         let game_min_free = game_min_free_bytes(total_vram);
         let game_expert_budget = free_after_dense
             .saturating_sub(game_init_kv_bytes)
@@ -2528,7 +2529,7 @@ impl Qwen4GpuRunner {
         memory.kv_pool.resize_mapped(initial_kv)?;
         let (free, _) = VmmPool::query_vram_info()?;
         let staged = crate::vram_guard::query_dxgi_video_memory_info();
-        let remaining = residency_limit(free, 0, staged);
+        let remaining = daily_residency(free, 0, staged);
         let (daily_mapped, game_mapped_init) = layout.plan_mapping(
             &mut memory.expert_pool,
             daily_expert_budget.min(remaining.saturating_sub(daily_init_kv_bytes.saturating_sub(initial_kv))),
@@ -3561,7 +3562,7 @@ impl Qwen4GpuRunner {
         let exp_mapped = self.memory.expert_pool.mapped_bytes();
         let reclaim = exp_mapped.saturating_add(self.game_cache.as_ref().map_or(0, |c| c._lru.len()));
         let free_no_exp = free_now.saturating_add(reclaim);
-        let daily_budget = residency_limit(free_now, reclaim,
+        let daily_budget = daily_residency(free_now, reclaim,
             crate::vram_guard::query_dxgi_video_memory_info());
         let game_lru_bytes: usize = self.strides[..self.cfg.num_layers]
             .iter()
@@ -3796,6 +3797,34 @@ impl Qwen4GpuRunner {
         Ok(())
     }
 
+    fn tier_kv_sizes(&self) -> (usize, usize) {
+        let cap = self.cfg.max_seq_len.min(crate::vram_guard::GAME_MAX_ACTIVE_TOKENS);
+        let max_kv_reserved = self.memory.kv_pool.reserved_bytes();
+        let game_init_toks = self.cfg.max_seq_len.min(GAME_INITIAL_KV_TOKENS);
+        let game_kv_bytes = crate::vmm::align_up_chunk(
+            self.seq_pos.max(game_init_toks).min(cap) * self.row_bytes,
+            self.memory.kv_pool.granularity(),
+        )
+        .min(max_kv_reserved);
+        let daily_init_toks = self.cfg.max_seq_len.min(DAILY_INITIAL_KV_TOKENS);
+        let daily_kv_bytes = crate::vmm::align_up_chunk(
+            self.seq_pos.max(self.spill_tokens()).max(daily_init_toks).min(self.cfg.max_seq_len) * self.row_bytes,
+            self.memory.kv_pool.granularity(),
+        )
+        .min(max_kv_reserved);
+        (daily_kv_bytes, game_kv_bytes)
+    }
+
+    pub fn tier_residency(&self) -> crate::vram_guard::TierResidency {
+        let (daily_kv, game_kv) = self.tier_kv_sizes();
+        crate::vram_guard::TierResidency {
+            mapped_bytes: self.memory.expert_pool.mapped_bytes() + self.memory.kv_pool.mapped_bytes(),
+            daily_bytes: self.daily_hot_bytes.saturating_add(daily_kv),
+            game_bytes: self.game_hot_bytes.saturating_add(game_kv),
+            in_game: self.game,
+        }
+    }
+
     /// Zero-D2H, zero-disk-IO hot switch between Daily and Game modes using the resident
     /// `host_expert_mirror` and CUDA `cuMem` 2 MiB VMM physical release/remap.
     pub fn set_game(&mut self, game: bool) -> Result<()> {
@@ -3850,23 +3879,15 @@ impl Qwen4GpuRunner {
         self.graph_execs_mtp = [None, None, None];
         self.graph_exec_mtp_m2 = None;
         let graphs = started.elapsed();
-        let cap = self.cfg.max_seq_len.min(32_768);
-        let max_kv_reserved = self.memory.kv_pool.reserved_bytes();
-        let game_init_toks = self.cfg.max_seq_len.min(GAME_INITIAL_KV_TOKENS);
-        let game_kv_bytes = crate::vmm::align_up_chunk(
-            self.seq_pos.max(game_init_toks).min(cap) * self.row_bytes,
-            self.memory.kv_pool.granularity(),
-        )
-        .min(max_kv_reserved);
-        let daily_init_toks = self.cfg.max_seq_len.min(DAILY_INITIAL_KV_TOKENS);
-        let daily_kv_bytes = crate::vmm::align_up_chunk(
-            self.seq_pos.max(self.spill_tokens()).max(daily_init_toks).min(self.cfg.max_seq_len) * self.row_bytes,
-            self.memory.kv_pool.granularity(),
-        )
-        .min(max_kv_reserved);
+        let cap = self.cfg.max_seq_len.min(crate::vram_guard::GAME_MAX_ACTIVE_TOKENS);
+        let (daily_kv_bytes, game_kv_bytes) = self.tier_kv_sizes();
         let exp_gran = self.memory.expert_pool.granularity();
         if game {
-            if let Some(nested_target) = nested {
+            let (free, total) = VmmPool::query_vram_info()?;
+            let budget = free.saturating_add(self.tier_residency().mapped_bytes)
+                .saturating_sub(game_min_free_bytes(total))
+                .saturating_sub(game_kv_bytes);
+            if let Some(nested_target) = nested.filter(|target| *target <= budget) {
                 self.memory.transition_daily_to_game_kv_only(
                     nested_target, game_kv_bytes, self.seq_pos, cap, self.row_bytes,
                 )?;
@@ -3901,6 +3922,11 @@ impl Qwen4GpuRunner {
                 let max_keep = free_if_zero_exp.saturating_sub(min_free);
                 let mut target_hot = max_keep.min(self.game_hot_bytes).min(cur_exp) / exp_gran * exp_gran;
 
+                // A contiguous nested allocation can only be retired at a tier
+                // boundary. Its complete mirror remains accessible to the feeder.
+                if !self.memory.expert_pool.independently_trimmable() && target_hot < self.game_hot_bytes {
+                    target_hot = 0;
+                }
                 self.memory.transition_daily_to_game_kv_only(
                     target_hot, game_kv_bytes, self.seq_pos, cap, self.row_bytes,
                 )?;
@@ -3913,13 +3939,20 @@ impl Qwen4GpuRunner {
                     }
                     let deficit = min_free_before_lru - free_chk;
                     let trim = ((deficit + exp_gran - 1) / exp_gran) * exp_gran;
-                    target_hot = target_hot.saturating_sub(trim);
+                    target_hot = if self.memory.expert_pool.independently_trimmable() {
+                        target_hot.saturating_sub(trim)
+                    } else {
+                        0
+                    };
                     self.memory.expert_pool.resize_mapped(target_hot)?;
                 }
                 // Keep configured `self.game_hot_bytes` immutable; track runtime mapped size in `active_hot_bytes`.
                 self.active_hot_bytes = target_hot;
                 self.game = true;
                 self.game_nested_resident = false;
+                if self.game_nested_plan_active {
+                    self.swap_task_tables();
+                }
                 // Game Mode disables MTP: free ~62 MiB Ping-Pong shadow buffers so games get every MiB!
                 self.release_snap_buffers();
                 self.refresh_tables()?;
@@ -3945,7 +3978,7 @@ impl Qwen4GpuRunner {
             let (free_now, total_vram) = VmmPool::query_vram_info()?;
             let cur_exp = self.memory.expert_pool.mapped_bytes();
             let cur_kv = self.memory.kv_pool.mapped_bytes();
-            let available = residency_limit(free_now, cur_exp.saturating_add(cur_kv),
+            let available = daily_residency(free_now, cur_exp.saturating_add(cur_kv),
                 crate::vram_guard::query_dxgi_video_memory_info());
             let max_daily = available.min(daily_vram_budget_bytes(total_vram)).saturating_sub(daily_kv_bytes);
             let target_hot = ((max_daily.min(self.daily_hot_bytes)) / exp_gran) * exp_gran;
@@ -3967,7 +4000,7 @@ impl Qwen4GpuRunner {
             self.upload_hot_range(prev_hot, target_hot)?;
             self.active_hot_bytes = target_hot;
             self.game = false;
-            if self.game_nested_resident {
+            if self.game_nested_plan_active {
                 self.swap_task_tables();
                 self.game_nested_resident = false;
             }
@@ -3978,7 +4011,7 @@ impl Qwen4GpuRunner {
     }
 
     pub fn uses_nested_game_masks(&self) -> bool {
-        self.game_nested_resident
+        self.game && self.game_nested_plan_active
     }
 
     fn swap_task_tables(&mut self) {

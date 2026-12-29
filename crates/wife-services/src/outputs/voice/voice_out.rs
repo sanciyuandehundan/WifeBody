@@ -674,6 +674,48 @@ fn enqueue_tts_clause(
     let _ = tx.send(Some(SynthClause::Raw { display, cleaned }));
 }
 
+#[derive(Debug, Clone)]
+pub struct PlaybackSettlement {
+    pub status: &'static str,
+    pub first: Option<&'static str>,
+    pub tail: Option<&'static str>,
+    pub confirmed_text: String,
+    pub chat_text: bool,
+}
+
+type SettleCallback = Arc<dyn Fn(PlaybackSettlement) + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct PlaybackNotify {
+    callbacks: Vec<SettleCallback>,
+    settlement: Option<PlaybackSettlement>,
+    done: Vec<(std::sync::mpsc::Sender<&'static str>, &'static str)>,
+}
+
+impl PlaybackNotify {
+    pub(crate) fn dispatch(self) {
+        if let Some(settlement) = self.settlement {
+            for cb in self.callbacks {
+                cb(settlement.clone());
+            }
+        }
+        for (tx, status) in self.done {
+            let _ = tx.send(status);
+        }
+    }
+}
+
+fn status_rank(status: &str) -> u8 {
+    match status {
+        "queued" => 0,
+        "forwarded" => 1,
+        "cancelled" | "failed" => 2,
+        "partial" => 3,
+        "text" | "full" => 4,
+        _ => 0,
+    }
+}
+
 #[derive(Default)]
 pub struct Playback {
     events: Vec<(Arc<Database>, i64, bool)>,
@@ -682,6 +724,8 @@ pub struct Playback {
     delivered_tail: Option<String>,
     chat_text: bool,
     done: Vec<std::sync::mpsc::Sender<&'static str>>,
+    settle: Vec<SettleCallback>,
+    remote_receipt: Option<&'static str>,
     result: Option<&'static str>,
 }
 
@@ -695,6 +739,29 @@ impl Playback {
         }
         rx
     }
+
+    pub fn status(&self) -> &'static str {
+        self.result
+            .or(self.remote_receipt)
+            .unwrap_or("queued")
+    }
+
+    pub fn settlement(&self) -> Option<PlaybackSettlement> {
+        let status = self.result?;
+        Some(PlaybackSettlement {
+            status,
+            first: self.first,
+            tail: self.tail,
+            confirmed_text: self.confirmed_text(),
+            chat_text: self.chat_text,
+        })
+    }
+
+    pub fn on_settle(&mut self, cb: SettleCallback) -> Option<PlaybackSettlement> {
+        self.settle.push(cb);
+        self.settlement()
+    }
+
     pub fn link(&mut self, db: Arc<Database>, id: i64, follow: bool) {
         if let Some(status) = self.beat_status(follow) {
             self.write(&db, id, follow, status, None);
@@ -771,20 +838,66 @@ impl Playback {
         }
     }
 
-    fn finish(&mut self, status: &'static str) {
+    fn finish_with_notify(&mut self, status: &'static str) -> PlaybackNotify {
         if self.result.is_some() {
-            return;
+            return PlaybackNotify::default();
+        }
+        let effective = if status == "forwarded" {
+            self.remote_receipt.unwrap_or(status)
+        } else {
+            status
+        };
+        self.result = Some(effective);
+        for (db, id, follow) in &self.events {
+            let already_settled = if *follow { self.tail } else { self.first };
+            if already_settled.is_none() || (already_settled == Some("forwarded") && status_rank(effective) > status_rank("forwarded")) {
+                self.write(db, *id, *follow, effective, None);
+            }
+        }
+        let settlement = self.settlement();
+        let callbacks = self.settle.clone();
+        let done = self.done.drain(..).map(|tx| (tx, effective)).collect();
+        PlaybackNotify { callbacks, settlement, done }
+    }
+
+    #[cfg(test)]
+    fn finish(&mut self, status: &'static str) {
+        self.finish_with_notify(status).dispatch();
+    }
+
+    pub(crate) fn apply_remote_receipt(&mut self, status: &'static str) -> (Option<&'static str>, PlaybackNotify) {
+        if self.remote_receipt.is_none_or(|prev| status_rank(status) > status_rank(prev)) {
+            self.remote_receipt = Some(status);
+        }
+        let Some(current) = self.result else {
+            return (self.remote_receipt, PlaybackNotify::default());
+        };
+        // Only forwarded (unconfirmed remote) playback can be resolved or upgraded by late receipts;
+        // already-confirmed playback never regresses.
+        if current != "forwarded" && status_rank(status) <= status_rank(current) {
+            return (Some(current), PlaybackNotify::default());
+        }
+        if current != "forwarded" && matches!(current, "cancelled" | "failed" | "full" | "text") {
+            return (Some(current), PlaybackNotify::default());
         }
         self.result = Some(status);
         for (db, id, follow) in &self.events {
-            let already_settled = if *follow { self.tail } else { self.first };
-            if already_settled.is_none() {
+            let cur_beat = if *follow { self.tail } else { self.first };
+            if cur_beat.is_none_or(|b| b == "forwarded" || status_rank(status) > status_rank(b)) {
+                if *follow {
+                    self.tail = Some(status);
+                } else {
+                    self.first = Some(status);
+                }
                 self.write(db, *id, *follow, status, None);
             }
         }
-        for sender in self.done.drain(..) {
-            let _ = sender.send(status);
-        }
+        let notify = PlaybackNotify {
+            callbacks: self.settle.clone(),
+            settlement: self.settlement(),
+            done: self.done.drain(..).map(|tx| (tx, status)).collect(),
+        };
+        (Some(status), notify)
     }
 }
 
@@ -1056,6 +1169,7 @@ pub struct VoiceOutPipeline {
     on_done: Mutex<Option<UtteranceDoneCallback>>,
     rt_handle: tokio::runtime::Handle,
     current: Mutex<Option<UtteranceHandle>>,
+    recent_playbacks: Mutex<VecDeque<(i64, Arc<Mutex<Playback>>)>>,
     last_cancelled: AtomicI64,
     last_heard: Arc<Mutex<VecDeque<(i64, String, String)>>>,
     dispatched_tts_clauses: Mutex<Vec<String>>,
@@ -1135,6 +1249,7 @@ impl VoiceOutPipeline {
             on_done: Mutex::new(None),
             rt_handle,
             current: Mutex::new(None),
+            recent_playbacks: Mutex::new(VecDeque::with_capacity(32)),
             last_cancelled: AtomicI64::new(0),
             last_heard: Arc::new(Mutex::new(VecDeque::new())),
             dispatched_tts_clauses: Mutex::new(Vec::new()),
@@ -1668,18 +1783,61 @@ impl VoiceOutPipeline {
     }
 
     pub fn playback(&self, turn: i64) -> Option<Arc<Mutex<Playback>>> {
-        self.current.lock().as_ref()
+        if let Some(pb) = self
+            .current
+            .lock()
+            .as_ref()
             .filter(|cur| cur.turn_id == turn && cur.voiced)
             .map(|cur| cur.playback.clone())
+        {
+            return Some(pb);
+        }
+        self.recent_playbacks
+            .lock()
+            .iter()
+            .rev()
+            .find(|(tid, _)| *tid == turn)
+            .map(|(_, pb)| Arc::clone(pb))
     }
 
     pub fn playback_state(&self, turn: i64) -> &'static str {
-        let guard = self.current.lock();
-        match guard.as_ref().filter(|c| c.turn_id == turn) {
-            Some(cur) if cur.voiced => cur.playback.lock().result.unwrap_or("queued"),
-            Some(_) => "text",
-            None => "cancelled",
+        {
+            let guard = self.current.lock();
+            if let Some(cur) = guard.as_ref().filter(|c| c.turn_id == turn) {
+                return if cur.voiced {
+                    cur.playback.lock().status()
+                } else {
+                    "text"
+                };
+            }
         }
+        if let Some(pb) = self.playback(turn) {
+            return pb.lock().status();
+        }
+        "cancelled"
+    }
+
+    pub fn record_remote_receipt(
+        &self,
+        turn: i64,
+        played: bool,
+        samples: u64,
+        is_final: bool,
+    ) -> Option<&'static str> {
+        if !is_final && !played {
+            return None;
+        }
+        let target = if played {
+            "full"
+        } else if samples > 0 {
+            "partial"
+        } else {
+            "failed"
+        };
+        let pb = self.playback(turn)?;
+        let (status, notify) = pb.lock().apply_remote_receipt(target);
+        notify.dispatch();
+        status
     }
 
     pub fn turn_cancelled(&self, turn: i64) -> bool {
@@ -2407,18 +2565,22 @@ impl VoiceOutPipeline {
             }
             return;
         };
-        let mut guard = self.current.lock();
-        if let Some(ref mut cur) = *guard {
-            if cur.turn_id == turn.id && !cur.stream_ended {
-                if let Some(ref tx) = cur.sent_tx {
-                    if tx.send(Some(SynthClause::PreSynthedFollowBeat(pre))).is_ok() {
-                        cur.enqueued_clauses += 1;
-                    } else {
-                        cur.playback.lock().finish("failed");
+        let mut fail_notify = PlaybackNotify::default();
+        {
+            let mut guard = self.current.lock();
+            if let Some(ref mut cur) = *guard {
+                if cur.turn_id == turn.id && !cur.stream_ended {
+                    if let Some(ref tx) = cur.sent_tx {
+                        if tx.send(Some(SynthClause::PreSynthedFollowBeat(pre))).is_ok() {
+                            cur.enqueued_clauses += 1;
+                        } else {
+                            fail_notify = cur.playback.lock().finish_with_notify("failed");
+                        }
                     }
                 }
             }
         }
+        fail_notify.dispatch();
     }
 
     /// Returns the exact spoken text prefix actually played out to the audio sink for `turn_id`
@@ -2538,20 +2700,24 @@ impl VoiceOutPipeline {
                 cur.cancel.store(true, Ordering::SeqCst);
                 cur.wake_cancel.send_replace(());
                 let was_done = cur.audio_done.swap(true, Ordering::SeqCst);
-                if !was_done {
+                let notify = if !was_done {
                     self.last_cancelled.store(cur.turn_id, Ordering::Release);
                     crate::engines::timing::mark(cur.turn_id, "cancel", "");
-                    cur.playback.lock().finish("cancelled");
+                    let n = cur.playback.lock().finish_with_notify("cancelled");
                     self.sink.cancel_turn(cur.turn_id);
-                }
+                    n
+                } else {
+                    PlaybackNotify::default()
+                };
                 // Removal and stop belong to the same output; a late cancel after unlock must not stop the next turn.
                 self.sink.stop();
                 self.aec_ring.lock().clear_source(AecRefSource::VoicePlayback);
-                (cur, was_done)
+                (cur, was_done, notify)
             })
         };
-        let interrupted_id = current.as_ref().map(|(cur, _)| cur.turn_id);
-        let interrupted = if let Some((mut cur, was_done)) = current {
+        let interrupted_id = current.as_ref().map(|(cur, _, _)| cur.turn_id);
+        let interrupted = if let Some((mut cur, was_done, notify)) = current {
+            notify.dispatch();
             cur.bilingual_sync.mark_aborted();
             cur.follow_beat_pre_synth.take();
             if !was_done {
@@ -3382,15 +3548,16 @@ impl VoiceOutPipeline {
                     }
                 });
             }
-            {
+            let notify = {
                 let mut delivery = receipt.lock();
                 if result == "partial" && tail_drained && !delivered_tail.is_empty()
                     && !cancel.load(Ordering::Acquire) && !device_failed.get() && !no_receipt
                 {
                     delivery.delivered_tail = Some(delivered_tail);
                 }
-                delivery.finish(result);
-            }
+                delivery.finish_with_notify(result)
+            };
+            notify.dispatch();
             crate::engines::timing::mark(meta.turn_id, "output_end", result);
             sidechain_play.clear();
             drop(speech_guard);
@@ -3409,7 +3576,8 @@ impl VoiceOutPipeline {
         });
 
         if synth_spawned.is_err() || play_spawned.is_err() {
-            playback.lock().finish("failed");
+            let notify = playback.lock().finish_with_notify("failed");
+            notify.dispatch();
             audio_done.store(true, Ordering::SeqCst);
         }
 
@@ -3657,6 +3825,14 @@ impl VoiceOutPipeline {
             None
         };
         self.dispatched_tts_clauses.lock().clear();
+        if voiced {
+            let mut recent = self.recent_playbacks.lock();
+            recent.retain(|(tid, _)| *tid != turn.id);
+            if recent.len() >= 32 {
+                recent.pop_front();
+            }
+            recent.push_back((turn.id, Arc::clone(&playback)));
+        }
         let split_lang = tts_opts.lock().text_lang.clone();
         *self.current.lock() = Some(UtteranceHandle {
             playback,
@@ -3809,9 +3985,10 @@ impl ReplySink for VoiceOutPipeline {
             } else {
                 None
             };
+            let mut end_notify = PlaybackNotify::default();
             if !defer_done_to_audio {
                 if let Some(status) = immediate_played {
-                    cur.playback.lock().finish(status);
+                    end_notify = cur.playback.lock().finish_with_notify(status);
                     crate::engines::timing::mark(turn.id, "output_end", status);
                 }
                 let display = cur.bilingual_sync.state.lock().complete();
@@ -3843,8 +4020,9 @@ impl ReplySink for VoiceOutPipeline {
                     self.bus.post(Topic::Reply, payload);
                 }
             }
-            (turn.id, final_text, immediate_played)
+            (turn.id, final_text, immediate_played, end_notify)
         };
+        done_payload.3.dispatch();
         if !flushed.is_empty() {
             self.dispatched_tts_clauses.lock().extend(flushed);
         }

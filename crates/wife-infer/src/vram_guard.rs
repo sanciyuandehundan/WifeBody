@@ -9,6 +9,19 @@ use anyhow::{bail, Result};
 #[cfg(not(cpu_only))]
 use crate::vmm::{VmmPool, VMM_CHUNK_BYTES};
 
+pub const DAILY_FREE_BYTES: usize = 1 << 30;
+pub const GAME_FREE_BYTES: usize = 8 << 30;
+
+/// Only the allocations replaced by a tier switch. Dense weights and other
+/// fixed allocations remain charged against the driver's live free counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierResidency {
+    pub mapped_bytes: usize,
+    pub daily_bytes: usize,
+    pub game_bytes: usize,
+    pub in_game: bool,
+}
+
 pub const GAME_MAX_ACTIVE_TOKENS: usize = 32_768;
 pub const DAILY_MAX_ACTIVE_TOKENS: usize = 131_072;
 pub const DAILY_SLOT_CTX: usize = DAILY_MAX_ACTIVE_TOKENS;

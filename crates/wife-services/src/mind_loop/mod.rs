@@ -6,5 +6,6 @@
 pub mod characters;
 pub mod continuous_mind;
 pub mod external_attention;
+mod inbox;
 pub mod schedulers;
 pub mod subconscious;

@@ -1188,6 +1188,10 @@ impl BrainClient for WifeBrainKernel {
         self.switch_language_pair(lang, his)
     }
 
+    fn tier_residency(&self) -> Option<wife_infer::vram_guard::TierResidency> {
+        Some(self.brain.try_lock()?.gpu_runner.as_ref()?.tier_residency())
+    }
+
     fn set_vram_mode(&self, game_mode: bool) -> Result<(), String> {
         let t0 = Instant::now();
         let target = if game_mode {
@@ -3618,9 +3622,10 @@ with open(r"{}", "wb") as f:
         assert!(is_foreground_dialogue_task("vision"));
         assert!(is_foreground_dialogue_task("vision_ja"));
         assert!(is_foreground_dialogue_task("blind"));
-        assert_eq!(TaskId::dialogue("ja", false, false).0, "speech_ja");
-        assert_eq!(TaskId::dialogue("ja", true, false).0, "blind");
-        assert_eq!(TaskId::dialogue("ja", false, true).0, "vision");
+        use wife_infer::w4m::DialogueVisual;
+        assert_eq!(TaskId::dialogue("ja", DialogueVisual::default()).0, "speech_ja");
+        assert_eq!(TaskId::dialogue("ja", DialogueVisual { requested: true, seen: false }).0, "blind_ja");
+        assert_eq!(TaskId::dialogue("ja", DialogueVisual { requested: false, seen: true }).0, "vision_ja");
         let mut task_plan = plan.clone();
         for id in ["speech_ja", "vision", "blind"] {
             task_plan.task_bitmasks.insert(TaskId(id.into()), vec![[1; 4]; 41]);

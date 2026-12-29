@@ -22,8 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar, Mutex};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use wife_core::bus::Topic;
+use wife_mind::daily_slices;
 use wife_mind::life;
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::snapshot::BeatMode;
@@ -33,7 +34,7 @@ use crate::mind_loop::continuous_mind::{
 };
 use crate::mind_loop::subconscious::SubconsciousAttention;
 use crate::senses::spatiotemporal::SenseDomain;
-use crate::senses::world_state::{LiveWorld, SensoryPulse};
+use crate::senses::world_state::{Activation, LiveWorld, OwnedPulse, SensoryPulse};
 
 fn unix_now() -> f64 {
     SystemTime::now()
@@ -44,33 +45,46 @@ fn unix_now() -> f64 {
 
 #[derive(Debug, Clone)]
 struct WakeItem {
+    owner: Option<Arc<Activation>>,
     kind: String,
     reason: String,
     urgent: bool,
 }
 
-enum TurnWork {
-    UserVoice {
-        text: String,
-        opts: UserInputOptions,
-    },
-    Proactive {
-        req: ProactiveTurnRequest,
-        relax_factor: f32,
-    },
+struct PendingProactive {
+    owner: Arc<Activation>,
+    req: ProactiveTurnRequest,
+    relax_factor: f32,
 }
 
-/// Live `SubconsciousAttention` event-loop pump subscribed to `LiveWorld::subscribe()`.
-/// Routes:
-/// - `SensoryPulse::BargeIn` -> IMMEDIATE `<1 ms` `ContinuousMind::interrupt_active_turn(None)`
-///   when `verified` OR `!policy.voiceprint_check` (never blocked behind active turns!).
-/// - `SensoryPulse::PartialAsr` -> live `Topic::VoicePartial` + speculative ASR prefill.
-/// - `SensoryPulse::VoiceprintEnrolled` -> `Topic::Notify { kind: "voiceprint_enrolled", .. }`.
-/// - `SensoryPulse::UserVoice` -> dedicated non-blocking turn worker (`handle_user_input`).
-/// - All pulses -> dedicated subconscious absorb worker -> non-blocking proactive turn dispatch.
+#[derive(Default)]
+struct CoalescedProactiveSlot {
+    pending: Mutex<Option<PendingProactive>>,
+    notify: Notify,
+}
+
+impl CoalescedProactiveSlot {
+    fn push(&self, item: PendingProactive) {
+        *self.pending.lock() = Some(item);
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> Option<PendingProactive> {
+        self.pending.lock().take()
+    }
+}
+
+/// Live `SubconsciousAttention` event-loop pump subscribed to `LiveWorld`:
+/// - `world.subscribe_voice()`: dedicated bounded reliable queue for finalized `UserVoice`
+///   with observable backpressure (never displaced by proactive wakes or broadcast lag!).
+/// - `world.subscribe_owned()`: low-latency broadcast stream for `BargeIn`, `PartialAsr`,
+///   `RefinedAsr`, privacy pulses, and sensory absorption.
+/// - `CoalescedProactiveSlot`: coalesces proactive wakes cleanly so they never starve voice.
 pub struct SubconsciousPump {
     stop: Arc<AtomicBool>,
+    world: Arc<LiveWorld>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    voice_worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SubconsciousPump {
@@ -81,75 +95,137 @@ impl SubconsciousPump {
         rt_handle: &tokio::runtime::Handle,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let (turn_tx, mut turn_rx) = mpsc::channel::<TurnWork>(16);
-        let (absorb_tx, mut absorb_rx) = mpsc::channel::<SensoryPulse>(64);
+        let proactive_slot = Arc::new(CoalescedProactiveSlot::default());
+        let (absorb_tx, mut absorb_rx) = mpsc::channel::<OwnedPulse>(64);
 
-        // 1. Dedicated turn worker: executes blocking GPU/TTS turns off the pulse pump!
-        let stop_turn = Arc::clone(&stop);
-        let cm_turn = Arc::clone(&mind_loop);
-        let sub_turn = Arc::clone(&subconscious);
-        let turn_task = rt_handle.spawn(async move {
-            while !stop_turn.load(Ordering::Acquire) {
-                let Some(work) = turn_rx.recv().await else {
-                    break;
-                };
-                if stop_turn.load(Ordering::Acquire) {
-                    break;
+        // 1. Dedicated reliable final-user-voice worker bound to `world.subscribe_voice()`.
+        let voice_rx = world.subscribe_voice();
+        let stop_voice = Arc::clone(&stop);
+        let cm_voice = Arc::clone(&mind_loop);
+        let voice_worker = std::thread::Builder::new()
+            .name("wife-final-voice-worker".into())
+            .spawn(move || {
+                while let Ok(owned) = voice_rx.recv() {
+                    if stop_voice.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !owned.owner.is_current() {
+                        continue;
+                    }
+                    let SensoryPulse::UserVoice {
+                        timing,
+                        text,
+                        alt_hint,
+                        prosody,
+                        route,
+                        ..
+                    } = owned.pulse
+                    else {
+                        continue;
+                    };
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let _ = cm_voice.voice_out().publish_voice_subtitle(
+                        &text,
+                        None,
+                        true,
+                        &owned.owner.character_id,
+                    );
+                    let mut opts = UserInputOptions {
+                        route,
+                        voice: true,
+                        input_kind: InputKind::Voice,
+                        voice_timing: timing,
+                        alt_hint,
+                        prosody,
+                        recipient: Some(owned.owner.character_id.clone()),
+                        character_activation_epoch: Some(owned.owner.character_activation_epoch),
+                        ..Default::default()
+                    };
+                    if cm_voice.voice_out().requires_voice_confirm(false) {
+                        cm_voice.stage_pending_voice(text, opts);
+                    } else {
+                        opts.attach_camera = true;
+                        let _ = cm_voice.handle_user_input(&text, opts);
+                    }
                 }
-                let cm = Arc::clone(&cm_turn);
-                let sub = Arc::clone(&sub_turn);
-                let _ = tokio::task::spawn_blocking(move || match work {
-                    TurnWork::UserVoice { text, opts } => {
-                        let _ = cm.handle_user_input(&text, opts);
+            })
+            .ok();
+
+        // 2. Coalesced proactive turn worker (never starves or blocks finalized user speech).
+        let stop_proactive = Arc::clone(&stop);
+        let cm_proactive = Arc::clone(&mind_loop);
+        let sub_proactive = Arc::clone(&subconscious);
+        let slot_proactive = Arc::clone(&proactive_slot);
+        let proactive_task = rt_handle.spawn(async move {
+            while !stop_proactive.load(Ordering::Acquire) {
+                slot_proactive.notify.notified().await;
+                while let Some(work) = slot_proactive.take() {
+                    if stop_proactive.load(Ordering::Acquire) {
+                        break;
                     }
-                    TurnWork::Proactive { req, relax_factor } => {
+                    if !work.owner.is_current() {
+                        continue;
+                    }
+                    let cm = Arc::clone(&cm_proactive);
+                    let sub = Arc::clone(&sub_proactive);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let mut req = work.req;
+                        req.expected_owner = Some(work.owner);
                         if cm.run_proactive_turn(req).is_ok() {
-                            sub.relax_tension(relax_factor);
+                            sub.relax_tension(work.relax_factor);
                         }
-                    }
-                })
-                .await;
+                    })
+                    .await;
+                }
             }
         });
 
-        // 2. Dedicated subconscious absorption worker: runs embeddings/recall without stalling BargeIn!
+        // 3. Dedicated subconscious absorption worker: runs embeddings/recall without stalling BargeIn!
         let stop_abs = Arc::clone(&stop);
         let sub_abs = Arc::clone(&subconscious);
         let cm_abs = Arc::clone(&mind_loop);
-        let turn_tx_abs = turn_tx.clone();
+        let slot_abs = Arc::clone(&proactive_slot);
         let absorb_task = rt_handle.spawn(async move {
             while !stop_abs.load(Ordering::Acquire) {
-                let Some(pulse) = absorb_rx.recv().await else {
+                let Some(owned) = absorb_rx.recv().await else {
                     break;
                 };
                 if stop_abs.load(Ordering::Acquire) {
                     break;
                 }
+                if !owned.owner.is_current() {
+                    continue;
+                }
                 let sub = Arc::clone(&sub_abs);
                 let cm = Arc::clone(&cm_abs);
-                let tx = turn_tx_abs.clone();
+                let slot = Arc::clone(&slot_abs);
                 let _ = tokio::task::spawn_blocking(move || {
-                    absorb_and_maybe_wake(&sub, &cm, pulse, &tx);
+                    absorb_and_maybe_wake(&sub, &cm, owned, &slot);
                 })
                 .await;
             }
         });
 
-        // 3. Non-blocking `<1 ms` pulse pump loop: NEVER `.await`s blocking turns or embeddings!
+        // 4. Non-blocking `<1 ms` pulse pump loop: NEVER `.await`s blocking turns or embeddings!
         let stop_pump = Arc::clone(&stop);
-        let mut rx = world.subscribe();
+        let mut rx = world.subscribe_owned();
         let pump_task = rt_handle.spawn(async move {
             while !stop_pump.load(Ordering::Acquire) {
                 match rx.recv().await {
-                    Ok(pulse) => {
+                    Ok(owned) => {
                         if stop_pump.load(Ordering::Acquire) {
                             break;
+                        }
+                        if !owned.owner.is_current() {
+                            continue;
                         }
                         handle_pulse_nonblocking(
                             &subconscious,
                             &mind_loop,
-                            pulse,
-                            &turn_tx,
+                            owned,
+                            &proactive_slot,
                             &absorb_tx,
                         );
                     }
@@ -163,14 +239,20 @@ impl SubconsciousPump {
 
         Self {
             stop,
-            tasks: Mutex::new(vec![pump_task, absorb_task, turn_task]),
+            world,
+            tasks: Mutex::new(vec![pump_task, absorb_task, proactive_task]),
+            voice_worker: Mutex::new(voice_worker),
         }
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.world.close_voice_queue();
         for h in self.tasks.lock().drain(..) {
             h.abort();
+        }
+        if let Some(h) = self.voice_worker.lock().take() {
+            let _ = h.join();
         }
     }
 }
@@ -184,31 +266,29 @@ impl Drop for SubconsciousPump {
 fn handle_pulse_nonblocking(
     sub: &SubconsciousAttention,
     cm: &Arc<ContinuousMind>,
-    pulse: SensoryPulse,
-    turn_tx: &mpsc::Sender<TurnWork>,
-    absorb_tx: &mpsc::Sender<SensoryPulse>,
+    owned: OwnedPulse,
+    proactive_slot: &CoalescedProactiveSlot,
+    absorb_tx: &mpsc::Sender<OwnedPulse>,
 ) {
+    if !owned.owner.is_current() {
+        return;
+    }
     let now = unix_now();
-    match &pulse {
+    match &owned.pulse {
         SensoryPulse::BargeIn { .. } => {
-            // P1-1: MicVoiceSense is the sole emitter of `SensoryPulse::BargeIn` and NEVER emits
-            // it without passing either `verify_barge_in_tail` (when desktop/phone voiceprints and
-            // embedder are active) or the 12-frame anti-echo `SustainedBargeInProbe` (when un-enrolled
-            // or embedder absent under default `PreferencePolicy::default().voiceprint_check == true`).
             let _ = cm.interrupt_active_turn(None);
-            let _ = sub.absorb_pulse(&pulse, None, None, now);
+            let _ = sub.absorb_pulse(&owned.pulse, None, None, now);
             return;
         }
         SensoryPulse::PartialAsr {
             utterance_id, text, ..
         } => {
-            if !text.trim().is_empty() {
-                let char_id = cm.active_mind().character.id.clone();
+            if !text.trim().is_empty() && owned.owner.is_current() {
                 let _ = cm.voice_out().publish_voice_subtitle(
                     text,
                     Some(*utterance_id as i64),
                     false,
-                    &char_id,
+                    &owned.owner.character_id,
                 );
                 cm.speculative_prefill_asr(text);
             }
@@ -219,14 +299,16 @@ fn handle_pulse_nonblocking(
             refined_text,
             ..
         } => {
-            // Repair the latest matching user turn in the active character's event/memory DB
-            // without re-triggering a duplicate brain reply.
-            let active = cm.active_mind();
-            if let Err(e) = active
-                .db
-                .repair_recent_user_event_text(draft_text, refined_text)
-            {
-                tracing::debug!("RefinedAsr DB repair skipped: {e}");
+            if let Ok(_commit) = owned.owner.commit() {
+                let (cur_owner, active) = cm.active_snapshot();
+                if Arc::ptr_eq(&cur_owner, &owned.owner) {
+                    if let Err(e) = active
+                        .db
+                        .repair_recent_user_event_text(draft_text, refined_text)
+                    {
+                        tracing::debug!("RefinedAsr DB repair skipped: {e}");
+                    }
+                }
             }
             return;
         }
@@ -236,15 +318,14 @@ fn handle_pulse_nonblocking(
             ok,
             ..
         } => {
-            if *ok {
-                let char_id = cm.active_mind().character.id.clone();
+            if *ok && owned.owner.is_current() {
                 cm.bus().post(
                     Topic::Notify,
                     json!({
                         "kind": "voiceprint_enrolled",
                         "slot_index": slot_index,
                         "sample_count": sample_count,
-                        "character_id": char_id,
+                        "character_id": owned.owner.character_id,
                     }),
                 );
             }
@@ -256,15 +337,15 @@ fn handle_pulse_nonblocking(
             third_person_detected: true,
             ..
         } => {
-            // Fast-path immediate lock-free `set_live_emotion` shift even mid-utterance (single evaluation).
-            let snap = sub.absorb_pulse(&pulse, None, None, now);
-            if snap.should_wake_conscious() && !cm.is_busy() {
+            let snap = sub.absorb_pulse(&owned.pulse, None, None, now);
+            if snap.should_wake_conscious() && !cm.is_busy() && owned.owner.is_current() {
                 let reason = if !snap.third_person_reason.is_empty() {
                     snap.third_person_reason.clone()
                 } else {
-                    pulse_reason(&pulse)
+                    pulse_reason(&owned.pulse)
                 };
-                let _ = turn_tx.try_send(TurnWork::Proactive {
+                proactive_slot.push(PendingProactive {
+                    owner: Arc::clone(&owned.owner),
                     req: ProactiveTurnRequest {
                         beat_mode: BeatMode::Silent,
                         trigger_note: reason.clone(),
@@ -273,73 +354,52 @@ fn handle_pulse_nonblocking(
                         attach_screen: false,
                         route: None,
                         voice: false,
+                        ..Default::default()
                     },
                     relax_factor: 0.25,
                 });
             }
             return;
         }
-        SensoryPulse::UserVoice {
-            timing,
-            text,
-            alt_hint,
-            prosody,
-            route,
-            ..
-        } => {
-            if !text.trim().is_empty() {
-                let char_id = cm.active_mind().character.id.clone();
-                let _ = cm
-                    .voice_out()
-                    .publish_voice_subtitle(text, None, true, &char_id);
-                let mut opts = UserInputOptions {
-                    route: route.clone(),
-                    voice: true,
-                    input_kind: InputKind::Voice,
-                    voice_timing: *timing,
-                    alt_hint: alt_hint.clone(),
-                    prosody: prosody.clone(),
-                    ..Default::default()
-                };
-                if cm.voice_out().requires_voice_confirm(false) {
-                    cm.stage_pending_voice(text.clone(), opts);
-                } else {
-                    opts.attach_camera = true;
-                    let _ = turn_tx.try_send(TurnWork::UserVoice {
-                        text: text.clone(),
-                        opts,
-                    });
-                }
-            }
-            let _ = absorb_tx.try_send(pulse);
+        SensoryPulse::UserVoice { .. } => {
+            // Final UserVoice turn execution is owned reliably by `world.subscribe_voice()`;
+            // broadcast pump only forwards to subconscious absorption.
+            let _ = absorb_tx.try_send(owned);
             return;
         }
         _ => {}
     }
 
-    let _ = absorb_tx.try_send(pulse);
+    let _ = absorb_tx.try_send(owned);
 }
 
 fn absorb_and_maybe_wake(
     sub: &SubconsciousAttention,
     cm: &ContinuousMind,
-    pulse: SensoryPulse,
-    turn_tx: &mpsc::Sender<TurnWork>,
+    owned: OwnedPulse,
+    proactive_slot: &CoalescedProactiveSlot,
 ) {
+    if !owned.owner.is_current() {
+        return;
+    }
     let now = unix_now();
-    let active = cm.active_mind();
-    let is_user_voice = matches!(pulse, SensoryPulse::UserVoice { .. });
-    let snap = sub.absorb_pulse(&pulse, Some(&active.db), Some(&active.memory), now);
-    if is_user_voice {
+    let (cur_owner, active) = cm.active_snapshot();
+    if !Arc::ptr_eq(&cur_owner, &owned.owner) {
+        return;
+    }
+    let is_user_voice = matches!(owned.pulse, SensoryPulse::UserVoice { .. });
+    let snap = sub.absorb_pulse(&owned.pulse, Some(&active.db), Some(&active.memory), now);
+    if is_user_voice || !owned.owner.is_current() {
         return;
     }
     if snap.should_wake_conscious() && !cm.is_busy() {
-        let is_st_pulse = matches!(pulse, SensoryPulse::SpatiotemporalChange { .. });
+        let is_st_pulse = matches!(owned.pulse, SensoryPulse::SpatiotemporalChange { .. });
         if is_st_pulse {
             let selection = cm.evaluate_proactive_attention(now);
             if selection.proactive_wake.should_wake {
                 let wake = selection.proactive_wake;
-                let _ = turn_tx.try_send(TurnWork::Proactive {
+                proactive_slot.push(PendingProactive {
+                    owner: Arc::clone(&owned.owner),
                     req: ProactiveTurnRequest {
                         beat_mode: wake.beat_mode,
                         trigger_note: wake.trigger_note,
@@ -348,6 +408,7 @@ fn absorb_and_maybe_wake(
                         attach_screen: wake.attach_screen,
                         route: None,
                         voice: wake.beat_mode != BeatMode::Silent,
+                        ..Default::default()
                     },
                     relax_factor: 0.25,
                 });
@@ -359,28 +420,30 @@ fn absorb_and_maybe_wake(
         } else if let Some(hit) = snap.last_proust_hit.clone() {
             format!("memory_flash: {hit}")
         } else {
-            pulse_reason(&pulse)
+            pulse_reason(&owned.pulse)
         };
         let beat_mode = if snap.privacy_guarded {
             BeatMode::Silent
         } else {
             BeatMode::Proactive
         };
-        let _ = turn_tx.try_send(TurnWork::Proactive {
+        proactive_slot.push(PendingProactive {
+            owner: Arc::clone(&owned.owner),
             req: ProactiveTurnRequest {
                 beat_mode,
                 trigger_note: reason.clone(),
                 reason,
                 attach_camera: matches!(
-                    pulse,
+                    owned.pulse,
                     SensoryPulse::CameraFrame { .. } | SensoryPulse::CameraGlance { .. }
                 ),
                 attach_screen: matches!(
-                    pulse,
+                    owned.pulse,
                     SensoryPulse::ScreenFrame { .. } | SensoryPulse::ScreenChanged { .. }
                 ),
                 route: None,
                 voice: !snap.privacy_guarded,
+                ..Default::default()
             },
             relax_factor: 0.25,
         });
@@ -421,6 +484,7 @@ fn pulse_reason(pulse: &SensoryPulse) -> String {
 /// Real bounded proactive/thinking scheduler responding to `wake(kind, reason, urgent)`,
 /// bedtime checks, and periodic inner life.
 pub struct ThinkingScheduler {
+    mind_loop: Arc<ContinuousMind>,
     enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     queue: Arc<(Mutex<VecDeque<WakeItem>>, Condvar)>,
@@ -433,6 +497,7 @@ impl ThinkingScheduler {
         let stop = Arc::new(AtomicBool::new(false));
         let queue = Arc::new((Mutex::new(VecDeque::<WakeItem>::new()), Condvar::new()));
 
+        let mind_w = Arc::clone(&mind_loop);
         let enabled_c = Arc::clone(&enabled);
         let stop_c = Arc::clone(&stop);
         let queue_c = Arc::clone(&queue);
@@ -459,12 +524,15 @@ impl ThinkingScheduler {
                     let now = unix_now();
                     if now - last_bedtime >= 30.0 {
                         last_bedtime = now;
-                        let _ = mind_loop.bedtime_tick(now);
+                        let _ = mind_w.bedtime_tick(now);
                     }
                     if let Some(wake) = item {
-                        if wake.urgent || !mind_loop.is_busy() {
+                        if wake.owner.as_ref().is_some_and(|o| !o.is_current()) {
+                            continue;
+                        }
+                        if wake.urgent || !mind_w.is_busy() {
                             let trigger = format!("[{}] {}", wake.kind, wake.reason);
-                            let _ = mind_loop.run_proactive_turn(ProactiveTurnRequest {
+                            let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
                                 beat_mode: BeatMode::Proactive,
                                 trigger_note: trigger,
                                 reason: wake.kind,
@@ -472,19 +540,21 @@ impl ThinkingScheduler {
                                 attach_screen: false,
                                 route: None,
                                 voice: true,
+                                pending_care: None,
+                                expected_owner: wake.owner,
                             });
                         }
                     } else {
-                        // Check due threads / own-life offers organically when idle.
-                        let active = mind_loop.active_mind();
+                        // Check due threads / pinned care / own-life offers organically when idle.
+                        let (owner, active) = mind_w.active_snapshot();
                         let policy = PreferencePolicy::from_db(&active.db);
-                        let local_hour = mind_loop.local_hour_at(now);
-                        let user_state = mind_loop.world().active_user_state();
-                        if !mind_loop.is_busy() && now - mind_loop.last_turn_at() >= 60.0 {
+                        let local_hour = mind_w.local_hour_at(now);
+                        let user_state = mind_w.world().active_user_state();
+                        if !mind_w.is_busy() && now - mind_w.last_turn_at() >= 60.0 {
                             let due = active.threads.due(Some(now), true);
                             if let Some(th) = due.first() {
                                 let note = life::due_trigger(th);
-                                let _ = mind_loop.run_proactive_turn(ProactiveTurnRequest {
+                                let outcome = mind_w.run_proactive_turn(ProactiveTurnRequest {
                                     beat_mode: BeatMode::Proactive,
                                     trigger_note: note,
                                     reason: "due_thread".into(),
@@ -492,15 +562,41 @@ impl ThinkingScheduler {
                                     attach_screen: false,
                                     route: None,
                                     voice: true,
+                                    pending_care: None,
+                                    expected_owner: Some(Arc::clone(&owner)),
                                 });
-                                active.threads.mark_asked(&[th.id], Some(now));
+                                if outcome.is_ok_and(|o| !o.interrupted && matches!(o.played.as_str(), "full" | "text")) {
+                                    if let Ok(_commit) = owner.commit() {
+                                        active.threads.mark_asked(&[th.id], Some(now));
+                                    }
+                                }
                             } else if policy.allows_proactive(&user_state, local_hour) {
-                                if let Some(offer) =
+                                let tz_offset = active.tz.local_minus_utc();
+                                if let Some(care) = daily_slices::peek_pending_care_followup(
+                                    &active.db,
+                                    now,
+                                    tz_offset,
+                                    2700,
+                                ) {
+                                    let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
+                                        beat_mode: BeatMode::Proactive,
+                                        trigger_note: care.text.clone(),
+                                        reason: "pinned_care".into(),
+                                        attach_camera: false,
+                                        attach_screen: false,
+                                        route: None,
+                                        voice: true,
+                                        pending_care: Some(care),
+                                        expected_owner: Some(Arc::clone(&owner)),
+                                    });
+                                } else if let Some(offer) =
                                     life::PersonalActivity::pending(&active.db, now, policy.her_life_enabled)
                                 {
                                     if offer.available(now) {
-                                        offer.considered(&active.db, now);
-                                        let _ = mind_loop.run_proactive_turn(ProactiveTurnRequest {
+                                        if let Ok(_commit) = owner.commit() {
+                                            offer.considered(&active.db, now);
+                                        }
+                                        let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
                                             beat_mode: BeatMode::Proactive,
                                             trigger_note: offer.describe(),
                                             reason: "her_life".into(),
@@ -508,13 +604,15 @@ impl ThinkingScheduler {
                                             attach_screen: false,
                                             route: None,
                                             voice: true,
+                                            pending_care: None,
+                                            expected_owner: Some(Arc::clone(&owner)),
                                         });
                                     }
                                 } else {
-                                    let selection = mind_loop.evaluate_proactive_attention(now);
+                                    let selection = mind_w.evaluate_proactive_attention(now);
                                     if selection.proactive_wake.should_wake {
                                         let wake = selection.proactive_wake;
-                                        let _ = mind_loop.run_proactive_turn(ProactiveTurnRequest {
+                                        let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
                                             beat_mode: wake.beat_mode,
                                             trigger_note: wake.trigger_note,
                                             reason: wake.reason,
@@ -522,6 +620,8 @@ impl ThinkingScheduler {
                                             attach_screen: wake.attach_screen,
                                             route: None,
                                             voice: wake.beat_mode != BeatMode::Silent,
+                                            pending_care: None,
+                                            expected_owner: Some(owner),
                                         });
                                     }
                                 }
@@ -533,6 +633,7 @@ impl ThinkingScheduler {
             .ok();
 
         Self {
+            mind_loop,
             enabled,
             stop,
             queue,
@@ -550,11 +651,13 @@ impl ThinkingScheduler {
     }
 
     pub fn wake(&self, kind: &str, reason: &str, urgent: bool) {
+        let owner = self.mind_loop.activation();
         let mut q = self.queue.0.lock();
         if q.len() >= 16 {
             q.pop_front();
         }
         q.push_back(WakeItem {
+            owner: Some(owner),
             kind: kind.to_string(),
             reason: reason.to_string(),
             urgent,
@@ -581,6 +684,7 @@ impl Drop for ThinkingScheduler {
 
 /// Real bounded background scheduler for `going_on` continuations and `early` speculative checks.
 pub struct BoundedLoopScheduler {
+    mind_loop: Arc<ContinuousMind>,
     enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     queue: Arc<(Mutex<VecDeque<WakeItem>>, Condvar)>,
@@ -589,36 +693,56 @@ pub struct BoundedLoopScheduler {
 
 impl BoundedLoopScheduler {
     pub fn start_going_on(mind_loop: Arc<ContinuousMind>, initial_enabled: bool) -> Self {
-        Self::spawn_worker("wife-going-on-scheduler", initial_enabled, Duration::from_secs(20), move |wake| {
-            let Some(item) = wake else {
-                return;
-            };
-            if mind_loop.is_busy() {
-                return;
-            }
-            let _ = mind_loop.run_proactive_turn(ProactiveTurnRequest {
-                beat_mode: BeatMode::Continue,
-                trigger_note: item.reason,
-                reason: item.kind,
-                attach_camera: false,
-                attach_screen: false,
-                route: None,
-                voice: true,
-            });
-        })
+        let cm = Arc::clone(&mind_loop);
+        Self::spawn_worker(
+            mind_loop,
+            "wife-going-on-scheduler",
+            initial_enabled,
+            Duration::from_secs(20),
+            move |wake| {
+                let Some(item) = wake else {
+                    return;
+                };
+                if item.owner.as_ref().is_some_and(|o| !o.is_current()) || cm.is_busy() {
+                    return;
+                }
+                let _ = cm.run_proactive_turn(ProactiveTurnRequest {
+                    beat_mode: BeatMode::Continue,
+                    trigger_note: item.reason,
+                    reason: item.kind,
+                    attach_camera: false,
+                    attach_screen: false,
+                    route: None,
+                    voice: true,
+                    pending_care: None,
+                    expected_owner: item.owner,
+                });
+            },
+        )
     }
 
     pub fn start_early(mind_loop: Arc<ContinuousMind>, initial_enabled: bool) -> Self {
-        Self::spawn_worker("wife-early-scheduler", initial_enabled, Duration::from_secs(30), move |wake| {
-            if let Some(item) = wake {
-                if !item.reason.trim().is_empty() && !mind_loop.is_busy() {
-                    mind_loop.speculative_prefill_asr(&item.reason);
+        let cm = Arc::clone(&mind_loop);
+        Self::spawn_worker(
+            mind_loop,
+            "wife-early-scheduler",
+            initial_enabled,
+            Duration::from_secs(30),
+            move |wake| {
+                if let Some(item) = wake {
+                    if item.owner.as_ref().is_some_and(|o| !o.is_current()) {
+                        return;
+                    }
+                    if !item.reason.trim().is_empty() && !cm.is_busy() {
+                        cm.speculative_prefill_asr(&item.reason);
+                    }
                 }
-            }
-        })
+            },
+        )
     }
 
     fn spawn_worker<F>(
+        mind_loop: Arc<ContinuousMind>,
         name: &str,
         initial_enabled: bool,
         tick: Duration,
@@ -658,6 +782,7 @@ impl BoundedLoopScheduler {
             .ok();
 
         Self {
+            mind_loop,
             enabled,
             stop,
             queue,
@@ -675,11 +800,13 @@ impl BoundedLoopScheduler {
     }
 
     pub fn wake(&self, kind: &str, reason: &str, urgent: bool) {
+        let owner = self.mind_loop.activation();
         let mut q = self.queue.0.lock();
         if q.len() >= 8 {
             q.pop_front();
         }
         q.push_back(WakeItem {
+            owner: Some(owner),
             kind: kind.to_string(),
             reason: reason.to_string(),
             urgent,

@@ -170,6 +170,7 @@ class Her:
         self.client: Client | None = None
         self.name, self.awake, self.away, self.voiceprints = "", None, False, 0
         self.character = ""
+        self.character_activation_epoch: int | None = None
         self.ui_lang = ""
         self._role_revision = 0
         self.avatar_id = ""
@@ -431,9 +432,15 @@ class Her:
         return state
 
     def _role(self) -> dict:
-        return {"her": self.name, "character": self.character}
+        role = {"her": self.name, "character": self.character}
+        if self.character_activation_epoch is not None:
+            role["character_activation_epoch"] = self.character_activation_epoch
+        return role
 
     def _matches_role(self, item: dict) -> bool:
+        if "character_activation_epoch" in item and self.character_activation_epoch is not None:
+            if item["character_activation_epoch"] != self.character_activation_epoch:
+                return False
         if item.get("character"):
             return item["character"] == self.character
         return not item.get("her") or item["her"] == self.name
@@ -693,19 +700,9 @@ class Her:
                 return self._got(phone, item)
             text = heard_text
             phone.transcribed[item["id"]] = text
-        seen = []
-        photo_unavailable = False
+        photo_bytes = None
         if kind == "photo":
-            try:
-                resp = await asyncio.to_thread(client.request, "see", {"about": _MSG["photo_about"], **self._recipient(role)},
-                                               upload=unb64(item["jpeg"]), timeout=60)
-                raw_text = resp.get("text") if isinstance(resp, dict) else ""
-                desc = (raw_text or "").strip()
-                photo_unavailable = not bool(desc)
-                seen = [_MSG["photo_seen_fmt"].format(desc=desc) if desc else _MSG["photo_seen_empty"]]
-            except WifeError:
-                photo_unavailable = True
-                seen = [_MSG["photo_seen_unavailable"]]
+            photo_bytes = unb64(item["jpeg"])
             text = _MSG["photo_prefix"] + str(item.get("text") or "")
         elif kind != "voice":
             text = str(item.get("text") or "").strip()
@@ -735,14 +732,25 @@ class Her:
                 await self._resubscribe()
             if not self.awake or not self._matches_role(role) or self.client is not client:
                 return
-            result = await asyncio.to_thread(client.request, "input", {
+            payload = {
                 "text": text, "msg_id": item["id"], "session": phone.device.dev.hex(),
                 **({"t": item["t"]} if type(item.get("t")) is int and item["t"] > 0 else {}),
                 **({"character": role["character"]} if role.get("character") else {}),
+                **({"character_activation_epoch": role["character_activation_epoch"]}
+                   if role.get("character_activation_epoch") is not None else {}),
                 "input_type": kind if kind in ("voice", "photo") else "text",
-                **({"photo_unavailable": True} if photo_unavailable else {}),
-                "present": live, "voice": voiced, "wait": True, **({"seen": seen} if seen else {})},
-                timeout=TURN_SECONDS)
+                "present": live, "voice": voiced, "wait": True,
+            }
+            if kind == "photo":
+                payload["about"] = _MSG["photo_about"]
+                result = await asyncio.to_thread(
+                    client.request, "mobile.photo", payload,
+                    upload=photo_bytes, timeout=TURN_SECONDS,
+                )
+            else:
+                result = await asyncio.to_thread(
+                    client.request, "input", payload, timeout=TURN_SECONDS,
+                )
         finally:
             self._asking = None
             if bed_live:
@@ -1330,11 +1338,17 @@ class Her:
 
     def _sync_health(self, health: dict, before: dict) -> None:
         character = str(health.get("character") or "")
-        switched = self.character != character
+        raw_epoch = health.get("character_activation_epoch")
+        epoch = raw_epoch if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) else None
+        switched = self.character != character or (
+            epoch is not None and self.character_activation_epoch is not None and epoch != self.character_activation_epoch
+        )
         if switched:
             self._drop_pending_voice()
         self.name = health.get("name") or ""
         self.character = character
+        if epoch is not None:
+            self.character_activation_epoch = epoch
         self.sleep_supported = bool(health.get("mobile_sleep"))
         if "ui_lang" in health:
             ui_lang = self._normalize_ui_lang(health.get("ui_lang"))

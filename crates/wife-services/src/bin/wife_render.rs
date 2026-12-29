@@ -784,9 +784,13 @@ fn render_with_ctx(
 
     let visual_seen = req.photo_seen || req.screen_seen || (req.visual_requested && assembled.emitted_revisions.iter()
         .any(|(slot, _)| matches!(slot, wife_mind::slots::SlotId::ScreenVision | wife_mind::slots::SlotId::CameraScene)));
-    let route = wife_infer::TaskId::dialogue(her_lang.code(), req.visual_requested, visual_seen);
+    let route = wife_infer::TaskId::dialogue(her_lang.code(), wife_infer::w4m::DialogueVisual {
+        requested: req.visual_requested,
+        seen: visual_seen,
+    });
     Ok(RenderResponse {
-        task_id: if route.0.starts_with("speech_") { "speech".to_owned() } else { route.0 },
+        // The exported protocol indexes task families independently of locale.
+        task_id: route.0.strip_suffix(&format!("_{}", her_lang.code())).unwrap_or(&route.0).to_owned(),
         messages,
         role_card: assembled.system_l3,
         effective_senses: json!({

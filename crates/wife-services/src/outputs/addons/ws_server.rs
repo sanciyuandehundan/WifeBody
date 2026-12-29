@@ -14,7 +14,7 @@
 //! - NEVER returns fake `{"accepted": true}` on unavailable/dropped RPCs: returns explicit `503`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -183,20 +183,133 @@ struct PendingUpload {
     started_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RelayStreamState {
+    peer_id: u64,
+    delivery: Delivery,
+    samples: u64,
+    finalized: bool,
+}
+
+#[derive(Default)]
+struct RelayTurnState {
+    streams: HashMap<u64, RelayStreamState>,
+    delivery: Option<Delivery>,
+    samples_played: u64,
+}
+
+impl RelayTurnState {
+    fn recompute_delivery(&mut self) -> Delivery {
+        if self.delivery == Some(Delivery::Played) {
+            return Delivery::Played;
+        }
+        if !self.streams.is_empty() {
+            if self.streams.values().any(|s| s.delivery == Delivery::Played) {
+                self.delivery = Some(Delivery::Played);
+                return Delivery::Played;
+            }
+            if self.streams.values().all(|s| s.finalized && matches!(s.delivery, Delivery::Failed | Delivery::Skipped)) {
+                self.delivery = Some(Delivery::Failed);
+                return Delivery::Failed;
+            }
+        }
+        self.delivery.unwrap_or(Delivery::Forwarded)
+    }
+}
+
 #[derive(Default)]
 struct RelayPlayback {
-    turns: Mutex<HashMap<i64, Delivery>>,
+    turns: Mutex<HashMap<i64, RelayTurnState>>,
 }
 
 impl RelayPlayback {
-    fn mark_forwarded(&self, turn_id: i64) {
-        self.turns.lock().insert(turn_id, Delivery::Forwarded);
+    fn mark_forwarded(&self, turn_id: i64, stream_id: u64, peer_id: u64) {
+        let mut turns = self.turns.lock();
+        let entry = turns.entry(turn_id).or_default();
+        entry.streams.insert(
+            stream_id,
+            RelayStreamState {
+                peer_id,
+                delivery: Delivery::Forwarded,
+                samples: 0,
+                finalized: false,
+            },
+        );
+        if entry.delivery.is_none() {
+            entry.delivery = Some(Delivery::Forwarded);
+        }
+    }
+
+    fn record_result(
+        &self,
+        turn_id: i64,
+        stream_id: Option<u64>,
+        played: bool,
+        samples: u64,
+        is_final: bool,
+    ) -> (Delivery, u64, bool) {
+        let mut turns = self.turns.lock();
+        let entry = turns.entry(turn_id).or_default();
+        entry.samples_played = entry.samples_played.max(samples);
+        let next = if played {
+            Delivery::Played
+        } else if is_final {
+            Delivery::Failed
+        } else {
+            Delivery::Forwarded
+        };
+        if let Some(sid) = stream_id {
+            if let Some(st) = entry.streams.get_mut(&sid) {
+                st.samples = st.samples.max(samples);
+                if st.delivery != Delivery::Played {
+                    st.delivery = next;
+                }
+                if is_final || played {
+                    st.finalized = true;
+                }
+            }
+        } else if entry.delivery != Some(Delivery::Played) && (played || is_final) {
+            entry.delivery = Some(next);
+        }
+        let delivery = entry.recompute_delivery();
+        let all_done = entry.streams.is_empty()
+            || entry.streams.values().all(|s| s.finalized);
+        let total_samples = entry.samples_played;
+        if all_done && delivery != Delivery::Forwarded && turns.len() > 64 {
+            turns.retain(|_, v| v.delivery == Some(Delivery::Forwarded));
+        }
+        (delivery, total_samples, all_done)
+    }
+
+    fn disconnect_peer(&self, peer_id: u64) -> Vec<(i64, u64)> {
+        let mut failed_turns = Vec::new();
+        let mut turns = self.turns.lock();
+        for (&turn_id, entry) in turns.iter_mut() {
+            let mut touched = false;
+            for st in entry.streams.values_mut() {
+                if st.peer_id == peer_id && !st.finalized {
+                    st.finalized = true;
+                    if st.delivery != Delivery::Played {
+                        st.delivery = Delivery::Failed;
+                    }
+                    touched = true;
+                }
+            }
+            if touched && entry.delivery != Some(Delivery::Played) {
+                let d = entry.recompute_delivery();
+                if matches!(d, Delivery::Failed | Delivery::Skipped) {
+                    failed_turns.push((turn_id, entry.samples_played));
+                }
+            }
+        }
+        failed_turns
     }
 
     fn finish(&self, turn_id: i64, _cancel: &AtomicBool) -> Delivery {
-        self.turns
-            .lock()
-            .remove(&turn_id)
+        let turns = self.turns.lock();
+        turns
+            .get(&turn_id)
+            .and_then(|t| t.delivery)
             .unwrap_or(Delivery::Forwarded)
     }
 
@@ -239,12 +352,11 @@ pub struct AddonApiServer {
     next_peer_id: AtomicU64,
     next_stream_id: AtomicU64,
     _inbound_tx: AddonInboundTx,
-    stream_turns: Mutex<HashMap<u64, i64>>,
+    stream_turns: Mutex<HashMap<u64, (i64, u64)>>,
     tts_pending: Mutex<HashMap<(u64, String), oneshot::Sender<()>>>,
     relay_playback: RelayPlayback,
     last_sensory_gates: Mutex<Value>,
     last_ui_lang: Mutex<String>,
-    recent_msg_replies: Mutex<VecDeque<(String, Value)>>,
     away_state: RwLock<bool>,
     shutdown_flag: Arc<AtomicBool>,
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
@@ -297,7 +409,6 @@ impl AddonApiServer {
             relay_playback: RelayPlayback::default(),
             last_sensory_gates: Mutex::new(initial_gates),
             last_ui_lang: Mutex::new(initial_ui_lang),
-            recent_msg_replies: Mutex::new(VecDeque::new()),
             away_state: RwLock::new(false),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             stop_tx: Mutex::new(None),
@@ -378,7 +489,11 @@ impl AddonApiServer {
     }
 
     pub fn turn_id_for_stream(&self, stream_id: u64) -> Option<i64> {
-        self.stream_turns.lock().get(&stream_id).copied()
+        self.stream_turns.lock().get(&stream_id).map(|(tid, _)| *tid)
+    }
+
+    pub fn active_stream_count(&self) -> usize {
+        self.stream_turns.lock().len()
     }
 
     /// Registers an active per-request TTS cancellation hook fired by `"tts.cancel"`.
@@ -670,8 +785,8 @@ impl AddonApiServer {
             let sid = self.next_stream_id();
             last_stream_id = Some(sid);
             if let Some(tid) = pkt.turn_id {
-                self.stream_turns.lock().insert(sid, tid);
-                self.relay_playback.mark_forwarded(tid);
+                self.stream_turns.lock().insert(sid, (tid, peer.peer_id));
+                self.relay_playback.mark_forwarded(tid, sid, peer.peer_id);
             }
             let out_session = if !pkt.session.is_empty() {
                 pkt.session.to_string()
@@ -744,10 +859,10 @@ impl AddonApiServer {
     pub fn finish_relay_turn(&self, turn_id: Option<i64>, completed: bool) {
         let mut cancelled_streams = Vec::new();
         if let Some(tid) = turn_id {
-            self.relay_playback.cancel(tid);
             if !completed {
+                self.relay_playback.cancel(tid);
                 let mut map = self.stream_turns.lock();
-                map.retain(|&sid, t| {
+                map.retain(|&sid, (t, _)| {
                     if *t == tid {
                         cancelled_streams.push(sid);
                         false
@@ -755,6 +870,12 @@ impl AddonApiServer {
                         true
                     }
                 });
+            } else {
+                let delivery = self.relay_playback.finish(tid, &AtomicBool::new(false));
+                if delivery != Delivery::Forwarded {
+                    self.stream_turns.lock().retain(|_, (t, _)| *t != tid);
+                    self.relay_playback.cancel(tid);
+                }
             }
         }
         if !completed {
@@ -1164,7 +1285,21 @@ impl AddonApiServer {
                 || peers.values().any(|p| p.addon_id() == addon_id);
             (!still_online).then_some(addon_id)
         };
+        let disconnected_turns = self.relay_playback.disconnect_peer(peer_id);
+        self.stream_turns.lock().retain(|_, (_, pid)| *pid != peer_id);
         if let Some(sink) = self.inbound_sink.read().clone() {
+            for (tid, samples) in disconnected_turns {
+                let _ = sink.on_audio_result(
+                    MOBILE_ADDON_ID,
+                    &json!({
+                        "turn_id": tid,
+                        "played": false,
+                        "samples": samples,
+                        "final": true,
+                        "disconnected": true,
+                    }),
+                );
+            }
             sink.on_mobile_peer_disconnected(peer_id);
             if let Some(ref addon_id) = disconnected_addon_id {
                 sink.on_addon_disconnected(addon_id);
@@ -1965,20 +2100,46 @@ impl AddonApiServer {
             }
             "audio-result" => {
                 let stream_id = body.get("id").and_then(Value::as_u64);
+                let played = body.get("played").and_then(Value::as_bool).unwrap_or(false);
+                let samples = body.get("samples").and_then(Value::as_u64).unwrap_or(0);
+                let is_final = body.get("final").and_then(Value::as_bool).unwrap_or(true);
                 let turn_id = body
                     .get("turn_id")
                     .and_then(Value::as_i64)
                     .or_else(|| stream_id.and_then(|sid| self.turn_id_for_stream(sid)));
+                let mut effective_played = played;
+                let mut effective_samples = samples;
+                let mut effective_final = is_final;
+                if let Some(tid) = turn_id {
+                    let (delivery, total_samples, all_done) = self.relay_playback.record_result(
+                        tid,
+                        stream_id,
+                        played,
+                        samples,
+                        is_final,
+                    );
+                    effective_played = delivery == Delivery::Played;
+                    effective_samples = total_samples;
+                    effective_final = is_final && all_done;
+                }
+                if is_final || played {
+                    if let Some(sid) = stream_id {
+                        self.stream_turns.lock().remove(&sid);
+                    }
+                }
                 let mut enriched = body.clone();
                 if let Some(obj) = enriched.as_object_mut() {
                     if let Some(tid) = turn_id {
                         obj.insert("turn_id".into(), json!(tid));
                     }
+                    obj.insert("played".into(), json!(effective_played));
+                    obj.insert("samples".into(), json!(effective_samples));
+                    obj.insert("final".into(), json!(effective_final));
                 }
                 if let Some(sink) = self.inbound_sink.read().clone() {
                     let _ = sink.on_audio_result(&current_aid, &enriched);
                 }
-                Ok(json!({ "ok": true, "turn_id": turn_id }))
+                Ok(json!({ "ok": true, "turn_id": turn_id, "played": effective_played }))
             }
             "action-result" => {
                 let sink = self.require_sink("action_result")?;
@@ -2077,15 +2238,7 @@ impl AddonApiServer {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("text".into(), json!(text));
                 }
-                let res = sink.on_user_message(&current_aid, &payload)?;
-                if let Some(msg_id) = body.get("msg_id").and_then(Value::as_str) {
-                    let mut recent = self.recent_msg_replies.lock();
-                    if recent.len() >= 64 {
-                        recent.pop_front();
-                    }
-                    recent.push_back((msg_id.to_string(), res.clone()));
-                }
-                Ok(res)
+                sink.on_user_message(&current_aid, &payload)
             }
             "mobile.photo" => {
                 let sink = self.require_sink("mobile_photo")?;
