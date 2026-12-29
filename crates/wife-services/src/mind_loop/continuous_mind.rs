@@ -423,6 +423,14 @@ pub struct ContinuousMindConfig {
     pub rt_handle: tokio::runtime::Handle,
 }
 
+struct AssembleTurnInput<'a> {
+    turn: &'a Turn,
+    beat_mode: BeatMode,
+    trigger_note: Option<&'a str>,
+    visual: &'a VisualInput,
+    images: Vec<BrainImageRef>,
+}
+
 struct AssembledTurnRequest {
     req: TurnRequest,
     her_lang: Lang,
@@ -1065,6 +1073,7 @@ impl ContinuousMind {
         };
         if st.epoch.tier != next {
             st.epoch.tier = next;
+            st.epoch_mutation_seq = st.epoch_mutation_seq.wrapping_add(1);
             st.epoch.save_to_db(&st.mind.db);
         }
     }
@@ -1757,12 +1766,15 @@ impl ContinuousMind {
     fn assemble_turn_request(
         &self,
         snap: &mut TurnSnapshot,
-        turn: &Turn,
-        beat_mode: BeatMode,
-        trigger_note: Option<&str>,
-        visual: &VisualInput,
-        images: Vec<BrainImageRef>,
+        input: AssembleTurnInput<'_>,
     ) -> AssembledTurnRequest {
+        let AssembleTurnInput {
+            turn,
+            beat_mode,
+            trigger_note,
+            visual,
+            images,
+        } = input;
         let now = unix_now();
         let mind = Arc::clone(&snap.mind);
         let policy = PreferencePolicy::from_db(&mind.db);
@@ -2053,11 +2065,13 @@ impl ContinuousMind {
         let assembled = loop {
             let candidate = self.assemble_turn_request(
                 &mut snap,
-                &turn,
-                beat_mode,
-                None,
-                &visual,
-                images.clone(),
+                AssembleTurnInput {
+                    turn: &turn,
+                    beat_mode,
+                    trigger_note: None,
+                    visual: &visual,
+                    images: images.clone(),
+                },
             );
             let mut st = self.state.lock();
             owner.check()?;
@@ -2147,11 +2161,13 @@ impl ContinuousMind {
         let assembled = loop {
             let candidate = self.assemble_turn_request(
                 &mut snap,
-                &turn,
-                beat_mode,
-                trigger_note,
-                &visual,
-                images.clone(),
+                AssembleTurnInput {
+                    turn: &turn,
+                    beat_mode,
+                    trigger_note,
+                    visual: &visual,
+                    images: images.clone(),
+                },
             );
             let mut st = self.state.lock();
             owner.check()?;
@@ -5968,6 +5984,120 @@ mod tests {
             turns.len(),
             2,
             "Turn 2 off-lock preparation must preserve Turn 1's concurrent async epoch commit"
+        );
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p1_2_set_context_tier_during_offlock_prep_is_never_overwritten() {
+        struct TierBarrierEmbedder {
+            armed: AtomicBool,
+            entered_tx: Mutex<Option<std_mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<std_mpsc::Receiver<()>>>,
+        }
+        impl crate::engines::traits::MultimodalEmbedder for TierBarrierEmbedder {
+            fn embed_texts(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+                if self.armed.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = self.entered_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().take() {
+                        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                }
+                Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+            }
+            fn embed_image_rgb(&self, _: &RgbFrame) -> anyhow::Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0])
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_p1_2_tier_race_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mind = make_test_mind(&tmp, "char_tier", "Aoi");
+        let bus = Bus::new();
+        let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: "ref.wav".into(),
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let brain = Arc::new(RecordingFollowBeatBrain {
+            reply_json: r#"{"inner_thought":"ok","voice":"Tier safe."}"#.to_string(),
+            delivered_commits: Mutex::new(Vec::new()),
+        });
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let embedder = Arc::new(TierBarrierEmbedder {
+            armed: AtomicBool::new(true),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let world = Arc::new(LiveWorld::new());
+        let sub = Arc::new(SubconsciousAttention::new(
+            Arc::clone(&world),
+            brain.clone() as Arc<dyn BrainClient>,
+            Some(embedder.clone() as Arc<dyn crate::engines::traits::MultimodalEmbedder>),
+            None,
+        ));
+        let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
+        let tool_ctx = ToolContext::default();
+        let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
+        let cm = Arc::new(ContinuousMind::new(ContinuousMindConfig {
+            mind: mind.clone(),
+            brain: brain.clone() as Arc<dyn BrainClient>,
+            world: Arc::clone(&world),
+            subconscious: sub,
+            outputs,
+            voice_out: voice,
+            bus: bus.clone(),
+            tools,
+            tool_ctx,
+            rt_handle: rt.handle().clone(),
+        }));
+        cm.set_his_lang(Lang::Ja);
+        assert_eq!(cm.context_tier(), ContextTier::Daily131K);
+
+        let cm_turn = Arc::clone(&cm);
+        let worker = std::thread::spawn(move || {
+            cm_turn
+                .handle_user_input(
+                    "tier switch check",
+                    UserInputOptions {
+                        voice: false,
+                        double_beat: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("turn must enter off-lock ExternalAttention preparation");
+
+        // Trigger async VRAM tier switch while turn is preparing outside self.state.lock().
+        cm.set_context_tier(true);
+        assert_eq!(cm.context_tier(), ContextTier::Game32K);
+
+        let _ = release_tx.send(());
+        let _outcome = worker.join().unwrap();
+        assert_eq!(
+            cm.context_tier(),
+            ContextTier::Game32K,
+            "off-lock turn preparation must not overwrite concurrent set_context_tier update"
         );
 
         bus.stop();
