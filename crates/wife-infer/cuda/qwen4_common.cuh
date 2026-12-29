@@ -255,6 +255,27 @@ __device__ __forceinline__ float dot_bitplane_q5_q8_1(
     return dw * fmaf(xb.d, static_cast<float>(dp), 2.0f * xb.neg8_d_sumq);
 }
 
+// Fast 96-bit (3x uint32 bitplanes) FixedQ3 (u = q + 4 in [0..7]) dot BlockQ8_1.
+// Carry-free bit-expand multiplier 0x00204081u places bits 0..3 at byte lanes 0..3 with 0 overlap!
+__device__ __forceinline__ float dot_fixed_q3_q8_1(
+    uint32_t b0, uint32_t b1, uint32_t b2, float dw, const BlockQ8_1& xb
+) {
+    constexpr uint32_t kExpand0 = 0x00204081u;
+    constexpr uint32_t kMask01 = 0x01010101u;
+    int dp = 0;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const int sh = g << 2;
+        uint32_t e0 = (((b0 >> sh) & 0x0Fu) * kExpand0) & kMask01;
+        uint32_t e1 = (((b1 >> sh) & 0x0Fu) * kExpand0) & kMask01;
+        uint32_t e2 = (((b2 >> sh) & 0x0Fu) * kExpand0) & kMask01;
+        int w = static_cast<int>(e0 | (e1 << 1) | (e2 << 2));
+        dp = __dp4a(w, xb.q[g], dp);
+    }
+    // Offset is -4 instead of -8 => 0.5 * neg8_d_sumq!
+    return dw * fmaf(xb.d, static_cast<float>(dp), 0.5f * xb.neg8_d_sumq);
+}
+
 // Safe 2-byte-aligned u32 load (for mixed even/odd Q6_K blocks in the same warp without divergence!).
 __device__ __forceinline__ uint32_t load_u32_a2(const uint8_t* p) {
     const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);

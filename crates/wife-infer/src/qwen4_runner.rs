@@ -1368,6 +1368,21 @@ pub struct DeviceMtpStep {
     pub verify_time: std::time::Duration,
 }
 
+/// Typed request bundle for `Qwen4GpuRunner::mtp_verify_step_stochastic_regional`
+/// (keeps non-`self` parameter count <= 5 and avoids positional bools).
+#[derive(Clone, Debug)]
+pub struct RegionalMtpVerifyRequest<'a> {
+    pub tokens: [u32; 2],
+    pub draft_probs: &'a [(u32, f32)],
+    pub task_name: &'a str,
+    pub steer_enabled: bool,
+    pub cvec_scales: [f32; 16],
+    pub lora_scales: [f32; 4],
+    pub sampling: &'a crate::sampler::EnhancedSamplingConfig,
+    pub history_prefix: &'a [u32],
+    pub region: crate::sampler::DecodeFieldRegion,
+}
+
 #[cfg(not(cpu_only))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Cursor {
@@ -1719,6 +1734,9 @@ pub struct Qwen4GpuRunner {
     stream: CudaStream,
     // Feeder must join before its source mirror and target allocations drop.
     game_cache: Option<GameCache>,
+    promoe_planner: crate::dma_pipeline::ProMoEDoubleBufferPlanner,
+    promoe_offload: Option<crate::dma_pipeline::ProMoECleanOffloadEngine>,
+    three_tier_plan: Option<crate::w4m::ThreeTierExpertPlan>,
     host_expert_mirror: PinnedMappedBuffer<u8>,
     memory:crate::vram_guard::VramGuard,
     strides:[u32;41],
@@ -2564,12 +2582,17 @@ impl Qwen4GpuRunner {
         }
 
         let vis_toks = crate::vision::VisionSpecialTokens::from_w4m(&w4m.header, &w4m.config_json);
+        let top_k_slots = cfg.top_k;
+        let three_tier_plan = w4m.three_tier_plan.clone();
         let mut runner=Self {
             cfg,
             stream,
             image_ids:[vis_toks.vision_start, vis_toks.image_pad, vis_toks.vision_end],
             base_digest:w4m.header.header_blake3,
             game_cache:None,
+            promoe_planner: crate::dma_pipeline::ProMoEDoubleBufferPlanner::new(top_k_slots),
+            promoe_offload: None,
+            three_tier_plan,
             host_expert_mirror,
             strides:w4m.layer_max_slab_bytes,
             slab_sizes:w4m.expert_index.iter().map(|e|e.byte_len as usize).collect(),
@@ -2752,6 +2775,7 @@ impl Qwen4GpuRunner {
         let inter = file.header.moe_intermediate as i32;
         let fixed_q4_len = unsafe { qwen4_fixed_slab_bytes(40, h_dim, inter) };
         let fixed_q5_len = unsafe { qwen4_fixed_slab_bytes(41, h_dim, inter) };
+        let fixed_q3_len = unsafe { qwen4_fixed_slab_bytes(42, h_dim, inter) };
 
         let mut offsets = vec![vec![None; n]; total_layers];
         let mut mirror_offsets = vec![vec![None; n]; total_layers];
@@ -2764,11 +2788,18 @@ impl Qwen4GpuRunner {
             let mut row = Vec::new();
             for &(id, _) in plan.layer_weighted_mass[l].iter().filter(|(e, _)| (*e as usize) < n) {
                 let e = id as usize;
+                if file.is_expert_pruned_dead(l, e) {
+                    bail!(
+                        "HARD INVARIANT VIOLATION: Tier-0 pruned dead expert ({l}, {e}) cannot appear in active union plan"
+                    );
+                }
                 let entry = file.expert_entry(l, e).context("missing expert")?;
                 let mlen = crate::w4m::align_up_usize(entry.byte_len as usize, 256);
                 let flen = match entry.codec {
                     20 | 30 => fixed_q4_len,
                     21 | 31 => fixed_q5_len,
+                    32 => fixed_q3_len,
+                    0 => bail!("Tier-0 pruned dead expert ({l}, {e}) cannot be loaded"),
                     other => bail!("unsupported expert codec {other} at ({l}, {e})"),
                 };
                 aligned_lens[l][e] = flen;
@@ -3386,10 +3417,14 @@ impl Qwen4GpuRunner {
         let mut slots = Vec::new();
         let mut table = vec![-1i16; depth * n];
         let mut bindings = Vec::with_capacity(depth);
+        let mut promoe_bindings = Vec::with_capacity(depth);
+        let mut max_stride = 256usize;
         let mut offset = 0usize;
         for (l, block) in self.blocks.iter().enumerate() {
             let stride = self.strides[l] as usize;
+            max_stride = max_stride.max(stride);
             let mut pinned = vec![0; n];
+            let mut clean_offload_allowed = [0u64; 4];
             let start = slots.len();
             for (e, off) in block.moe.offsets.iter().enumerate() {
                 if let Some(voff) = *off {
@@ -3399,22 +3434,48 @@ impl Qwen4GpuRunner {
                         continue;
                     }
                 }
-                if let Some(moff) = self.mirror_offsets[l][e] {
-                    pinned[e] = host + moff;
+                let is_tier0_dead = self
+                    .three_tier_plan
+                    .as_ref()
+                    .and_then(|p| p.tier_of(l, e))
+                    .is_some_and(crate::w4m::ExpertTier::is_pruned_dead);
+                if !is_tier0_dead {
+                    if let Some(moff) = self.mirror_offsets[l][e] {
+                        pinned[e] = host + moff;
+                        let w = e >> 6;
+                        if w < 4 {
+                            clean_offload_allowed[w] |= 1u64 << (e & 63);
+                        }
+                    }
                 }
             }
             layer_slots.push((start, (slots.len() - start) as i32));
             let base = lru.as_ptr().wrapping_add(offset);
             slots.extend((0..k_lru).map(|s| base.wrapping_add(s * stride) as u64));
             offset += k_lru * stride;
-            // Every layer receives a disjoint segment of exactly k_lru full slabs.
-            bindings.push(unsafe {
-                crate::dma_pipeline::make_feeder_layer_binding(
-                    k_lru, base as usize, stride, pinned, self.slab_sizes[l * n..(l + 1) * n].to_vec(),
-                )
+            let lens = self.slab_sizes[l * n..(l + 1) * n].to_vec();
+            promoe_bindings.push(crate::dma_pipeline::ProMoELayerOffloadBinding {
+                pinned_host_ptrs: pinned.clone(),
+                slab_byte_lens: lens.clone(),
+                clean_offload_allowed,
             });
+            // Every layer receives a disjoint segment of exactly k_lru full slabs.
+            bindings.push(
+                unsafe {
+                    crate::dma_pipeline::make_feeder_layer_binding(
+                        k_lru, base as usize, stride, pinned, lens,
+                    )
+                }
+                .with_clean_offload_mask(clean_offload_allowed),
+            );
         }
         debug_assert_eq!(offset, bytes);
+        self.promoe_planner.clear_banks();
+        self.promoe_offload = Some(crate::dma_pipeline::ProMoECleanOffloadEngine::new(
+            self.cfg.top_k,
+            max_stride,
+            promoe_bindings,
+        )?);
         self.game_cache = Some(GameCache {
             feeder: crate::dma_pipeline::DmaFeeder::start(0, depth, bindings)?,
             _lru: lru,
@@ -3624,6 +3685,7 @@ impl Qwen4GpuRunner {
             // From this point all failures must either restore the old feeder
             // and placement or mark the runner unusable.
             self.game_cache = None;
+            self.promoe_offload = None;
             // Preserve old layout/mirror metadata until new mapping AND GPU unpack succeed completely!
             let rollback_old = |this: &mut Self, next_opt: Option<&mut crate::vram_guard::VramGuard>, cause: &anyhow::Error| {
                 if let Some(n) = next_opt {
@@ -3733,6 +3795,7 @@ impl Qwen4GpuRunner {
                 .and_then(|_| if was_game && !new_nested_resident { self.bind_game_cache() } else { Ok(()) });
             if let Err(err) = finalize_res {
                 self.game_cache = None;
+                self.promoe_offload = None;
                 let mut failed_new = std::mem::replace(&mut self.memory, old_memory);
                 std::mem::swap(&mut self.memory.kv_pool, &mut failed_new.kv_pool);
                 self.host_expert_mirror = old_mirror;
@@ -3963,6 +4026,7 @@ impl Qwen4GpuRunner {
             }
         } else {
             // Snapshot Game DMA stats & timeout count before tearing down feeder.
+            self.promoe_offload = None;
             if let Some(cache) = self.game_cache.take() {
                 let s = cache.feeder.stats();
                 self.last_game_dma_stats.promote_batches += s.promote_batches;
@@ -4063,6 +4127,34 @@ impl Qwen4GpuRunner {
             spill_d2h_bytes: self.memory.spill_d2h_bytes,
             pending_archive_tokens: self.memory.pending_archive_tokens(),
         })
+    }
+
+    /// Use `blk.40` MTP draft lookahead expert predictions to asynchronously prefetch
+    /// Tier-2 clean Pinned-RAM slabs into the standby double-buffer staging bank.
+    /// Hard-enforces Tier-0 (`PrunedDead`) exclusion.
+    pub fn prefetch_mtp_tier2_experts(
+        &mut self,
+        layer: usize,
+        predicted_experts: &[i32],
+    ) -> Result<Vec<u16>> {
+        let Some(ref plan) = self.three_tier_plan else {
+            return Ok(Vec::new());
+        };
+        let issued = self
+            .promoe_planner
+            .enqueue_mtp_lookahead(layer, predicted_experts, plan)?;
+        if !issued.is_empty() {
+            if let Some(ref mut offload) = self.promoe_offload {
+                let bank = self.promoe_planner.standby_bank();
+                let slots: Vec<(usize, u16)> = issued.iter().copied().enumerate().collect();
+                let _ = offload.submit_tier2_async_h2d(layer, bank, &slots)?;
+            }
+        }
+        Ok(issued)
+    }
+
+    pub fn promoe_overlap_stats(&self) -> crate::dma_pipeline::ProMoEOverlapStats {
+        self.promoe_planner.stats
     }
 
     pub fn game_dma_stats(&self) -> (DmaFeederStats, u32) {
@@ -9154,6 +9246,128 @@ impl Qwen4GpuRunner {
         let probs = crate::sampler::distribution_from_logits(&draft_logits, sampling, history, None)?;
         let tok = crate::sampler::sample_from_probs(&probs, rng)?;
         Ok((tok, probs))
+    }
+
+    /// Execute one `blk.40` MTP draft step using `EnhancedSamplingConfig` (Min-P, DRY seq_breakers,
+    /// local EDT, Adaptive-LATB) so draft `q` and target `p` remain 100% transform-symmetric.
+    pub fn mtp_draft_next_token_enhanced(
+        &mut self,
+        token_id: u32,
+        task_name: &str,
+        sampling: &crate::sampler::EnhancedSamplingConfig,
+        rng: &mut crate::sampler::SamplerRng,
+        history: &[u32],
+    ) -> Result<(u32, Vec<(u32, f32)>)> {
+        sampling.validate()?;
+        self.launch_mtp_logits(token_id, task_name)?;
+        self.stream.sync()?;
+        self.sampling_stats.host_rows += 1;
+        let vocab = self.cfg.vocab_size;
+        let mut draft_logits = vec![0.0f32; vocab];
+        check_rt(
+            unsafe {
+                crate::cuda_ffi::cudaMemcpy(
+                    draft_logits.as_mut_ptr().cast(),
+                    self.d_mtp_logits.as_ptr().cast(),
+                    vocab * std::mem::size_of::<f32>(),
+                    crate::cuda_ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
+                )
+            },
+            "mtp_draft_logits_enhanced D2H",
+        )?;
+        let probs = crate::sampler::distribution_from_logits_enhanced(
+            &draft_logits,
+            sampling,
+            history,
+            None,
+        )?;
+        let tok = crate::sampler::sample_from_probs(&probs, rng)?;
+        Ok((tok, probs))
+    }
+
+    /// Regional `blk.40` MTP verification using `EnhancedSamplingConfig` + `DecodeFieldRegion`:
+    /// relaxes acceptance strictly inside invisible `inner_thought` while keeping `text`/`voice`/
+    /// `voice_kana`/`body` and JSON structure 100% strictly lossless.
+    pub fn mtp_verify_step_stochastic_regional(
+        &mut self,
+        req: &RegionalMtpVerifyRequest<'_>,
+        rng: &mut crate::sampler::SamplerRng,
+    ) -> Result<(Vec<u32>, u32, bool)> {
+        self.check_not_poisoned()?;
+        req.sampling.validate()?;
+        let tokens = &req.tokens;
+        let meta = self.cursor();
+        let backup = self.save_verify_state()?;
+        if let Err(err) = self.forward_tokens_graphed_noread(
+            tokens,
+            req.task_name,
+            req.steer_enabled,
+            &req.cvec_scales,
+            &req.lora_scales,
+        ) {
+            if let Err(rb_err) = self.restore_verify_state(meta, backup.as_ref()) {
+                self.poisoned = Some(format!(
+                    "regional verify forward failed ({err:#}); restore failed ({rb_err:#})"
+                ));
+                return Err(err.context(format!("restore_pre_verify failed: {rb_err:#}")));
+            }
+            return Err(err);
+        }
+        let mut hist = req.history_prefix.to_vec();
+        hist.push(tokens[0]);
+        let row0_res = self
+            .read_d_logits_row(0)
+            .and_then(|l0| {
+                crate::sampler::distribution_from_logits_enhanced(&l0, req.sampling, &hist, None)
+            })
+            .and_then(|p0| {
+                crate::sampler::speculative_accept_or_resample_regional(
+                    crate::sampler::RegionalSpeculativeInput {
+                        draft_tok: tokens[1],
+                        target_probs: &p0,
+                        draft_probs: req.draft_probs,
+                        region: req.region,
+                        relaxed: req.sampling.mtp_relaxed_inner_thought,
+                    },
+                    rng,
+                )
+            });
+        let (accepted_draft, next_from_row0) = match row0_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = self.restore_verify_state(meta, backup.as_ref());
+                return Err(err);
+            }
+        };
+        if !accepted_draft {
+            self.restore_verify_state(meta, backup.as_ref())?;
+            self.forward_tokens_graphed_noread(
+                &[tokens[0]],
+                req.task_name,
+                req.steer_enabled,
+                &req.cvec_scales,
+                &req.lora_scales,
+            )?;
+            if meta.valid && self.mtp_pos + 1 == self.seq_pos {
+                self.mtp_history_valid = true;
+            }
+            return Ok((vec![tokens[0]], next_from_row0, true));
+        }
+        hist.push(tokens[1]);
+        let row1_logits = self.read_d_logits_row(1)?;
+        let p1 = crate::sampler::distribution_from_logits_enhanced(
+            &row1_logits,
+            req.sampling,
+            &hist,
+            None,
+        )?;
+        let next_tok = crate::sampler::sample_from_probs(&p1, rng)?;
+        if meta.valid && !self.game && !self.branching && !self.isolated {
+            self.mtp_populate_kv_row(0, tokens[1], meta.mtp, meta.rope + 1, req.task_name)?;
+            self.mtp_pos = meta.mtp + 1;
+            self.mtp_history_valid = self.mtp_pos + 1 == self.seq_pos;
+        }
+        Ok((vec![tokens[0], tokens[1]], next_tok, false))
     }
 
     /// Requires an aligned Daily main cursor and two free positions.

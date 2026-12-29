@@ -158,6 +158,28 @@ pub struct Qwen4Projection {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub struct Qwen4ProMoESubsetIo {
+    pub x: *const f32,
+    pub top_weights: *const f32,
+    pub eff_ptrs: *const *const u8,
+    pub codebooks_lut: *const u8,
+    pub y_out: *mut f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen4ProMoESubsetParams {
+    pub slot_mask: u32,
+    pub unpack_first: i32,
+    pub overwrite: i32,
+    pub quantize_x: i32,
+    pub hidden: i32,
+    pub inter: i32,
+    pub top_k: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct Qwen4MoeWorkspace {
     pub h_act: *mut f32,
     pub y_tmp: *mut f32,
@@ -1198,6 +1220,13 @@ extern "C" {
         hidden: i32,
         inter: i32,
         top_k: i32,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_promoe_compute_subset_ws(
+        io: Qwen4ProMoESubsetIo,
+        ws: Qwen4MoeWorkspace,
+        params: Qwen4ProMoESubsetParams,
         stream: CudaStreamRaw,
     ) -> i32;
 

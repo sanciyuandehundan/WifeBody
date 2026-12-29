@@ -73,24 +73,54 @@ struct Qwen4MoeWorkspace {
     size_t unpack_stride;           // 256B-aligned max fixed slab size (2,015,488B for Q5)
 };
 
-// Fixed-length Scheme-alpha expert slab header (codec 40 = FixedQ4, 41 = BitplaneQ5).
+// Fixed-length Scheme-alpha expert slab header (codec 40 = FixedQ4, 41 = BitplaneQ5, 42 = FixedQ3).
 // `codec` sits at byte offset 42, IDENTICAL to ExpertSlabHeaderDev, so any slab pointer
 // can dispatch cleanly by reading offset 42 (compile-time verified via static_assert)!
 struct alignas(16) Qwen4FixedExpertHeader {
     uint32_t gu_scales_off;    // 64
     uint32_t gu_low4_off;      // align16(64 + 2*inter*(hidden/128)*2)
-    uint32_t gu_hi1_off;       // 0 for FixedQ4, align16(gu_low4_off + 2*inter*(hidden/32)*16) for BitplaneQ5
+    uint32_t gu_hi1_off;       // 0 for FixedQ4/FixedQ3, align16(gu_low4_off + 2*inter*(hidden/32)*16) for BitplaneQ5
     uint32_t dn_scales_off;    // align16(end of gu)
     uint32_t dn_low4_off;      // align16(dn_scales_off + hidden*(inter/128)*2)
-    uint32_t dn_hi1_off;       // 0 for FixedQ4, align16(dn_low4_off + hidden*(inter/32)*16) for BitplaneQ5
+    uint32_t dn_hi1_off;       // 0 for FixedQ4/FixedQ3, align16(dn_low4_off + hidden*(inter/32)*16) for BitplaneQ5
     uint32_t total_bytes;      // aligned up to 256B
     uint32_t _pad0[3];         // bytes 28..40
     uint16_t hidden;           // bytes 40..42
-    uint16_t codec;            // bytes 42..44 (40 = FixedQ4, 41 = BitplaneQ5) -- matches ExpertSlabHeader!
+    uint16_t codec;            // bytes 42..44 (40 = FixedQ4, 41 = BitplaneQ5, 42 = FixedQ3) -- matches ExpertSlabHeader!
     uint16_t inter;            // bytes 44..46
     uint16_t _pad1;            // bytes 46..48
     uint32_t reserved[4];      // bytes 48..64
 };
+
+// ProMoE out-of-order masked subset compute parameters (tier-1 resident phase vs tier-2 staged phase).
+struct Qwen4ProMoESubsetParams {
+    uint32_t slot_mask;     // bit k == 1 => execute top-k slot k
+    int unpack_first;       // non-zero => unpack compressed HuffQ3/Q4/Q5 slabs in slot_mask into ws.unpack_scratch
+    int overwrite;          // 1 => overwrite y_out (Tier-1 phase), 0 => accumulate into y_out (Tier-2 phase)
+    int quantize_x;         // 1 => quantize x -> ws.x_q8 before compute, 0 => reuse ws.x_q8
+    int hidden;
+    int inter;
+    int top_k;
+};
+
+// ProMoE out-of-order masked subset compute I/O pointers.
+struct Qwen4ProMoESubsetIo {
+    const float* x;
+    const float* top_weights;
+    const uint8_t* const* eff_ptrs;
+    const uint8_t* codebooks_lut;
+    float* y_out;
+};
+
+// ProMoE out-of-order subset MoE compute: executes ONLY top-k slots enabled in `params.slot_mask`.
+// Allows Tier-1 VRAM experts + Shared Expert to run on compute_stream while Tier-2 HuffQ3 slabs
+// stream asynchronously over PCIe 4.0 on copy_stream into the double-buffered staging slab.
+int qwen4_promoe_compute_subset_ws(
+    Qwen4ProMoESubsetIo io,
+    Qwen4MoeWorkspace ws,
+    Qwen4ProMoESubsetParams params,
+    cudaStream_t stream
+);
 
 // Exact byte size (256B aligned) of a Scheme-alpha fixed slab.
 size_t qwen4_fixed_slab_bytes(int codec, int hidden, int inter);

@@ -1266,6 +1266,40 @@ __device__ __forceinline__ float dot_huff_q5_magsign_row_fast(
     return acc;
 }
 
+__device__ __forceinline__ float dot_huff_q3_row_fast(
+    const uint8_t* __restrict__ huff_bytes,
+    const uint32_t* __restrict__ row_huff_offs,
+    const __half* __restrict__ scales,
+    const uint32_t* __restrict__ lut_smem,
+    const float* __restrict__ x,
+    int row,
+    int cols
+) {
+    const int n_groups = cols / GROUP_SIZE;
+    const __half* srow = scales + static_cast<size_t>(row) * n_groups;
+    FastU64BitReader br(huff_bytes, __ldg(&row_huff_offs[row]));
+    float acc = 0.0f;
+    for (int g = 0; g < n_groups; ++g) {
+        const float sc = __half2float(__ldg(&srow[g]));
+        const float4* xg4 = reinterpret_cast<const float4*>(x + g * GROUP_SIZE);
+        float gacc = 0.0f;
+        for (int i = 0; i < (GROUP_SIZE >> 2); ++i) {
+            br.ensure_28();
+            int q0 = static_cast<int>(br.next_huff_u32_unchecked(lut_smem)) - 4;
+            int q1 = static_cast<int>(br.next_huff_u32_unchecked(lut_smem)) - 4;
+            int q2 = static_cast<int>(br.next_huff_u32_unchecked(lut_smem)) - 4;
+            int q3 = static_cast<int>(br.next_huff_u32_unchecked(lut_smem)) - 4;
+            float4 xv = xg4[i];
+            gacc = fmaf(static_cast<float>(q0), xv.x, gacc);
+            gacc = fmaf(static_cast<float>(q1), xv.y, gacc);
+            gacc = fmaf(static_cast<float>(q2), xv.z, gacc);
+            gacc = fmaf(static_cast<float>(q3), xv.w, gacc);
+        }
+        acc = fmaf(gacc, sc, acc);
+    }
+    return acc;
+}
+
 __device__ __forceinline__ float dot_any_codec_row(
     uint16_t codec,
     const uint8_t* data,
@@ -1281,12 +1315,13 @@ __device__ __forceinline__ float dot_any_codec_row(
     if (codec == 20) return dot_marlin_w4_row(data, scales, x, row, cols);
     if (codec == 21) return dot_marlin_w5_row(data, scales, x, row, cols);
     if (codec == 30) return dot_huff_q4_row_fast(data, h_offs, scales, lut_smem, x, row, cols);
+    if (codec == 32) return dot_huff_q3_row_fast(data, h_offs, scales, lut_smem, x, row, cols);
     return dot_huff_q5_magsign_row_fast(data, sign_data, h_offs, s_offs, scales, lut_smem, x, row, cols);
 }
 
 // ===========================================================================
-// Scheme-Alpha Unbranching Fixed Layouts: FixedQ4 (codec=40) & BitplaneQ5 (codec=41)
-// 100% bit-exact GPU unpackers + uint4 + BlockQ8_1 __dp4a MoE kernels!
+// Scheme-Alpha Unbranching Fixed Layouts: FixedQ4 (40), BitplaneQ5 (41), FixedQ3 (42)
+// 100% bit-exact GPU unpackers + uint4/uint3 + BlockQ8_1 __dp4a MoE kernels!
 // ===========================================================================
 __host__ __device__ __forceinline__ size_t align_up_16(size_t v) { return (v + 15u) & ~size_t(15u); }
 __host__ __device__ __forceinline__ size_t align_up_256(size_t v) { return (v + 255u) & ~size_t(255u); }
@@ -1297,11 +1332,12 @@ __host__ __device__ __forceinline__ Qwen4FixedExpertHeader make_fixed_header(int
     const int gu_cols = hidden;
     const int dn_rows = hidden;
     const int dn_cols = inter;
+    const size_t blk_lo_bytes = (codec == 42) ? 12u : 16u;
     const size_t gu_sc_bytes = static_cast<size_t>(gu_rows) * (gu_cols / GROUP_SIZE) * 2u;
-    const size_t gu_lo_bytes = static_cast<size_t>(gu_rows) * (gu_cols / 32) * 16u;
+    const size_t gu_lo_bytes = static_cast<size_t>(gu_rows) * (gu_cols / 32) * blk_lo_bytes;
     const size_t gu_hi_bytes = (codec == 41) ? (static_cast<size_t>(gu_rows) * (gu_cols / 32) * 4u) : 0u;
     const size_t dn_sc_bytes = static_cast<size_t>(dn_rows) * (dn_cols / GROUP_SIZE) * 2u;
-    const size_t dn_lo_bytes = static_cast<size_t>(dn_rows) * (dn_cols / 32) * 16u;
+    const size_t dn_lo_bytes = static_cast<size_t>(dn_rows) * (dn_cols / 32) * blk_lo_bytes;
     const size_t dn_hi_bytes = (codec == 41) ? (static_cast<size_t>(dn_rows) * (dn_cols / 32) * 4u) : 0u;
 
     size_t off = 64u;
@@ -1410,6 +1446,27 @@ __device__ __forceinline__ void unpack_one_slab_row(
             dst_lo4_row[b] = pack_u32_low4_gemma(u);
             dst_hi1_row[b] = hi;
         }
+    } else if (src_codec == 32) {
+        // HuffQ3 -> FixedQ3 (3x uint32 bitplanes per 32 weights = 12 bytes per block).
+        uint32_t* dst_bp = reinterpret_cast<uint32_t*>(dst_lo4_row);
+        FastU64BitReader br(huff_data, __ldg(&h_offs[row]));
+        for (int b = 0; b < nb; ++b) {
+            uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
+#pragma unroll
+            for (int i = 0; i < 32; i += 4) {
+                br.ensure_28();
+                uint32_t s0 = br.next_huff_u32_unchecked(lut_smem) & 0x07u;
+                uint32_t s1 = br.next_huff_u32_unchecked(lut_smem) & 0x07u;
+                uint32_t s2 = br.next_huff_u32_unchecked(lut_smem) & 0x07u;
+                uint32_t s3 = br.next_huff_u32_unchecked(lut_smem) & 0x07u;
+                p0 |= ((s0 & 1u) << (i + 0)) | ((s1 & 1u) << (i + 1)) | ((s2 & 1u) << (i + 2)) | ((s3 & 1u) << (i + 3));
+                p1 |= (((s0 >> 1) & 1u) << (i + 0)) | (((s1 >> 1) & 1u) << (i + 1)) | (((s2 >> 1) & 1u) << (i + 2)) | (((s3 >> 1) & 1u) << (i + 3));
+                p2 |= (((s0 >> 2) & 1u) << (i + 0)) | (((s1 >> 2) & 1u) << (i + 1)) | (((s2 >> 2) & 1u) << (i + 2)) | (((s3 >> 2) & 1u) << (i + 3));
+            }
+            dst_bp[3 * b + 0] = p0;
+            dst_bp[3 * b + 1] = p1;
+            dst_bp[3 * b + 2] = p2;
+        }
     } else if (src_codec == 20) {
         const uint8_t* prow = huff_data + static_cast<size_t>(row) * (cols >> 1);
         for (int b = 0; b < nb; ++b) {
@@ -1458,12 +1515,12 @@ __device__ __forceinline__ void unpack_one_slab_cta(
 ) {
     const auto* hdr = reinterpret_cast<const ExpertSlabHeaderDev*>(src);
     const uint16_t sc = hdr->codec;
-    if (sc != 20 && sc != 21 && sc != 30 && sc != 31) return;
-    const int dst_codec = (sc == 20 || sc == 30) ? 40 : 41;
+    if (sc != 20 && sc != 21 && sc != 30 && sc != 31 && sc != 32) return;
+    const int dst_codec = (sc == 32) ? 42 : ((sc == 20 || sc == 30) ? 40 : 41);
     const Qwen4FixedExpertHeader fh = make_fixed_header(dst_codec, hidden, inter);
     const int tid = threadIdx.x;
 
-    if (sc == 30 || sc == 31) {
+    if (sc == 30 || sc == 31 || sc == 32) {
         const uint8_t* cb_src = codebooks_lut + static_cast<size_t>(hdr->codebook_id) * HUFF_LUT_SIZE;
         for (int i = tid; i < HUFF_LUT_SIZE; i += blockDim.x) lut_smem[i] = static_cast<uint32_t>(__ldg(&cb_src[i]));
         __syncthreads();
@@ -1474,6 +1531,7 @@ __device__ __forceinline__ void unpack_one_slab_cta(
     const int total_rows = gu_rows + dn_rows;
     const int nb_gu = hidden >> 5;
     const int nb_dn = inter >> 5;
+    const size_t blk_bytes = (dst_codec == 42) ? 12u : 16u;
 
     if (blockIdx.x == 0) {
         if (tid == 0) {
@@ -1496,7 +1554,7 @@ __device__ __forceinline__ void unpack_one_slab_cta(
     if (r < gu_rows) {
         const uint32_t* h_offs = reinterpret_cast<const uint32_t*>(src + hdr->gate_up_tile_offs_off);
         const uint32_t* s_offs = h_offs + gu_rows;
-        uint4* lo_row = reinterpret_cast<uint4*>(dst + fh.gu_low4_off) + static_cast<size_t>(r) * nb_gu;
+        uint4* lo_row = reinterpret_cast<uint4*>(dst + fh.gu_low4_off + static_cast<size_t>(r) * nb_gu * blk_bytes);
         uint32_t* hi_row = (dst_codec == 41)
             ? (reinterpret_cast<uint32_t*>(dst + fh.gu_hi1_off) + static_cast<size_t>(r) * nb_gu)
             : nullptr;
@@ -1506,7 +1564,7 @@ __device__ __forceinline__ void unpack_one_slab_cta(
         const int dr = r - gu_rows;
         const uint32_t* h_offs = reinterpret_cast<const uint32_t*>(src + hdr->down_tile_offs_off);
         const uint32_t* s_offs = h_offs + dn_rows;
-        uint4* lo_row = reinterpret_cast<uint4*>(dst + fh.dn_low4_off) + static_cast<size_t>(dr) * nb_dn;
+        uint4* lo_row = reinterpret_cast<uint4*>(dst + fh.dn_low4_off + static_cast<size_t>(dr) * nb_dn * blk_bytes);
         uint32_t* hi_row = (dst_codec == 41)
             ? (reinterpret_cast<uint32_t*>(dst + fh.dn_hi1_off) + static_cast<size_t>(dr) * nb_dn)
             : nullptr;
@@ -1542,7 +1600,7 @@ __global__ void unpack_huff_to_fixed_single_kernel(
     unpack_one_slab_cta(src, dst, codebooks_lut, lut_smem, hidden, inter);
 }
 
-// Runtime cold-miss unpack: ONLY runs on slabs whose effective_ptrs[k] is NOT already FixedQ4(40)/BitplaneQ5(41)!
+// Runtime cold-miss unpack: ONLY runs on slabs whose effective_ptrs[k] is NOT already FixedQ4(40)/BitplaneQ5(41)/FixedQ3(42)!
 // On all-VRAM-hit layers, every CTA exits immediately on line 3 in < 1 us!
 __global__ void unpack_cold_staging_to_fixed_kernel(
     const uint8_t** __restrict__ effective_ptrs,
@@ -1558,7 +1616,28 @@ __global__ void unpack_cold_staging_to_fixed_kernel(
     if (!src) return;
     const auto* hdr = reinterpret_cast<const ExpertSlabHeaderDev*>(src);
     const uint16_t sc = hdr->codec;
-    if (sc == 40 || sc == 41) return;
+    if (sc == 40 || sc == 41 || sc == 42) return;
+    uint8_t* dst = unpack_scratch + static_cast<size_t>(k) * unpack_stride;
+    unpack_one_slab_cta(src, dst, codebooks_lut, lut_smem, hidden, inter);
+}
+
+__global__ void unpack_cold_staging_masked_kernel(
+    const uint8_t* const* __restrict__ effective_ptrs,
+    uint8_t* __restrict__ unpack_scratch,
+    size_t unpack_stride,
+    const uint8_t* __restrict__ codebooks_lut,
+    uint32_t slot_mask,
+    int hidden,
+    int inter
+) {
+    __shared__ uint32_t lut_smem[HUFF_LUT_SIZE];
+    const int k = blockIdx.y;
+    if (((slot_mask >> k) & 1u) == 0u) return;
+    const uint8_t* src = effective_ptrs[k];
+    if (!src) return;
+    const auto* hdr = reinterpret_cast<const ExpertSlabHeaderDev*>(src);
+    const uint16_t sc = hdr->codec;
+    if (sc == 40 || sc == 41 || sc == 42) return;
     uint8_t* dst = unpack_scratch + static_cast<size_t>(k) * unpack_stride;
     unpack_one_slab_cta(src, dst, codebooks_lut, lut_smem, hidden, inter);
 }
@@ -1606,17 +1685,19 @@ __global__ void moe_gate_up_swiglu_q8_fixed_kernel(
     BlockQ8_1* __restrict__ h_q8_out, // [top_k, inter / 32]
     int hidden,
     int inter,
-    int top_k
+    int top_k,
+    uint32_t slot_mask = 0xFFFFFFFFu
 ) {
     extern __shared__ BlockQ8_1 s_x[];
     __shared__ float s_act[32];
 
     const int k = blockIdx.y;
+    if (((slot_mask >> k) & 1u) == 0u) return;
     const uint8_t* slab = eff_ptrs[k];
     if (!slab) return;
     if (unpack_scratch) {
         const auto* ch = reinterpret_cast<const Qwen4FixedExpertHeader*>(slab);
-        if (ch->codec != 40 && ch->codec != 41) {
+        if (ch->codec != 40 && ch->codec != 41 && ch->codec != 42) {
             slab = unpack_scratch + static_cast<size_t>(k) * unpack_stride;
         }
     }
@@ -1630,8 +1711,11 @@ __global__ void moe_gate_up_swiglu_q8_fixed_kernel(
     __syncthreads();
 
     const auto* fh = reinterpret_cast<const Qwen4FixedExpertHeader*>(slab);
-    const bool is_q5 = (fh->codec == 41);
+    const uint16_t fcodec = fh->codec;
+    const bool is_q5 = (fcodec == 41);
+    const bool is_q3 = (fcodec == 42);
     const uint4* gu_lo4 = reinterpret_cast<const uint4*>(slab + fh->gu_low4_off);
+    const uint32_t* gu_q3 = reinterpret_cast<const uint32_t*>(slab + fh->gu_low4_off);
     const uint32_t* gu_hi1 = is_q5 ? reinterpret_cast<const uint32_t*>(slab + fh->gu_hi1_off) : nullptr;
     const __half* gu_sc = reinterpret_cast<const __half*>(slab + fh->gu_scales_off);
     const int n_groups = hidden >> 7; // hidden / 128
@@ -1649,7 +1733,18 @@ __global__ void moe_gate_up_swiglu_q8_fixed_kernel(
         const size_t base_u = static_cast<size_t>(r_u) * nb_x;
         const size_t sc_g = static_cast<size_t>(r_g) * n_groups;
         const size_t sc_u = static_cast<size_t>(r_u) * n_groups;
-        if (!is_q5) {
+        if (is_q3) {
+            for (int b = lane8; b < nb_x; b += 8) {
+                const BlockQ8_1 xb = s_x[b];
+                const int g = b >> 2;
+                float dg = __half2float(__ldg(&gu_sc[sc_g + g]));
+                float du = __half2float(__ldg(&gu_sc[sc_u + g]));
+                const size_t og = (base_g + b) * 3u;
+                const size_t ou = (base_u + b) * 3u;
+                g_acc += dot_fixed_q3_q8_1(__ldg(&gu_q3[og]), __ldg(&gu_q3[og + 1]), __ldg(&gu_q3[og + 2]), dg, xb);
+                u_acc += dot_fixed_q3_q8_1(__ldg(&gu_q3[ou]), __ldg(&gu_q3[ou + 1]), __ldg(&gu_q3[ou + 2]), du, xb);
+            }
+        } else if (!is_q5) {
             for (int b = lane8; b < nb_x; b += 8) {
                 const BlockQ8_1 xb = s_x[b];
                 const int g = b >> 2;
@@ -1698,7 +1793,8 @@ __global__ void moe_down_reduce_fixed_kernel(
     int hidden,
     int inter,
     int top_k,
-    int overwrite
+    int overwrite,
+    uint32_t slot_mask = 0xFFFFFFFFu
 ) {
     // Max inter = 512 => nb_h = 16 => 8 * 16 * 40B = 5.12 KiB SMEM!
     __shared__ BlockQ8_1 s_h[8 * 16];
@@ -1716,13 +1812,13 @@ __global__ void moe_down_reduce_fixed_kernel(
     // Initialize partial output slot to 0
     if (lane < 16) s_y[wid][lane] = 0.0f;
 
-    if (wid < top_k && wid < 8) {
+    if (wid < top_k && wid < 8 && (((slot_mask >> wid) & 1u) != 0u)) {
         const float wt = top_weights[wid];
         const uint8_t* slab = eff_ptrs[wid];
         if (slab && wt != 0.0f) {
             if (unpack_scratch) {
                 const auto* ch = reinterpret_cast<const Qwen4FixedExpertHeader*>(slab);
-                if (ch->codec != 40 && ch->codec != 41) {
+                if (ch->codec != 40 && ch->codec != 41 && ch->codec != 42) {
                     slab = unpack_scratch + static_cast<size_t>(wid) * unpack_stride;
                 }
             }
@@ -1734,8 +1830,11 @@ __global__ void moe_down_reduce_fixed_kernel(
             __syncwarp();
 
             const auto* fh = reinterpret_cast<const Qwen4FixedExpertHeader*>(slab);
-            const bool is_q5 = (fh->codec == 41);
+            const uint16_t fcodec = fh->codec;
+            const bool is_q5 = (fcodec == 41);
+            const bool is_q3 = (fcodec == 42);
             const uint4* dn_lo4 = reinterpret_cast<const uint4*>(slab + fh->dn_low4_off);
+            const uint32_t* dn_q3 = reinterpret_cast<const uint32_t*>(slab + fh->dn_low4_off);
             const uint32_t* dn_hi1 = is_q5 ? reinterpret_cast<const uint32_t*>(slab + fh->dn_hi1_off) : nullptr;
             const __half* dn_sc = reinterpret_cast<const __half*>(slab + fh->dn_scales_off);
 
@@ -1747,7 +1846,13 @@ __global__ void moe_down_reduce_fixed_kernel(
                 if (r < hidden) {
                     const size_t base_r = static_cast<size_t>(r) * nb_h;
                     const size_t sc_r = static_cast<size_t>(r) * n_groups;
-                    if (!is_q5) {
+                    if (is_q3) {
+                        for (int b = lane8; b < nb_h; b += 8) {
+                            float dw = __half2float(__ldg(&dn_sc[sc_r + (b >> 2)]));
+                            const size_t ob = (base_r + b) * 3u;
+                            acc += dot_fixed_q3_q8_1(__ldg(&dn_q3[ob]), __ldg(&dn_q3[ob + 1]), __ldg(&dn_q3[ob + 2]), dw, my_sh[b]);
+                        }
+                    } else if (!is_q5) {
                         for (int b = lane8; b < nb_h; b += 8) {
                             float dw = __half2float(__ldg(&dn_sc[sc_r + (b >> 2)]));
                             acc += dot_fixed_q4_q8_1(__ldg(&dn_lo4[base_r + b]), dw, my_sh[b]);
@@ -1855,7 +1960,7 @@ __global__ void moe_gate_up_swiglu_q8_fixed_m2_kernel(
     if (!slab) return;
 
     const auto* fh = reinterpret_cast<const Qwen4FixedExpertHeader*>(slab);
-    if (fh->codec != 40 && fh->codec != 41) return;
+    if (fh->codec != 40 && fh->codec != 41 && fh->codec != 42) return;
 
     const int tid = threadIdx.x;
     const int nb_x = hidden >> 5;
@@ -1873,7 +1978,9 @@ __global__ void moe_gate_up_swiglu_q8_fixed_m2_kernel(
     __syncthreads();
 
     const bool is_q5 = (fh->codec == 41);
+    const bool is_q3 = (fh->codec == 42);
     const uint4* gu_lo4 = reinterpret_cast<const uint4*>(slab + fh->gu_low4_off);
+    const uint32_t* gu_q3 = reinterpret_cast<const uint32_t*>(slab + fh->gu_low4_off);
     const uint32_t* gu_hi1 = is_q5 ? reinterpret_cast<const uint32_t*>(slab + fh->gu_hi1_off) : nullptr;
     const __half* gu_sc = reinterpret_cast<const __half*>(slab + fh->gu_scales_off);
     const int n_groups = hidden >> 7;
@@ -1892,7 +1999,23 @@ __global__ void moe_gate_up_swiglu_q8_fixed_m2_kernel(
         const BlockQ8_1* sx0 = s_x;
         const BlockQ8_1* sx1 = s_x + nb_x;
         if (s0 >= 0 && s1 >= 0) {
-            if (!is_q5) {
+            if (is_q3) {
+                for (int b = lane8; b < nb_x; b += 8) {
+                    const int g = b >> 2;
+                    float dg = __half2float(__ldg(&gu_sc[sc_g + g]));
+                    float du = __half2float(__ldg(&gu_sc[sc_u + g]));
+                    const size_t og = (base_g + b) * 3u;
+                    const size_t ou = (base_u + b) * 3u;
+                    uint32_t g_b0 = __ldg(&gu_q3[og]), g_b1 = __ldg(&gu_q3[og + 1]), g_b2 = __ldg(&gu_q3[og + 2]);
+                    uint32_t u_b0 = __ldg(&gu_q3[ou]), u_b1 = __ldg(&gu_q3[ou + 1]), u_b2 = __ldg(&gu_q3[ou + 2]);
+                    const BlockQ8_1 x0 = sx0[b];
+                    const BlockQ8_1 x1 = sx1[b];
+                    g0 += dot_fixed_q3_q8_1(g_b0, g_b1, g_b2, dg, x0);
+                    g1 += dot_fixed_q3_q8_1(g_b0, g_b1, g_b2, dg, x1);
+                    u0 += dot_fixed_q3_q8_1(u_b0, u_b1, u_b2, du, x0);
+                    u1 += dot_fixed_q3_q8_1(u_b0, u_b1, u_b2, du, x1);
+                }
+            } else if (!is_q5) {
                 for (int b = lane8; b < nb_x; b += 8) {
                     const int g = b >> 2;
                     float dg = __half2float(__ldg(&gu_sc[sc_g + g]));
@@ -1925,7 +2048,18 @@ __global__ void moe_gate_up_swiglu_q8_fixed_m2_kernel(
             }
         } else {
             const BlockQ8_1* sx = (s0 >= 0) ? sx0 : sx1;
-            if (!is_q5) {
+            if (is_q3) {
+                for (int b = lane8; b < nb_x; b += 8) {
+                    const int g = b >> 2;
+                    float dg = __half2float(__ldg(&gu_sc[sc_g + g]));
+                    float du = __half2float(__ldg(&gu_sc[sc_u + g]));
+                    const size_t og = (base_g + b) * 3u;
+                    const size_t ou = (base_u + b) * 3u;
+                    const BlockQ8_1 xb = sx[b];
+                    g0 += dot_fixed_q3_q8_1(__ldg(&gu_q3[og]), __ldg(&gu_q3[og + 1]), __ldg(&gu_q3[og + 2]), dg, xb);
+                    u0 += dot_fixed_q3_q8_1(__ldg(&gu_q3[ou]), __ldg(&gu_q3[ou + 1]), __ldg(&gu_q3[ou + 2]), du, xb);
+                }
+            } else if (!is_q5) {
                 for (int b = lane8; b < nb_x; b += 8) {
                     const int g = b >> 2;
                     float dg = __half2float(__ldg(&gu_sc[sc_g + g]));
@@ -2016,7 +2150,7 @@ __global__ void moe_down_reduce_fixed_m2_kernel(
         const uint8_t* slab = slab_ptrs[meta->eids[u]];
         if (!slab) continue;
         const auto* fh = reinterpret_cast<const Qwen4FixedExpertHeader*>(slab);
-        if (fh->codec != 40 && fh->codec != 41) continue;
+        if (fh->codec != 40 && fh->codec != 41 && fh->codec != 42) continue;
 
         if (use0) {
             const int* src0 = reinterpret_cast<const int*>(h_q8 + static_cast<size_t>(s0) * nb_h);
@@ -2031,7 +2165,9 @@ __global__ void moe_down_reduce_fixed_m2_kernel(
         __syncwarp();
 
         const bool is_q5 = (fh->codec == 41);
+        const bool is_q3 = (fh->codec == 42);
         const uint4* dn_lo4 = reinterpret_cast<const uint4*>(slab + fh->dn_low4_off);
+        const uint32_t* dn_q3 = reinterpret_cast<const uint32_t*>(slab + fh->dn_low4_off);
         const uint32_t* dn_hi1 = is_q5 ? reinterpret_cast<const uint32_t*>(slab + fh->dn_hi1_off) : nullptr;
         const __half* dn_sc = reinterpret_cast<const __half*>(slab + fh->dn_scales_off);
 
@@ -2043,7 +2179,15 @@ __global__ void moe_down_reduce_fixed_m2_kernel(
                 const size_t sc_r = static_cast<size_t>(r) * n_groups;
                 float a0 = 0.0f, a1 = 0.0f;
                 if (use0 && use1) {
-                    if (!is_q5) {
+                    if (is_q3) {
+                        for (int b = lane8; b < nb_h; b += 8) {
+                            float dw = __half2float(__ldg(&dn_sc[sc_r + (b >> 2)]));
+                            const size_t ob = (base_r + b) * 3u;
+                            uint32_t b0 = __ldg(&dn_q3[ob]), b1 = __ldg(&dn_q3[ob + 1]), b2 = __ldg(&dn_q3[ob + 2]);
+                            a0 += dot_fixed_q3_q8_1(b0, b1, b2, dw, sh0[b]);
+                            a1 += dot_fixed_q3_q8_1(b0, b1, b2, dw, sh1[b]);
+                        }
+                    } else if (!is_q5) {
                         for (int b = lane8; b < nb_h; b += 8) {
                             float dw = __half2float(__ldg(&dn_sc[sc_r + (b >> 2)]));
                             uint4 wv = __ldg(&dn_lo4[base_r + b]);
@@ -2067,7 +2211,13 @@ __global__ void moe_down_reduce_fixed_m2_kernel(
                     }
                 } else {
                     const BlockQ8_1* sh = use0 ? sh0 : sh1;
-                    if (!is_q5) {
+                    if (is_q3) {
+                        for (int b = lane8; b < nb_h; b += 8) {
+                            float dw = __half2float(__ldg(&dn_sc[sc_r + (b >> 2)]));
+                            const size_t ob = (base_r + b) * 3u;
+                            a0 += dot_fixed_q3_q8_1(__ldg(&dn_q3[ob]), __ldg(&dn_q3[ob + 1]), __ldg(&dn_q3[ob + 2]), dw, sh[b]);
+                        }
+                    } else if (!is_q5) {
                         for (int b = lane8; b < nb_h; b += 8) {
                             float dw = __half2float(__ldg(&dn_sc[sc_r + (b >> 2)]));
                             a0 += dot_fixed_q4_q8_1(__ldg(&dn_lo4[base_r + b]), dw, sh[b]);
@@ -2204,7 +2354,7 @@ __global__ void moe_gu_raw_kernel(
     }
     const auto* hdr = reinterpret_cast<const ExpertSlabHeaderDev*>(slab);
     const uint16_t codec = hdr->codec;
-    if (codec == 30 || codec == 31) {
+    if (codec == 30 || codec == 31 || codec == 32) {
         const uint8_t* cb_src = codebooks_lut + static_cast<size_t>(hdr->codebook_id) * HUFF_LUT_SIZE;
         for (int c = tid; c < HUFF_LUT_SIZE; c += 32) lut_smem[c] = static_cast<uint32_t>(__ldg(&cb_src[c]));
     }
@@ -2220,6 +2370,8 @@ __global__ void moe_gu_raw_kernel(
     float val;
     if (codec == 30) {
         val = dot_huff_q4_row_fast(gu_data, gu_h_offs, gu_sc, lut_smem, x_smem, row, hidden);
+    } else if (codec == 32) {
+        val = dot_huff_q3_row_fast(gu_data, gu_h_offs, gu_sc, lut_smem, x_smem, row, hidden);
     } else if (codec == 31) {
         val = dot_huff_q5_magsign_row_fast(gu_data, gu_sign, gu_h_offs, gu_s_offs, gu_sc, lut_smem, x_smem, row, hidden);
     } else if (codec == 20) {
@@ -2271,7 +2423,7 @@ __global__ void moe_down_weighted_kernel(
     }
     const auto* hdr = reinterpret_cast<const ExpertSlabHeaderDev*>(slab);
     const uint16_t codec = hdr->codec;
-    if (codec == 30 || codec == 31) {
+    if (codec == 30 || codec == 31 || codec == 32) {
         const uint8_t* cb_src = codebooks_lut + static_cast<size_t>(hdr->codebook_id) * HUFF_LUT_SIZE;
         for (int c = tid; c < HUFF_LUT_SIZE; c += 64) lut_smem[c] = static_cast<uint32_t>(__ldg(&cb_src[c]));
     }
@@ -2286,6 +2438,8 @@ __global__ void moe_down_weighted_kernel(
         float dv;
         if (codec == 30) {
             dv = dot_huff_q4_row_fast(dn_data, dn_h_offs, dn_sc, lut_smem, h_smem, d, inter);
+        } else if (codec == 32) {
+            dv = dot_huff_q3_row_fast(dn_data, dn_h_offs, dn_sc, lut_smem, h_smem, d, inter);
         } else if (codec == 31) {
             dv = dot_huff_q5_magsign_row_fast(dn_data, dn_sign, dn_h_offs, dn_s_offs, dn_sc, lut_smem, h_smem, d, inter);
         } else if (codec == 20) {
@@ -2344,6 +2498,11 @@ __global__ void huff_decode_matrix_i8_kernel(
         for (int c = 0; c < cols; ++c) {
             dst[c] = static_cast<int8_t>(static_cast<int>(hr.next_huff(lut_smem)) - 8);
         }
+    } else if (codec == 32) {
+        FastU64BitReader hr(huff_bytes, row_huff_offs[r]);
+        for (int c = 0; c < cols; ++c) {
+            dst[c] = static_cast<int8_t>(static_cast<int>(hr.next_huff(lut_smem)) - 4);
+        }
     } else {
         FastU64BitReader hr(huff_bytes, row_huff_offs[r]);
         FastU64BitReader sr(sign_bytes, row_sign_offs[r]);
@@ -2375,7 +2534,7 @@ __device__ __forceinline__ void eval_single_expert_add_legacy(
 ) {
     const auto* hdr = reinterpret_cast<const ExpertSlabHeaderDev*>(slab);
     const uint16_t codec = hdr->codec;
-    if (codec == 30 || codec == 31) {
+    if (codec == 30 || codec == 31 || codec == 32) {
         const uint8_t* cb_src = codebooks_lut + static_cast<size_t>(hdr->codebook_id) * HUFF_LUT_SIZE;
         for (int i = tid; i < HUFF_LUT_SIZE; i += nthreads) lut_smem[i] = static_cast<uint32_t>(cb_src[i]);
         __syncthreads();
@@ -3397,6 +3556,49 @@ int qwen4_lora_multi_add_f16(
     LoraParamsPack pack{};
     for (int i = 0; i < active_count; ++i) pack.slots[i] = slots_host[i];
     lora_multi_add_kernel_f16<<<t, 256, 0, stream>>>(x, y, pack, active_count, in_dim, out_dim);
+    return check_cuda(cudaGetLastError());
+}
+
+int qwen4_promoe_compute_subset_ws(
+    Qwen4ProMoESubsetIo io,
+    Qwen4MoeWorkspace ws,
+    Qwen4ProMoESubsetParams params,
+    cudaStream_t stream
+) {
+    if (params.top_k <= 0 || params.top_k > 8 || params.inter > 512 ||
+        (params.hidden & 127) != 0 || (params.inter & 127) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (!ws.x_q8 || !ws.h_q8 || !io.eff_ptrs || !io.y_out) {
+        return cudaErrorInvalidValue;
+    }
+    if (params.slot_mask == 0u) {
+        if (params.overwrite) {
+            return check_cuda(cudaMemsetAsync(io.y_out, 0, static_cast<size_t>(params.hidden) * sizeof(float), stream));
+        }
+        return 0;
+    }
+    if (params.quantize_x) {
+        int rc = qwen4_quantize_q8_1(io.x, ws.x_q8, params.hidden >> 5, 1, stream);
+        if (rc) return rc;
+    }
+    if (params.unpack_first && ws.unpack_scratch && ws.unpack_stride > 0 && io.codebooks_lut) {
+        const int total_rows = 2 * params.inter + params.hidden;
+        unpack_cold_staging_masked_kernel<<<dim3((total_rows + 255) / 256, params.top_k, 1), 256, 0, stream>>>(
+            io.eff_ptrs, ws.unpack_scratch, ws.unpack_stride, io.codebooks_lut,
+            params.slot_mask, params.hidden, params.inter
+        );
+    }
+    const size_t smem_x = static_cast<size_t>(params.hidden >> 5) * sizeof(BlockQ8_1);
+    moe_gate_up_swiglu_q8_fixed_kernel<<<dim3((params.inter + 31) / 32, params.top_k, 1), 256, smem_x, stream>>>(
+        static_cast<const BlockQ8_1*>(ws.x_q8), io.eff_ptrs, ws.unpack_scratch, ws.unpack_stride,
+        static_cast<BlockQ8_1*>(ws.h_q8), params.hidden, params.inter, params.top_k, params.slot_mask
+    );
+    moe_down_reduce_fixed_kernel<<<(params.hidden + 15) / 16, 256, 0, stream>>>(
+        static_cast<const BlockQ8_1*>(ws.h_q8), nullptr, io.top_weights, io.eff_ptrs,
+        ws.unpack_scratch, ws.unpack_stride, io.y_out, params.hidden, params.inter,
+        params.top_k, params.overwrite, params.slot_mask
+    );
     return check_cuda(cudaGetLastError());
 }
 

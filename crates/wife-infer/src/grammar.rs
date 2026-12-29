@@ -2165,6 +2165,145 @@ impl JsonSchemaFsm {
     }
 }
 
+/// Checkpoint snapshot of `JsonFieldRegionTracker` for O(1) MTP rollback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsonFieldRegionCheckpoint {
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    reading_key: bool,
+    expect_value: bool,
+    key_buf: Vec<u8>,
+    active_key: Vec<u8>,
+}
+
+/// Pure byte-level deterministic JSON field cursor (zero regex, zero NLP).
+/// Tracks whether the decode cursor is inside the invisible `"inner_thought"` string value
+/// versus user-visible fields (`"text"`, `"voice"`, `"voice_kana"`, `"body"`) or JSON structure.
+/// Works seamlessly even when dialogue FSM is disabled (`fsm = false`).
+#[derive(Clone, Debug, Default)]
+pub struct JsonFieldRegionTracker {
+    depth: usize,
+    in_string: bool,
+    escape: bool,
+    reading_key: bool,
+    expect_value: bool,
+    key_buf: Vec<u8>,
+    active_key: Vec<u8>,
+}
+
+impl JsonFieldRegionTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn checkpoint(&self) -> JsonFieldRegionCheckpoint {
+        JsonFieldRegionCheckpoint {
+            depth: self.depth,
+            in_string: self.in_string,
+            escape: self.escape,
+            reading_key: self.reading_key,
+            expect_value: self.expect_value,
+            key_buf: self.key_buf.clone(),
+            active_key: self.active_key.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, ckpt: &JsonFieldRegionCheckpoint) {
+        self.depth = ckpt.depth;
+        self.in_string = ckpt.in_string;
+        self.escape = ckpt.escape;
+        self.reading_key = ckpt.reading_key;
+        self.expect_value = ckpt.expect_value;
+        self.key_buf.clone_from(&ckpt.key_buf);
+        self.active_key.clone_from(&ckpt.active_key);
+    }
+
+    pub fn advance_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.advance_byte(b);
+        }
+    }
+
+    pub fn advance_byte(&mut self, b: u8) {
+        if self.in_string {
+            if self.escape {
+                if self.reading_key && self.key_buf.len() < 64 {
+                    self.key_buf.push(b);
+                }
+                self.escape = false;
+                return;
+            }
+            if b == b'\\' {
+                self.escape = true;
+                return;
+            }
+            if b == b'"' {
+                self.in_string = false;
+                if self.reading_key {
+                    self.active_key.clear();
+                    self.active_key.extend_from_slice(&self.key_buf);
+                    self.reading_key = false;
+                } else {
+                    self.expect_value = false;
+                }
+                return;
+            }
+            if self.reading_key && self.key_buf.len() < 64 {
+                self.key_buf.push(b);
+            }
+            return;
+        }
+
+        match b {
+            b'{' => {
+                self.depth += 1;
+                self.expect_value = false;
+                self.active_key.clear();
+            }
+            b'}' => {
+                self.depth = self.depth.saturating_sub(1);
+                self.expect_value = false;
+                self.active_key.clear();
+            }
+            b':' => {
+                self.expect_value = true;
+            }
+            b',' => {
+                self.expect_value = false;
+                self.active_key.clear();
+            }
+            b'"' => {
+                self.in_string = true;
+                self.escape = false;
+                if !self.expect_value {
+                    self.reading_key = true;
+                    self.key_buf.clear();
+                } else {
+                    self.reading_key = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Current active JSON field name (empty outside an object property).
+    pub fn active_key_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.active_key).ok()
+    }
+
+    /// Classify the current decode cursor for regional `blk.40` MTP verification.
+    pub fn region(&self) -> crate::sampler::DecodeFieldRegion {
+        if self.in_string && !self.reading_key && self.expect_value {
+            if self.active_key.as_slice() == b"inner_thought" {
+                return crate::sampler::DecodeFieldRegion::InnerThoughtValue;
+            }
+            return crate::sampler::DecodeFieldRegion::UserVisibleValue;
+        }
+        crate::sampler::DecodeFieldRegion::Structural
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3145,4 +3284,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn json_field_region_tracker_distinguishes_inner_thought_and_supports_rollback() {
+        use crate::sampler::DecodeFieldRegion;
+
+        let mut tr = JsonFieldRegionTracker::new();
+        assert_eq!(tr.region(), DecodeFieldRegion::Structural);
+
+        tr.advance_bytes(br#"{"inner_thought":""#);
+        assert_eq!(tr.active_key_str(), Some("inner_thought"));
+        assert_eq!(tr.region(), DecodeFieldRegion::InnerThoughtValue);
+
+        let ckpt = tr.checkpoint();
+        // Escaped quotes inside inner_thought must NOT exit the string early.
+        tr.advance_bytes(br#"brief \"quote\" check"#);
+        assert_eq!(tr.region(), DecodeFieldRegion::InnerThoughtValue);
+
+        // Close inner_thought and enter user-visible voice field.
+        tr.advance_bytes(br#"","voice":""#);
+        assert_eq!(tr.active_key_str(), Some("voice"));
+        assert_eq!(tr.region(), DecodeFieldRegion::UserVisibleValue);
+
+        tr.advance_bytes(br#"hello","voice_kana":""#);
+        assert_eq!(tr.active_key_str(), Some("voice_kana"));
+        assert_eq!(tr.region(), DecodeFieldRegion::UserVisibleValue);
+
+        tr.advance_bytes(br#"kana","body":{"pose":""#);
+        assert_eq!(tr.active_key_str(), Some("pose"));
+        assert_eq!(tr.region(), DecodeFieldRegion::UserVisibleValue);
+
+        // Rollback to inner_thought checkpoint restores exact state for MTP reject recovery.
+        tr.restore(&ckpt);
+        assert_eq!(tr.active_key_str(), Some("inner_thought"));
+        assert_eq!(tr.region(), DecodeFieldRegion::InnerThoughtValue);
+    }
 }

@@ -958,6 +958,7 @@ fn make_mask(lang: &str, task: &str, bias: Option<Vec<Vec<f32>>>) -> anyhow::Res
         task_id: task.to_string(),
         layers,
         router_bias: bias,
+        ..Default::default()
     })
 }
 

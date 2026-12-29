@@ -423,7 +423,7 @@ __global__ void moe_prepare_eff_ptrs_kernel(
         return;
     }
     const auto* ch = reinterpret_cast<const Qwen4FixedExpertHeader*>(p);
-    if (ch->codec == 40 || ch->codec == 41 || !cold_scratch || max_cold_slots <= 0) {
+    if (ch->codec == 40 || ch->codec == 41 || ch->codec == 42 || !cold_scratch || max_cold_slots <= 0) {
         eff_ptrs[e] = p;
     } else {
         int slot = atomicAdd(cold_counter, 1);
@@ -503,6 +503,46 @@ __device__ __forceinline__ void unpack_fixed_u32_to_bf16(
     }
 }
 
+// 4-lane-per-row (8 weights/thread) branchless FixedQ3 (codec=42) unpacker to FP16.
+__device__ __forceinline__ void unpack_fixed_q3_to_f16(
+    const uint32_t* q3_row,
+    const __half* sc_row,
+    int blk32,
+    int w,      // 0..3 -> 8 weights [w*8 .. w*8+7]
+    __half* dst32
+) {
+    const uint32_t b0 = __ldg(&q3_row[3 * blk32 + 0]);
+    const uint32_t b1 = __ldg(&q3_row[3 * blk32 + 1]);
+    const uint32_t b2 = __ldg(&q3_row[3 * blk32 + 2]);
+    const float dw = __half2float(__ldg(&sc_row[blk32 >> 2]));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = w * 8 + i;
+        const int u = static_cast<int>(((b0 >> idx) & 1u) | (((b1 >> idx) & 1u) << 1) | (((b2 >> idx) & 1u) << 2));
+        dst32[idx] = __float2half_rn(dw * static_cast<float>(u - 4));
+    }
+}
+
+// 4-lane-per-row (8 weights/thread) branchless FixedQ3 (codec=42) unpacker to BF16.
+__device__ __forceinline__ void unpack_fixed_q3_to_bf16(
+    const uint32_t* q3_row,
+    const __half* sc_row,
+    int blk32,
+    int w,
+    __nv_bfloat16* dst32
+) {
+    const uint32_t b0 = __ldg(&q3_row[3 * blk32 + 0]);
+    const uint32_t b1 = __ldg(&q3_row[3 * blk32 + 1]);
+    const uint32_t b2 = __ldg(&q3_row[3 * blk32 + 2]);
+    const float dw = __half2float(__ldg(&sc_row[blk32 >> 2]));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = w * 8 + i;
+        const int u = static_cast<int>(((b0 >> idx) & 1u) | (((b1 >> idx) & 1u) << 1) | (((b2 >> idx) & 1u) << 2));
+        dst32[idx] = __float2bfloat16_rn(dw * static_cast<float>(u - 4));
+    }
+}
+
 // Grouped MoE gate_up + SwiGLU using WMMA 16x16x16 Tensor Core!
 // Direct zero-HBM-roundtrip consumption of Step 3 FixedQ4 (40) & BitplaneQ5 (41)!
 // Stores SwiGLU intermediate as BF16 to match FP32 dynamic range with zero FP16 Inf overflow.
@@ -529,15 +569,17 @@ __global__ void moe_grouped_gate_up_swiglu_wmma_kernel(
     const uint8_t* slab = eff_ptrs[e];
     if (!slab) return;
     const auto* fh = reinterpret_cast<const Qwen4FixedExpertHeader*>(slab);
-    if (fh->codec != 40 && fh->codec != 41) return;
+    if (fh->codec != 40 && fh->codec != 41 && fh->codec != 42) return;
 
     const int off = active_offs[act_idx];
     const int cnt = active_cnts[act_idx];
     const int n0 = blockIdx.x * 16;
     const bool is_q5 = (fh->codec == 41);
+    const bool is_q3 = (fh->codec == 42);
     const int nb = hidden >> 5;
     const int ng = hidden >> 7;
     const uint4* gu_lo4 = reinterpret_cast<const uint4*>(slab + fh->gu_low4_off);
+    const uint32_t* gu_q3 = reinterpret_cast<const uint32_t*>(slab + fh->gu_low4_off);
     const uint32_t* gu_hi1 = is_q5 ? reinterpret_cast<const uint32_t*>(slab + fh->gu_hi1_off) : nullptr;
     const __half* gu_sc = reinterpret_cast<const __half*>(slab + fh->gu_scales_off);
 
@@ -576,12 +618,20 @@ __global__ void moe_grouped_gate_up_swiglu_wmma_kernel(
                 const int r_loc = row_u & 15;
                 const int r = (is_up ? inter : 0) + n0 + r_loc;
                 __half* dst = is_up ? (&s_wu[r_loc * S_STRIDE]) : (&s_wg[r_loc * S_STRIDE]);
-                unpack_fixed_u32_to_f16(
-                    gu_lo4 + static_cast<size_t>(r) * nb,
-                    is_q5 ? (gu_hi1 + static_cast<size_t>(r) * nb) : nullptr,
-                    gu_sc + static_cast<size_t>(r) * ng,
-                    is_q5, blk32, w_u, dst
-                );
+                if (is_q3) {
+                    unpack_fixed_q3_to_f16(
+                        gu_q3 + static_cast<size_t>(r) * nb * 3u,
+                        gu_sc + static_cast<size_t>(r) * ng,
+                        blk32, w_u, dst
+                    );
+                } else {
+                    unpack_fixed_u32_to_f16(
+                        gu_lo4 + static_cast<size_t>(r) * nb,
+                        is_q5 ? (gu_hi1 + static_cast<size_t>(r) * nb) : nullptr,
+                        gu_sc + static_cast<size_t>(r) * ng,
+                        is_q5, blk32, w_u, dst
+                    );
+                }
             }
             // Collaboratively load x[valid_m, k0..k0+32] (uint4/half2 vectorized: 64*32/8 = 256 half8).
             const int row_x = tid >> 1;    // 0..63
@@ -660,15 +710,17 @@ __global__ void moe_grouped_down_wmma_kernel(
     const uint8_t* slab = eff_ptrs[e];
     if (!slab) return;
     const auto* fh = reinterpret_cast<const Qwen4FixedExpertHeader*>(slab);
-    if (fh->codec != 40 && fh->codec != 41) return;
+    if (fh->codec != 40 && fh->codec != 41 && fh->codec != 42) return;
 
     const int off = active_offs[act_idx];
     const int cnt = active_cnts[act_idx];
     const int n0 = blockIdx.x * 16;
     const bool is_q5 = (fh->codec == 41);
+    const bool is_q3 = (fh->codec == 42);
     const int nb = inter >> 5;
     const int ng = inter >> 7;
     const uint4* dn_lo4 = reinterpret_cast<const uint4*>(slab + fh->dn_low4_off);
+    const uint32_t* dn_q3 = reinterpret_cast<const uint32_t*>(slab + fh->dn_low4_off);
     const uint32_t* dn_hi1 = is_q5 ? reinterpret_cast<const uint32_t*>(slab + fh->dn_hi1_off) : nullptr;
     const __half* dn_sc = reinterpret_cast<const __half*>(slab + fh->dn_scales_off);
 
@@ -707,12 +759,20 @@ __global__ void moe_grouped_down_wmma_kernel(
             const int w_u = tid & 3;            // 0..3
             const int r = n0 + r_loc;
             const int blk32 = (k0 >> 5) + sub_b;
-            unpack_fixed_u32_to_bf16(
-                dn_lo4 + static_cast<size_t>(r) * nb,
-                is_q5 ? (dn_hi1 + static_cast<size_t>(r) * nb) : nullptr,
-                dn_sc + static_cast<size_t>(r) * ng,
-                is_q5, blk32, w_u, &s_w[r_loc * S_STRIDE + sub_b * 32]
-            );
+            if (is_q3) {
+                unpack_fixed_q3_to_bf16(
+                    dn_q3 + static_cast<size_t>(r) * nb * 3u,
+                    dn_sc + static_cast<size_t>(r) * ng,
+                    blk32, w_u, &s_w[r_loc * S_STRIDE + sub_b * 32]
+                );
+            } else {
+                unpack_fixed_u32_to_bf16(
+                    dn_lo4 + static_cast<size_t>(r) * nb,
+                    is_q5 ? (dn_hi1 + static_cast<size_t>(r) * nb) : nullptr,
+                    dn_sc + static_cast<size_t>(r) * ng,
+                    is_q5, blk32, w_u, &s_w[r_loc * S_STRIDE + sub_b * 32]
+                );
+            }
             // Collaboratively load s_h[64, 64] (64*64/8 = 512 uint4 -> 4 uint4/thread!)
             for (int u = tid; u < 512; u += 128) {
                 const int row_h = u >> 3;   // 0..63
@@ -778,7 +838,7 @@ __global__ void moe_pair_reduce_kernel(
             const int id = top_experts[pair];
             if (id >= 0 && id < num_experts && top_weights[pair] != 0.0f) {
                 const auto* hdr = reinterpret_cast<const Qwen4FixedExpertHeader*>(eff_ptrs[id]);
-                written = hdr && (hdr->codec == 40 || hdr->codec == 41);
+                written = hdr && (hdr->codec == 40 || hdr->codec == 41 || hdr->codec == 42);
             }
         }
         const uint32_t mask = __ballot_sync(0xffffffffu, written);

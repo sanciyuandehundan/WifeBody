@@ -610,6 +610,18 @@ pub struct FeederLayerBinding {
     slot_stride_bytes: usize,      // 256B aligned layer_max_slab_bytes[l]
     pinned_host_ptrs: Vec<usize>,  // [num_experts] host pointers inside PinnedMappedBuffer
     slab_byte_lens: Vec<usize>,    // [num_experts] exact physical slab byte lengths
+    /// 256-bit bitmap of experts permitted for clean Pinned-RAM DMA (Tier-0 bits MUST be 0).
+    clean_offload_allowed: [u64; 4],
+}
+
+#[cfg(not(cpu_only))]
+impl FeederLayerBinding {
+    /// Restrict this layer's DMA feeder to only experts permitted by `clean_offload_allowed`
+    /// (enforces hard Tier-0 pruned-dead isolation even on the doorbell path).
+    pub fn with_clean_offload_mask(mut self, mask: [u64; 4]) -> Self {
+        self.clean_offload_allowed = mask;
+        self
+    }
 }
 
 /// Windows WDDM-safe Game-Mode cold expert dual-track pipeline:
@@ -734,6 +746,11 @@ impl DmaFeeder {
                             }
                             let e_idx = eid as usize;
                             if e_idx >= b.pinned_host_ptrs.len() || e_idx >= b.slab_byte_lens.len() || slot as usize >= b.slots {
+                                continue;
+                            }
+                            let word = e_idx >> 6;
+                            if word >= 4 || ((b.clean_offload_allowed[word] >> (e_idx & 63)) & 1) == 0 {
+                                // Hard Tier-0 guard: never DMA pruned-dead or disallowed experts.
                                 continue;
                             }
                             let src = b.pinned_host_ptrs[e_idx] as *const std::ffi::c_void;
@@ -869,6 +886,7 @@ pub unsafe fn make_feeder_layer_binding(
         slot_stride_bytes,
         pinned_host_ptrs,
         slab_byte_lens,
+        clean_offload_allowed: [u64::MAX; 4],
     }
 }
 
@@ -1034,6 +1052,347 @@ pub fn execute_diff_reload(
         diff,
     };
     Ok((loaded, report))
+}
+
+// ===========================================================================
+// Pipeline 4: ProMoE Out-of-Order Overlap + HOBBIT Clean Pinned-RAM Offload
+//             + blk.40 MTP Lookahead Prefetch (CPU + CUDA)
+// ===========================================================================
+
+/// Telemetry counters for ProMoE out-of-order overlap and MTP prefetching.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProMoEOverlapStats {
+    pub vram_hits: u64,
+    pub pinned_dma_fetches: u64,
+    pub mtp_prefetch_hits: u64,
+    pub mtp_prefetch_issued: u64,
+    pub tier0_rejected: u64,
+    pub overlap_layers: u64,
+    pub dma_bytes: u64,
+}
+
+/// Deterministic execution phase order for a ProMoE overlapped MoE layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProMoEExecutionPhase {
+    /// Phase 1 (Copy Stream): async PCIe 4.0 H2D DMA of Tier-2 HuffQ3 slabs into staging bank.
+    AsyncTier2Dma,
+    /// Phase 2 (Compute Stream): immediately run all Tier-1 VRAM-resident + Shared Expert work.
+    ComputeTier1AndShared,
+    /// Phase 3 (Compute Stream): wait on copy_stream event, unpack & accumulate Tier-2 experts.
+    WaitAndComputeTier2,
+}
+
+/// Per-layer out-of-order overlap schedule produced by `ProMoEDoubleBufferPlanner`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProMoELayerSchedule {
+    pub layer: usize,
+    pub bank: usize,
+    pub vram_resident_slots: Vec<(usize, u16)>,
+    pub pinned_dma_slots: Vec<(usize, u16)>,
+    pub prefetched_hit_slots: Vec<(usize, u16)>,
+    pub vram_slot_mask: u32,
+    pub offload_slot_mask: u32,
+    pub phases: Vec<ProMoEExecutionPhase>,
+}
+
+/// Cross-platform deterministic ProMoE + HOBBIT double-buffer & MTP prefetch state machine.
+/// Enforces hard Tier-0 (`PrunedDead`) isolation on both route scheduling and MTP prefetch.
+#[derive(Clone, Debug)]
+pub struct ProMoEDoubleBufferPlanner {
+    max_slots_per_bank: usize,
+    active_bank: usize,
+    /// Staged `(layer, expert_id)` entries currently resident in each of the 2 VRAM staging banks.
+    bank_contents: [Vec<(usize, u16)>; 2],
+    pub stats: ProMoEOverlapStats,
+}
+
+impl ProMoEDoubleBufferPlanner {
+    pub fn new(max_slots_per_bank: usize) -> Self {
+        Self {
+            max_slots_per_bank: max_slots_per_bank.max(1),
+            active_bank: 0,
+            bank_contents: [Vec::new(), Vec::new()],
+            stats: ProMoEOverlapStats::default(),
+        }
+    }
+
+    pub fn active_bank(&self) -> usize {
+        self.active_bank
+    }
+
+    pub fn standby_bank(&self) -> usize {
+        self.active_bank ^ 1
+    }
+
+    pub fn clear_banks(&mut self) {
+        self.bank_contents[0].clear();
+        self.bank_contents[1].clear();
+    }
+
+    /// Schedule one MoE layer using ProMoE out-of-order overlap:
+    /// 1. Rejects any Tier-0 (`PrunedDead`) expert immediately.
+    /// 2. Reuses any Tier-2 expert already staged by `blk.40` MTP lookahead (0 DMA).
+    /// 3. Issues `AsyncTier2Dma` FIRST for remaining Tier-2 misses, overlaps `ComputeTier1AndShared`
+    ///    on the compute stream, and finishes with `WaitAndComputeTier2`.
+    pub fn plan_layer_overlap(
+        &mut self,
+        layer: usize,
+        top_experts: &[i32],
+        plan: &crate::w4m::ThreeTierExpertPlan,
+        slab_bytes_per_expert: usize,
+    ) -> Result<ProMoELayerSchedule> {
+        let partition = match plan.partition_topk(layer, top_experts) {
+            Ok(p) => p,
+            Err(e) => {
+                self.stats.tier0_rejected += 1;
+                return Err(e);
+            }
+        };
+
+        let bank = self.active_bank;
+        let standby = bank ^ 1;
+        let mut prefetched_hit_slots = Vec::new();
+        let mut pinned_dma_slots = Vec::new();
+
+        for &(slot, eid) in &partition.pinned_offload_slots {
+            let hit = self.bank_contents[bank].contains(&(layer, eid))
+                || self.bank_contents[standby].contains(&(layer, eid));
+            if hit {
+                prefetched_hit_slots.push((slot, eid));
+            } else {
+                pinned_dma_slots.push((slot, eid));
+            }
+        }
+
+        let mut phases = Vec::with_capacity(3);
+        if !pinned_dma_slots.is_empty() {
+            phases.push(ProMoEExecutionPhase::AsyncTier2Dma);
+        }
+        phases.push(ProMoEExecutionPhase::ComputeTier1AndShared);
+        if !partition.pinned_offload_slots.is_empty() {
+            phases.push(ProMoEExecutionPhase::WaitAndComputeTier2);
+        }
+
+        if !pinned_dma_slots.is_empty() && !partition.vram_resident_slots.is_empty() {
+            self.stats.overlap_layers += 1;
+        }
+        self.stats.vram_hits += partition.vram_resident_slots.len() as u64;
+        self.stats.mtp_prefetch_hits += prefetched_hit_slots.len() as u64;
+        self.stats.pinned_dma_fetches += pinned_dma_slots.len() as u64;
+        self.stats.dma_bytes += (pinned_dma_slots.len() * slab_bytes_per_expert) as u64;
+
+        // Record newly fetched Tier-2 slabs in `bank` and flip active bank for next layer.
+        self.bank_contents[bank].clear();
+        for &(_, eid) in pinned_dma_slots.iter().take(self.max_slots_per_bank) {
+            self.bank_contents[bank].push((layer, eid));
+        }
+        self.active_bank = standby;
+
+        Ok(ProMoELayerSchedule {
+            layer,
+            bank,
+            vram_resident_slots: partition.vram_resident_slots,
+            pinned_dma_slots,
+            prefetched_hit_slots,
+            vram_slot_mask: partition.vram_slot_mask,
+            offload_slot_mask: partition.offload_slot_mask,
+            phases,
+        })
+    }
+
+    /// Filter `blk.40` MTP lookahead predictions into Tier-2 clean prefetch candidates
+    /// staged into the standby bank. Tier-0 (`PrunedDead`) experts are NEVER prefetched!
+    pub fn enqueue_mtp_lookahead(
+        &mut self,
+        layer: usize,
+        predicted_experts: &[i32],
+        plan: &crate::w4m::ThreeTierExpertPlan,
+    ) -> Result<Vec<u16>> {
+        if layer >= plan.num_layers {
+            bail!("MTP prefetch layer {layer} out of bounds");
+        }
+        let target_bank = self.standby_bank();
+        let mut issued = Vec::new();
+        for &eid_i32 in predicted_experts {
+            if eid_i32 < 0 {
+                continue;
+            }
+            let eid = eid_i32 as usize;
+            let Some(tier) = plan.tier_of(layer, eid) else {
+                continue;
+            };
+            match tier {
+                crate::w4m::ExpertTier::PrunedDead => {
+                    // Hard invariant: Tier-0 dead experts are NEVER prefetched or resurrected.
+                    self.stats.tier0_rejected += 1;
+                }
+                crate::w4m::ExpertTier::VramResident => {
+                    // Already resident in VRAM; zero DMA needed.
+                }
+                crate::w4m::ExpertTier::PinnedRamCleanOffload => {
+                    let key = (layer, eid as u16);
+                    if !self.bank_contents[target_bank].contains(&key)
+                        && !self.bank_contents[self.active_bank].contains(&key)
+                        && self.bank_contents[target_bank].len() < self.max_slots_per_bank
+                    {
+                        self.bank_contents[target_bank].push(key);
+                        issued.push(eid as u16);
+                    }
+                }
+            }
+        }
+        self.stats.mtp_prefetch_issued += issued.len() as u64;
+        Ok(issued)
+    }
+}
+
+/// Per-layer clean Pinned-RAM offload pointers bound to `ProMoECleanOffloadEngine`.
+#[cfg(not(cpu_only))]
+#[derive(Clone)]
+pub struct ProMoELayerOffloadBinding {
+    pub pinned_host_ptrs: Vec<usize>,
+    pub slab_byte_lens: Vec<usize>,
+    pub clean_offload_allowed: [u64; 4],
+}
+
+/// GPU-side HOBBIT + ProMoE double-buffered asynchronous PCIe 4.0 H2D offload engine.
+/// Uses an independent non-blocking CUDA copy stream and 2 fixed small VRAM staging banks
+/// so Tier-2 clean `HuffQ3` slabs transfer concurrently with Tier-1 + Shared Expert compute.
+#[cfg(not(cpu_only))]
+pub struct ProMoECleanOffloadEngine {
+    copy_stream: CudaStream,
+    staging_banks: [DeviceBuffer<u8>; 2],
+    dma_ready_events: [CudaEvent; 2],
+    compute_done_events: [CudaEvent; 2],
+    bank_stride: usize,
+    max_slots_per_bank: usize,
+    bindings: Vec<ProMoELayerOffloadBinding>,
+    pub total_h2d_bytes: u64,
+    pub total_h2d_slabs: u64,
+}
+
+#[cfg(not(cpu_only))]
+impl ProMoECleanOffloadEngine {
+    pub fn new(
+        max_slots_per_bank: usize,
+        bank_stride: usize,
+        bindings: Vec<ProMoELayerOffloadBinding>,
+    ) -> Result<Self> {
+        let slots = max_slots_per_bank.max(1);
+        let stride = crate::w4m::align_up_usize(bank_stride.max(256), 256);
+        let bank_bytes = slots
+            .checked_mul(stride)
+            .context("ProMoECleanOffloadEngine bank size overflow")?;
+        let copy_stream = CudaStream::new_non_blocking()?;
+        let staging_banks = [
+            DeviceBuffer::alloc(bank_bytes)?,
+            DeviceBuffer::alloc(bank_bytes)?,
+        ];
+        let dma_ready_events = [
+            CudaEvent::new_disable_timing()?,
+            CudaEvent::new_disable_timing()?,
+        ];
+        let compute_done_events = [
+            CudaEvent::new_disable_timing()?,
+            CudaEvent::new_disable_timing()?,
+        ];
+        Ok(Self {
+            copy_stream,
+            staging_banks,
+            dma_ready_events,
+            compute_done_events,
+            bank_stride: stride,
+            max_slots_per_bank: slots,
+            bindings,
+            total_h2d_bytes: 0,
+            total_h2d_slabs: 0,
+        })
+    }
+
+    pub fn bank_stride(&self) -> usize {
+        self.bank_stride
+    }
+
+    /// Issue asynchronous PCIe 4.0 H2D DMA for Tier-2 clean offload experts into `staging_banks[bank]`.
+    /// Immediately rejects any Tier-0 (`PrunedDead`) or disallowed expert ID before touching DMA.
+    pub fn submit_tier2_async_h2d(
+        &mut self,
+        layer: usize,
+        bank: usize,
+        slot_experts: &[(usize, u16)],
+    ) -> Result<Vec<(usize, *const u8)>> {
+        if bank >= 2 || layer >= self.bindings.len() {
+            bail!("ProMoECleanOffloadEngine invalid bank={bank} or layer={layer}");
+        }
+        self.copy_stream.wait_event(&self.compute_done_events[bank])?;
+        let b = &self.bindings[layer];
+        let bank_base = self.staging_banks[bank].as_ptr();
+        let mut staged = Vec::with_capacity(slot_experts.len());
+
+        for &(slot, eid) in slot_experts {
+            if slot >= self.max_slots_per_bank {
+                bail!("staging slot {slot} >= max_slots_per_bank {}", self.max_slots_per_bank);
+            }
+            let e_idx = eid as usize;
+            let word = e_idx >> 6;
+            if word >= 4 || ((b.clean_offload_allowed[word] >> (e_idx & 63)) & 1) == 0 {
+                bail!(
+                    "HARD INVARIANT VIOLATION: refusing Tier-0/disallowed DMA for expert ({layer}, {eid})"
+                );
+            }
+            if e_idx >= b.pinned_host_ptrs.len() || e_idx >= b.slab_byte_lens.len() {
+                bail!("expert ({layer}, {eid}) out of offload binding bounds");
+            }
+            let src = b.pinned_host_ptrs[e_idx] as *const std::ffi::c_void;
+            let len = b.slab_byte_lens[e_idx];
+            if src.is_null() || len == 0 || len > self.bank_stride {
+                bail!(
+                    "invalid Pinned-RAM offload slab for ({layer}, {eid}): ptr_null={}, len={len}, stride={}",
+                    src.is_null(),
+                    self.bank_stride
+                );
+            }
+            let dst_ptr = unsafe { bank_base.add(slot * self.bank_stride) };
+            check_rt(
+                unsafe {
+                    cudaMemcpyAsync(
+                        dst_ptr as *mut std::ffi::c_void,
+                        src,
+                        len,
+                        CUDA_MEMCPY_HOST_TO_DEVICE,
+                        self.copy_stream.raw(),
+                    )
+                },
+                "ProMoECleanOffloadEngine H2D",
+            )?;
+            self.total_h2d_bytes += len as u64;
+            self.total_h2d_slabs += 1;
+            staged.push((slot, dst_ptr as *const u8));
+        }
+
+        self.dma_ready_events[bank].record(&self.copy_stream)?;
+        // Mandatory Windows WDDM flush so Copy Engine starts immediately while Compute Stream runs Tier-1.
+        let _ = self.copy_stream.query()?;
+        Ok(staged)
+    }
+
+    pub fn wait_bank_on_compute(&self, bank: usize, compute_stream: &CudaStream) -> Result<()> {
+        if bank >= 2 {
+            bail!("invalid staging bank {bank}");
+        }
+        compute_stream.wait_event(&self.dma_ready_events[bank])
+    }
+
+    pub fn record_bank_consumed(&self, bank: usize, compute_stream: &CudaStream) -> Result<()> {
+        if bank >= 2 {
+            bail!("invalid staging bank {bank}");
+        }
+        self.compute_done_events[bank].record(compute_stream)
+    }
+
+    pub fn sync_copy_stream(&self) -> Result<()> {
+        self.copy_stream.sync()
+    }
 }
 
 #[cfg(all(test, not(cpu_only)))]
@@ -1352,5 +1711,419 @@ print(json.dumps({"slabs": slabs, "luts": (cb_q4.lut + cb_q5.lut).hex()}))
             "[P2b DMA] saw_oneshot={saw_oneshot} saw_promote={saw_promote} batches={} slabs={} bytes={} wddm_flushes={} timeouts={}",
             stats.promote_batches, stats.promote_slabs, stats.dma_bytes, stats.wddm_flushes, tfb
         );
+    }
+
+    #[test]
+    fn cuda_huff_q3_fixed_q3_and_promoe_async_overlap_match_reference() {
+        use crate::codec::{
+            f32_to_f16, fixed_uniform_huff_q3_lut, pack_huff_q3_expert_slab, HuffQ3SlabMeta,
+        };
+        use crate::cuda_ffi::{
+            qwen4_fixed_slab_bytes, qwen4_huff_decode_matrix_i8, qwen4_promoe_compute_subset_ws,
+            qwen4_unpack_huff_to_fixed_single, Qwen4MoeWorkspace, Qwen4ProMoESubsetIo,
+            Qwen4ProMoESubsetParams,
+        };
+        use crate::w4m::{
+            ExpertTier, ThreeTierExpertPlan, WeightCodec, GROUP_SIZE, TIER_PINNED_RAM_CLEAN_OFFLOAD,
+            TIER_VRAM_RESIDENT,
+        };
+
+        let _g = crate::cuda_ffi::GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _dev = init_cuda_device(0).expect("CUDA device 0");
+        let stream = CudaStream::new_non_blocking().unwrap();
+
+        let hidden = 128usize;
+        let inter = 128usize;
+        let top_k = 4usize;
+        let lut = fixed_uniform_huff_q3_lut();
+        let d_lut = DeviceBuffer::from_slice(&lut).unwrap();
+
+        let mut seed = 0x5656_1234_9999u64;
+        let make_slab = |s: &mut u64, tier: u8| -> (Vec<i8>, Vec<u16>, Vec<i8>, Vec<u16>, Vec<u8>) {
+            let gu_q: Vec<i8> = (0..2 * inter * hidden)
+                .map(|_| ((lcg(s) * 10.0).round() as i8).clamp(-3, 3))
+                .collect();
+            let dn_q: Vec<i8> = (0..hidden * inter)
+                .map(|_| ((lcg(s) * 10.0).round() as i8).clamp(-3, 3))
+                .collect();
+            let gu_sc: Vec<u16> = (0..2 * inter * (hidden / GROUP_SIZE))
+                .map(|_| f32_to_f16(0.08 + lcg(s).abs() * 0.05))
+                .collect();
+            let dn_sc: Vec<u16> = (0..hidden * (inter / GROUP_SIZE))
+                .map(|_| f32_to_f16(0.08 + lcg(s).abs() * 0.05))
+                .collect();
+            let slab = pack_huff_q3_expert_slab(
+                &gu_q,
+                &gu_sc,
+                &dn_q,
+                &dn_sc,
+                HuffQ3SlabMeta {
+                    hidden,
+                    inter,
+                    codebook_id: 0,
+                    residence_tier: tier,
+                },
+            )
+            .unwrap();
+            (gu_q, gu_sc, dn_q, dn_sc, slab)
+        };
+
+        // Expert 0 = Tier-0 PrunedDead, Experts 1 & 2 = Tier-1 VRAM (FixedQ3),
+        // Experts 3 & 4 = Tier-2 Pinned-RAM Clean Offload (HuffQ3).
+        let (gu1, _, _, _, slab1) = make_slab(&mut seed, TIER_VRAM_RESIDENT);
+        let (_, _, _, _, slab2) = make_slab(&mut seed, TIER_VRAM_RESIDENT);
+        let (_, _, _, _, slab3) = make_slab(&mut seed, TIER_PINNED_RAM_CLEAN_OFFLOAD);
+        let (_, _, _, _, slab4) = make_slab(&mut seed, TIER_PINNED_RAM_CLEAN_OFFLOAD);
+
+        // 1. Verify GPU HuffQ3 (codec=32) matrix decode is 0-bit exact vs CPU.
+        let hdr1: crate::w4m::ExpertSlabHeader = bytemuck::pod_read_unaligned(&slab1[..64]);
+        let d_huff = DeviceBuffer::from_slice(
+            &slab1[hdr1.gate_up_huff_off as usize..hdr1.gate_up_huff_off as usize + hdr1.gate_up_words as usize * 4],
+        )
+        .unwrap();
+        let gu_offs_u32: Vec<u32> = (0..2 * inter)
+            .map(|i| {
+                let s = hdr1.gate_up_tile_offs_off as usize + i * 4;
+                u32::from_le_bytes(slab1[s..s + 4].try_into().unwrap())
+            })
+            .collect();
+        let d_offs = DeviceBuffer::from_slice(&gu_offs_u32).unwrap();
+        let mut d_i8 = DeviceBuffer::<i8>::alloc(2 * inter * hidden).unwrap();
+        check_rt(
+            unsafe {
+                qwen4_huff_decode_matrix_i8(
+                    d_huff.as_ptr(),
+                    std::ptr::null(),
+                    d_lut.as_ptr(),
+                    d_offs.as_ptr(),
+                    std::ptr::null(),
+                    d_i8.as_mut_ptr(),
+                    (2 * inter) as i32,
+                    hidden as i32,
+                    WeightCodec::HuffQ3 as i32,
+                    stream.raw(),
+                )
+            },
+            "qwen4_huff_decode_matrix_i8(HuffQ3)",
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        assert_eq!(d_i8.to_vec().unwrap(), gu1, "GPU HuffQ3 int8 decode must be 0-bit exact");
+
+        // 2. Unpack Tier-1 experts 1 & 2 into VRAM FixedQ3 (codec=42).
+        let fixed_q3_bytes = unsafe { qwen4_fixed_slab_bytes(42, hidden as i32, inter as i32) };
+        assert_eq!(
+            fixed_q3_bytes,
+            crate::vram_guard::fixed_expert_slab_bytes(WeightCodec::FixedQ3, hidden, inter)
+        );
+        let d_src1 = DeviceBuffer::from_slice(&slab1).unwrap();
+        let d_src2 = DeviceBuffer::from_slice(&slab2).unwrap();
+        let mut d_fix1 = DeviceBuffer::<u8>::alloc(fixed_q3_bytes).unwrap();
+        let mut d_fix2 = DeviceBuffer::<u8>::alloc(fixed_q3_bytes).unwrap();
+        for (src, dst) in [(&d_src1, &mut d_fix1), (&d_src2, &mut d_fix2)] {
+            check_rt(
+                unsafe {
+                    qwen4_unpack_huff_to_fixed_single(
+                        src.as_ptr(),
+                        dst.as_mut_ptr(),
+                        d_lut.as_ptr(),
+                        hidden as i32,
+                        inter as i32,
+                        stream.raw(),
+                    )
+                },
+                "unpack HuffQ3 -> FixedQ3",
+            )
+            .unwrap();
+        }
+        stream.sync().unwrap();
+
+        // 3. Place Tier-2 experts 3 & 4 in Pinned Host RAM ONLY (Tier-0 expert 0 is null & blocked).
+        let max_huff = slab3.len().max(slab4.len());
+        let stride = crate::w4m::align_up_usize(max_huff, 256);
+        let mut pinned_pool = PinnedMappedBuffer::<u8>::alloc(2 * stride).unwrap();
+        pinned_pool.as_mut_slice()[..slab3.len()].copy_from_slice(&slab3);
+        pinned_pool.as_mut_slice()[stride..stride + slab4.len()].copy_from_slice(&slab4);
+        let host_base = pinned_pool.host_ptr() as usize;
+
+        let plan = ThreeTierExpertPlan::from_grids(
+            vec![vec![
+                ExpertTier::PrunedDead,
+                ExpertTier::VramResident,
+                ExpertTier::VramResident,
+                ExpertTier::PinnedRamCleanOffload,
+                ExpertTier::PinnedRamCleanOffload,
+            ]],
+            vec![vec![
+                WeightCodec::PrunedDead,
+                WeightCodec::HuffQ3,
+                WeightCodec::HuffQ3,
+                WeightCodec::HuffQ3,
+                WeightCodec::HuffQ3,
+            ]],
+        )
+        .unwrap();
+
+        let binding = ProMoELayerOffloadBinding {
+            pinned_host_ptrs: vec![0, 0, 0, host_base, host_base + stride],
+            slab_byte_lens: vec![0, 0, 0, slab3.len(), slab4.len()],
+            clean_offload_allowed: plan.pinned_ram_offload_masks[0],
+        };
+        let mut offload = ProMoECleanOffloadEngine::new(top_k, stride, vec![binding]).unwrap();
+        // Hard invariant: Tier-0 dead expert 0 MUST fail async H2D DMA submission!
+        assert!(offload.submit_tier2_async_h2d(0, 0, &[(0, 0)]).is_err());
+
+        // 4. Execute ProMoE Out-of-Order Overlap:
+        //    top_experts = [1 (Tier1), 3 (Tier2), 2 (Tier1), 4 (Tier2)]
+        let top_experts = [1i32, 3, 2, 4];
+        let weights = [0.35f32, 0.25, 0.20, 0.20];
+        let mut planner = ProMoEDoubleBufferPlanner::new(top_k);
+        let sched = planner.plan_layer_overlap(0, &top_experts, &plan, stride).unwrap();
+        assert_eq!(
+            sched.phases,
+            vec![
+                ProMoEExecutionPhase::AsyncTier2Dma,
+                ProMoEExecutionPhase::ComputeTier1AndShared,
+                ProMoEExecutionPhase::WaitAndComputeTier2,
+            ]
+        );
+
+        let x_host: Vec<f32> = (0..hidden).map(|_| lcg(&mut seed)).collect();
+        let d_x = DeviceBuffer::from_slice(&x_host).unwrap();
+        let d_w = DeviceBuffer::from_slice(&weights).unwrap();
+        let mut d_y_overlap = DeviceBuffer::<f32>::alloc(hidden).unwrap();
+        let d_x_q8 = DeviceBuffer::<u8>::alloc((hidden / 32) * 40).unwrap();
+        let d_h_q8 = DeviceBuffer::<u8>::alloc(top_k * (inter / 32) * 40).unwrap();
+        let d_unpack = DeviceBuffer::<u8>::alloc(top_k * fixed_q3_bytes).unwrap();
+
+        let ws = Qwen4MoeWorkspace {
+            h_act: std::ptr::null_mut(),
+            y_tmp: std::ptr::null_mut(),
+            sh_gate: std::ptr::null_mut(),
+            sh_up: std::ptr::null_mut(),
+            sh_scale: std::ptr::null_mut(),
+            router_logits: std::ptr::null_mut(),
+            staging_base: std::ptr::null_mut(),
+            staging_stride: 0,
+            host_base: 0,
+            host_end: 0,
+            all_slab_sizes: std::ptr::null(),
+            effective_ptrs: std::ptr::null_mut(),
+            num_experts: 5,
+            x_q8: d_x_q8.as_ptr() as *mut std::ffi::c_void,
+            h_q8: d_h_q8.as_ptr() as *mut std::ffi::c_void,
+            unpack_scratch: d_unpack.as_ptr() as *mut u8,
+            unpack_stride: fixed_q3_bytes,
+        };
+
+        // Phase 1: Initiate async Tier-2 H2D DMA on independent copy_stream FIRST.
+        let staged = offload
+            .submit_tier2_async_h2d(0, sched.bank, &sched.pinned_dma_slots)
+            .unwrap();
+        let mut eff_ptrs_host = [0u64; 4];
+        eff_ptrs_host[0] = d_fix1.as_ptr() as u64;
+        eff_ptrs_host[2] = d_fix2.as_ptr() as u64;
+        for (slot, ptr) in staged {
+            eff_ptrs_host[slot] = ptr as u64;
+        }
+        let d_eff_ptrs = DeviceBuffer::from_slice(&eff_ptrs_host).unwrap();
+
+        let io = Qwen4ProMoESubsetIo {
+            x: d_x.as_ptr(),
+            top_weights: d_w.as_ptr(),
+            eff_ptrs: d_eff_ptrs.as_ptr().cast(),
+            codebooks_lut: d_lut.as_ptr(),
+            y_out: d_y_overlap.as_mut_ptr(),
+        };
+
+        // Phase 2: Compute Tier-1 VRAM experts immediately on compute stream while DMA runs.
+        check_rt(
+            unsafe {
+                qwen4_promoe_compute_subset_ws(
+                    io,
+                    ws,
+                    Qwen4ProMoESubsetParams {
+                        slot_mask: sched.vram_slot_mask,
+                        unpack_first: 0,
+                        overwrite: 1,
+                        quantize_x: 1,
+                        hidden: hidden as i32,
+                        inter: inter as i32,
+                        top_k: top_k as i32,
+                    },
+                    stream.raw(),
+                )
+            },
+            "ProMoE Phase 2 Tier-1 compute",
+        )
+        .unwrap();
+
+        // Phase 3: Wait for copy_stream event, unpack & accumulate Tier-2 staged HuffQ3 experts.
+        offload.wait_bank_on_compute(sched.bank, &stream).unwrap();
+        check_rt(
+            unsafe {
+                qwen4_promoe_compute_subset_ws(
+                    io,
+                    ws,
+                    Qwen4ProMoESubsetParams {
+                        slot_mask: sched.offload_slot_mask,
+                        unpack_first: 1,
+                        overwrite: 0,
+                        quantize_x: 0,
+                        hidden: hidden as i32,
+                        inter: inter as i32,
+                        top_k: top_k as i32,
+                    },
+                    stream.raw(),
+                )
+            },
+            "ProMoE Phase 3 Tier-2 accumulate",
+        )
+        .unwrap();
+        offload.record_bank_consumed(sched.bank, &stream).unwrap();
+        stream.sync().unwrap();
+        let y_overlap = d_y_overlap.to_vec().unwrap();
+
+        // Compare against reference single-pass HuffQ3 fused MoE on GPU.
+        let d_s3 = DeviceBuffer::from_slice(&slab3).unwrap();
+        let d_s4 = DeviceBuffer::from_slice(&slab4).unwrap();
+        let all_ref_ptrs = [
+            0u64,
+            d_src1.as_ptr() as u64,
+            d_src2.as_ptr() as u64,
+            d_s3.as_ptr() as u64,
+            d_s4.as_ptr() as u64,
+        ];
+        let d_ref_ptrs = DeviceBuffer::from_slice(&all_ref_ptrs).unwrap();
+        let d_top_ids = DeviceBuffer::from_slice(&top_experts).unwrap();
+        let mut d_y_ref = DeviceBuffer::<f32>::alloc(hidden).unwrap();
+        check_rt(
+            unsafe {
+                qwen4_huff_q4_q5magsign_moe_fused(
+                    d_x.as_ptr(),
+                    d_top_ids.as_ptr(),
+                    d_w.as_ptr(),
+                    d_ref_ptrs.as_ptr().cast(),
+                    d_lut.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    d_y_ref.as_mut_ptr(),
+                    1,
+                    hidden as i32,
+                    inter as i32,
+                    top_k as i32,
+                    stream.raw(),
+                )
+            },
+            "reference HuffQ3 MoE",
+        )
+        .unwrap();
+        stream.sync().unwrap();
+        let y_ref = d_y_ref.to_vec().unwrap();
+
+        // BlockQ8_1 __dp4a vs FP32 reference has tiny activation-quantization error (~1e-2 relative).
+        let mut max_diff = 0.0f32;
+        let mut max_ref = 1e-6f32;
+        for (&a, &b) in y_overlap.iter().zip(&y_ref) {
+            assert!(a.is_finite() && b.is_finite());
+            max_diff = max_diff.max((a - b).abs());
+            max_ref = max_ref.max(b.abs());
+        }
+        let rel_err = max_diff / max_ref;
+        assert!(
+            rel_err < 0.03,
+            "ProMoE overlapped FixedQ3+HuffQ3 diverged from reference: max_diff={max_diff}, rel_err={rel_err}"
+        );
+        assert_eq!(offload.total_h2d_slabs, 2);
+        assert_eq!(planner.stats.overlap_layers, 1);
+        assert_eq!(planner.stats.vram_hits, 2);
+        assert_eq!(planner.stats.pinned_dma_fetches, 2);
+        println!(
+            "[Arch56 ProMoE+HOBBIT CUDA] rel_err={rel_err:.5} h2d_slabs={} h2d_bytes={}",
+            offload.total_h2d_slabs, offload.total_h2d_bytes
+        );
+    }
+}
+
+#[cfg(test)]
+mod promoe_cpu_tests {
+    use super::*;
+    use crate::w4m::{ExpertTier, ThreeTierExpertPlan, WeightCodec};
+
+    fn sample_three_tier_plan() -> ThreeTierExpertPlan {
+        // 2 layers x 8 experts:
+        //   0, 1 = Tier-0 PrunedDead (behavioral refusal/drift pruned - NEVER load or fetch!)
+        //   2, 3, 4 = Tier-1 VRAM Resident (mixed Q5/Q4/Q3)
+        //   5, 6, 7 = Tier-2 Pinned-RAM Clean Offload (HuffQ3)
+        let tiers = vec![
+            vec![
+                ExpertTier::PrunedDead,
+                ExpertTier::PrunedDead,
+                ExpertTier::VramResident,
+                ExpertTier::VramResident,
+                ExpertTier::VramResident,
+                ExpertTier::PinnedRamCleanOffload,
+                ExpertTier::PinnedRamCleanOffload,
+                ExpertTier::PinnedRamCleanOffload,
+            ];
+            2
+        ];
+        let codecs = vec![
+            vec![
+                WeightCodec::PrunedDead,
+                WeightCodec::PrunedDead,
+                WeightCodec::HuffQ5MagSign,
+                WeightCodec::HuffQ4,
+                WeightCodec::HuffQ3,
+                WeightCodec::HuffQ3,
+                WeightCodec::HuffQ3,
+                WeightCodec::HuffQ3,
+            ];
+            2
+        ];
+        ThreeTierExpertPlan::from_grids(tiers, codecs).unwrap()
+    }
+
+    #[test]
+    fn cpu_promoe_out_of_order_overlap_double_buffer_and_mtp_prefetch() {
+        let plan = sample_three_tier_plan();
+        let mut planner = ProMoEDoubleBufferPlanner::new(4);
+
+        // Step 1: Layer 0 hits mixed Tier-1 (2, 3) + Tier-2 (5, 6) -> async DMA before Tier-1 compute!
+        let s0 = planner.plan_layer_overlap(0, &[2, 5, 3, 6], &plan, 840_000).unwrap();
+        assert_eq!(s0.bank, 0);
+        assert_eq!(planner.active_bank(), 1);
+        assert_eq!(
+            s0.phases,
+            vec![
+                ProMoEExecutionPhase::AsyncTier2Dma,
+                ProMoEExecutionPhase::ComputeTier1AndShared,
+                ProMoEExecutionPhase::WaitAndComputeTier2,
+            ]
+        );
+        assert_eq!(s0.vram_slot_mask, 0b0101);
+        assert_eq!(s0.offload_slot_mask, 0b1010);
+        assert_eq!(s0.pinned_dma_slots, vec![(1, 5), (3, 6)]);
+
+        // Step 2: blk.40 MTP lookahead predicts Layer 1 experts [0 (Tier-0!), 4 (Tier-1), 7 (Tier-2)].
+        // Hard invariant: Tier-0 expert 0 MUST be rejected, Tier-1 skipped, ONLY Tier-2 expert 7 prefetched!
+        let prefetched = planner.enqueue_mtp_lookahead(1, &[0, 4, 7], &plan).unwrap();
+        assert_eq!(prefetched, vec![7]);
+        assert_eq!(planner.stats.tier0_rejected, 1);
+        assert_eq!(planner.stats.mtp_prefetch_issued, 1);
+
+        // Step 3: Layer 1 executes with [4 (Tier-1), 7 (Tier-2 already prefetched by MTP!)].
+        // Expert 7 hits the prefetched staging bank -> 0 DMA needed!
+        let s1 = planner.plan_layer_overlap(1, &[4, 7], &plan, 840_000).unwrap();
+        assert_eq!(s1.bank, 1);
+        assert!(s1.pinned_dma_slots.is_empty());
+        assert_eq!(s1.prefetched_hit_slots, vec![(1, 7)]);
+        assert_eq!(planner.stats.mtp_prefetch_hits, 1);
+
+        // Step 4: Hard Tier-0 never-resurrect invariant: routing to pruned expert 1 MUST fail!
+        assert!(planner.plan_layer_overlap(0, &[2, 1], &plan, 840_000).is_err());
+        assert_eq!(planner.stats.tier0_rejected, 2);
     }
 }
