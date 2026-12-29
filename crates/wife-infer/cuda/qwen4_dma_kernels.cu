@@ -408,8 +408,8 @@ __global__ void index_scores(const float* iq, const __half* pool, float* scores,
     const float* gdn_block_drift, float deltas_weight_cap, float deltas_inv_scale) {
     int n=(sp->seq_pos+ti+1)/ratio;
     if (n<=keep) return;
-    const float w_cap = (sp != nullptr && sp->deltas_enabled != 0) ? sp->deltas_weight_cap : deltas_weight_cap;
-    const float inv_s = (sp != nullptr && sp->deltas_enabled != 0) ? sp->deltas_inv_scale : deltas_inv_scale;
+    const float w_cap = (sp != nullptr) ? ((sp->deltas_enabled != 0) ? sp->deltas_weight_cap : 0.0f) : deltas_weight_cap;
+    const float inv_s = (sp != nullptr) ? sp->deltas_inv_scale : deltas_inv_scale;
     const bool use_prior = (gdn_block_drift != nullptr) && (w_cap > 0.0f);
     int lane=threadIdx.x%32;
     for (int b=blockIdx.x*8+threadIdx.x/32;b<n;b+=gridDim.x*8) {
@@ -434,7 +434,7 @@ __global__ void index_scores(const float* iq, const __half* pool, float* scores,
 __global__ void select_blocks(const float* scores, int* ids, const Qwen4StepParams* sp,
     int ti, int ratio, int keep, int pin_override) {
     int n=(sp->seq_pos+ti+1)/ratio;
-    int pin = (pin_override > 0) ? pin_override : (sp != nullptr ? sp->qsa_pin_blocks : 0);
+    int pin = (sp != nullptr) ? sp->qsa_pin_blocks : pin_override;
     select_qsa_blocks_256_pinned(scores, ids, n, keep, pin);
 }
 
@@ -2997,11 +2997,28 @@ int qwen4_qsa_step_kv_f16_fast_arch7(
             idx_q_norm,idx_k_norm,kv_rows,layer,raw_idx_k_tail,pooled_k_cache,sp,i,
             n_heads,n_kv_heads,head_dim,idx_heads,idx_dim,compress_ratio,rotary_dim,theta,sec_h,sec_w,eps);
 
+        if (arch7 && arch7->seka_prefix_tokens > 0 && (arch7->seka_rank_pos > 0 || arch7->seka_rank_neg > 0)) {
+            Qwen4SekaEditParams sep{};
+            sep.layer = layer;
+            sep.seq_pos_base = 0;
+            sep.m_tokens = 1;
+            sep.prefix_tokens = arch7->seka_prefix_tokens;
+            sep.n_kv_heads = n_kv_heads;
+            sep.head_dim = head_dim;
+            sep.rank_pos = arch7->seka_rank_pos;
+            sep.rank_neg = arch7->seka_rank_neg;
+            int src = qwen4_seka_edit_kv_rows_step_f16(
+                kv_rows, arch7->seka_u_pos, arch7->seka_u_neg,
+                arch7->seka_gain_pos, arch7->seka_gain_neg, sp, i, sep, stream
+            );
+            if (src) return src;
+        }
+
         const float* mem_k_use = nullptr;
         const float* mem_v_use = nullptr;
         if (mem_slots > 0) {
             mem_v_use = arch7->mem_v_slots;
-            if (arch7->mem_near_query != 0 && m == 1 && arch7->mem_k_pre_rope != nullptr && arch7->mem_k_rot_scratch != nullptr) {
+            if (arch7->mem_near_query != 0 && arch7->mem_k_pre_rope != nullptr && arch7->mem_k_rot_scratch != nullptr) {
                 Qwen4MemInceptionRopeParams rp{};
                 rp.n_kv_heads = n_kv_heads;
                 rp.num_slots = mem_slots;
@@ -3964,6 +3981,21 @@ int qwen4_shared_expert_proj_add_ws(
     sh_scaled_add_rows_kernel<<<dim3((hidden + 255) / 256, m), 256, 0, stream>>>(
         y_inout, sh_down_buf, sh_scale_buf, hidden
     );
+    return check_cuda(cudaGetLastError());
+}
+
+int qwen4_select_blocks_dynamic_sp_test(
+    const float* scores,
+    int* ids,
+    const Qwen4StepParams* sp,
+    int ti,
+    int ratio,
+    int keep,
+    int pin_override,
+    cudaStream_t stream
+) {
+    if (!scores || !ids || !sp || ratio <= 0 || keep <= 0) return cudaErrorInvalidValue;
+    select_blocks<<<1, 256, 0, stream>>>(scores, ids, sp, ti, ratio, keep, pin_override);
     return check_cuda(cudaGetLastError());
 }
 

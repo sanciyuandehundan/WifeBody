@@ -97,6 +97,19 @@ int qwen4_seka_edit_kv_rows_f16(
     cudaStream_t stream
 );
 
+// SEKA spectral key editing for step/vision M-RoPE prefill using device-side sp->seq_pos + step_ti.
+int qwen4_seka_edit_kv_rows_step_f16(
+    __half* const* kv_rows,
+    const float* u_pos,
+    const float* u_neg,
+    const float* gain_pos,
+    const float* gain_neg,
+    const Qwen4StepParams* sp,
+    int32_t step_ti,
+    Qwen4SekaEditParams p,
+    cudaStream_t stream
+);
+
 // SEKA spectral key editing on contiguous [m_tokens, n_kv_heads, head_dim] FP32 tensor.
 int qwen4_seka_edit_tensor_f32(
     float* k_inout,

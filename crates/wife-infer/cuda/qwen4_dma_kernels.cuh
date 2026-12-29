@@ -646,4 +646,15 @@ int qwen4_embed_lookup_f32(
     cudaStream_t stream
 );
 
+int qwen4_select_blocks_dynamic_sp_test(
+    const float* scores,
+    int* ids,
+    const Qwen4StepParams* sp,
+    int ti,
+    int ratio,
+    int keep,
+    int pin_override,
+    cudaStream_t stream
+);
+
 }  // extern "C"

@@ -1956,6 +1956,18 @@ extern "C" {
         stream: CudaStreamRaw,
     ) -> i32;
 
+    pub fn qwen4_seka_edit_kv_rows_step_f16(
+        kv_rows: *const u64,
+        u_pos: *const f32,
+        u_neg: *const f32,
+        gain_pos: *const f32,
+        gain_neg: *const f32,
+        sp: *const Qwen4StepParams,
+        step_ti: i32,
+        p: Qwen4SekaEditParams,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
     pub fn qwen4_seka_edit_tensor_f32(
         k_inout: *mut f32,
         u_pos: *const f32,
@@ -2029,6 +2041,17 @@ extern "C" {
         pin_blocks: i32,
         out_scores: *mut f32,
         out_ids: *mut i32,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_select_blocks_dynamic_sp_test(
+        scores: *const f32,
+        ids: *mut i32,
+        sp: *const Qwen4StepParams,
+        ti: i32,
+        ratio: i32,
+        keep: i32,
+        pin_override: i32,
         stream: CudaStreamRaw,
     ) -> i32;
 

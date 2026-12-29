@@ -4524,6 +4524,10 @@ impl Qwen4GpuRunner {
         cfg: Option<crate::arch7_seka::GdnDeltaSConfig>,
     ) -> Result<()> {
         self.check_not_poisoned()?;
+        anyhow::ensure!(
+            !self.branch_in_use,
+            "cannot change GDN DeltaS config inside an active branch"
+        );
         let next = match cfg {
             Some(c) if c.enabled => {
                 c.validate()?;
@@ -4573,6 +4577,7 @@ impl Qwen4GpuRunner {
         };
         self.stream.sync()?;
         self.arch7.gdn_deltas = next;
+        self.checkpoint_epoch = std::sync::Arc::new(());
         self.invalidate_all_graphs();
         Ok(())
     }
@@ -5036,6 +5041,14 @@ impl Qwen4GpuRunner {
             anyhow::ensure!(live.len() == backup.len(), "invalid branch range");
             add(live.as_ptr(), backup.as_ptr(), live.len());
         }
+        if !self.isolated {
+            if let Some(ref gdn) = self.arch7.gdn_deltas {
+                for (live, backup) in gdn.qsa_drift_tail.iter().zip(&gdn.qsa_snap_drift_tail) {
+                    anyhow::ensure!(live.len() == backup.len(), "invalid drift tail branch range");
+                    add(live.as_ptr(), backup.as_ptr(), live.len());
+                }
+            }
+        }
         if logits && rows > 0 {
             let backup = self.d_snap_logits.as_ref().context("missing branch logits")?;
             let off = (rows - 1) * self.cfg.vocab_size;
@@ -5087,6 +5100,13 @@ impl Qwen4GpuRunner {
         self.gdn_states.iter().chain(&self.gdn_convs).chain(&self.ple_conv_hist)
             .chain(self.qsa_kv_states.iter().map(|kv| &kv.raw_idx_k_tail))
             .chain(self.mtp_qsa_kv.iter().filter(|_| !self.isolated).map(|kv| &kv.raw_idx_k_tail))
+            .chain(
+                self.arch7
+                    .gdn_deltas
+                    .iter()
+                    .filter(|_| !self.isolated)
+                    .flat_map(|g| g.qsa_drift_tail.iter()),
+            )
             .chain([&self.d_res_hc])
     }
 
@@ -5451,8 +5471,10 @@ impl Qwen4GpuRunner {
             mkv.raw_idx_k_tail.zero_async(&self.stream)?;
             mkv.pooled_k.zero_async(&self.stream)?;
         }
-        if let Some(ref gdn) = self.arch7.gdn_deltas {
-            gdn.reset_async(&self.stream)?;
+        if !self.isolated {
+            if let Some(ref gdn) = self.arch7.gdn_deltas {
+                gdn.reset_async(&self.stream)?;
+            }
         }
         self.seq_pos = 0;
         self.last_m = 0;
@@ -6013,9 +6035,15 @@ impl Qwen4GpuRunner {
                         use_m2_snap,
                     },
                 )?;
-                let arch7_opts = self
-                    .arch7
-                    .build_qsa_opts(l, ki, c.qsa_compress_ratio, false);
+                let arch7_opts = self.arch7.build_qsa_opts(
+                    crate::arch7_seka::QsaOptsContext {
+                        layer_idx: l,
+                        kv_idx: ki,
+                        compress_ratio: c.qsa_compress_ratio,
+                        mode: crate::arch7_seka::QsaPassMode::Decode,
+                        allow_deltas: !self.isolated,
+                    },
+                );
                 let arch7_ptr = arch7_opts
                     .as_ref()
                     .map_or(std::ptr::null(), |o| o as *const _);
@@ -6192,6 +6220,9 @@ impl Qwen4GpuRunner {
     }
 
     fn enqueue_gdn_deltas_pre(&self, si: usize) -> Result<()> {
+        if self.isolated {
+            return Ok(());
+        }
         let Some(ref gdn) = self.arch7.gdn_deltas else {
             return Ok(());
         };
@@ -6219,6 +6250,9 @@ impl Qwen4GpuRunner {
         g: &GpuGdnWeights,
         bufs: GdnDriftBuffers,
     ) -> Result<()> {
+        if self.isolated {
+            return Ok(());
+        }
         let Some(ref gdn) = self.arch7.gdn_deltas else {
             return Ok(());
         };
@@ -6255,6 +6289,9 @@ impl Qwen4GpuRunner {
     }
 
     fn enqueue_qsa_deltas_pool(&self, layer: usize, ki: usize, opts: QsaPoolOpts) -> Result<()> {
+        if self.isolated {
+            return Ok(());
+        }
         let Some(ref gdn) = self.arch7.gdn_deltas else {
             return Ok(());
         };
@@ -7007,9 +7044,15 @@ impl Qwen4GpuRunner {
                             use_m2_snap: false,
                         },
                     )?;
-                    let arch7_opts = self
-                        .arch7
-                        .build_qsa_opts(l, ki, c.qsa_compress_ratio, false);
+                    let arch7_opts = self.arch7.build_qsa_opts(
+                        crate::arch7_seka::QsaOptsContext {
+                            layer_idx: l,
+                            kv_idx: ki,
+                            compress_ratio: c.qsa_compress_ratio,
+                            mode: crate::arch7_seka::QsaPassMode::Decode,
+                            allow_deltas: !self.isolated,
+                        },
+                    );
                     let arch7_ptr = arch7_opts
                         .as_ref()
                         .map_or(std::ptr::null(), |o| o as *const _);
@@ -7277,14 +7320,16 @@ impl Qwen4GpuRunner {
         Ok(prof)
     }
 
-    fn upload_step(&mut self, mut sp: Qwen4StepParams) -> Result<()> {
-        sp.router_temp_ptr = self.d_router_temp.as_ref().map_or(0, |b| b.as_ptr() as u64);
-        sp.routed_scale_ptr = self.d_routed_scale.as_ref().map_or(0, |b| b.as_ptr() as u64);
+    fn populate_arch7_step_params(&self, sp: &mut Qwen4StepParams) {
         sp.qsa_pin_blocks = self.arch7.qsa_pin_blocks(self.cfg.qsa_compress_ratio);
-        if let Some(ref gdn) = self.arch7.gdn_deltas {
-            sp.deltas_enabled = i32::from(gdn.config.enabled);
-            sp.deltas_weight_cap = gdn.config.weight_cap();
-            sp.deltas_inv_scale = gdn.config.inv_scale();
+        if !self.isolated {
+            if let Some(ref gdn) = self.arch7.gdn_deltas {
+                sp.deltas_enabled = i32::from(gdn.config.enabled);
+                sp.deltas_weight_cap = gdn.config.weight_cap();
+                sp.deltas_inv_scale = gdn.config.inv_scale();
+            }
+        } else {
+            sp.deltas_enabled = 0;
         }
         if let Some(ref cv2) = self.arch7.cvec_v2 {
             sp.cvec_v2_mode = cv2.steering_mode as i32;
@@ -7292,6 +7337,12 @@ impl Qwen4GpuRunner {
             sp.cvec_v2_global_max_rad = cv2.global_max_angle_rad;
             sp.cvec_v2_total_l1_cap = cv2.total_l1_cap;
         }
+    }
+
+    fn upload_step(&mut self, mut sp: Qwen4StepParams) -> Result<()> {
+        sp.router_temp_ptr = self.d_router_temp.as_ref().map_or(0, |b| b.as_ptr() as u64);
+        sp.routed_scale_ptr = self.d_routed_scale.as_ref().map_or(0, |b| b.as_ptr() as u64);
+        self.populate_arch7_step_params(&mut sp);
         self.h_step_params.rotate_left(1);
         self.h_step_params[0].upload(&[sp], &self.d_step_params, &self.stream)
     }
@@ -7914,7 +7965,12 @@ impl Qwen4GpuRunner {
                 self.mtp_pending_kv = None;
             }
         }
-        if tokens.len() <= 3 && vision_override.is_none() {
+        let seka_needs_prefill = self
+            .arch7
+            .seka
+            .as_ref()
+            .is_some_and(|s| self.seq_pos < s.prefix_tokens);
+        if tokens.len() <= 3 && vision_override.is_none() && !seka_needs_prefill {
             if cancel() { return Ok(Vec::new()); }
             let start = self.seq_pos;
             let rope = self.rope_pos;
@@ -8210,6 +8266,7 @@ impl Qwen4GpuRunner {
                 base_sp.lora_rank[i] = r;
                 base_sp.lora_scale[i] = lora_scales[i];
             }
+            self.populate_arch7_step_params(&mut base_sp);
 
             let n_emb_groups = (m + 3) / 4;
             let h_emb_params_vec = emb_upload.writable()?;
@@ -8536,9 +8593,15 @@ impl Qwen4GpuRunner {
                                 use_m2_snap: false,
                             },
                         )?;
-                        let arch7_opts = self
-                            .arch7
-                            .build_qsa_opts(l, ki, c.qsa_compress_ratio, true);
+                        let arch7_opts = self.arch7.build_qsa_opts(
+                            crate::arch7_seka::QsaOptsContext {
+                                layer_idx: l,
+                                kv_idx: ki,
+                                compress_ratio: c.qsa_compress_ratio,
+                                mode: crate::arch7_seka::QsaPassMode::Prefill,
+                                allow_deltas: !self.isolated,
+                            },
+                        );
                         let arch7_ptr = arch7_opts
                             .as_ref()
                             .map_or(std::ptr::null(), |o| o as *const _);

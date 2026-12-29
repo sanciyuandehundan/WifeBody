@@ -90,6 +90,77 @@ __global__ void seka_edit_kv_rows_f16_kernel(
     }
 }
 
+__global__ void seka_edit_kv_rows_step_f16_kernel(
+    __half* const* __restrict__ kv_rows,
+    const float* __restrict__ u_pos,
+    const float* __restrict__ u_neg,
+    const float* __restrict__ gain_pos,
+    const float* __restrict__ gain_neg,
+    const Qwen4StepParams* __restrict__ sp,
+    int32_t step_ti,
+    Qwen4SekaEditParams p
+) {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int pos = ((sp != nullptr) ? sp->seq_pos : p.seq_pos_base) + step_ti;
+    if (h >= p.n_kv_heads || pos < 0 || pos >= p.prefix_tokens) return;
+
+    __shared__ float s_k[256];
+    __shared__ float s_delta[256];
+    __shared__ float rbuf[32];
+
+    const int d = p.head_dim;
+    __half* kc = kv_rows[pos]
+        + static_cast<size_t>(p.layer) * 2 * p.n_kv_heads * d
+        + static_cast<size_t>(h) * d;
+
+    for (int j = tid; j < d; j += blockDim.x) {
+        s_k[j] = __half2float(kc[j]);
+        s_delta[j] = 0.0f;
+    }
+    __syncthreads();
+
+    if (p.rank_pos > 0 && u_pos != nullptr && gain_pos != nullptr) {
+        const float gp = __ldg(&gain_pos[h]);
+        if (gp != 0.0f) {
+            for (int r = 0; r < p.rank_pos; ++r) {
+                const float* ur = u_pos + (static_cast<size_t>(h) * p.rank_pos + r) * d;
+                float part = 0.0f;
+                for (int j = tid; j < d; j += blockDim.x) {
+                    part = fmaf(s_k[j], __ldg(&ur[j]), part);
+                }
+                const float proj = block_reduce_sum(part, rbuf, tid, blockDim.x) * gp;
+                for (int j = tid; j < d; j += blockDim.x) {
+                    s_delta[j] = fmaf(proj, __ldg(&ur[j]), s_delta[j]);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (p.rank_neg > 0 && u_neg != nullptr && gain_neg != nullptr) {
+        const float gn = __ldg(&gain_neg[h]);
+        if (gn != 0.0f) {
+            for (int r = 0; r < p.rank_neg; ++r) {
+                const float* ur = u_neg + (static_cast<size_t>(h) * p.rank_neg + r) * d;
+                float part = 0.0f;
+                for (int j = tid; j < d; j += blockDim.x) {
+                    part = fmaf(s_k[j], __ldg(&ur[j]), part);
+                }
+                const float proj = block_reduce_sum(part, rbuf, tid, blockDim.x) * gn;
+                for (int j = tid; j < d; j += blockDim.x) {
+                    s_delta[j] = fmaf(-proj, __ldg(&ur[j]), s_delta[j]);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    for (int j = tid; j < d; j += blockDim.x) {
+        kc[j] = __float2half_rn(s_k[j] + s_delta[j]);
+    }
+}
+
 __global__ void seka_edit_tensor_f32_kernel(
     float* __restrict__ k_inout,
     const float* __restrict__ u_pos,
@@ -520,6 +591,27 @@ int qwen4_seka_edit_kv_rows_f16(
     const int edit_m = min(p.m_tokens, p.prefix_tokens - p.seq_pos_base);
     seka_edit_kv_rows_f16_kernel<<<dim3(p.n_kv_heads, edit_m), 128, 0, stream>>>(
         kv_rows, u_pos, u_neg, gain_pos, gain_neg, p
+    );
+    return check_cuda_arch7(cudaGetLastError());
+}
+
+int qwen4_seka_edit_kv_rows_step_f16(
+    __half* const* kv_rows,
+    const float* u_pos,
+    const float* u_neg,
+    const float* gain_pos,
+    const float* gain_neg,
+    const Qwen4StepParams* sp,
+    int32_t step_ti,
+    Qwen4SekaEditParams p,
+    cudaStream_t stream
+) {
+    if (p.prefix_tokens <= 0 || p.n_kv_heads <= 0) return 0;
+    if (p.head_dim <= 0 || p.head_dim > 256 || (p.rank_pos <= 0 && p.rank_neg <= 0)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    seka_edit_kv_rows_step_f16_kernel<<<p.n_kv_heads, 128, 0, stream>>>(
+        kv_rows, u_pos, u_neg, gain_pos, gain_neg, sp, step_ti, p
     );
     return check_cuda_arch7(cudaGetLastError());
 }

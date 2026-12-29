@@ -1799,6 +1799,23 @@ pub(crate) struct Arch7RuntimeState {
 }
 
 #[cfg(not(cpu_only))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QsaPassMode {
+    Prefill,
+    Decode,
+}
+
+#[cfg(not(cpu_only))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QsaOptsContext {
+    pub layer_idx: usize,
+    pub kv_idx: usize,
+    pub compress_ratio: usize,
+    pub mode: QsaPassMode,
+    pub allow_deltas: bool,
+}
+
+#[cfg(not(cpu_only))]
 impl Arch7RuntimeState {
     #[inline]
     pub fn qsa_pin_blocks(&self, compress_ratio: usize) -> i32 {
@@ -1817,23 +1834,17 @@ impl Arch7RuntimeState {
             || self.mem_inception.is_some()
     }
 
-    pub fn build_qsa_opts(
-        &self,
-        layer_idx: usize,
-        ki: usize,
-        compress_ratio: usize,
-        include_seka: bool,
-    ) -> Option<Qwen4Arch7QsaOpts> {
+    pub fn build_qsa_opts(&self, ctx: QsaOptsContext) -> Option<Qwen4Arch7QsaOpts> {
         if !self.has_any_qsa_hook() {
             return None;
         }
         let mut opts = Qwen4Arch7QsaOpts::default();
         let mut active = false;
 
-        if include_seka {
+        if ctx.mode == QsaPassMode::Prefill {
             if let Some(ref seka) = self.seka {
                 if seka.prefix_tokens > 0 {
-                    if let Some(ls) = seka.layers.get(&layer_idx) {
+                    if let Some(ls) = seka.layers.get(&ctx.layer_idx) {
                         opts.seka_u_pos = ls
                             .u_pos
                             .as_ref()
@@ -1853,29 +1864,36 @@ impl Arch7RuntimeState {
             }
         }
 
-        let pin_blocks = self.qsa_pin_blocks(compress_ratio);
+        let pin_blocks = self.qsa_pin_blocks(ctx.compress_ratio);
         if pin_blocks > 0 {
             opts.pin_prefix_blocks = pin_blocks;
             active = true;
         }
 
-        if let Some(ref gdn) = self.gdn_deltas {
-            if gdn.config.enabled && ki < gdn.qsa_block_drift.len() {
-                opts.gdn_block_drift = gdn.qsa_block_drift[ki].as_ptr();
-                opts.deltas_weight_cap = gdn.config.weight_cap();
-                opts.deltas_inv_scale = gdn.config.inv_scale();
-                active = true;
+        if ctx.allow_deltas {
+            if let Some(ref gdn) = self.gdn_deltas {
+                if gdn.config.enabled && ctx.kv_idx < gdn.qsa_block_drift.len() {
+                    opts.gdn_block_drift = gdn.qsa_block_drift[ctx.kv_idx].as_ptr();
+                    opts.deltas_weight_cap = gdn.config.weight_cap();
+                    opts.deltas_inv_scale = gdn.config.inv_scale();
+                    active = true;
+                }
             }
         }
 
         if let Some(ref mem) = self.mem_inception {
-            if let Some(ml) = mem.layers.get(&layer_idx) {
+            if let Some(ml) = mem.layers.get(&ctx.layer_idx) {
                 opts.mem_k_pre_rope = ml.k_pre_rope.as_ptr();
                 opts.mem_k_virt_rot = ml.k_virt_rot.as_ptr();
                 opts.mem_v_slots = ml.v_slots.as_ptr();
                 opts.mem_k_rot_scratch = ml.k_rot_scratch.as_ptr() as *mut f32;
                 opts.mem_num_slots = ml.num_slots;
-                opts.mem_near_query = i32::from(mem.anchor_mode == MemoryAnchorMode::NearQuery);
+                // Explicitly disable near_query during Prefill (including 1-token vision tails)
+                // and enable it on Decode (M=1, M=2, M=3) when bank uses NearQuery.
+                opts.mem_near_query = i32::from(
+                    ctx.mode == QsaPassMode::Decode
+                        && mem.anchor_mode == MemoryAnchorMode::NearQuery,
+                );
                 opts.mem_attn_scale = ml.attn_scale;
                 active = true;
             }
@@ -1890,11 +1908,74 @@ mod tests {
     use super::*;
 
     fn find_wifebrain_root() -> Option<std::path::PathBuf> {
-        let direct = std::path::PathBuf::from(r"D:\Wife\WifeBrain");
-        if direct.join("tools").join("qwen4_engine").join("seka_memory_inception.py").is_file() {
-            return Some(direct);
+        let marker = |root: &Path| {
+            root.join("tools")
+                .join("qwen4_engine")
+                .join("seka_memory_inception.py")
+                .is_file()
+        };
+        if let Some(env_root) = std::env::var_os("WIFE_BRAIN_ROOT") {
+            let p = std::path::PathBuf::from(env_root);
+            if marker(&p) {
+                return Some(p);
+            }
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for anc in manifest_dir.ancestors().take(7) {
+            let cand = anc.join("WifeBrain");
+            if marker(&cand) {
+                return Some(cand);
+            }
         }
         None
+    }
+
+    fn python_has_torch_and_numpy(exe: &Path) -> bool {
+        std::process::Command::new(exe)
+            .args(["-X", "utf8", "-c", "import torch, numpy"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn find_python_with_torch() -> Option<std::path::PathBuf> {
+        if let Some(env_py) = std::env::var_os("WIFE_TEST_PYTHON") {
+            let p = std::path::PathBuf::from(env_py);
+            if python_has_torch_and_numpy(&p) {
+                return Some(p);
+            }
+            return None;
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let venv_rels = [
+            Path::new("venv_cpu_torch").join("Scripts").join("python.exe"),
+            Path::new("venv_cpu_torch").join("bin").join("python"),
+        ];
+        for anc in manifest_dir.ancestors().take(6) {
+            for rel in &venv_rels {
+                let direct = anc.join(rel);
+                if direct.is_file() && python_has_torch_and_numpy(&direct) {
+                    return Some(direct);
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(anc) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if !child.is_dir() {
+                        continue;
+                    }
+                    for rel in &venv_rels {
+                        let cand = child.join(rel);
+                        if cand.is_file() && python_has_torch_and_numpy(&cand) {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+        let default_py = std::path::PathBuf::from("python");
+        python_has_torch_and_numpy(&default_py).then_some(default_py)
     }
 
     #[test]
@@ -2050,6 +2131,11 @@ mod tests {
     #[test]
     fn python_generated_w4seka_w4mem_w4cv_v2_zero_bit_and_math_parity() {
         let Some(wb_root) = find_wifebrain_root() else {
+            eprintln!("skipping python Arch-7 parity test: WifeBrain root not found");
+            return;
+        };
+        let Some(py_exe) = find_python_with_torch() else {
+            eprintln!("skipping python Arch-7 parity test: no python with torch+numpy found");
             return;
         };
         let tmp = std::env::temp_dir().join(format!(
@@ -2157,7 +2243,6 @@ ref = {
 "#;
         let script_path = tmp.join("gen_arch7_fixtures.py");
         std::fs::write(&script_path, script).unwrap();
-        let py_exe = std::env::var("WIFE_TEST_PYTHON").unwrap_or_else(|_| "python".to_string());
         let output = std::process::Command::new(&py_exe)
             .args(["-X", "utf8"])
             .arg(&script_path)
@@ -2167,7 +2252,8 @@ ref = {
             .expect("failed to launch python for Arch-7 fixture generation");
         assert!(
             output.status.success(),
-            "python Arch-7 fixture generator failed (exe={py_exe}): {}",
+            "python Arch-7 fixture generator failed (exe={}): {}",
+            py_exe.display(),
             String::from_utf8_lossy(&output.stderr)
         );
 
@@ -2615,6 +2701,412 @@ ref = {
             (norm_gpu - norm_in).abs() < 1e-4,
             "GPU angular steering must preserve norm: in={norm_in}, out={norm_gpu}"
         );
+        Ok(())
+    }
+
+    #[cfg(not(cpu_only))]
+    #[test]
+    fn gpu_arch7_r2_dynamic_sp_qsa_pin_overrides_static_capture() -> Result<()> {
+        use crate::cuda_ffi::*;
+
+        let stream = CudaStream::new_non_blocking()?;
+        let n_blocks = 64usize;
+        let ratio = 4i32;
+        let keep = 8usize;
+        // Distractor blocks [20..30) score much higher than L1 prefix blocks [0..6).
+        let mut scores = vec![0.05f32; n_blocks];
+        for b in 20..30 {
+            scores[b] = 10.0 + (b as f32) * 0.1;
+        }
+        let d_scores = DeviceBuffer::from_slice(&scores)?;
+        let mut d_ids = DeviceBuffer::<i32>::alloc(keep)?;
+
+        let mut run_select = |sp_pin: i32, static_override: i32| -> Result<Vec<i32>> {
+            let mut sp = Qwen4StepParams::default();
+            sp.seq_pos = (n_blocks as i32) * ratio - 1;
+            sp.qsa_pin_blocks = sp_pin;
+            let d_sp = DeviceBuffer::from_slice(&[sp])?;
+            check_rt(
+                unsafe {
+                    qwen4_select_blocks_dynamic_sp_test(
+                        d_scores.as_ptr(),
+                        d_ids.as_mut_ptr(),
+                        d_sp.as_ptr(),
+                        0,
+                        ratio,
+                        keep as i32,
+                        static_override,
+                        stream.raw(),
+                    )
+                },
+                "select_blocks_dynamic_sp",
+            )?;
+            stream.sync()?;
+            d_ids.to_vec()
+        };
+
+        // Case A: Graph captured with static pin_override=128, later dynamically disabled (sp->qsa_pin_blocks=0).
+        let ids_off = run_select(0, 128)?;
+        assert!(
+            ids_off.iter().all(|&b| (20..30).contains(&(b as usize))),
+            "sp->qsa_pin_blocks=0 must override static pin_override=128: ids={ids_off:?}"
+        );
+
+        // Case B: Graph captured with static pin_override=0, later dynamically enabled (sp->qsa_pin_blocks=3).
+        let ids_on = run_select(3, 0)?;
+        assert_eq!(
+            &ids_on[..3],
+            &[0, 1, 2],
+            "sp->qsa_pin_blocks=3 must override static pin_override=0: ids={ids_on:?}"
+        );
+
+        // Case C: Graph captured with static pin_override=3, later resized dynamically to 5.
+        let ids_resized = run_select(5, 3)?;
+        assert_eq!(
+            &ids_resized[..5],
+            &[0, 1, 2, 3, 4],
+            "sp->qsa_pin_blocks=5 must override static pin_override=3: ids={ids_resized:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(cpu_only))]
+    #[test]
+    fn gpu_arch7_r2_aux_isolated_branch_and_checkpoint_preserve_gdn_deltas() -> Result<()> {
+        let stream = CudaStream::new_non_blocking()?;
+        let max_blocks = 16usize;
+        let ratio = 4usize;
+
+        let initial_blocks: Vec<f32> = (0..max_blocks).map(|i| 0.5 + (i as f32) * 0.25).collect();
+        let initial_tail = vec![1.25f32, 2.5, 0.0, 0.0];
+        let gdn = GpuGdnDeltaSState {
+            config: GdnDeltaSConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            dasc_head_weights: vec![DeviceBuffer::from_slice(&[0.5f32, 0.5])?],
+            qsa_block_drift: vec![DeviceBuffer::from_slice(&initial_blocks)?],
+            qsa_drift_tail: vec![DeviceBuffer::from_slice(&initial_tail)?],
+            qsa_snap_drift_tail: vec![DeviceBuffer::from_slice(&vec![0.0f32; ratio])?],
+            token_drift_accum: DeviceBuffer::from_slice(&vec![0.0f32; 4])?,
+            init_norms: DeviceBuffer::from_slice(&vec![0.0f32; 2])?,
+        };
+        let mut arch7 = Arch7RuntimeState::default();
+        arch7.gdn_deltas = Some(gdn);
+
+        // 1. In isolated Aux branch (allow_deltas = false), build_qsa_opts must NEVER expose
+        //    main's gdn_block_drift pointer or non-zero weight_cap.
+        let aux_opts = arch7.build_qsa_opts(QsaOptsContext {
+            layer_idx: 3,
+            kv_idx: 0,
+            compress_ratio: ratio,
+            mode: QsaPassMode::Decode,
+            allow_deltas: false,
+        });
+        assert!(
+            aux_opts.is_none() || aux_opts.unwrap().gdn_block_drift.is_null(),
+            "isolated Aux branch must not read main GDN block drift"
+        );
+        // Main path (allow_deltas = true) still sees live drift buffer.
+        let main_opts = arch7
+            .build_qsa_opts(QsaOptsContext {
+                layer_idx: 3,
+                kv_idx: 0,
+                compress_ratio: ratio,
+                mode: QsaPassMode::Decode,
+                allow_deltas: true,
+            })
+            .expect("main path should see active GDN DeltaS opts");
+        assert!(!main_opts.gdn_block_drift.is_null());
+
+        // 2. Non-isolated branch / checkpoint tail save + mutate + restore preserves qsa_drift_tail
+        //    and leaves committed blocks [0..fork_blocks) bit-for-bit intact.
+        let gdn_ref = arch7.gdn_deltas.as_ref().unwrap();
+        let save_range = [crate::cuda_ffi::Qwen4RestoreRange {
+            dst: gdn_ref.qsa_snap_drift_tail[0].as_ptr().cast_mut(),
+            src: gdn_ref.qsa_drift_tail[0].as_ptr(),
+            count: ratio,
+        }];
+        check_rt(
+            unsafe {
+                crate::cuda_ffi::qwen4_restore_ranges(
+                    save_range.as_ptr(),
+                    1,
+                    std::ptr::null(),
+                    stream.raw(),
+                )
+            },
+            "save_drift_tail_snapshot",
+        )?;
+        // Simulate branch tokens mutating tail & writing only beyond committed fork_blocks (pos >= 16 => blk >= 4).
+        let branch_accum = DeviceBuffer::from_slice(&[9.0f32, 9.0, 9.0, 9.0])?;
+        check_rt(
+            unsafe {
+                crate::cuda_ffi::qwen4_gdn_pool_block_drift_f32(
+                    branch_accum.as_ptr(),
+                    gdn_ref.qsa_drift_tail[0].as_ptr() as *mut f32,
+                    std::ptr::null_mut(),
+                    gdn_ref.qsa_block_drift[0].as_ptr() as *mut f32,
+                    std::ptr::null(),
+                    16,
+                    4,
+                    ratio as i32,
+                    1.0,
+                    stream.raw(),
+                )
+            },
+            "branch_pool_beyond_fork",
+        )?;
+        // Restore tail on branch exit.
+        let restore_range = [crate::cuda_ffi::Qwen4RestoreRange {
+            dst: gdn_ref.qsa_drift_tail[0].as_ptr().cast_mut(),
+            src: gdn_ref.qsa_snap_drift_tail[0].as_ptr(),
+            count: ratio,
+        }];
+        check_rt(
+            unsafe {
+                crate::cuda_ffi::qwen4_restore_ranges(
+                    restore_range.as_ptr(),
+                    1,
+                    std::ptr::null(),
+                    stream.raw(),
+                )
+            },
+            "restore_drift_tail_snapshot",
+        )?;
+        stream.sync()?;
+        assert_eq!(gdn_ref.qsa_drift_tail[0].to_vec()?, initial_tail);
+        assert_eq!(
+            &gdn_ref.qsa_block_drift[0].to_vec()?[..4],
+            &initial_blocks[..4],
+            "committed blocks before fork_pos must stay bit-for-bit intact"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(cpu_only))]
+    #[test]
+    fn gpu_arch7_r2_vision_and_short_prefill_seka_plus_m3_near_query() -> Result<()> {
+        use crate::cuda_ffi::*;
+
+        let stream = CudaStream::new_non_blocking()?;
+        let h_kv = 2usize;
+        let d = 16usize;
+        let num_slots = 4usize;
+
+        // 1. Verify explicit Prefill vs Decode mode controls SEKA and Memory Inception near_query
+        //    (preventing 1-token vision tail mismatch and M=3 MTP drift).
+        let mut seka_layers = BTreeMap::new();
+        seka_layers.insert(
+            3,
+            SekaLayerSpec {
+                layer_idx: 3,
+                num_kv_heads: h_kv,
+                head_dim: d,
+                rank_pos: 1,
+                rank_neg: 0,
+                u_pos: vec![0.25f32; h_kv * d],
+                u_neg: Vec::new(),
+                gain_pos: vec![0.5f32; h_kv],
+                gain_neg: vec![0.0f32; h_kv],
+            },
+        );
+        let seka_bundle = SekaBundle {
+            num_kv_heads: h_kv,
+            head_dim: d,
+            prefix_tokens: 2,
+            dtype_code: WeightCodec::Fp32,
+            base_model_blake3: [0u8; 32],
+            layers: seka_layers,
+        };
+        let mut mem_layers = BTreeMap::new();
+        mem_layers.insert(
+            3,
+            MemoryInceptionLayer {
+                layer_idx: 3,
+                num_kv_heads: h_kv,
+                num_slots,
+                head_dim: d,
+                attn_scale: 1.0,
+                k_pre_rope: (0..h_kv * num_slots * d)
+                    .map(|i| ((i as f32) * 0.17).sin())
+                    .collect(),
+                v_slots: vec![0.1f32; h_kv * num_slots * d],
+            },
+        );
+        let mem_bank = MemoryInceptionBank {
+            num_kv_heads: h_kv,
+            head_dim: d,
+            num_slots,
+            anchor_mode: MemoryAnchorMode::NearQuery,
+            dtype_code: WeightCodec::Fp32,
+            base_model_blake3: [0u8; 32],
+            layers: mem_layers,
+        };
+        let mut arch7 = Arch7RuntimeState::default();
+        arch7.seka = Some(GpuSekaState::from_bundle(&seka_bundle, h_kv, d)?);
+        arch7.mem_inception = Some(GpuMemInceptionState::from_bank(
+            &mem_bank,
+            &MemInceptionGpuUploadConfig {
+                qsa_kv_heads: h_kv,
+                qsa_head_dim: d,
+                rotary_dim: 8,
+                rope_theta: 1e7,
+                mrope_sec_h: 11,
+                mrope_sec_w: 10,
+            },
+            &stream,
+        )?);
+
+        let prefill_opts = arch7
+            .build_qsa_opts(QsaOptsContext {
+                layer_idx: 3,
+                kv_idx: 0,
+                compress_ratio: 4,
+                mode: QsaPassMode::Prefill,
+                allow_deltas: true,
+            })
+            .unwrap();
+        assert_eq!(prefill_opts.seka_prefix_tokens, 2);
+        assert_eq!(
+            prefill_opts.mem_near_query, 0,
+            "Prefill (including 1-token vision tail) must force mem_near_query=0"
+        );
+
+        let decode_opts = arch7
+            .build_qsa_opts(QsaOptsContext {
+                layer_idx: 3,
+                kv_idx: 0,
+                compress_ratio: 4,
+                mode: QsaPassMode::Decode,
+                allow_deltas: true,
+            })
+            .unwrap();
+        assert_eq!(
+            decode_opts.seka_prefix_tokens, 0,
+            "Decode must keep SEKA disabled for 0ms decode overhead"
+        );
+        assert_eq!(
+            decode_opts.mem_near_query, 1,
+            "Decode (M=1..=3) must enable mem_near_query=1 for NearQuery bank"
+        );
+
+        // 2. Verify production qwen4_seka_edit_kv_rows_step_f16 edits pos < prefix_tokens (0, 1)
+        //    and leaves pos >= prefix_tokens (2) completely untouched in FP16 KV rows.
+        let row_elems = 2 * h_kv * d; // K + V for 1 layer
+        let kv_init: Vec<u16> = (0..3 * row_elems)
+            .map(|i| f32_to_f16(0.5 + ((i % d) as f32) * 0.05))
+            .collect();
+        let d_kv_pool = DeviceBuffer::from_slice(&kv_init)?;
+        let base_ptr = d_kv_pool.as_ptr() as u64;
+        let row_ptrs = vec![
+            base_ptr,
+            base_ptr + (row_elems * 2) as u64,
+            base_ptr + (2 * row_elems * 2) as u64,
+        ];
+        let d_rows = DeviceBuffer::from_slice(&row_ptrs)?;
+        let mut sp = Qwen4StepParams::default();
+        sp.seq_pos = 0;
+        sp.m_tokens = 3;
+        sp.pos_t = [100, 101, 102, 0];
+        let d_sp = DeviceBuffer::from_slice(&[sp])?;
+        for step_ti in 0..3i32 {
+            check_rt(
+                unsafe {
+                    qwen4_seka_edit_kv_rows_step_f16(
+                        d_rows.as_ptr(),
+                        prefill_opts.seka_u_pos,
+                        prefill_opts.seka_u_neg,
+                        prefill_opts.seka_gain_pos,
+                        prefill_opts.seka_gain_neg,
+                        d_sp.as_ptr(),
+                        step_ti,
+                        Qwen4SekaEditParams {
+                            layer: 0,
+                            seq_pos_base: 0,
+                            m_tokens: 1,
+                            prefix_tokens: 2,
+                            n_kv_heads: h_kv as i32,
+                            head_dim: d as i32,
+                            rank_pos: 1,
+                            rank_neg: 0,
+                        },
+                        stream.raw(),
+                    )
+                },
+                "seka_edit_kv_rows_step_f16",
+            )?;
+        }
+        stream.sync()?;
+        let kv_after = d_kv_pool.to_vec()?;
+        assert_ne!(
+            &kv_after[..h_kv * d],
+            &kv_init[..h_kv * d],
+            "row 0 (< prefix_tokens=2) K must be edited by SEKA"
+        );
+        assert_ne!(
+            &kv_after[row_elems..row_elems + h_kv * d],
+            &kv_init[row_elems..row_elems + h_kv * d],
+            "row 1 (< prefix_tokens=2) K must be edited by SEKA"
+        );
+        assert_eq!(
+            &kv_after[2 * row_elems..3 * row_elems],
+            &kv_init[2 * row_elems..3 * row_elems],
+            "row 2 (>= prefix_tokens=2) must remain untouched"
+        );
+
+        // 3. Verify M=3 MTP decode near_query rotates each step_ti in 0..3 using sp->pos_t[step_ti].
+        let mem_layer = &arch7.mem_inception.as_ref().unwrap().layers[&3];
+        let mut d_rot = DeviceBuffer::<f32>::alloc(h_kv * num_slots * d)?;
+        for step_ti in 0..3i32 {
+            check_rt(
+                unsafe {
+                    qwen4_mem_inception_rotate_k_f32(
+                        mem_layer.k_pre_rope.as_ptr(),
+                        d_rot.as_mut_ptr(),
+                        d_sp.as_ptr(),
+                        Qwen4MemInceptionRopeParams {
+                            n_kv_heads: h_kv as i32,
+                            num_slots: num_slots as i32,
+                            head_dim: d as i32,
+                            rotary_dim: 8,
+                            sec_h: 11,
+                            sec_w: 10,
+                            near_query: 1,
+                            fixed_anchor: 0,
+                            step_ti,
+                            theta: 1e7,
+                        },
+                        stream.raw(),
+                    )
+                },
+                "m3_mem_inception_rotate_k",
+            )?;
+            stream.sync()?;
+            let gpu_rot = d_rot.to_vec()?;
+            let cpu_rot = rotate_memory_inception_keys_cpu(
+                &mem_bank.layers[&3].k_pre_rope,
+                &MemRopeCpuParams {
+                    num_kv_heads: h_kv,
+                    num_slots,
+                    head_dim: d,
+                    rotary_dim: 8,
+                    theta: 1e7,
+                    mode: MemoryAnchorMode::NearQuery,
+                    anchor: sp.pos_t[step_ti as usize],
+                    is_single_decode: true,
+                },
+            );
+            let diff = gpu_rot
+                .iter()
+                .zip(&cpu_rot)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff < 1e-5,
+                "M=3 decode step_ti={step_ti} near_query RoPE mismatch: diff={diff}"
+            );
+        }
         Ok(())
     }
 }
