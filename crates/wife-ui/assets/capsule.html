@@ -16,9 +16,8 @@ __WIFE_THEME_CSS__
      within outer 2 px guard so zero rectangular clipping edge ever appears on desktop. */
   .nebula-canvas {
     position: fixed;
-    inset: 0;
-    width: 100%;
-    height: 100%;
+    left: 0;
+    top: 0;
     display: block;
     pointer-events: none;
     z-index: 1;
@@ -549,73 +548,6 @@ __WIFE_THEME_CSS__
     width: max-content;
     max-width: var(--capsule-max-w);
   }
-
-  /* Right-click warm glass context menu (only reachable when mouse-invisible is off) */
-  .ctx-menu {
-    position: fixed;
-    z-index: 90;
-    min-width: 214px;
-    padding: 6px;
-    border-radius: 16px;
-    background: var(--modal-bg);
-    backdrop-filter: blur(26px) saturate(1.4);
-    -webkit-backdrop-filter: blur(26px) saturate(1.4);
-    border: 1px solid var(--glass-rim-soft);
-    box-shadow: var(--glass-shadow);
-    display: none;
-    flex-direction: column;
-    gap: 2px;
-    pointer-events: none;
-  }
-  .ctx-menu.open {
-    display: flex;
-    pointer-events: auto;
-  }
-  /* Invisible hover/pointer bridge between core and menu prevents dead-zone gaps */
-  .ctx-menu.open::before {
-    content: "";
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: -14px;
-    width: 14px;
-    pointer-events: auto;
-  }
-  .ctx-menu.ctx-left.open::before {
-    left: auto;
-    right: -14px;
-  }
-  .ctx-item {
-    border: none;
-    background: transparent;
-    color: var(--text-strong);
-    font-size: 13px;
-    padding: 8px 11px;
-    border-radius: 10px;
-    text-align: left;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    font-family: inherit;
-  }
-  .ctx-item:hover {
-    background: var(--accent-soft);
-    color: var(--accent-warm);
-  }
-  .ctx-kbd {
-    font-size: 11px;
-    color: var(--text-muted);
-    padding: 1px 6px;
-    border-radius: 6px;
-    background: var(--card-bg);
-  }
-  .ctx-sep {
-    height: 1px;
-    background: var(--divider);
-    margin: 4px 6px;
-  }
 </style>
 </head>
 <body data-theme="dark">
@@ -679,15 +611,6 @@ __WIFE_THEME_CSS__
 </div>
 
 <div class="measure-mirror" id="measureMirror"></div>
-
-<div class="ctx-menu" id="ctxMenu">
-  <button class="ctx-item" data-act="type" type="button"><span id="ctxTypeLbl"></span><span class="ctx-kbd" id="ctxHotkeyBadge">ALT+SPACE</span></button>
-  <button class="ctx-item" data-act="recap" type="button"><span id="ctxRecapLbl"></span><span class="ctx-kbd" id="ctxRecapBadge">ALT+R</span></button>
-  <button class="ctx-item" data-act="thought" type="button"><span id="ctxThoughtLbl"></span></button>
-  <button class="ctx-item" data-act="wake" type="button"><span id="ctxWakeLbl"></span></button>
-  <div class="ctx-sep"></div>
-  <button class="ctx-item" data-act="settings" type="button"><span id="ctxSettingsLbl"></span></button>
-</div>
 
 <script>
 __WIFE_CAPSULE_JS__

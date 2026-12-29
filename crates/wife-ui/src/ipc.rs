@@ -5,7 +5,7 @@
 
 use crate::mobile_panel::MobileAction;
 use crate::onboarding_modal::{FirstLaunchStep, VOICEPRINT_PROMPT_SPECS};
-use crate::spotlight::{SpotlightAction, CAPSULE_SHADOW_PAD};
+use crate::spotlight::{SpotlightAction, CAPSULE_SHADOW_PAD, CTX_MENU_SHADOW_PAD};
 use crate::state::{ModalMode, WifeUiState, REQUIREMENT_PRESETS};
 use crate::theme::{
     load_avatar_data_url, resolve_character_avatar_path, resolve_theme_dark, ThemePreference,
@@ -28,7 +28,11 @@ pub struct CommandSideEffects {
     pub drag_modal: bool,
     pub focus_capsule: bool,
     pub resize_capsule: Option<(f32, f32)>,
+    pub toggle_ctx_menu: bool,
+    pub close_ctx_menu: bool,
+    pub resize_ctx_menu: Option<(f32, f32)>,
     pub sync_capsule: bool,
+    pub sync_ctx_menu: bool,
     pub sync_modal: bool,
     pub open_modal: bool,
     pub close_modal: bool,
@@ -50,6 +54,12 @@ pub enum UiCommand {
     DragModal,
     FocusCapsule,
     ResizeCapsule {
+        width: f32,
+        height: f32,
+    },
+    ToggleCtxMenu,
+    CloseCtxMenu,
+    ResizeCtxMenu {
         width: f32,
         height: f32,
     },
@@ -354,6 +364,34 @@ pub fn build_capsule_snapshot(st: &WifeUiState, dark: bool) -> Value {
             "hotkey_toggle_recap": hotkey_toggle_recap,
         },
         "status_message": st.status_message,
+    })
+}
+
+/// Serializes the lightweight live snapshot pushed to the dedicated Right-Click Context Menu popup WebView.
+pub fn build_ctx_menu_snapshot(st: &WifeUiState, dark: bool) -> Value {
+    let sp = &st.spotlight;
+    let hotkey_toggle_recap = match st
+        .config
+        .values
+        .get("hotkey_toggle_recap")
+        .and_then(|v| v.as_str())
+    {
+        Some(s) => s.trim(),
+        None => crate::hotkeys::DEFAULT_HOTKEY_TOGGLE_RECAP,
+    };
+
+    json!({
+        "i18n": build_i18n_bundle(),
+        "theme": if dark { "dark" } else { "light" },
+        "awake": st.awake,
+        "shadow_pad": CTX_MENU_SHADOW_PAD,
+        "live": {
+            "typing_open": sp.typing_open,
+            "recap_open": sp.recap_open,
+            "show_thought": sp.show_inner_thought,
+            "hotkey_type_focus": st.devices.hotkey_type_focus,
+            "hotkey_toggle_recap": hotkey_toggle_recap,
+        },
     })
 }
 
@@ -798,12 +836,15 @@ pub fn handle_ui_command(
                 if view == "capsule" {
                     fx.sync_capsule = true;
                     fx.click_through_changed = true;
+                } else if view == "ctx_menu" {
+                    fx.sync_ctx_menu = true;
                 } else {
                     fx.sync_modal = true;
                 }
             }
             UiCommand::DragCapsule => {
                 fx.drag_capsule = true;
+                fx.close_ctx_menu = true;
             }
             UiCommand::DragModal => {
                 fx.drag_modal = true;
@@ -818,6 +859,29 @@ pub fn handle_ui_command(
                 st.spotlight.last_viewport_height = h;
                 fx.resize_capsule = Some((w, h));
             }
+            UiCommand::ToggleCtxMenu => {
+                if st.spotlight.effective_click_through() {
+                    fx.close_ctx_menu = true;
+                } else if st.spotlight.reposition_mode {
+                    st.spotlight.set_reposition_mode(false);
+                    st.save_capsule_anchor();
+                    fx.close_ctx_menu = true;
+                    fx.click_through_changed = true;
+                    fx.sync_capsule = true;
+                    fx.sync_modal = true;
+                } else {
+                    fx.toggle_ctx_menu = true;
+                    fx.sync_ctx_menu = true;
+                }
+            }
+            UiCommand::CloseCtxMenu => {
+                fx.close_ctx_menu = true;
+            }
+            UiCommand::ResizeCtxMenu { width, height } => {
+                let w = width.clamp(160.0, 420.0);
+                let h = height.clamp(100.0, 420.0);
+                fx.resize_ctx_menu = Some((w, h));
+            }
             UiCommand::SetCapsuleTyping { open } => {
                 if open {
                     st.spotlight.open_typing(Instant::now());
@@ -825,8 +889,10 @@ pub fn handle_ui_command(
                 } else {
                     st.spotlight.close_typing();
                 }
+                fx.close_ctx_menu = true;
                 fx.click_through_changed = true;
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
             }
             UiCommand::SetCapsuleRecap { open } => {
                 if open {
@@ -835,8 +901,10 @@ pub fn handle_ui_command(
                 } else {
                     st.spotlight.close_recap();
                 }
+                fx.close_ctx_menu = true;
                 fx.click_through_changed = true;
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
             }
             UiCommand::TouchCapsuleRecap => {
                 st.spotlight.touch_recap_activity(Instant::now());
@@ -848,14 +916,17 @@ pub fn handle_ui_command(
                 } else {
                     fx.focus_capsule = true;
                 }
+                fx.close_ctx_menu = true;
                 fx.click_through_changed = true;
                 fx.sync_capsule = true;
                 fx.sync_modal = true;
             }
             UiCommand::CollapseCapsule => {
                 st.spotlight.collapse_to_avatar();
+                fx.close_ctx_menu = true;
                 fx.click_through_changed = true;
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
             }
             UiCommand::SubmitText { text } => {
                 st.spotlight.input_text = text;
@@ -903,6 +974,7 @@ pub fn handle_ui_command(
                     .insert("show_inner_thought".into(), json!(show));
                 let _ = st.config.save();
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::ToggleWake => {
@@ -912,6 +984,7 @@ pub fn handle_ui_command(
                     st.wake_her();
                 }
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::OpenModal { mode, tab, step } => {
@@ -933,6 +1006,7 @@ pub fn handle_ui_command(
                         st.open_settings_modal(tab.as_deref().unwrap_or("character"));
                     }
                 }
+                fx.close_ctx_menu = true;
                 fx.open_modal = true;
                 fx.sync_modal = true;
             }
@@ -952,6 +1026,7 @@ pub fn handle_ui_command(
                 fx.hotkeys_changed = true;
                 fx.toast = Some(st.status_message.clone());
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::RedetectDevices => {
@@ -963,6 +1038,7 @@ pub fn handle_ui_command(
                 st.set_theme_preference(pref);
                 fx.theme_changed = true;
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::SetUiLanguage { lang } => {
@@ -971,6 +1047,7 @@ pub fn handle_ui_command(
                     st.status_message = his().fmt_error_config_save(&e.to_string()).into_string();
                 }
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::SetGlassAppearance {
@@ -1032,6 +1109,9 @@ pub fn handle_ui_command(
                     }
                     st.config.values.insert("mouse_invisible".into(), json!(v));
                     fx.click_through_changed = true;
+                    if v {
+                        fx.close_ctx_menu = true;
+                    }
                 }
                 let _ = st.config.save();
                 fx.sync_capsule = true;
@@ -2295,5 +2375,91 @@ mod tests {
         assert!(!reloaded.spotlight.show_inner_thought);
         assert_eq!(reloaded.spotlight.appearance.glass_blur, 30);
         assert_eq!(reloaded.devices.hotkey_toggle_recap, "ctrl+alt+h");
+    }
+
+    #[test]
+    fn ipc_dedicated_ctx_menu_commands_and_snapshot_never_resize_capsule() {
+        let ws = wife_core::TestWorkspace::new("ipc_ctx_popup");
+        let root = ws.path();
+        let state = Arc::new(Mutex::new(
+            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None)
+                .unwrap(),
+        ));
+
+        // 1. In ghost click-through mode (default), ToggleCtxMenu must refuse to open and request close.
+        let fx_ghost = handle_ui_command(&state, UiCommand::ToggleCtxMenu, false);
+        assert!(!fx_ghost.toggle_ctx_menu);
+        assert!(fx_ghost.close_ctx_menu);
+        assert!(fx_ghost.resize_capsule.is_none());
+
+        // 2. Disable ghost click-through -> ToggleCtxMenu opens dedicated popup with ZERO capsule resize!
+        handle_ui_command(
+            &state,
+            UiCommand::SetGlassAppearance {
+                idle_opacity: None,
+                active_opacity: None,
+                her_text_opacity: None,
+                glass_blur: None,
+                collapse_delay_secs: None,
+                avatar_size: None,
+                mouse_invisible: Some(false),
+            },
+            false,
+        );
+        let fx_open = handle_ui_command(&state, UiCommand::ToggleCtxMenu, false);
+        assert!(fx_open.toggle_ctx_menu);
+        assert!(fx_open.sync_ctx_menu);
+        assert!(fx_open.resize_capsule.is_none());
+
+        // 3. ResizeCtxMenu clamps cleanly without touching capsule bounds
+        let fx_sz = handle_ui_command(
+            &state,
+            UiCommand::ResizeCtxMenu {
+                width: 248.0,
+                height: 220.0,
+            },
+            false,
+        );
+        assert_eq!(fx_sz.resize_ctx_menu, Some((248.0, 220.0)));
+        assert!(fx_sz.resize_capsule.is_none());
+
+        // 4. Snapshot contains theme, i18n, awake, shadow_pad, and live toggle states
+        let snap = build_ctx_menu_snapshot(&state.lock(), true);
+        assert_eq!(snap["theme"], "dark");
+        assert_eq!(snap["shadow_pad"], CTX_MENU_SHADOW_PAD);
+        assert!(snap["i18n"].is_object());
+        assert_eq!(snap["live"]["typing_open"], false);
+        assert_eq!(snap["live"]["recap_open"], false);
+
+        // 5. Ready for ctx_menu requests sync_ctx_menu
+        let fx_ready = handle_ui_command(
+            &state,
+            UiCommand::Ready {
+                view: "ctx_menu".into(),
+            },
+            false,
+        );
+        assert!(fx_ready.sync_ctx_menu);
+        assert!(!fx_ready.sync_capsule);
+
+        // 6. CloseCtxMenu & DragCapsule both close popup cleanly
+        assert!(handle_ui_command(&state, UiCommand::CloseCtxMenu, false).close_ctx_menu);
+        assert!(handle_ui_command(&state, UiCommand::DragCapsule, false).close_ctx_menu);
+
+        // 7. Re-enabling mouse_invisible closes popup cleanly
+        let fx_reghost = handle_ui_command(
+            &state,
+            UiCommand::SetGlassAppearance {
+                idle_opacity: None,
+                active_opacity: None,
+                her_text_opacity: None,
+                glass_blur: None,
+                collapse_delay_secs: None,
+                avatar_size: None,
+                mouse_invisible: Some(true),
+            },
+            false,
+        );
+        assert!(fx_reghost.close_ctx_menu);
     }
 }
