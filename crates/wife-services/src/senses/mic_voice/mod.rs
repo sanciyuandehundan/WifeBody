@@ -41,7 +41,9 @@ use crate::drivers::wasapi_in::{
 use crate::engines::asr_guard::{judge_transcript_with, AsrGuardConfig, SpeechEvidence};
 use crate::engines::timing::{self, VoiceTiming};
 use crate::engines::emotion2vec::EMOTION2VEC_MAX_SAMPLES;
-use crate::engines::livekit_turn::normalize_turn_lang;
+use crate::engines::livekit_turn::{
+    adaptive_eou_silence_ms, normalize_turn_lang, AdaptiveEouWindow,
+};
 use crate::engines::ort_speech::{
     trim_voice, AutoCollectProbe, CamPlusPlusOrt, EndpointReason, LocalTurn, PcmSpan, SenseVoiceOrt,
     SenseVoiceResult,
@@ -379,6 +381,26 @@ impl BackchannelDuckGate {
 
     pub fn is_ducking(&self) -> bool {
         self.ducking
+    }
+
+    /// Resolve any active soft-ducking state when an utterance concludes via
+    /// `PauseCheckNeeded -> SpeechEnded`, `SpeechEnded`, or stream `Eof`.
+    pub fn finish_on_utterance_end(&mut self, cfg: &BackchannelDuckConfig) -> BackchannelDecision {
+        let was_ducking = self.ducking;
+        let was_escalated = self.escalated;
+        let short_soft = was_ducking
+            && !was_escalated
+            && self.voiced_ms > 0.0
+            && self.voiced_ms < cfg.max_duration_ms as f32
+            && self.peak_rms <= cfg.max_rms;
+        self.reset();
+        if short_soft {
+            BackchannelDecision::FinishBackchannelReleaseDuck
+        } else if was_ducking {
+            BackchannelDecision::ReleaseDuck
+        } else {
+            BackchannelDecision::Idle
+        }
     }
 
     pub fn on_frame(
@@ -800,6 +822,7 @@ struct EarlyTurnProbeState {
     silence_secs: f32,
     speculative_fired_this_pause: bool,
     probed_this_pause: bool,
+    effective_eou_secs: Option<f32>,
     cached_speculative: Option<(usize, PreparedTurn)>,
 }
 
@@ -808,12 +831,20 @@ impl EarlyTurnProbeState {
         self.silence_secs = 0.0;
         self.speculative_fired_this_pause = false;
         self.probed_this_pause = false;
+        self.effective_eou_secs = None;
         self.cached_speculative = None;
     }
 
     fn on_speech_started(&mut self, utterance_id: u64) {
         self.utterance_id = utterance_id;
         self.reset();
+    }
+
+    fn set_adaptive_eou_secs(&mut self, secs: f32, turn_check_secs: f32) {
+        if secs.is_finite() && secs > 0.0 {
+            let max_eou = (turn_check_secs - 0.016).max(0.128);
+            self.effective_eou_secs = Some(secs.clamp(0.128, max_eou));
+        }
     }
 
     fn store_speculative_cache(&mut self, audio_len: usize, prepared: PreparedTurn) {
@@ -847,18 +878,19 @@ impl EarlyTurnProbeState {
             };
         }
         self.silence_secs += input.frame_secs;
+        let eou_secs = self.effective_eou_secs.unwrap_or(input.early.silence_secs);
         if !input.allow_probe
             || !input.early.enabled
-            || input.early.silence_secs <= 0.0
-            || input.early.silence_secs >= input.turn.turn_check_secs
+            || eou_secs <= 0.0
+            || eou_secs >= input.turn.turn_check_secs
             || matches!(input.event, TurnTrackerEvent::PauseCheckNeeded { .. })
         {
             return EarlyTurnAction::None;
         }
-        // Check Stage-2 EoU confirmation FIRST: if silence already crossed `silence_secs`
+        // Check Stage-2 EoU confirmation FIRST: if silence already crossed `eou_secs`
         // (e.g. TTS suppression just lifted at >= 192 ms), confirm EoU immediately without
         // wasting an extra frame on Stage-1 speculative prefill.
-        if !self.probed_this_pause && self.silence_secs >= input.early.silence_secs {
+        if !self.probed_this_pause && self.silence_secs >= eou_secs {
             self.speculative_fired_this_pause = true;
             self.probed_this_pause = true;
             return EarlyTurnAction::ConfirmEndOfTurn {
@@ -868,7 +900,7 @@ impl EarlyTurnProbeState {
         let spec_secs = input.early.speculative_silence_secs;
         if !self.speculative_fired_this_pause
             && spec_secs > 0.0
-            && spec_secs < input.early.silence_secs
+            && spec_secs < eou_secs
             && self.silence_secs >= spec_secs
         {
             self.speculative_fired_this_pause = true;
@@ -1743,13 +1775,19 @@ impl MicVoiceCore {
 
     /// Stage-1 speculative prefill probe fired at `~80-100 ms` silence pause: runs a lightweight
     /// non-invalid check + tail ASR so `ContinuousMind` can speculatively warm up memory recall
-    /// and prompt context without writing DB or mutating epoch state.
-    fn evaluate_speculative_prefill_probe(&self, prev: &PcmSpan, cur: &PcmSpan) -> Option<PreparedTurn> {
+    /// and prompt context without writing DB or mutating epoch state, and computes an adaptive
+    /// Stage-2 EoU window via `adaptive_eou_silence_ms`.
+    fn evaluate_speculative_prefill_probe(
+        &self,
+        prev: &PcmSpan,
+        cur: &PcmSpan,
+    ) -> Option<(PreparedTurn, Option<f32>)> {
         if cur.len() < ASR_SAMPLE_RATE / 4 {
             return None;
         }
         let lang = self.current_asr_language();
-        if let Some(ts) = &self.engines.turn_sense {
+        let mut acoustic_prob: Option<f32> = None;
+        let prepared = if let Some(ts) = &self.engines.turn_sense {
             if let (Some(speech), Some(speaker), None) = (
                 &self.engines.sensevoice,
                 &self.engines.campplus,
@@ -1769,28 +1807,71 @@ impl MicVoiceCore {
                 if local.prediction.label == "invalid" {
                     return None;
                 }
+                acoustic_prob = Some(local.prediction.probs[0]);
                 let transcript = self
                     .run_dual_asr_span(&cur.samples(), Some(cur), &lang, Some(local.speech))
                     .ok()
                     .flatten();
-                return Some(PreparedTurn {
-                    language: lang,
+                PreparedTurn {
+                    language: lang.clone(),
                     transcript,
                     embedding: Some(local.speaker),
-                });
-            }
-            if let Ok(pred) = ts.predict_spans(prev, cur) {
-                if pred.label == "invalid" {
-                    return None;
+                }
+            } else {
+                if let Ok(pred) = ts.predict_spans(prev, cur) {
+                    if pred.label == "invalid" {
+                        return None;
+                    }
+                    acoustic_prob = Some(pred.probs[0]);
+                }
+                let transcript = self.quick_tail_asr(cur, &lang)?;
+                PreparedTurn {
+                    language: lang.clone(),
+                    transcript: Some(transcript),
+                    embedding: None,
                 }
             }
-        }
-        let transcript = self.quick_tail_asr(cur, &lang)?;
-        Some(PreparedTurn {
-            language: lang,
-            transcript: Some(transcript),
-            embedding: None,
-        })
+        } else {
+            if let Some(ref ep) = self.engines.endpoint {
+                if let Ok(p) = ep.completion_probability(&cur.samples()) {
+                    if p.is_finite() {
+                        acoustic_prob = Some(p.clamp(0.0, 1.0));
+                    }
+                }
+            }
+            let transcript = self.quick_tail_asr(cur, &lang)?;
+            PreparedTurn {
+                language: lang.clone(),
+                transcript: Some(transcript),
+                embedding: None,
+            }
+        };
+
+        let adaptive_secs = acoustic_prob.map(|a_prob| {
+            let semantic_prob = self.engines.semantic_turn.as_ref().and_then(|sem| {
+                let asr = prepared.transcript.as_ref()?;
+                let eff_lang = asr
+                    .detected_language
+                    .as_deref()
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or(&lang);
+                sem.semantic_completion_probability(&asr.text, eff_lang)
+                    .ok()
+                    .map(|(p, _)| p)
+            });
+            let spec = DuplexVoiceSpec::global();
+            let ms = adaptive_eou_silence_ms(
+                a_prob,
+                semantic_prob,
+                AdaptiveEouWindow {
+                    min_ms: spec.adaptive_eou_min_ms,
+                    nominal_ms: (self.tuning.early_launch.silence_secs * 1000.0).round() as u32,
+                    max_ms: spec.adaptive_eou_max_ms,
+                },
+            );
+            ms as f32 * 0.001
+        });
+        Some((prepared, adaptive_secs))
     }
 
     /// High-confidence early turn probe evaluated at `~160-192 ms` silence pause.
@@ -2074,7 +2155,20 @@ impl MicVoiceCore {
                 MobileUplinkCmd::ClearPeer { peer_id } => {
                     // Dropping stream entries naturally drops each stream's isolated VAD state
                     // without ever touching or resetting desktop `core.engines.vad`.
-                    streams.retain(|&(pid, _), _| pid != peer_id);
+                    let mut cleared_duck = false;
+                    streams.retain(|&(pid, _), entry| {
+                        if pid == peer_id {
+                            if entry.backchannel_gate.is_ducking() {
+                                cleared_duck = true;
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if cleared_duck {
+                        core.set_tts_duck_active(false);
+                    }
                     core.mobile_stream_count
                         .store(streams.len(), Ordering::Release);
                 }
@@ -2087,6 +2181,12 @@ impl MicVoiceCore {
                     if let Some(mut entry) = streams.remove(&key) {
                         core.mobile_stream_count
                             .store(streams.len(), Ordering::Release);
+                        let end_dec = entry
+                            .backchannel_gate
+                            .finish_on_utterance_end(&core.tuning.backchannel);
+                        core.set_tts_duck_active(false);
+                        let suppress_backchannel =
+                            end_dec == BackchannelDecision::FinishBackchannelReleaseDuck;
                         let samples = match entry.tracker.stop_utterance() {
                             TurnTrackerEvent::SpeechEnded { reason, audio, .. }
                                 if reason != EndpointReason::TurnInvalid =>
@@ -2106,7 +2206,7 @@ impl MicVoiceCore {
                                 }
                             }
                         };
-                        if !samples.is_empty() {
+                        if !samples.is_empty() && !suppress_backchannel {
                             let _ = core.ingest_mobile_uplink_pcm_inner(MobileUplinkPcmRequest {
                                 pcm_16k: samples,
                                 route: entry.route,
@@ -2244,10 +2344,18 @@ impl MicVoiceCore {
                                     let probe_len = entry.tracker.utterance_len();
                                     let probe_span =
                                         PcmSpan::from(entry.tracker.utterance_tail(probe_len));
-                                    if let Some(prep) = core.evaluate_speculative_prefill_probe(
-                                        entry.tracker.previous_utterance(),
-                                        &probe_span,
-                                    ) {
+                                    if let Some((prep, adaptive_secs)) = core
+                                        .evaluate_speculative_prefill_probe(
+                                            entry.tracker.previous_utterance(),
+                                            &probe_span,
+                                        )
+                                    {
+                                        if let Some(secs) = adaptive_secs {
+                                            entry.early_probe.set_adaptive_eou_secs(
+                                                secs,
+                                                core.tuning.turn.turn_check_secs,
+                                            );
+                                        }
                                         if let Some(ref tr) = prep.transcript {
                                             core.notify_partial_asr_inner(
                                                 utterance_id,
@@ -2293,6 +2401,17 @@ impl MicVoiceCore {
                                 {
                                     cached_turn = cached;
                                     ev = entry.tracker.apply_turn_prediction(&pred);
+                                    if matches!(ev, TurnTrackerEvent::SpeechEnded { .. }) {
+                                        let end_dec = entry
+                                            .backchannel_gate
+                                            .finish_on_utterance_end(&core.tuning.backchannel);
+                                        core.set_tts_duck_active(false);
+                                        if end_dec
+                                            == BackchannelDecision::FinishBackchannelReleaseDuck
+                                        {
+                                            suppressed_backchannel_end = true;
+                                        }
+                                    }
                                 }
                             }
 
@@ -2300,13 +2419,21 @@ impl MicVoiceCore {
                                 TurnTrackerEvent::SpeechStarted { utterance_id } => {
                                     entry.vp_barge.reset();
                                     entry.sustained_barge.reset();
+                                    entry.backchannel_gate.reset();
+                                    core.set_tts_duck_active(false);
                                     entry.barge_triggered = false;
                                     entry.early_probe.on_speech_started(utterance_id);
                                 }
                                 TurnTrackerEvent::SpeechEnded { reason, audio, .. } => {
+                                    let end_dec = entry
+                                        .backchannel_gate
+                                        .finish_on_utterance_end(&core.tuning.backchannel);
+                                    if end_dec == BackchannelDecision::FinishBackchannelReleaseDuck {
+                                        suppressed_backchannel_end = true;
+                                    }
+                                    core.set_tts_duck_active(false);
                                     entry.vp_barge.reset();
                                     entry.sustained_barge.reset();
-                                    entry.backchannel_gate.reset();
                                     entry.barge_triggered = false;
                                     entry.early_probe.reset();
                                     if reason != EndpointReason::TurnInvalid
@@ -3262,6 +3389,8 @@ impl SenseSocket for MicVoiceSense {
                         }
                         pending_i16.clear();
                         utt_pre_agc.clear();
+                        backchannel_gate.reset();
+                        core.set_tts_duck_active(false);
                         early_probe.reset();
                         let _ = tracker.stop_utterance();
                         sleep_interruptible(&core.running, &wake, Duration::from_millis(80));
@@ -3468,10 +3597,18 @@ impl SenseSocket for MicVoiceSense {
                                         let probe_len = tracker.utterance_len();
                                         let probe_span =
                                             PcmSpan::from(tracker.utterance_tail(probe_len));
-                                        if let Some(prep) = core.evaluate_speculative_prefill_probe(
-                                            tracker.previous_utterance(),
-                                            &probe_span,
-                                        ) {
+                                        if let Some((prep, adaptive_secs)) = core
+                                            .evaluate_speculative_prefill_probe(
+                                                tracker.previous_utterance(),
+                                                &probe_span,
+                                            )
+                                        {
+                                            if let Some(secs) = adaptive_secs {
+                                                early_probe.set_adaptive_eou_secs(
+                                                    secs,
+                                                    core.tuning.turn.turn_check_secs,
+                                                );
+                                            }
                                             if let Some(ref tr) = prep.transcript {
                                                 core.notify_partial_asr_inner(
                                                     utterance_id,
@@ -3512,12 +3649,17 @@ impl SenseSocket for MicVoiceSense {
                                                 {
                                                     early_finalized = true;
                                                     let pre = std::mem::take(&mut utt_pre_agc);
+                                                    let bc_end = backchannel_gate
+                                                        .finish_on_utterance_end(&core.tuning.backchannel);
+                                                    core.set_tts_duck_active(false);
+                                                    let suppress = suppressed_backchannel_end
+                                                        || bc_end
+                                                            == BackchannelDecision::FinishBackchannelReleaseDuck;
                                                     vp_barge.reset();
                                                     sustained_barge.reset();
-                                                    backchannel_gate.reset();
                                                     barge_triggered_for_utt = false;
                                                     early_probe.reset();
-                                                    if reason != EndpointReason::TurnInvalid {
+                                                    if reason != EndpointReason::TurnInvalid && !suppress {
                                                         let reused = prepared
                                                             .filter(|_| done_audio.len() == probe_len);
                                                         core.handle_finalized_desktop_utterance(
@@ -3556,6 +3698,8 @@ impl SenseSocket for MicVoiceSense {
                                             utt_pre_agc.extend_from_slice(raw_chunk);
                                             vp_barge.reset();
                                             sustained_barge.reset();
+                                            backchannel_gate.reset();
+                                            core.set_tts_duck_active(false);
                                             barge_triggered_for_utt = false;
                                             early_probe.on_speech_started(utterance_id);
                                         }
@@ -3594,11 +3738,17 @@ impl SenseSocket for MicVoiceSense {
                                                 } = tracker.apply_turn_prediction(&pred)
                                                 {
                                                     let pre = std::mem::take(&mut utt_pre_agc);
+                                                    let bc_end = backchannel_gate
+                                                        .finish_on_utterance_end(&core.tuning.backchannel);
+                                                    core.set_tts_duck_active(false);
+                                                    let suppress = suppressed_backchannel_end
+                                                        || bc_end
+                                                            == BackchannelDecision::FinishBackchannelReleaseDuck;
                                                     vp_barge.reset();
                                                     sustained_barge.reset();
                                                     barge_triggered_for_utt = false;
                                                     early_probe.reset();
-                                                    if reason != EndpointReason::TurnInvalid {
+                                                    if reason != EndpointReason::TurnInvalid && !suppress {
                                                         let reused = cached_turn.and_then(|c| c.for_audio(&done_audio));
                                                         core.handle_finalized_desktop_utterance(
                                                             &done_audio,
@@ -3613,14 +3763,17 @@ impl SenseSocket for MicVoiceSense {
                                         }
                                         TurnTrackerEvent::SpeechEnded { reason, audio, .. } => {
                                             let pre = std::mem::take(&mut utt_pre_agc);
+                                            let bc_end = backchannel_gate
+                                                .finish_on_utterance_end(&core.tuning.backchannel);
+                                            core.set_tts_duck_active(false);
+                                            let suppress = suppressed_backchannel_end
+                                                || bc_end
+                                                    == BackchannelDecision::FinishBackchannelReleaseDuck;
                                             vp_barge.reset();
                                             sustained_barge.reset();
-                                            backchannel_gate.reset();
                                             barge_triggered_for_utt = false;
                                             early_probe.reset();
-                                            if reason != EndpointReason::TurnInvalid
-                                                && !suppressed_backchannel_end
-                                            {
+                                            if reason != EndpointReason::TurnInvalid && !suppress {
                                                 core.handle_finalized_desktop_utterance(
                                                     &audio,
                                                     None,
@@ -3652,6 +3805,7 @@ impl SenseSocket for MicVoiceSense {
                 if let Some(mut c) = capture.take() {
                     c.stop();
                 }
+                core.set_tts_duck_active(false);
             })?;
         *guard = Some(handle);
         Ok(())
@@ -4283,5 +4437,163 @@ mod tests {
             ),
             BackchannelDecision::EscalateBargeIn
         );
+    }
+
+    #[test]
+    fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_turn() {
+        // 1. Mobile uplink path: short low-energy backchannel (~192 ms, rms ~0.025) followed by
+        //    > 450 ms silence triggers `PauseCheckNeeded -> SpeechEnded` while TTS plays.
+        //    Must soft-duck during cue, release duck back to false (never stick at -10 dB),
+        //    emit ZERO BargeIn, and emit ZERO UserVoice.
+        let world_m = Arc::new(LiveWorld::new());
+        let mut rx_m = world_m.subscribe();
+        let tts_speaking_m = Arc::new(AtomicBool::new(true));
+        let duck_flag_m = Arc::new(AtomicBool::new(false));
+        let mut tuning_m = MicVoiceTuning::default();
+        tuning_m.turn.turn_check_secs = 0.20;
+        tuning_m.turn.silence_secs = 0.50;
+        let sense_m = MicVoiceSense::with_config(
+            Arc::clone(&world_m),
+            MicVoiceEngines {
+                vad: Some(Arc::new(Mutex::new(FakeVad))),
+                endpoint: Some(Arc::new(FakeEndpoint)),
+                asr: Some(Arc::new(FakeAsr { text: "uh huh".into() })),
+                ..Default::default()
+            },
+            MicVoiceConfig {
+                tuning: tuning_m,
+                gates: MicVoiceGates {
+                    voice_in_gate: None,
+                    policy: None,
+                    tts_speaking: Some(Arc::clone(&tts_speaking_m)),
+                    enrollment: None,
+                },
+                ..Default::default()
+            },
+        )
+        .with_tts_duck_flag(Arc::clone(&duck_flag_m));
+
+        // 6 voiced frames (192 ms) at amp 0.035 -> rms ~0.025 (<= 0.045 backchannel_max_rms).
+        let short_soft: Vec<f32> = (0..3_072)
+            .map(|i| 0.035 * (2.0 * PI * 260.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        let silence_f32 = vec![0.0f32; 8_192]; // 512 ms silence triggers PauseCheckNeeded -> SpeechEnded
+        sense_m.push_mobile_uplink_chunk(MobileUplinkStreamChunk {
+            peer_id: 7,
+            stream_id: 1,
+            pcm_16k: short_soft.clone(),
+            route: TurnRoute::new("wife-mobile", "m-bc"),
+            voiceprint_required: false,
+            at: 100.0,
+        });
+        let dl1 = std::time::Instant::now() + Duration::from_secs(2);
+        while !duck_flag_m.load(Ordering::Acquire) && std::time::Instant::now() < dl1 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(duck_flag_m.load(Ordering::Acquire), "mobile backchannel must engage soft duck");
+
+        sense_m.push_mobile_uplink_chunk(MobileUplinkStreamChunk {
+            peer_id: 7,
+            stream_id: 1,
+            pcm_16k: silence_f32,
+            route: TurnRoute::new("wife-mobile", "m-bc"),
+            voiceprint_required: false,
+            at: 100.5,
+        });
+        let dl2 = std::time::Instant::now() + Duration::from_secs(2);
+        while duck_flag_m.load(Ordering::Acquire) && std::time::Instant::now() < dl2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !duck_flag_m.load(Ordering::Acquire),
+            "mobile PauseCheckNeeded backchannel end must release duck back to 0 dB"
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        while let Ok(p) = rx_m.try_recv() {
+            assert!(
+                !matches!(p, SensoryPulse::BargeIn { .. } | SensoryPulse::UserVoice { .. }),
+                "mobile backchannel must not trigger BargeIn or UserVoice, got {p:?}"
+            );
+        }
+
+        // ClearPeer mid-duck must also clear duck flag cleanly.
+        sense_m.push_mobile_uplink_chunk(MobileUplinkStreamChunk {
+            peer_id: 8,
+            stream_id: 2,
+            pcm_16k: short_soft,
+            route: TurnRoute::new("wife-mobile", "m-dc"),
+            voiceprint_required: false,
+            at: 101.0,
+        });
+        let dl3 = std::time::Instant::now() + Duration::from_secs(2);
+        while !duck_flag_m.load(Ordering::Acquire) && std::time::Instant::now() < dl3 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(duck_flag_m.load(Ordering::Acquire));
+        sense_m.clear_mobile_uplink_peer(8);
+        let dl4 = std::time::Instant::now() + Duration::from_secs(2);
+        while duck_flag_m.load(Ordering::Acquire) && std::time::Instant::now() < dl4 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!duck_flag_m.load(Ordering::Acquire), "ClearPeer mid-duck must release duck flag");
+        sense_m.stop();
+
+        // 2. Desktop capture path: short low-energy backchannel ending via PauseCheckNeeded -> SpeechEnded
+        //    must release duck flag back to false and suppress UserVoice / BargeIn.
+        let world_d = Arc::new(LiveWorld::new());
+        let mut rx_d = world_d.subscribe();
+        let tts_speaking_d = Arc::new(AtomicBool::new(true));
+        let duck_flag_d = Arc::new(AtomicBool::new(false));
+        let mut tuning_d = MicVoiceTuning::default();
+        tuning_d.agc.enabled = false;
+        tuning_d.turn.turn_check_secs = 0.20;
+        tuning_d.turn.silence_secs = 0.50;
+        let short_i16: Vec<i16> = (0..3_072)
+            .map(|i| (1100.0 * (2.0 * PI * 260.0 * i as f32 / 16_000.0).sin()) as i16)
+            .collect();
+        let sil_i16 = vec![0i16; 9_600];
+        let sent = Arc::new(AtomicBool::new(false));
+        let sent_c = Arc::clone(&sent);
+        let sense_d = MicVoiceSense::with_config(
+            Arc::clone(&world_d),
+            MicVoiceEngines {
+                vad: Some(Arc::new(Mutex::new(FakeVad))),
+                endpoint: Some(Arc::new(FakeEndpoint)),
+                asr: Some(Arc::new(FakeAsr { text: "mm".into() })),
+                ..Default::default()
+            },
+            MicVoiceConfig {
+                tuning: tuning_d,
+                gates: MicVoiceGates {
+                    voice_in_gate: None,
+                    policy: None,
+                    tts_speaking: Some(Arc::clone(&tts_speaking_d)),
+                    enrollment: None,
+                },
+                source_factory: Some(Arc::new(move |_| {
+                    let mut mock = MockAudioSource::new(16_000, 1, "MockBackchannelDesktop");
+                    if !sent_c.swap(true, Ordering::AcqRel) {
+                        mock.push_frame(short_i16.clone());
+                        mock.push_frame(sil_i16.clone());
+                    }
+                    Ok(Box::new(mock))
+                })),
+                ..Default::default()
+            },
+        )
+        .with_tts_duck_flag(Arc::clone(&duck_flag_d));
+        sense_d.start().expect("desktop backchannel worker starts");
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !duck_flag_d.load(Ordering::Acquire),
+            "desktop PauseCheckNeeded backchannel end must release duck back to 0 dB"
+        );
+        while let Ok(p) = rx_d.try_recv() {
+            assert!(
+                !matches!(p, SensoryPulse::BargeIn { .. } | SensoryPulse::UserVoice { .. }),
+                "desktop backchannel must not trigger BargeIn or UserVoice, got {p:?}"
+            );
+        }
+        sense_d.stop();
     }
 }

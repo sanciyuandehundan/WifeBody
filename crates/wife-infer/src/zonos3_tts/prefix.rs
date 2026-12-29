@@ -20,7 +20,6 @@ pub(super) struct VoiceStart {
     pub primed_codec: Option<Arc<ReferenceContext>>,
     pub cache: LmCache,
     pub prefix_hit: bool,
-    pub bridge_overlap_pcm: Option<Vec<f32>>,
 }
 
 impl Zonos3Runtime {
@@ -79,7 +78,6 @@ impl Zonos3Runtime {
         // clause (explicit `bridge_context_codes` or session-matched `eng.bridge_tail`) while
         // keeping the LM prefix anchored to the static speaker reference.
         let mut used_clause_bridge = false;
-        let mut bridge_overlap_pcm: Option<Vec<f32>> = None;
         let (ctx_frames, ctx_codes_tail): (usize, Option<Vec<i32>>) = if req.decode_context {
             if let Some((ref b_codes, b_frames)) = req.bridge_context_codes {
                 if b_frames > 0 && b_codes.len() == b_frames * n {
@@ -95,7 +93,7 @@ impl Zonos3Runtime {
                 } else {
                     (0, None)
                 }
-            } else if let Some((b_codes, b_frames, tail_pcm)) = eng.resolve_session_bridge(req) {
+            } else if let Some((b_codes, b_frames)) = eng.resolve_session_bridge(req) {
                 let cap = req
                     .decode_context_frames
                     .filter(|&v| v > 0)
@@ -104,9 +102,6 @@ impl Zonos3Runtime {
                 let take_f = b_frames.min(cap);
                 let start_f = b_frames - take_f;
                 used_clause_bridge = true;
-                if !tail_pcm.is_empty() {
-                    bridge_overlap_pcm = Some(tail_pcm);
-                }
                 (take_f, Some(b_codes[start_f * n..b_frames * n].to_vec()))
             } else {
                 let req_ctx = req
@@ -216,7 +211,7 @@ impl Zonos3Runtime {
         }
         Ok(VoiceStart {
             rows, lead_rows, spk_row, cond_rows, ctx_frames, ctx_codes_tail,
-            primed_codec, cache, prefix_hit: prefix.is_some(), bridge_overlap_pcm,
+            primed_codec, cache, prefix_hit: prefix.is_some(),
         })
     }
 }

@@ -68,6 +68,7 @@ use wife_mind::snapshot::{
 };
 use wife_mind::steering::{self, ControlVectorEntry, CANONICAL_EMOTIONS_16};
 
+use crate::engines::livekit_turn::LiveKitTurnOrt;
 use crate::engines::rgb_frame::RgbFrame;
 use crate::engines::traits::{CapabilityHealth, ServicesSpec};
 use crate::mind_loop::external_attention::{
@@ -695,6 +696,7 @@ struct PendingDeliveryCommit {
     state: Arc<Mutex<MindLoopState>>,
     world: Arc<LiveWorld>,
     external_attention: Arc<ExternalAttention>,
+    livekit_turn: Option<Arc<LiveKitTurnOrt>>,
     epoch_counter: Arc<AtomicU64>,
     post_turn: PostTurnExecutor,
     tools: Arc<dyn ToolExecutorBackend>,
@@ -774,6 +776,10 @@ impl PendingDeliveryCommit {
             (commit_epoch, consume_cooldowns, schedule_post, !full_delivery)
         };
 
+        if let Some(ref lk) = self.livekit_turn {
+            lk.set_last_assistant_utterance(Some(confirmed));
+        }
+
         if is_partial_now {
             self.brain.commit_delivered_text(&self.full_spoken, confirmed);
             let unspoken = self
@@ -798,6 +804,25 @@ impl PendingDeliveryCommit {
         }
 
         if should_consume_cooldowns {
+            // If an interrupted thought just completed its final (2nd) TTL turn, clear the slot
+            // immediately instead of letting SlotId::InterruptedUnsaid linger for 90s.
+            let expired_thought = {
+                let mut st = self.state.lock();
+                if Arc::ptr_eq(&st.owner, &self.owner)
+                    && st
+                        .interrupted_thought
+                        .as_ref()
+                        .is_some_and(|t| t.remaining_turns == 0)
+                {
+                    st.interrupted_thought = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if expired_thought {
+                self.world.clear_slot(SlotId::InterruptedUnsaid);
+            }
             for (domain, key) in &self.surfaced_spatiotemporal {
                 self.world.spatiotemporal().mark_delivered(*domain, key, self.now);
             }
@@ -970,6 +995,7 @@ pub struct ContinuousMind {
     total_l1_cap: RwLock<Option<f64>>,
     sleep_runner: RwLock<Option<Arc<SleepAmbienceRunner>>>,
     clinging_breath: RwLock<Option<Arc<ClingingBreathPlayer>>>,
+    livekit_turn: RwLock<Option<Arc<LiveKitTurnOrt>>>,
     his_lang: RwLock<Lang>,
 }
 
@@ -1012,6 +1038,7 @@ impl ContinuousMind {
             total_l1_cap: RwLock::new(Some(steering::default_total_l1_cap())),
             sleep_runner: RwLock::new(None),
             clinging_breath: RwLock::new(None),
+            livekit_turn: RwLock::new(None),
             his_lang: RwLock::new(wife_i18n::global().his().lang()),
         }
     }
@@ -1069,6 +1096,12 @@ impl ContinuousMind {
 
     pub fn attach_clinging_breath(&self, player: Arc<ClingingBreathPlayer>) {
         *self.clinging_breath.write() = Some(player);
+    }
+
+    /// Attach `LiveKitTurnOrt` so her delivered utterances continuously condition end-of-turn
+    /// semantic prediction (LiveKit Turn v1.1 assistant-to-user context).
+    pub fn attach_livekit_turn(&self, lk: Arc<LiveKitTurnOrt>) {
+        *self.livekit_turn.write() = Some(lk);
     }
 
     pub fn busy_flag(&self) -> Arc<AtomicBool> {
@@ -1243,6 +1276,10 @@ impl ContinuousMind {
         let _switch = self.switch_lock.lock();
         self.activation().retire();
         self.interrupt_active_turn(None);
+        self.world.clear_slot(SlotId::InterruptedUnsaid);
+        if let Some(ref lk) = *self.livekit_turn.read() {
+            lk.set_last_assistant_utterance(None);
+        }
         self.external_attention.reset_proactive_cooldown();
         self.subconscious.reset();
         switch_outputs();
@@ -1676,7 +1713,7 @@ impl ContinuousMind {
     }
 
     /// Atomically cancel and discard any pending/ready speculative prefill handle without
-    /// mutating DB, epoch state, or `epoch_mutation_seq`.
+    /// mutating DB, epoch state, or `epoch_mutation_seq`, and clear the engine's speculative KV prefix.
     pub fn cancel_speculative_prefill(&self, utterance_id: Option<u64>) -> bool {
         let taken = {
             let mut slot = self.speculative_prefill.lock();
@@ -1687,11 +1724,15 @@ impl ContinuousMind {
         };
         if let Some(handle) = taken {
             handle.mark_cancelled();
+            self.brain().speculative_prefill_asr("");
             self.speculative_metrics
                 .rolled_back
                 .fetch_add(1, Ordering::AcqRel);
             true
         } else {
+            if utterance_id.is_none() {
+                self.brain().speculative_prefill_asr("");
+            }
             false
         }
     }
@@ -1706,6 +1747,7 @@ impl ContinuousMind {
         let ttl_secs = DuplexVoiceSpec::global().speculative_ttl_ms as f64 * 0.001;
         if input.now - handle.created_at > ttl_secs {
             handle.mark_cancelled();
+            self.brain().speculative_prefill_asr("");
             self.speculative_metrics
                 .expired
                 .fetch_add(1, Ordering::AcqRel);
@@ -1720,6 +1762,7 @@ impl ContinuousMind {
             && handle.base_epoch_mutation_seq == base_epoch_mutation_seq;
         if !matches {
             handle.mark_cancelled();
+            self.brain().speculative_prefill_asr("");
             self.speculative_metrics
                 .rolled_back
                 .fetch_add(1, Ordering::AcqRel);
@@ -1729,6 +1772,7 @@ impl ContinuousMind {
         let (lock, cv) = &*handle.state;
         let Ok(mut guard) = lock.lock() else {
             handle.mark_cancelled();
+            self.brain().speculative_prefill_asr("");
             self.speculative_metrics
                 .rolled_back
                 .fetch_add(1, Ordering::AcqRel);
@@ -1759,6 +1803,7 @@ impl ContinuousMind {
             }
             _ => {
                 handle.mark_cancelled();
+                self.brain().speculative_prefill_asr("");
                 self.speculative_metrics
                     .rolled_back
                     .fetch_add(1, Ordering::AcqRel);
@@ -2214,7 +2259,7 @@ impl ContinuousMind {
             photo_now: turn.kind == "user" && !images.is_empty(),
             screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
-        let caps = self.derive_capability_set(&mind, &policy, inputs, now, false);
+        let caps = self.derive_capability_set(&mind, &policy, inputs, now, read_only_speculative);
         let slots = self.world.snapshot_slots();
         let SpeechBackground {
             card, stage, user_understanding, requirements_her_text, self_narrative, lived_attitudes,
@@ -2489,22 +2534,23 @@ impl ContinuousMind {
         };
         let images = visual.images(&self.world, now);
         // Refresh or expire any preserved interrupted-thought slot before assembling context.
+        // Visible for `interrupted_thought_ttl_turns` (default 2) turns, then explicitly cleared
+        // from `SlotId::InterruptedUnsaid` so it never lingers for 90s.
         {
             let mut st = self.state.lock();
+            let mut clear_slot = false;
             if let Some(ref mut thought) = st.interrupted_thought {
                 if thought.remaining_turns > 0 {
                     self.world
                         .record_interrupted_unsaid(thought.unspoken_remainder.clone(), now);
                     thought.remaining_turns -= 1;
+                } else {
+                    clear_slot = true;
                 }
             }
-            if st
-                .interrupted_thought
-                .as_ref()
-                .is_some_and(|t| t.remaining_turns == 0)
-            {
-                // Keep SlotId::InterruptedUnsaid visible for this turn; it will clear after expiry.
+            if clear_slot {
                 st.interrupted_thought = None;
+                self.world.clear_slot(SlotId::InterruptedUnsaid);
             }
         }
 
@@ -3328,6 +3374,7 @@ impl ContinuousMind {
                 state: Arc::clone(&self.state),
                 world: Arc::clone(&self.world),
                 external_attention: Arc::clone(&self.external_attention),
+                livekit_turn: self.livekit_turn.read().clone(),
                 epoch_counter: Arc::clone(&self.epoch_counter),
                 post_turn: self.post_turn.clone(),
                 tools: Arc::clone(&self.tools.read()),
@@ -3395,6 +3442,26 @@ impl ContinuousMind {
                     .db
                     .add_event("self", &delivered_display, "self", Some(now), self_meta)
                     .ok();
+                if let Some(ref lk) = *self.livekit_turn.read() {
+                    lk.set_last_assistant_utterance(Some(&full_spoken));
+                }
+                let expired_thought = {
+                    let mut st = self.state.lock();
+                    if Arc::ptr_eq(&st.owner, &owner)
+                        && st
+                            .interrupted_thought
+                            .as_ref()
+                            .is_some_and(|t| t.remaining_turns == 0)
+                    {
+                        st.interrupted_thought = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if expired_thought {
+                    self.world.clear_slot(SlotId::InterruptedUnsaid);
+                }
                 for (domain, key) in surfaced_spatiotemporal {
                     self.world.spatiotemporal().mark_delivered(domain, &key, now);
                 }

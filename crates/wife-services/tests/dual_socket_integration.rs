@@ -93,6 +93,7 @@ struct RecordingBrain {
     reply_json: Mutex<String>,
     seen_image_counts: Mutex<Vec<usize>>,
     live_emotion_pushes: Mutex<Vec<(usize, f32)>>,
+    speculative_prefill_calls: Mutex<Vec<String>>,
 }
 
 impl RecordingBrain {
@@ -101,6 +102,7 @@ impl RecordingBrain {
             reply_json: Mutex::new(reply_json.into()),
             seen_image_counts: Mutex::new(Vec::new()),
             live_emotion_pushes: Mutex::new(Vec::new()),
+            speculative_prefill_calls: Mutex::new(Vec::new()),
         }
     }
 }
@@ -136,6 +138,10 @@ impl BrainClient for RecordingBrain {
 
     fn set_live_emotion(&self, dim: usize, value: f32) {
         self.live_emotion_pushes.lock().push((dim, value));
+    }
+
+    fn speculative_prefill_asr(&self, partial: &str) {
+        self.speculative_prefill_calls.lock().push(partial.to_string());
     }
 }
 
@@ -5056,11 +5062,17 @@ fn arch8a_speculative_prefill_reuses_on_eou_and_rolls_back_atomically_on_change(
     assert!(cm.epoch_mutation_seq() > seq0);
     assert_eq!(mind.db.events(Some(&["user"]), 0, 0.0, 10, None).len(), 1);
 
-    // 3. Rollback on speech resumption / changed transcript: zero dirty state or seq corruption.
+    // 3. Rollback on speech resumption / changed transcript: zero dirty state or seq corruption,
+    //    AND clears underlying engine speculative KV prefix (`speculative_prefill_asr("")`).
     let seq_before_rollback = cm.epoch_mutation_seq();
     cm.speculative_prefill_asr_for(Some(102), "I was thinking");
     std::thread::sleep(std::time::Duration::from_millis(60));
     assert!(cm.cancel_speculative_prefill(Some(102)));
+    assert_eq!(
+        brain.speculative_prefill_calls.lock().last().map(String::as_str),
+        Some(""),
+        "rollback must clear underlying engine speculative KV prefix via empty string"
+    );
     assert_eq!(cm.epoch_mutation_seq(), seq_before_rollback);
     assert_eq!(mind.db.events(Some(&["user"]), 0, 0.0, 10, None).len(), 1);
 
@@ -5212,6 +5224,53 @@ fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
         "completed continuation clears pending interrupted thought"
     );
 
+    // 3. [B4] Verify 2-turn TTL expires and explicitly clears SlotId::InterruptedUnsaid
+    //    instead of letting it linger for 90s on turn 3.
+    let mut turn3 = wife_mind::brain::Turn::new("user", "another story");
+    turn3.input_is_text = false;
+    turn3.voice = true;
+    assert!(voice_out.begin(&turn3, &wife_mind::protocol::Control::default()));
+    voice_out.text(&turn3, "Part one.");
+    voice_out.set_follow_beat(turn3.id, 900, "Part two unsaid.", None);
+    let _ = cm.interrupt_active_turn(None);
+    assert!(cm.pending_interrupted_thought().is_some());
+
+    // Turn 1 & Turn 2 keep SlotId::InterruptedUnsaid alive; after Turn 2 settles, it clears.
+    let _ = cm
+        .handle_user_input(
+            "hold on a sec",
+            UserInputOptions {
+                input_kind: wife_services::mind_loop::continuous_mind::InputKind::Text,
+                voice: false,
+                ..Default::default()
+            },
+        )
+        .expect("ttl turn 1");
+    assert!(
+        cm.pending_interrupted_thought()
+            .is_some_and(|t| t.remaining_turns == 1),
+        "turn 1 should decrement remaining_turns from 2 to 1"
+    );
+    let _ = cm
+        .handle_user_input(
+            "okay back now",
+            UserInputOptions {
+                input_kind: wife_services::mind_loop::continuous_mind::InputKind::Text,
+                voice: false,
+                ..Default::default()
+            },
+        )
+        .expect("ttl turn 2");
+    let after_t2 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!(
+        world.get_slot(SlotId::InterruptedUnsaid, after_t2).is_none(),
+        "SlotId::InterruptedUnsaid must be cleared once 2-turn TTL completes, never linger 90s"
+    );
+    assert!(cm.pending_interrupted_thought().is_none());
+
     bus.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -5219,12 +5278,15 @@ fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
 #[test]
 fn arch8c_short_first_packet_window_and_zonos3_cross_clause_bridge() {
     use wife_infer::zonos3_tts::{
-        equal_power_crossfade_tail, Zonos3VoiceAssets, ZONOS3_BRIDGE_MAX_FRAMES,
+        voice_identity_fingerprint, Zonos3VoiceAssets, ZONOS3_BRIDGE_MAX_FRAMES,
         ZONOS3_BRIDGE_MIN_FRAMES,
     };
     use wife_services::engines::tts_zonos::{TtsRequestPlanner, VoiceAssetMeta, ZonosRequestPlanInput};
+    use wife_services::outputs::voice::binaural_physics::{
+        ContinuousStreamStitcher, HeadsetSplLock,
+    };
     use wife_services::outputs::voice::vocal_presets::ZonosPresetPlanner;
-    use wife_services::outputs::voice::voice_out::StreamingSplitter;
+    use wife_services::outputs::voice::voice_out::{StreamingSplitter, VoiceDuplexSpec};
 
     // 1. Short 10-16 char first-packet window on long unpunctuated opening; subsequent clauses stay long.
     let mut sp = StreamingSplitter::for_lang("ja");
@@ -5241,19 +5303,29 @@ fn arch8c_short_first_packet_window_and_zonos3_cross_clause_bridge() {
     all.extend(sp.flush());
     assert_eq!(all.concat(), text);
 
-    // 2. ZonosPresetPlanner configures cross-clause decode_context (12..=20 frames) & bridge session id.
+    // 2. ZonosPresetPlanner configures cross-clause decode_context (12..=20 frames) & bridge session id,
+    //    and distinct voices produce distinct identity fingerprints preventing cross-speaker bleed.
     let mut opts = TtsOptions::for_lang("ja", "general");
     opts.utterance = Some(888);
-    let voice = Zonos3VoiceAssets {
+    let voice_a = Zonos3VoiceAssets {
         speaker_mode: Some("reference".into()),
         reference_codes: Some((vec![1i32; 24 * 10], 24)),
         ..Default::default()
     };
+    let voice_b = Zonos3VoiceAssets {
+        speaker_mode: Some("reference".into()),
+        reference_codes: Some((vec![9i32; 24 * 10], 24)),
+        ..Default::default()
+    };
+    assert_ne!(
+        voice_identity_fingerprint(&voice_a),
+        voice_identity_fingerprint(&voice_b)
+    );
     let req = ZonosPresetPlanner.build_request(ZonosRequestPlanInput {
         text: "clause one",
         opts: &opts,
         seed: Some(11),
-        voice,
+        voice: voice_a,
         voice_revision: Some(Arc::new(())),
         meta: &VoiceAssetMeta::default(),
     });
@@ -5266,13 +5338,34 @@ fn arch8c_short_first_packet_window_and_zonos3_cross_clause_bridge() {
     assert_eq!(req.bridge_session_id, Some(888));
     assert_eq!(req.first_chunk_frames, Some(1));
 
-    // 3. Overlap crossfade removes cross-clause seam click.
-    let prev_tail = vec![0.4f32; 48];
-    let mut next_head = vec![-0.4f32; 96];
-    assert_eq!(equal_power_crossfade_tail(&prev_tail, &mut next_head), 48);
-    let max_jump = next_head[..49]
+    // 3. Downstream ContinuousStreamStitcher stitches two non-constant 440 Hz sine clauses
+    //    with held-back 14 ms overlap-add crossfade (zero replay, zero seam click).
+    let sr = 16_000u32;
+    let sine = |start: usize, len: usize| -> Vec<[f32; 2]> {
+        (0..len)
+            .map(|i| {
+                let s = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * (start + i) as f32 / sr as f32).sin();
+                [s, s]
+            })
+            .collect()
+    };
+    let mut stitcher = ContinuousStreamStitcher::new(
+        sr,
+        VoiceDuplexSpec::global().cross_clause_crossfade_ms,
+        HeadsetSplLock {
+            limit_spl_db: 0.0,
+            ..HeadsetSplLock::default()
+        },
+    );
+    let c1 = sine(0, 1_200);
+    let c2 = sine(1_200, 1_200);
+    let mut stitched = stitcher.push_chunk(&c1, true);
+    stitched.extend(stitcher.push_chunk(&c2, true));
+    stitched.extend(stitcher.flush());
+    assert!(stitched.len() < c1.len() + c2.len());
+    let max_jump = stitched
         .windows(2)
-        .map(|w| (w[1] - w[0]).abs())
+        .map(|w| (w[1][0] - w[0][0]).abs())
         .fold(0.0f32, f32::max);
-    assert!(max_jump < 0.05, "crossfade seam jump must be smooth, got {max_jump}");
+    assert!(max_jump < 0.12, "non-constant sine seam must stay smooth, got {max_jump}");
 }

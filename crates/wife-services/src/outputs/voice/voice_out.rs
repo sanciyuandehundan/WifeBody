@@ -1621,9 +1621,17 @@ impl VoiceOutPipeline {
     }
 
     pub(crate) fn clear_turn_audio(&self) {
-        // Stop and character switch also clear motion, side, and foley state inherited by standalone synthesis.
+        // Stop and character switch also clear motion, side, foley, ducking, and ZONOS3 bridge state.
+        self.backchannel_duck.store(false, Ordering::Release);
+        self.clear_tts_bridge_tail();
         *self.last_tts_options.lock() = TtsOptions::default();
         self.turn_audio_cache.entries.lock().clear();
+    }
+
+    fn clear_tts_bridge_tail(&self) {
+        if let Some(rt) = self.tts.as_ref().and_then(|t| t.runtime()) {
+            rt.clear_bridge_tail();
+        }
     }
 
     pub fn may_synthesize(&self, turn: Option<i64>) -> bool {
@@ -3144,8 +3152,11 @@ impl VoiceOutPipeline {
             None
         };
 
+        // Always clear soft-ducking and ZONOS3 cross-clause bridge tail on interrupt/switch,
+        // even when no active utterance handle was present.
+        self.backchannel_duck.store(false, Ordering::Release);
+        self.clear_tts_bridge_tail();
         if let Some(id) = interrupted_id {
-            self.backchannel_duck.store(false, Ordering::Release);
             self.voice_sidechain.clear();
             self.bus.post(Topic::AiSpeaking, json!({"turn_id": id, "speaking": false}));
         }
@@ -3355,6 +3366,7 @@ impl VoiceOutPipeline {
         let bilingual_sync_play = Arc::clone(&bilingual_sync);
         let emit_bus_replies_play = Arc::clone(&self.emit_bus_replies);
         let backchannel_duck_play = Arc::clone(&self.backchannel_duck);
+        let tts_rt_play = self.tts.as_ref().and_then(|t| t.runtime().cloned());
         let play_spawned = std::thread::Builder::new().name("tts-play".into()).spawn(move || {
             let _lease = play_lease;
             let done_guard = AudioDoneGuard(audio_done_play);
@@ -3947,6 +3959,10 @@ impl VoiceOutPipeline {
             };
             notify.dispatch();
             crate::engines::timing::mark(meta.turn_id, "output_end", result);
+            backchannel_duck_play.store(false, Ordering::Release);
+            if let Some(ref rt) = tts_rt_play {
+                rt.clear_bridge_tail();
+            }
             sidechain_play.clear();
             drop(speech_guard);
             drop(done_guard);
@@ -7149,6 +7165,73 @@ mod tests {
         full.extend(rest_split);
         full.extend(sp_batch.flush());
         assert_eq!(full.join(" "), batch_text);
+    }
+
+    #[test]
+    fn voice_out_interrupt_and_clear_turn_audio_always_reset_duck_flag_and_stitch_sine_seam() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bus = Bus::new();
+        let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: String::new(),
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt.handle().clone(),
+        });
+        // Even with no active utterance handle, interrupt() and clear_turn_audio() clear stale ducking.
+        pipe.set_backchannel_duck(true);
+        assert!(pipe.is_backchannel_ducked());
+        pipe.interrupt();
+        assert!(!pipe.is_backchannel_ducked());
+
+        pipe.set_backchannel_duck(true);
+        pipe.clear_turn_audio();
+        assert!(!pipe.is_backchannel_ducked());
+
+        // Non-constant oscillating sine wave across two adjacent clauses stitched through
+        // ContinuousStreamStitcher (14 ms held-back equal-power crossfade): verify zero replay
+        // jump and smooth sample-to-sample continuity across the seam.
+        let sr = 16_000u32;
+        let freq = 440.0f32;
+        let make_sine = |start: usize, len: usize| -> Vec<[f32; 2]> {
+            (0..len)
+                .map(|i| {
+                    let t = (start + i) as f32 / sr as f32;
+                    let s = 0.45 * (2.0 * std::f32::consts::PI * freq * t).sin();
+                    [s, s]
+                })
+                .collect()
+        };
+        let mut st = ContinuousStreamStitcher::new(
+            sr,
+            VoiceDuplexSpec::global().cross_clause_crossfade_ms,
+            HeadsetSplLock {
+                limit_spl_db: 0.0,
+                ..HeadsetSplLock::default()
+            },
+        );
+        let c1 = make_sine(0, 1_600);
+        let c2 = make_sine(1_600, 1_600);
+        let mut out = st.push_chunk(&c1, true);
+        out.extend(st.push_chunk(&c2, true));
+        out.extend(st.flush());
+        // True held-back overlap-add reduces total length by 1 crossfade window (~224 samples),
+        // proving the 14 ms tail is crossfaded rather than replayed twice.
+        assert!(
+            out.len() < c1.len() + c2.len(),
+            "held-back overlap-add must shorten total length instead of replaying tail (len={})",
+            out.len()
+        );
+        let max_step = out
+            .windows(2)
+            .map(|w| (w[1][0] - w[0][0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step < 0.12,
+            "non-constant sine clause seam must be click-free (max_step={max_step})"
+        );
+        bus.stop();
     }
 }
 

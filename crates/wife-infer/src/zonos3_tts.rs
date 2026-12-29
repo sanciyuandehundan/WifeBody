@@ -46,7 +46,6 @@ pub const ZONOS3_SAMPLE_RATE: u32 = 44_100;
 pub const ZONOS3_BRIDGE_MIN_FRAMES: usize = 12;
 pub const ZONOS3_BRIDGE_DEFAULT_FRAMES: usize = 16;
 pub const ZONOS3_BRIDGE_MAX_FRAMES: usize = 20;
-const ZONOS3_BRIDGE_CROSSFADE_SAMPLES: usize = 617; // ~14 ms at 44.1 kHz
 pub const ZONOS3_INTERNAL_RATE: u32 = 44_160;
 pub const ZONOS3_FRAME_HOP_SAMPLES: usize = 2_940;
 
@@ -5802,15 +5801,71 @@ struct ReferenceContext {
     state: CodecStreamState,
 }
 
-/// Trailing acoustic codec frames and dry PCM overlap retained from the previous clause of
-/// the same turn (`bridge_session_id`) for seamless cross-clause `decode_context` bridging.
+/// Trailing acoustic codec frames retained from the previous clause of the same turn
+/// (`bridge_session_id`) for seamless cross-clause `decode_context` latent bridging.
+/// Dry audio overlap-add crossfading is owned downstream by `ContinuousStreamStitcher` so
+/// no already-emitted PCM samples are ever replayed.
 #[derive(Clone)]
 struct ClauseBridgeTail {
     session_id: u64,
     revision: Option<Arc<()>>,
+    voice_fingerprint: u64,
     codes: Vec<i32>,
     frames: usize,
-    tail_pcm: Vec<f32>,
+}
+
+/// Computes a deterministic 64-bit speaker/voice identity fingerprint so cross-clause codec
+/// bridging can never bleed across distinct voices even when `voice_revision` is `None`.
+pub fn voice_identity_fingerprint(voice: &Zonos3VoiceAssets) -> u64 {
+    let mut has_identity = false;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if let Some(ref mode) = voice.speaker_mode {
+        mix(&mut h, b"mode:");
+        mix(&mut h, mode.as_bytes());
+    }
+    if let Some(ref name) = voice.voice_name {
+        if !name.is_empty() {
+            has_identity = true;
+            mix(&mut h, b"name:");
+            mix(&mut h, name.as_bytes());
+        }
+    }
+    if let Some((ref codes, frames)) = voice.reference_codes {
+        if frames > 0 && !codes.is_empty() {
+            has_identity = true;
+            mix(&mut h, b"ref:");
+            mix(&mut h, &(frames as u64).to_le_bytes());
+            for &c in codes.iter().take(256) {
+                mix(&mut h, &c.to_le_bytes());
+            }
+            if codes.len() > 256 {
+                for &c in &codes[codes.len() - 64..] {
+                    mix(&mut h, &c.to_le_bytes());
+                }
+            }
+        }
+    }
+    if let Some(ref emb) = voice.speaker_embedding {
+        if !emb.is_empty() {
+            has_identity = true;
+            mix(&mut h, b"emb:");
+            mix(&mut h, &(emb.len() as u64).to_le_bytes());
+            for &v in emb {
+                mix(&mut h, &v.to_bits().to_le_bytes());
+            }
+        }
+    }
+    if has_identity {
+        h.max(1)
+    } else {
+        0
+    }
 }
 
 /// Typed input for extracting trailing undelayed codec frames for cross-clause bridging (<= 5 params).
@@ -5860,22 +5915,22 @@ pub fn extract_bridge_tail_codes(input: &BridgeTailExtract<'_>) -> Option<(Vec<i
     Some((codes, frames))
 }
 
-/// Applies an equal-power cosine/sine crossfade between the previous clause's dry tail PCM
-/// and the leading samples of the next clause to eliminate inter-clause clicks.
-pub fn equal_power_crossfade_tail(prev_tail: &[f32], next_head: &mut [f32]) -> usize {
-    let n = prev_tail.len().min(next_head.len());
-    if n < 2 {
-        return 0;
+fn bridge_entry_matches(entry: &ClauseBridgeTail, req: &Zonos3SynthRequest) -> bool {
+    let Some(sid) = req.bridge_session_id else {
+        return false;
+    };
+    if entry.session_id != sid || entry.frames == 0 {
+        return false;
     }
-    let denom = (n - 1) as f32;
-    for i in 0..n {
-        let phase = (i as f32 / denom) * std::f32::consts::FRAC_PI_2;
-        let w_prev = phase.cos();
-        let w_next = phase.sin();
-        next_head[i] = (prev_tail[prev_tail.len() - n + i] * w_prev + next_head[i] * w_next)
-            .clamp(-1.0, 1.0);
+    let cur_fp = voice_identity_fingerprint(&req.voice);
+    if entry.voice_fingerprint == 0 || entry.voice_fingerprint != cur_fp {
+        return false;
     }
-    n
+    match (&entry.revision, &req.voice_revision) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 struct LoadedEngine {
@@ -5948,22 +6003,13 @@ impl LoadedEngine {
         }))
     }
 
-    fn resolve_session_bridge(&self, req: &Zonos3SynthRequest) -> Option<(Vec<i32>, usize, Vec<f32>)> {
-        let sid = req.bridge_session_id?;
+    fn resolve_session_bridge(&self, req: &Zonos3SynthRequest) -> Option<(Vec<i32>, usize)> {
         let guard = self.bridge_tail.lock();
         let entry = guard.as_ref()?;
-        if entry.session_id != sid {
+        if !bridge_entry_matches(entry, req) {
             return None;
         }
-        let rev_matches = match (&entry.revision, &req.voice_revision) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !rev_matches || entry.frames == 0 {
-            return None;
-        }
-        Some((entry.codes.clone(), entry.frames, entry.tail_pcm.clone()))
+        Some((entry.codes.clone(), entry.frames))
     }
 }
 
@@ -6718,7 +6764,7 @@ impl Zonos3Runtime {
         let steer_ref0 = (!steer0.is_empty()).then_some(&steer0);
         let VoiceStart {
             mut rows, lead_rows, spk_row, cond_rows, ctx_frames, ctx_codes_tail,
-            primed_codec, mut cache, prefix_hit, mut bridge_overlap_pcm,
+            primed_codec, mut cache, prefix_hit,
         } = self.start_voice(
             &eng, VoiceInput { req, ref_codes, spk_emb: &spk_emb, steer_ref0 },
             &mut scratch, cancel,
@@ -6904,7 +6950,6 @@ impl Zonos3Runtime {
         let mut short_cut = short_filler_tok.map(|ft| ShortCut::new(ft, n));
         let mut short_retries = 0usize;
 
-        let mut last_dry_tail: Vec<f32> = Vec::new();
         let mut emit_range = |buf: &[i32],
                           buf_rows: usize,
                           end: usize,
@@ -6984,24 +7029,7 @@ impl Zonos3Runtime {
             );
             if !wav.is_empty() {
                 if *chunk_count == 0 {
-                    if let Some(prev_tail) = bridge_overlap_pcm.take() {
-                        equal_power_crossfade_tail(&prev_tail, &mut wav);
-                    }
                     *ttfa_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-                }
-                if req.bridge_session_id.is_some() {
-                    if wav.len() >= ZONOS3_BRIDGE_CROSSFADE_SAMPLES {
-                        last_dry_tail.clear();
-                        last_dry_tail.extend_from_slice(
-                            &wav[wav.len() - ZONOS3_BRIDGE_CROSSFADE_SAMPLES..],
-                        );
-                    } else {
-                        last_dry_tail.extend_from_slice(&wav);
-                        if last_dry_tail.len() > ZONOS3_BRIDGE_CROSSFADE_SAMPLES {
-                            let excess = last_dry_tail.len() - ZONOS3_BRIDGE_CROSSFADE_SAMPLES;
-                            last_dry_tail.drain(..excess);
-                        }
-                    }
                 }
                 *chunk_count += 1;
                 *total_samples += wav.len();
@@ -7288,28 +7316,31 @@ impl Zonos3Runtime {
                     )?;
                 }
                 if let Some(session_id) = req.bridge_session_id {
+                    let voice_fp = voice_identity_fingerprint(&req.voice);
                     let bridge_frames = req
                         .decode_context_frames
                         .filter(|&v| v > 0)
                         .unwrap_or(ZONOS3_BRIDGE_DEFAULT_FRAMES);
-                    if let Some((codes, frames)) = extract_bridge_tail_codes(&BridgeTailExtract {
-                        delay_buf: &delay_buf,
-                        delay_rows,
-                        start_row: prefill_sil,
-                        end_row: target,
-                        n_codebooks: n,
-                        pad_id: pad,
-                        codebook_size: c.codebook_size,
-                        silence_frame: &eng.silence_frame,
-                        target_frames: bridge_frames,
-                    }) {
-                        *eng.bridge_tail.lock() = Some(ClauseBridgeTail {
-                            session_id,
-                            revision: req.voice_revision.clone(),
-                            codes,
-                            frames,
-                            tail_pcm: std::mem::take(&mut last_dry_tail),
-                        });
+                    if voice_fp != 0 {
+                        if let Some((codes, frames)) = extract_bridge_tail_codes(&BridgeTailExtract {
+                            delay_buf: &delay_buf,
+                            delay_rows,
+                            start_row: prefill_sil,
+                            end_row: target,
+                            n_codebooks: n,
+                            pad_id: pad,
+                            codebook_size: c.codebook_size,
+                            silence_frame: &eng.silence_frame,
+                            target_frames: bridge_frames,
+                        }) {
+                            *eng.bridge_tail.lock() = Some(ClauseBridgeTail {
+                                session_id,
+                                revision: req.voice_revision.clone(),
+                                voice_fingerprint: voice_fp,
+                                codes,
+                                frames,
+                            });
+                        }
                     }
                 }
                 break;
@@ -8820,20 +8851,55 @@ mod tests {
         .expect("clamped max bridge");
         assert_eq!(frames_max, ZONOS3_BRIDGE_MAX_FRAMES);
 
-        // Equal-power overlap crossfade eliminates step discontinuity between clauses.
-        let prev_tail = vec![0.6f32; 64];
-        let mut next_head = vec![-0.6f32; 128];
-        let faded = equal_power_crossfade_tail(&prev_tail, &mut next_head);
-        assert_eq!(faded, 64);
-        assert!((next_head[0] - 0.6).abs() < 1e-4, "starts smoothly at prev_tail level");
-        assert!((next_head[63] - (-0.6)).abs() < 1e-4, "converges smoothly to next_head level");
-        assert!((next_head[64] - (-0.6)).abs() < 1e-6, "post-overlap samples untouched");
-        // Verify max adjacent sample jump across the seam is tiny compared to raw 1.2 step.
-        let max_step = next_head[..65]
-            .windows(2)
-            .map(|w| (w[1] - w[0]).abs())
-            .fold(0.0f32, f32::max);
-        assert!(max_step < 0.05, "crossfade seam must be click-free, got max_step={max_step}");
+        // Strict speaker identity guard: `(None, None)` revision never bridges across distinct
+        // voices or empty voice assets, and different sessions/revisions are rejected cleanly.
+        let voice_a = Zonos3VoiceAssets {
+            speaker_mode: Some("reference".into()),
+            reference_codes: Some((vec![1i32; 20 * n], 20)),
+            ..Default::default()
+        };
+        let voice_b = Zonos3VoiceAssets {
+            speaker_mode: Some("reference".into()),
+            reference_codes: Some((vec![2i32; 20 * n], 20)),
+            ..Default::default()
+        };
+        let empty_voice = Zonos3VoiceAssets::default();
+        assert_eq!(voice_identity_fingerprint(&empty_voice), 0);
+        assert_ne!(
+            voice_identity_fingerprint(&voice_a),
+            voice_identity_fingerprint(&voice_b)
+        );
+        let entry_no_rev = ClauseBridgeTail {
+            session_id: 99,
+            revision: None,
+            voice_fingerprint: voice_identity_fingerprint(&voice_a),
+            codes: codes16.clone(),
+            frames: frames16,
+        };
+        let req_same_voice = Zonos3SynthRequest {
+            bridge_session_id: Some(99),
+            voice: voice_a.clone(),
+            ..Default::default()
+        };
+        let req_other_voice = Zonos3SynthRequest {
+            bridge_session_id: Some(99),
+            voice: voice_b,
+            ..Default::default()
+        };
+        let req_other_session = Zonos3SynthRequest {
+            bridge_session_id: Some(100),
+            voice: voice_a.clone(),
+            ..Default::default()
+        };
+        let req_empty_voice = Zonos3SynthRequest {
+            bridge_session_id: Some(99),
+            voice: empty_voice,
+            ..Default::default()
+        };
+        assert!(bridge_entry_matches(&entry_no_rev, &req_same_voice));
+        assert!(!bridge_entry_matches(&entry_no_rev, &req_other_voice));
+        assert!(!bridge_entry_matches(&entry_no_rev, &req_other_session));
+        assert!(!bridge_entry_matches(&entry_no_rev, &req_empty_voice));
     }
 
     #[test]
