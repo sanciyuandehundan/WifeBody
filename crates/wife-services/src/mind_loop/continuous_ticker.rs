@@ -1064,7 +1064,6 @@ fn handle_command(
         }
         TickerCommand::NotifyUserEvent => {
             state.pending_event_reset = true;
-            state.overdue_latched = false;
             false
         }
         TickerCommand::ExtractFastWeightSummary(reply) => {
@@ -1196,7 +1195,11 @@ fn run_single_tick(
 
     // 7. Hysteresis-gated overdue-silence proactive callback & expression directive callback.
     let overdue = (1.0 - snap.hazard.survival_prob).clamp(0.0, 1.0);
-    if overdue <= cfg.overdue_reset_threshold {
+    if event_reset.is_some() {
+        // `step()` computed `snap.hazard` from pre-reset `wait_elapsed_secs` before resetting
+        // the wait timer to 0.0; unlatch hysteresis now and skip firing on this reset tick.
+        state.overdue_latched = false;
+    } else if overdue <= cfg.overdue_reset_threshold {
         state.overdue_latched = false;
     } else if overdue >= cfg.overdue_trigger_threshold && !state.overdue_latched {
         let cooldown_ok = state
@@ -1643,5 +1646,92 @@ mod tests {
         }
         assert!(decoded_frames >= 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_user_event_does_not_spuriously_fire_overdue_on_reset_tick() {
+        let world = Arc::new(SpatiotemporalWorld::new());
+        let brain = Arc::new(MockArch8Brain::new(false, 0.1));
+        let overdue_hits = Arc::new(AtomicUsize::new(0));
+        let overdue_hits_cb = Arc::clone(&overdue_hits);
+
+        let mut weights =
+            ContinuousMindWeights::deterministic_seeded(32, 4, 8, 8, 20261235).unwrap();
+        weights.haz.b2.fill(20.0);
+
+        let mut cfg = ContinuousTickerConfig::default();
+        cfg.overdue_trigger_threshold = 0.70;
+        cfg.overdue_reset_threshold = 0.25;
+        cfg.overdue_cooldown = Duration::from_millis(1);
+
+        let deps = ContinuousTickerDeps {
+            world,
+            brain,
+            phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
+            tts_speaking: Arc::new(AtomicBool::new(false)),
+            callbacks: ContinuousTickerCallbacks {
+                on_overdue_silence: Some(Arc::new(move |_ev| {
+                    overdue_hits_cb.fetch_add(1, Ordering::AcqRel);
+                })),
+                on_expression_directive: None,
+            },
+        };
+        let telemetry = AtomicContinuousTelemetry::new(1);
+        let mode_atomic = AtomicU8::new(ContinuousTickerMode::TrainedNeural as u8);
+        let mut recorder = None;
+        let mut state = TickerLoopState::new(
+            weights,
+            1,
+            cfg.timeline_ring_capacity,
+            ContinuousTickerMode::TrainedNeural,
+        );
+
+        // Prime hazard rates with an initial user event, then accrue >200ms silence -> 1st overdue hit.
+        assert!(!handle_command(
+            TickerCommand::NotifyUserEvent,
+            &mut state,
+            &cfg,
+            &mode_atomic,
+            &mut recorder,
+        ));
+        run_single_tick(&mut state, &deps, &cfg, &telemetry, None);
+        assert_eq!(overdue_hits.load(Ordering::Acquire), 0);
+
+        state.last_tick = Instant::now() - Duration::from_millis(250);
+        run_single_tick(&mut state, &deps, &cfg, &telemetry, None);
+        assert_eq!(overdue_hits.load(Ordering::Acquire), 1);
+        assert!(state.overdue_latched);
+
+        // Expire cooldown while silence is still overdue, then deliver NotifyUserEvent.
+        state.last_overdue_at = Some(Instant::now() - Duration::from_secs(60));
+        assert!(!handle_command(
+            TickerCommand::NotifyUserEvent,
+            &mut state,
+            &cfg,
+            &mode_atomic,
+            &mut recorder,
+        ));
+        assert!(
+            state.overdue_latched,
+            "NotifyUserEvent must not clear overdue_latched before pre-reset tick runs"
+        );
+
+        // The reset tick evaluates pre-reset overdue >= threshold; MUST NOT fire callback!
+        state.last_tick = Instant::now() - Duration::from_millis(50);
+        run_single_tick(&mut state, &deps, &cfg, &telemetry, None);
+        assert_eq!(
+            overdue_hits.load(Ordering::Acquire),
+            1,
+            "overdue callback must NOT spuriously fire on the user-event reset tick"
+        );
+        assert!(
+            !state.overdue_latched,
+            "reset tick must unlatch overdue hysteresis for subsequent fresh silence"
+        );
+
+        // Fresh silence accruing from wait_elapsed_secs = 0.0 MUST fire the 2nd overdue hit.
+        state.last_tick = Instant::now() - Duration::from_millis(250);
+        run_single_tick(&mut state, &deps, &cfg, &telemetry, None);
+        assert_eq!(overdue_hits.load(Ordering::Acquire), 2);
     }
 }
