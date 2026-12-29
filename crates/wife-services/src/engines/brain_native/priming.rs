@@ -2,7 +2,7 @@
 //! The foreground must revalidate the entire execution identity.
 
 use super::{resolve_mask_key, ContextLayer, EmotionStateLink, LivingBrain, Ordering, Part,
-    PrefixCacheKey, WifeBrainKernel, ASSISTANT_START};
+    PrefixCacheKey, PrefixKeyInput, WifeBrainKernel, ASSISTANT_START};
 use wife_infer::qwen4_runner::PrimedPrefix;
 use wife_mind::brain::{SpeechPrefix, SpeechPrefixCache};
 
@@ -107,7 +107,16 @@ impl SpeechPrefixCache for WifeBrainKernel {
         let controls = EmotionStateLink::new(self.emotions.total_l1_cap);
         self.write_control_vectors(&controls, &prefix.control_vectors);
         let cv = controls.snapshot_capped_scales();
-        let key = self.prefix_key(&living, &prefix.task, &mask, "speech", &lora, &cv);
+        let key = self.prefix_key(
+            &living,
+            PrefixKeyInput {
+                task: &prefix.task,
+                mask: &mask,
+                adapter: "speech",
+                lora: &lora,
+                cv: &cv,
+            },
+        );
         if !cold {
             if let Some(raw) = prefix.previous_reply {
                 if self.last_prefix_key.lock().as_ref() == Some(&key) && !cancelled() {
