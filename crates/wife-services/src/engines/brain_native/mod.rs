@@ -1,0 +1,563 @@
+//! Single-organism deeply coupled native brain kernel (`WifeBrainKernel`).
+//!
+//! Directly wraps `Arc<Mutex<wife_infer::LivingBrain>>` in-process:
+//!   - ZERO HTTP, ZERO OpenAI JSON round-trips, ZERO `llama-server.exe` child process
+//!   - Lock-free `Arc<[AtomicU32; 16]>` emotion steering visible on the VERY NEXT token
+//!   - Incremental token-level 5-layer consciousness stream (`exact_token_count()` O(1))
+//!   - Zero-Copy Prefix Branch (`run_branch_aux_json`) with FSM Forced-Token Fast-Forward
+//!   - Route B `subtitle_call()` hard-routed to non-preemptible (`preemptible = false`) branch
+//!   - Serialized early-turn reuse and delivered-token rollback
+//!   - Zero-copy in-memory `RgbFrame` -> 27-layer ViT + L5 M-RoPE injection
+//!   - `cuMem` VMM `Daily144K <-> Game40K` instant switching wired to `gpu_mem` PDH
+//!   - Atomic language hot-switch (`zh <-> ja`)
+
+
+mod arch7_controls;
+mod assets;
+mod aux_branch;
+mod client;
+mod history;
+mod priming;
+mod prompt_cache;
+#[cfg(test)]
+mod gpu_tests;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Result};
+use parking_lot::{Condvar, Mutex, RwLock};
+use wife_i18n::Lang;
+use wife_infer::engine::{
+    ContextLayer, EmotionStateLink, LivingBrain, LivingBrainConfig, VramMode,
+};
+use wife_infer::qwen4_runner::{GpuStateSnapshot, Qwen4GpuRunner};
+use wife_infer::sampler::{LogitTelemetry, SamplingConfig};
+use wife_infer::vision::Qwen4VitWeightsF32;
+pub use wife_infer::vram_guard::{VramPoolSizing, DAILY_SLOT_CTX, GAME_SLOT_CTX};
+use wife_infer::w4m::W4mFile;
+use wife_mind::brain::SamplingParams;
+use wife_mind::steering::{self, ControlVectorEntry, ControlVectorScale};
+
+use crate::engines::models_shelf::{brain_layout_error, BrainManifest};
+
+use arch7_controls::PendingCvecV2State;
+use assets::{
+    hash_task_mask, load_union_plan, resolve_cvec_path, resolve_daily_and_game_mask_dirs,
+    resolve_mask_key,
+};
+pub use prompt_cache::flatten_messages;
+use prompt_cache::{AuxPromptCache, Part, PromptCache, ASSISTANT_START};
+
+#[derive(Default)]
+struct CallState {
+    foreground: usize,
+    background: Vec<Arc<AtomicBool>>,
+}
+
+struct ForegroundGuard {
+    state: Arc<Mutex<CallState>>,
+    idle: Arc<Condvar>,
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        let mut st = self.state.lock();
+        st.foreground = st.foreground.saturating_sub(1);
+        if st.foreground == 0 {
+            self.idle.notify_all();
+        }
+    }
+}
+
+struct BackgroundGuard<'a> {
+    state: &'a Mutex<CallState>,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for BackgroundGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.state.lock();
+        st.background.retain(|f| !Arc::ptr_eq(f, &self.flag));
+    }
+}
+
+struct Delivery {
+    uniform: bool,
+    task: String,
+    lora: [f32; 4],
+    cvec: [f32; 16],
+    prompt_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrefixCacheKey {
+    logical_task: String,
+    mask_key: String,
+    tier: VramMode,
+    mask_hash: u64,
+    weight_digest: [u8; 32],
+    adapter: String,
+    lora_bits: [u32; 4],
+    cvec_bits: [u32; 16],
+}
+
+impl PrefixCacheKey {
+    fn change(&self, next: &Self) -> &'static str {
+        if self.weight_digest != next.weight_digest { "weights" }
+        else if self.tier != next.tier { "tier" }
+        else if self.logical_task != next.logical_task || self.mask_key != next.mask_key { "task" }
+        else if self.mask_hash != next.mask_hash { "mask" }
+        else if self.adapter != next.adapter { "adapter" }
+        else if self.lora_bits != next.lora_bits { "lora" }
+        else if self.cvec_bits != next.cvec_bits { "steering" }
+        else { "none" }
+    }
+}
+
+#[derive(Default)]
+struct Anchors {
+    prepared: Option<priming::PreparedSystem>,
+    system: Option<GpuStateSnapshot>,
+    tiles: Option<GpuStateSnapshot>,
+    history: Option<GpuStateSnapshot>,
+    prompt: Option<GpuStateSnapshot>,
+    epoch: Option<u64>,
+    live_uniform: bool,
+}
+
+/// In-process single-organism native brain kernel implementing `wife_mind::brain::BrainClient`.
+pub struct WifeBrainKernel {
+    brain: Arc<Mutex<LivingBrain>>,
+    emotions: EmotionStateLink,
+    gdn_surprise_drift_bits: Arc<AtomicU32>,
+    cvec_v2_installed: AtomicBool,
+    pending_cvec_v2: Mutex<PendingCvecV2State>,
+    manifest: Option<BrainManifest>,
+    manifest_dir: PathBuf,
+    w4m_path: Option<PathBuf>,
+    weight_digest: [u8; 32],
+
+    cvec_table: Vec<ControlVectorEntry>,
+    current_lang: RwLock<Lang>,
+    his_lang: RwLock<Lang>,
+    loaded_lang_pair: RwLock<(Lang, Lang)>,
+    vram_mode: RwLock<VramMode>,
+    daily_slot_ctx: usize,
+    slot_ctx: AtomicUsize,
+    has_vision: bool,
+    vit_weights: RwLock<Option<Arc<Qwen4VitWeightsF32>>>,
+    vision_cache: Mutex<wife_infer::vision::VisionCache>,
+    calls: Arc<Mutex<CallState>>,
+    foreground_idle: Arc<Condvar>,
+    vram_sizing: RwLock<VramPoolSizing>,
+    last_vram_transition_ms: RwLock<Option<f64>>,
+    last_lang_switch_ms: RwLock<Option<f64>>,
+    last_logit_telemetry: RwLock<Option<LogitTelemetry>>,
+    speech: Mutex<()>,
+    delivery:Mutex<Option<Delivery>>,
+    last_prefix_key: Mutex<Option<PrefixCacheKey>>,
+    #[cfg(test)]
+    reused_prompt_tokens: std::sync::atomic::AtomicUsize,
+    prompt_cache: Mutex<PromptCache>,
+    aux_prompt_cache: Mutex<AuxPromptCache>,
+    anchors: Mutex<Anchors>,
+    owner: AtomicUsize,
+    queued: AtomicUsize,
+    qsa_pin_override: AtomicUsize,
+    on_spill: Mutex<Option<wife_infer::vram_guard::EpisodicSpillCallback>>,
+}
+
+impl WifeBrainKernel {
+    pub fn from_manifest(
+        manifest_path: &Path,
+        manifest: BrainManifest,
+        initial_lang: Lang,
+        game_coexist_mode: bool,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            initial_lang == Lang::Ja,
+            "non-Japanese companion her_lang is retired; expected ja, got {}",
+            initial_lang.code()
+        );
+        if let Some(err) = brain_layout_error(&manifest, manifest_path) {
+            bail!("{err}");
+        }
+        let manifest_dir = manifest_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let w4m_path = manifest_dir.join(manifest.w4m_model.path.trim());
+        let ple_path = manifest
+            .ple_file
+            .as_ref()
+            .filter(|f| !f.path.trim().is_empty())
+            .map(|f| manifest_dir.join(f.path.trim()));
+        let lang_code = initial_lang.code();
+        let his_lang_val = wife_i18n::his().lang();
+        let his_code = his_lang_val.code();
+        let cvec_path = resolve_cvec_path(&manifest_dir, Some(&manifest), lang_code);
+        let lora_owned: Vec<PathBuf> = manifest
+            .adapters_for_pair(lang_code, his_code)
+            .into_iter()
+            .map(|a| manifest_dir.join(a.path.trim()))
+            .collect();
+        let lora_refs: Vec<&Path> = lora_owned.iter().map(PathBuf::as_path).collect();
+
+        let (mask_dir, game_mask_dir) =
+            resolve_daily_and_game_mask_dirs(&manifest_dir, Some(&manifest), lang_code);
+        let w4m=W4mFile::open(&w4m_path)?;
+        let weight_digest = w4m.header.header_blake3;
+        let tokenizer=wife_infer::Qwen4Tokenizer::load(&w4m.config_json)?;
+        // Pre-warm static vocab bytes + first-byte FSM inverted index once at load time.
+        let _ = tokenizer.vocab_byte_index(w4m.header.vocab_size as usize);
+        let union_plan = load_union_plan(mask_dir.as_deref(), lang_code, his_code, Some(&w4m.header))?;
+        let game_plan = game_mask_dir
+            .as_deref()
+            .map(|gd| load_union_plan(Some(gd), lang_code, his_code, Some(&w4m.header)))
+            .transpose()?;
+        let l1_cap = manifest
+            .total_l1_cap
+            .unwrap_or(steering::DEFAULT_TOTAL_L1_CAP) as f32;
+        let emotions = EmotionStateLink::new(l1_cap);
+        let mode = if game_coexist_mode {
+            VramMode::Game
+        } else {
+            VramMode::Daily
+        };
+        let daily_slot_ctx = manifest
+            .context_per_slot
+            .filter(|&c| c > 0)
+            .unwrap_or(DAILY_SLOT_CTX);
+        let max_seq_len=daily_slot_ctx;
+        let mut lb_cfg = LivingBrainConfig::qwen4_35b_daily(lang_code);
+        lb_cfg.vram_mode = mode;
+        lb_cfg.total_l1_cap = l1_cap;
+
+        let mut living = LivingBrain::new(lb_cfg, union_plan, emotions.clone());
+        let mut runner = Qwen4GpuRunner::load_opened_w4m(
+            w4m,
+            ple_path.as_deref(),
+            &living.union_plan,
+            game_plan.as_ref(),
+            cvec_path.as_deref(),
+            &lora_refs,
+            max_seq_len,
+            game_coexist_mode,
+            manifest.has_vision.unwrap_or(true),
+        )?;
+        let vit_weights = runner.vit_weights.take();
+        let vision_cache = std::mem::take(&mut runner.vision_cache);
+        let has_vision=manifest.has_vision.unwrap_or(true) && vit_weights.is_some();
+        let derived_vram_sizing = runner.current_vram_sizing();
+        living.set_tokenizer(tokenizer);
+        living.attach_gpu_runner(runner);
+        living.install_game_plan(game_plan);
+        let active_ctx = if mode == VramMode::Game {
+            GAME_SLOT_CTX.min(daily_slot_ctx)
+        } else {
+            daily_slot_ctx
+        };
+        let cvec_table = manifest.control_vectors.clone();
+        let gdn_surprise_drift_bits = living.gdn_surprise_drift_handle();
+        let has_cvec_v2 = living.gpu_runner.as_ref().is_some_and(Qwen4GpuRunner::has_cvec_v2);
+
+        Ok(Self {
+            brain: Arc::new(Mutex::new(living)),
+            emotions,
+            gdn_surprise_drift_bits,
+            cvec_v2_installed: AtomicBool::new(has_cvec_v2),
+            pending_cvec_v2: Mutex::new(PendingCvecV2State {
+                epoch: 0,
+                installed: has_cvec_v2,
+                weights: None,
+            }),
+            manifest: Some(manifest),
+            manifest_dir,
+            w4m_path: Some(w4m_path),
+            weight_digest,
+
+            cvec_table,
+            current_lang: RwLock::new(initial_lang),
+            his_lang: RwLock::new(his_lang_val),
+            loaded_lang_pair: RwLock::new((initial_lang, his_lang_val)),
+            vram_mode: RwLock::new(mode),
+            daily_slot_ctx,
+            slot_ctx: AtomicUsize::new(active_ctx),
+            has_vision,
+            vit_weights: RwLock::new(vit_weights),
+            vision_cache: Mutex::new(vision_cache),
+            calls: Arc::new(Mutex::new(CallState::default())),
+            foreground_idle: Arc::new(Condvar::new()),
+            vram_sizing: RwLock::new(derived_vram_sizing),
+            last_vram_transition_ms: RwLock::new(None),
+            last_lang_switch_ms: RwLock::new(None),
+            last_logit_telemetry: RwLock::new(None),
+            speech:Mutex::new(()),delivery:Mutex::new(None),last_prefix_key:Mutex::new(None),prompt_cache: Mutex::default(), aux_prompt_cache: Mutex::default(), anchors: Mutex::default(),
+            owner: AtomicUsize::new(0), queued: AtomicUsize::new(0),
+            qsa_pin_override: AtomicUsize::new(0),
+            on_spill: Mutex::new(None),
+            #[cfg(test)]
+            reused_prompt_tokens: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Construct directly from an initialized `LivingBrain` (ideal for tests and custom wiring).
+    pub fn from_living_brain(
+        living: LivingBrain,
+        daily_slot_ctx: usize,
+        vit_weights: Option<Arc<Qwen4VitWeightsF32>>,
+        cvec_table: Vec<ControlVectorEntry>,
+    ) -> Self {
+        let emotions = living.emotions.clone();
+        let mode = living.cfg.vram_mode;
+        let lang = Lang::from_code(&living.cfg.language);
+        let his_lang_val = wife_i18n::his().lang();
+        let active_ctx = if mode == VramMode::Game {
+            GAME_SLOT_CTX.min(daily_slot_ctx)
+        } else {
+            daily_slot_ctx
+        };
+        let has_vision = vit_weights.is_some();
+        let derived_vram_sizing = living
+            .gpu_runner
+            .as_ref()
+            .map(Qwen4GpuRunner::current_vram_sizing)
+            .unwrap_or_else(|| {
+                VramPoolSizing::from_geometry(
+                    living.cfg.num_qsa_layers,
+                    living.cfg.n_kv_heads,
+                    living.cfg.qsa_head_dim,
+                    daily_slot_ctx,
+                    GAME_SLOT_CTX.min(daily_slot_ctx),
+                    0,
+                    0,
+                )
+            });
+        let gdn_surprise_drift_bits = living.gdn_surprise_drift_handle();
+        let has_cvec_v2 = living.gpu_runner.as_ref().is_some_and(Qwen4GpuRunner::has_cvec_v2);
+        Self {
+            brain: Arc::new(Mutex::new(living)),
+            emotions,
+            gdn_surprise_drift_bits,
+            cvec_v2_installed: AtomicBool::new(has_cvec_v2),
+            pending_cvec_v2: Mutex::new(PendingCvecV2State {
+                epoch: 0,
+                installed: has_cvec_v2,
+                weights: None,
+            }),
+            manifest: None,
+            manifest_dir: PathBuf::new(),
+            w4m_path: None,
+            weight_digest: [0u8; 32],
+
+            cvec_table,
+            current_lang: RwLock::new(lang),
+            his_lang: RwLock::new(his_lang_val),
+            loaded_lang_pair: RwLock::new((lang, his_lang_val)),
+            vram_mode: RwLock::new(mode),
+            daily_slot_ctx,
+            slot_ctx: AtomicUsize::new(active_ctx),
+            has_vision,
+            vit_weights: RwLock::new(vit_weights),
+            vision_cache: Mutex::default(),
+            calls: Arc::new(Mutex::new(CallState::default())),
+            foreground_idle: Arc::new(Condvar::new()),
+            vram_sizing: RwLock::new(derived_vram_sizing),
+            last_vram_transition_ms: RwLock::new(None),
+            last_lang_switch_ms: RwLock::new(None),
+            last_logit_telemetry: RwLock::new(None),
+            speech:Mutex::new(()),delivery:Mutex::new(None),last_prefix_key:Mutex::new(None),prompt_cache: Mutex::default(), aux_prompt_cache: Mutex::default(), anchors: Mutex::default(),
+            owner: AtomicUsize::new(0), queued: AtomicUsize::new(0),
+            qsa_pin_override: AtomicUsize::new(0),
+            on_spill: Mutex::new(None),
+            #[cfg(test)]
+            reused_prompt_tokens: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub fn manifest(&self) -> Option<&BrainManifest> {
+        self.manifest.as_ref()
+    }
+
+    pub fn emotion_link(&self) -> EmotionStateLink {
+        self.emotions.clone()
+    }
+
+    /// Lock-free atomic emotion update taking effect on the VERY NEXT GPU token.
+    pub fn set_live_emotion(&self, dim: usize, value: f32) {
+        self.emotions.set_emotion(dim, value);
+    }
+
+    pub fn living_brain(&self) -> Arc<Mutex<LivingBrain>> {
+        Arc::clone(&self.brain)
+    }
+
+    pub fn current_language(&self) -> Lang {
+        *self.current_lang.read()
+    }
+
+    pub fn his_language(&self) -> Lang {
+        *self.his_lang.read()
+    }
+
+    pub fn current_vram_mode(&self) -> VramMode {
+        *self.vram_mode.read()
+    }
+
+    pub fn last_vram_transition_ms(&self) -> Option<f64> {
+        *self.last_vram_transition_ms.read()
+    }
+
+    pub fn last_lang_switch_ms(&self) -> Option<f64> {
+        *self.last_lang_switch_ms.read()
+    }
+
+    pub fn set_vram_pool_sizing(&self, sizing: VramPoolSizing) {
+        *self.vram_sizing.write() = sizing;
+    }
+
+    pub fn vram_telemetry(
+        &self,
+    ) -> Result<Option<wife_infer::qwen4_runner::RunnerVramTelemetry>, String> {
+        let living = self.brain.lock();
+        match living.gpu_runner.as_ref() {
+            Some(runner) => runner.vram_telemetry().map(Some).map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_episodic_spill_callback(&self, cb: wife_infer::vram_guard::EpisodicSpillCallback) {
+        *self.on_spill.lock() = Some(cb);
+    }
+
+    /// Capture when scheduling archive work. Only a successful durable archive
+    /// for this owner may acknowledge this ticket.
+    pub fn pending_episodic_spill(&self) -> Option<u64> {
+        let living = self.brain.lock();
+        match living.gpu_runner.as_ref() {
+            Some(runner) => runner.pending_archive(),
+            None => living.vram_guard.as_ref()?.pending_archive(),
+        }
+    }
+
+    pub fn acknowledge_episodic_spill(&self, ticket: u64) -> bool {
+        let mut living = self.brain.lock();
+        match living.gpu_runner.as_mut() {
+            Some(runner) => runner.complete_archive(ticket),
+            None => living.vram_guard.as_mut().is_some_and(|guard| guard.complete_archive(ticket)),
+        }
+    }
+
+    pub fn set_vit_weights(&self, vit: Option<Arc<Qwen4VitWeightsF32>>) {
+        *self.vit_weights.write() = vit;
+        self.vision_cache.lock().release();
+    }
+
+    pub fn count_text_tokens(&self, text: &str) -> usize {
+        self.brain.lock().tokenizer.encode(text).len()
+    }
+
+    pub fn count_messages_tokens(&self, messages: &[(String, String)]) -> usize {
+        let living = self.brain.lock();
+        self.prompt_cache.lock().encode(&living, messages).ids.len()
+    }
+
+    pub fn sync_control_vectors(&self, scales: &[ControlVectorScale]) {
+        self.write_control_vectors(&self.emotions, scales);
+    }
+
+    fn write_control_vectors(&self, target: &EmotionStateLink, scales: &[ControlVectorScale]) {
+        for i in 0..wife_infer::engine::NUM_EMOTION_DIMS {
+            target.set_emotion(i, 0.0);
+        }
+        for cv in scales {
+            if let Some(dim) = self.cvec_table.get(cv.id)
+                .and_then(|entry| steering::emotion_dim_index(&entry.emotion))
+            {
+                target.set_emotion(dim, cv.scale);
+            }
+        }
+    }
+
+    fn prefix_key(
+        &self, living: &LivingBrain, task: &str, mask: &str, adapter: &str,
+        lora: &[f32; 4], cv: &[f32; 16],
+    ) -> PrefixCacheKey {
+        PrefixCacheKey {
+            logical_task: task.to_owned(),
+            mask_key: mask.to_owned(),
+            tier: living.cfg.vram_mode,
+            mask_hash: hash_task_mask(&living.union_plan, mask),
+            weight_digest: self.weight_digest,
+            adapter: adapter.to_owned(),
+            lora_bits: lora.map(f32::to_bits),
+            cvec_bits: cv.map(f32::to_bits),
+        }
+    }
+
+    fn begin_foreground(&self) -> ForegroundGuard {
+        let mut st = self.calls.lock();
+        st.foreground += 1;
+        for flag in &st.background {
+            flag.store(true, Ordering::Release);
+        }
+        ForegroundGuard {
+            state: Arc::clone(&self.calls),
+            idle: Arc::clone(&self.foreground_idle),
+        }
+    }
+
+    fn begin_background_preemptible(&self) -> Result<BackgroundGuard<'_>, String> {
+        let mut st = self.calls.lock();
+        if st.foreground > 0 {
+            return Err("preempted by foreground turn".into());
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        st.background.push(Arc::clone(&flag));
+        Ok(BackgroundGuard {
+            state: &self.calls,
+            flag,
+        })
+    }
+
+    fn sampling_cfg(s: &SamplingParams, seed: u64) -> SamplingConfig {
+        SamplingConfig {
+            temperature: s.temperature.max(0.0),
+            top_p: s.top_p.clamp(0.01, 1.0),
+            top_k: s.top_k.max(0) as usize,
+            dry_multiplier: s.dry_multiplier.max(0.0),
+            dry_base: s.dry_base.max(1.0),
+            dry_allowed_length: s.dry_allowed_length.max(1),
+            presence_penalty: s.presence_penalty,
+            repeat_penalty: 1.0,
+            seed,
+        }
+    }
+
+    fn lock_foreground(&self) -> parking_lot::MutexGuard<'_, LivingBrain> {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        let living = self.brain.lock();
+        self.queued.fetch_sub(1, Ordering::AcqRel);
+        living
+    }
+
+    fn decode_scales(&self) -> [f32; 16] {
+        let cv = self.emotions.snapshot_capped_scales();
+        if let Some(turn) = self.delivery.lock().as_mut() {
+            turn.uniform &= cv.map(f32::to_bits) == turn.cvec.map(f32::to_bits);
+        }
+        cv
+    }
+}
+
+fn now_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
