@@ -1267,3 +1267,280 @@ fn regression_b4_realm_strict_one_hop_no_two_hop_leak_and_atomic_strength_tx() {
     });
     assert!(nan_hab.is_finite());
 }
+
+#[test]
+fn regression_r3_b1_concurrent_hot_index_invalidation_and_expired_anchor_isolation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    let db = Arc::new(Database::open(":memory:").unwrap());
+    let mem = Arc::new(Memory::new(
+        Arc::clone(&db),
+        Some(Arc::new(OrthogonalTestEmbedder)),
+        true,
+    ));
+    let t0 = 1_787_000_000.0;
+
+    // 1. Concurrent stress: readers hammering speculative_hot_recall / load_persisted_hot_index
+    //    while writer repeatedly rebuilds, deletes a sentinel memory, and invalidates.
+    let mut keep_ids = Vec::new();
+    for i in 0..4 {
+        let id = mem
+            .remember_rich(&RememberRequest {
+                content: &format!("Persistent rainy station memory #{i}"),
+                kind: "experience",
+                at: Some(t0 - (i as f64) * 10.0),
+                emotion_peak: Some(0.8),
+                ..Default::default()
+            })
+            .unwrap();
+        keep_ids.push(id);
+    }
+    let _ = mem.reconsolidate_recalled(&ReconsolidationRequest {
+        memory_ids: &keep_ids,
+        feedback_gain: 1.0,
+        now: Some(t0),
+    });
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let mem_c = Arc::clone(&mem);
+        let done_c = Arc::clone(&done);
+        readers.push(thread::spawn(move || {
+            let qv = unit_axis(8, 0);
+            while !done_c.load(Ordering::Acquire) {
+                let _ = speculative_hot_recall(
+                    &mem_c,
+                    &SpeculativeHotRecallRequest {
+                        character_epoch: 31,
+                        query_text: "rain station",
+                        query_vector: Some(&qv),
+                        ..Default::default()
+                    },
+                );
+                let _ = mem_c.load_persisted_hot_index(31);
+            }
+        }));
+    }
+
+    for round in 0..40 {
+        let now = t0 + (round as f64) * 5.0;
+        let sentinel = mem
+            .remember_rich(&RememberRequest {
+                content: &format!("Ephemeral rooftop sentinel #{round}"),
+                kind: "user_statement",
+                at: Some(now),
+                emotion_peak: Some(0.85),
+                ..Default::default()
+            })
+            .unwrap();
+        mem.rebuild_hot_index(31, Some(now + 1.0)).unwrap();
+        assert!(mem.delete(sentinel));
+        mem.invalidate_hot_index(31);
+        let after = speculative_hot_recall(
+            &mem,
+            &SpeculativeHotRecallRequest {
+                character_epoch: 31,
+                query_text: "rooftop sentinel",
+                ..Default::default()
+            },
+        );
+        assert!(
+            !after.episodes.iter().any(|e| e.id == sentinel),
+            "deleted sentinel {sentinel} resurrected into hot recall"
+        );
+    }
+    done.store(true, Ordering::Release);
+    for h in readers {
+        h.join().unwrap();
+    }
+
+    // 2. Expired web_search memory with association edges must never enter emotional_anchors
+    //    when rebuild_hot_index is called directly.
+    let expired_web_ts = t0 - 45.0 * 86400.0;
+    let m_web = mem
+        .remember_rich(&RememberRequest {
+            content: "Expired weather search snippet",
+            kind: "web_search",
+            at: Some(expired_web_ts),
+            emotion_peak: Some(0.9),
+            ..Default::default()
+        })
+        .unwrap();
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE memories SET updated_at=?1 WHERE id=?2",
+            rusqlite::params![expired_web_ts, m_web],
+        )
+        .unwrap();
+    });
+    let _ = mem.reconsolidate_recalled(&ReconsolidationRequest {
+        memory_ids: &[keep_ids[0], m_web],
+        feedback_gain: 1.0,
+        now: Some(t0 + 500.0),
+    });
+    let snap = mem.rebuild_hot_index(31, Some(t0 + 501.0)).unwrap();
+    assert!(!snap.salient_episodes.iter().any(|e| e.id == m_web));
+    assert!(!snap.emotional_anchors.iter().any(|a| a.memory_id == m_web));
+    for anc in &snap.emotional_anchors {
+        assert!(!anc.neighbors.iter().any(|n| n.memory_id == m_web));
+    }
+
+    // 3. Legacy row with source_event_id set and source_event_ids='[]' preserves original event ID on merge.
+    let e_old = db
+        .add_event("user", "Old laundry errand", "master", Some(t0 + 600.0), Default::default())
+        .unwrap();
+    let e_new = db
+        .add_event("user", "New laundry errand", "master", Some(t0 + 620.0), Default::default())
+        .unwrap();
+    let v_routine = unit_axis(8, 2);
+    let legacy_id: i64 = db.with_conn(|c| {
+        let blob: Vec<u8> = v_routine.iter().flat_map(|f| f.to_le_bytes()).collect();
+        c.execute(
+            "INSERT INTO memories(kind, content, created_at, updated_at, source_event_id, source_event_ids, embedding, emotion_peak, surprise_score, retention_factor) \
+             VALUES('user_statement', 'Legacy laundry chore', ?1, ?1, ?2, '[]', ?3, 0.05, 0.05, 0.5)",
+            rusqlite::params![t0 + 600.0, e_old, blob],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    });
+    // Prime low-surprise baseline in scope so next identical vector triggers habituated merge.
+    for step in 0..3 {
+        let _ = update_surprise_momentum(
+            &db,
+            &SurpriseObservation {
+                scope: "legacy_merge_scope",
+                embedding: Some(&v_routine),
+                emotion_peak: 0.05,
+                valence: 0.0,
+                state_shift: 0.0,
+                now: Some(t0 + 605.0 + (step as f64) * 2.0),
+            },
+        )
+        .unwrap();
+    }
+    let merged = mem
+        .remember_with_surprise(
+            &RememberRequest {
+                content: "Routine laundry groceries repeat",
+                kind: "user_statement",
+                source_event_id: Some(e_new),
+                at: Some(t0 + 620.0),
+                emotion_peak: Some(0.05),
+                ..Default::default()
+            },
+            &SurpriseObservation {
+                scope: "legacy_merge_scope",
+                embedding: Some(&v_routine),
+                emotion_peak: 0.05,
+                valence: 0.0,
+                state_shift: 0.0,
+                now: Some(t0 + 620.0),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        merged.action,
+        SurpriseEncodingAction::HabituatedMerged {
+            existing_id: legacy_id
+        }
+    );
+    let src_ids_json: String = db.with_conn(|c| {
+        c.query_row(
+            "SELECT source_event_ids FROM memories WHERE id=?1",
+            [legacy_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    assert!(src_ids_json.contains(&e_old.to_string()));
+    assert!(src_ids_json.contains(&e_new.to_string()));
+}
+
+#[test]
+fn regression_r3_b2_unicode_japanese_targets_isolated_in_surprise_state() {
+    use wife_mind::domain::lived_attitudes::normalize_scope_key;
+
+    let db = Arc::new(Database::open(":memory:").unwrap());
+    let t0 = 1_788_000_000.0;
+
+    // Construct two distinct Japanese katakana UTF-8 strings from raw UTF-8 bytes (pure ASCII source).
+    let ja_target_a = String::from_utf8(vec![
+        0xE3, 0x82, 0xB3, 0xE3, 0x83, 0xBC, 0xE3, 0x83, 0x92, 0xE3, 0x83, 0xBC,
+    ])
+    .unwrap();
+    let ja_target_b = String::from_utf8(vec![
+        0xE3, 0x83, 0xA9, 0xE3, 0x83, 0xBC, 0xE3, 0x83, 0xA1, 0xE3, 0x83, 0xB3,
+    ])
+    .unwrap();
+    assert_ne!(ja_target_a, ja_target_b);
+
+    // Keys must be distinct for different non-ASCII strings and identical for whitespace-padded repeats.
+    let key_a = normalize_scope_key(&format!("attitude_{ja_target_a}"));
+    let key_a_pad = normalize_scope_key(&format!("  attitude_{ja_target_a}  "));
+    let key_b = normalize_scope_key(&format!("attitude_{ja_target_b}"));
+    assert_eq!(key_a, key_a_pad);
+    assert_ne!(key_a, key_b);
+
+    // Long ASCII keys sharing >48-char prefix must also stay collision-free.
+    let long_a = normalize_scope_key(
+        "attitude_very_long_shared_prefix_for_companion_scope_isolation_alpha",
+    );
+    let long_b = normalize_scope_key(
+        "attitude_very_long_shared_prefix_for_companion_scope_isolation_beta",
+    );
+    assert_ne!(long_a, long_b);
+
+    // Record repeated exposures to Japanese target A in "late_night" scope, then first exposure to target B.
+    let v_a = unit_axis(8, 0);
+    let v_b = unit_axis(8, 1);
+    let mut last_a = None;
+    for step in 0..4 {
+        let upd = record_scoped_exposure(
+            &db,
+            &ScopedExposureInput {
+                exposure: ExposureInput {
+                    target: &ja_target_a,
+                    arousal_intensity: 0.25,
+                    valence_bias: 0.2,
+                    dominant_emotion: "calm",
+                    attitude_summary: "Familiar night beverage",
+                    source_event_id: None,
+                    embedding: Some(&v_a),
+                    now: Some(t0 + (step as f64) * 30.0),
+                },
+                scope: "late_night",
+                state_shift: 0.0,
+            },
+        )
+        .unwrap();
+        last_a = Some(upd);
+    }
+    let first_b = record_scoped_exposure(
+        &db,
+        &ScopedExposureInput {
+            exposure: ExposureInput {
+                target: &ja_target_b,
+                arousal_intensity: 0.85,
+                valence_bias: 0.6,
+                dominant_emotion: "happy",
+                attitude_summary: "Unexpected midnight noodle craving",
+                source_event_id: None,
+                embedding: Some(&v_b),
+                now: Some(t0 + 150.0),
+            },
+            scope: "late_night",
+            state_shift: 0.5,
+        },
+    )
+    .unwrap();
+
+    let final_a = last_a.unwrap();
+    assert_ne!(final_a.surprise.scope_key, first_b.surprise.scope_key);
+    assert_eq!(final_a.surprise.sample_count, 4);
+    assert_eq!(first_b.surprise.sample_count, 1);
+    assert!(final_a.surprise.vector_novelty < 0.01);
+    assert!(first_b.surprise.vector_novelty > 0.99);
+    assert!(final_a.surprise.surprise_momentum < first_b.surprise.surprise_momentum);
+}

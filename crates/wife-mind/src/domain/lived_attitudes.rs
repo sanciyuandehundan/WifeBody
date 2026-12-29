@@ -104,23 +104,61 @@ pub struct ScopedAttitudeUpdate {
     pub surprise: SurpriseUpdate,
 }
 
+fn fnv1a64_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in input.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
 pub fn normalize_scope_key(scope: &str) -> String {
-    let mut out = String::new();
+    let canonical = scope
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("_");
+    if canonical.is_empty() {
+        return "daily".to_string();
+    }
+    let mut ascii_slug = String::new();
     let mut prev_sep = false;
-    for ch in scope.trim().chars() {
+    let mut has_non_ascii = false;
+    for ch in canonical.chars() {
         if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+            ascii_slug.push(ch);
             prev_sep = false;
-        } else if matches!(ch, '_' | '-' | ' ' | ':') && !out.is_empty() && !prev_sep {
-            out.push('_');
-            prev_sep = true;
+        } else if matches!(ch, '_' | '-' | ':') {
+            if !ascii_slug.is_empty() && !prev_sep {
+                ascii_slug.push('_');
+                prev_sep = true;
+            }
+        } else if !ch.is_ascii() {
+            has_non_ascii = true;
         }
     }
-    let trimmed = out.trim_matches('_');
-    if trimmed.is_empty() {
-        "daily".to_string()
+    let trimmed = ascii_slug.trim_matches('_');
+    if !has_non_ascii && !trimmed.is_empty() && trimmed.len() <= 48 && trimmed.len() == canonical.len() {
+        return trimmed.to_string();
+    }
+    if !has_non_ascii && !trimmed.is_empty() && trimmed.len() <= 48 {
+        // Pure ASCII with punctuation/colon normalization only: keep deterministic hash if punctuation differed
+        // except simple '-'/' ' separators.
+        let simple_sep_only = canonical
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '));
+        if simple_sep_only {
+            return trimmed.to_string();
+        }
+    }
+    let digest = fnv1a64_hex(&canonical);
+    let prefix: String = trimmed.chars().take(31).collect();
+    if prefix.is_empty() {
+        format!("u_{digest}")
     } else {
-        trimmed.chars().take(48).collect()
+        format!("{prefix}_{digest}")
     }
 }
 
