@@ -117,6 +117,7 @@ pub enum WeightCodec {
     Fp32 = 3,
     Q8_0 = 10,
     Q6K = 11,
+    // Reserved retired codec IDs; do not reuse.
     MarlinW4 = 20,
     MarlinW5 = 21,
     HuffQ4 = 30,
@@ -160,10 +161,15 @@ impl WeightCodec {
     }
 
     #[inline]
+    pub fn is_retired(self) -> bool {
+        matches!(self, Self::MarlinW4 | Self::MarlinW5)
+    }
+
+    #[inline]
     pub fn is_expert_compressed(self) -> bool {
         matches!(
             self,
-            Self::MarlinW4 | Self::MarlinW5 | Self::HuffQ4 | Self::HuffQ5MagSign | Self::HuffQ3
+            Self::HuffQ4 | Self::HuffQ5MagSign | Self::HuffQ3
         )
     }
 
@@ -398,11 +404,23 @@ impl ThreeTierExpertPlan {
                         if codecs[l][e] == WeightCodec::PrunedDead {
                             bail!("Tier-1 VRAM expert ({l}, {e}) cannot use PrunedDead codec");
                         }
+                        if codecs[l][e].is_retired() {
+                            bail!(
+                                "Tier-1 VRAM expert ({l}, {e}) uses unsupported retired codec {:?}",
+                                codecs[l][e]
+                            );
+                        }
                         set_bit(&mut vram_resident_masks[l], e);
                     }
                     ExpertTier::PinnedRamCleanOffload => {
                         if codecs[l][e] == WeightCodec::PrunedDead {
                             bail!("Tier-2 Pinned-RAM expert ({l}, {e}) cannot use PrunedDead codec");
+                        }
+                        if codecs[l][e].is_retired() {
+                            bail!(
+                                "Tier-2 Pinned-RAM expert ({l}, {e}) uses unsupported retired codec {:?}",
+                                codecs[l][e]
+                            );
                         }
                         set_bit(&mut pinned_ram_offload_masks[l], e);
                     }
@@ -941,6 +959,12 @@ impl W4mFile {
                 {
                     bail!("invalid Tier-0 PrunedDead expert entry {i}: must be zero-length");
                 }
+            } else if codec.is_retired() {
+                bail!(
+                    "unsupported retired codec {:?} (id={}) in expert index entry {i}",
+                    codec,
+                    entry.codec
+                );
             } else {
                 if entry.byte_len < 80
                     || entry.byte_len % 16 != 0

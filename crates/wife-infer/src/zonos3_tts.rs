@@ -1202,11 +1202,6 @@ impl Zonos3Tokenizer {
         })
     }
 
-    #[allow(dead_code)]
-    fn encode_with_bos_eos(&self, text: &str) -> Vec<u32> {
-        self.encode_with_bos_eos_and_offsets(text, None).0
-    }
-
     fn encode_payload_with_offsets(
         &self,
         text: &str,
@@ -2003,13 +1998,7 @@ enum LaciFailureKind {
 #[derive(Clone, Debug)]
 struct LaciFailure {
     kind: LaciFailureKind,
-    #[allow(dead_code)]
-    detect_row: usize,
-    #[allow(dead_code)]
-    onset_row: usize,
     rollback_row: usize,
-    #[allow(dead_code)]
-    bin: usize,
     frontier: usize,
 }
 
@@ -2022,8 +2011,6 @@ struct LaciDetector {
     skip_frac: f32,
     stall_factor: f32,
     min_stall_frames: usize,
-    #[allow(dead_code)]
-    tail_frames: usize,
     rollback_margin_frames: usize,
     pace_window_bins: usize,
     warmup_bins: usize,
@@ -2057,7 +2044,6 @@ impl LaciDetector {
             skip_frac: 0.15,
             stall_factor: 3.0,
             min_stall_frames: opts.min_stall_frames.max(8),
-            tail_frames: 15,
             rollback_margin_frames: 8,
             pace_window_bins: 16,
             warmup_bins: 2,
@@ -2118,11 +2104,6 @@ impl LaciDetector {
         if i > 0 { self.obs_pos[i - 1] } else { 0 }
     }
 
-    #[allow(dead_code)]
-    fn stop_row(&self) -> Option<usize> {
-        self.done_row.map(|d| d + self.tail_frames)
-    }
-
     fn commit_row(&self, next_row: usize) -> usize {
         if self.done_row.is_some() {
             return usize::MAX;
@@ -2166,10 +2147,7 @@ impl LaciDetector {
                         .unwrap_or(row);
                     return Some(LaciFailure {
                         kind: LaciFailureKind::Skip,
-                        detect_row: row,
-                        onset_row: onset,
                         rollback_row: self.rollback(onset),
-                        bin: x,
                         frontier: b,
                     });
                 }
@@ -2185,10 +2163,7 @@ impl LaciDetector {
             if row.saturating_sub(last_adv) as f32 > limit {
                 return Some(LaciFailure {
                     kind: LaciFailureKind::Hallucination,
-                    detect_row: row,
-                    onset_row: last_adv,
                     rollback_row: self.rollback(last_adv),
-                    bin: self.frontier + 1,
                     frontier: self.frontier,
                 });
             }
@@ -2211,10 +2186,7 @@ impl LaciDetector {
         if self.frontier + 2 < self.nb {
             Some(LaciFailure {
                 kind: LaciFailureKind::Truncation,
-                detect_row: row,
-                onset_row: row,
                 rollback_row: self.rollback(row),
-                bin: self.frontier + 1,
                 frontier: self.frontier,
             })
         } else {
@@ -7156,10 +7128,7 @@ impl Zonos3Runtime {
                         short_retries += 1;
                         laci_fail = Some(LaciFailure {
                             kind: LaciFailureKind::ShortRunOn,
-                            detect_row: abs_row,
-                            onset_row: prefill_sil,
                             rollback_row: prefill_sil,
-                            bin: 0,
                             frontier: 0,
                         });
                     }

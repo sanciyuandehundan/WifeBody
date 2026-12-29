@@ -1026,71 +1026,6 @@ __global__ void sh_swiglu_and_gate_scalar_kernel(
 }
 
 // ===========================================================================
-// MarlinW4 / MarlinW5 helpers
-// ===========================================================================
-__device__ __forceinline__ float dot_marlin_w4_row(
-    const uint8_t* packed,
-    const __half* scales,
-    const float* x,
-    int row,
-    int cols
-) {
-    int n_groups = cols / GROUP_SIZE;
-    const uint8_t* prow = packed + static_cast<size_t>(row) * (cols / 2);
-    const __half* srow = scales + static_cast<size_t>(row) * n_groups;
-    float acc = 0.0f;
-    for (int g = 0; g < n_groups; ++g) {
-        float sc = __half2float(__ldg(&srow[g]));
-        int c0 = g * GROUP_SIZE;
-        float gacc = 0.0f;
-        for (int i = 0; i < GROUP_SIZE; i += 2) {
-            uint8_t byte = __ldg(&prow[(c0 + i) >> 1]);
-            int q0 = static_cast<int>(byte & 0x0Fu) - 8;
-            int q1 = static_cast<int>(byte >> 4) - 8;
-            gacc = fmaf(static_cast<float>(q0), x[c0 + i], gacc);
-            gacc = fmaf(static_cast<float>(q1), x[c0 + i + 1], gacc);
-        }
-        acc = fmaf(gacc, sc, acc);
-    }
-    return acc;
-}
-
-__device__ __forceinline__ float dot_marlin_w5_row(
-    const uint8_t* packed,
-    const __half* scales,
-    const float* x,
-    int row,
-    int cols
-) {
-    int n_groups = cols / GROUP_SIZE;
-    int chunks_per_row = cols / 8;
-    const uint8_t* prow = packed + static_cast<size_t>(row) * chunks_per_row * 5;
-    const __half* srow = scales + static_cast<size_t>(row) * n_groups;
-    float acc = 0.0f;
-    for (int g = 0; g < n_groups; ++g) {
-        float sc = __half2float(__ldg(&srow[g]));
-        int c0 = g * GROUP_SIZE;
-        float gacc = 0.0f;
-        for (int i = 0; i < GROUP_SIZE; i += 8) {
-            const uint8_t* p = prow + ((c0 + i) / 8) * 5;
-            uint64_t word =
-                static_cast<uint64_t>(__ldg(&p[0])) |
-                (static_cast<uint64_t>(__ldg(&p[1])) << 8) |
-                (static_cast<uint64_t>(__ldg(&p[2])) << 16) |
-                (static_cast<uint64_t>(__ldg(&p[3])) << 24) |
-                (static_cast<uint64_t>(__ldg(&p[4])) << 32);
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                int q = static_cast<int>((word >> (5 * k)) & 0x1Fu) - 16;
-                gacc = fmaf(static_cast<float>(q), x[c0 + i + k], gacc);
-            }
-        }
-        acc = fmaf(gacc, sc, acc);
-    }
-    return acc;
-}
-
-// ===========================================================================
 // Ultra-Fast 128-bit (uint4) + 64-bit MSB Bitstream Reader
 // Works identically & fault-safely on BOTH VRAM and UVA Mapped Pinned RAM!
 // (Guaranteed 16B alignment + 16B trailing zero sentinel per slab_layout.)
@@ -1312,11 +1247,10 @@ __device__ __forceinline__ float dot_any_codec_row(
     int row,
     int cols
 ) {
-    if (codec == 20) return dot_marlin_w4_row(data, scales, x, row, cols);
-    if (codec == 21) return dot_marlin_w5_row(data, scales, x, row, cols);
     if (codec == 30) return dot_huff_q4_row_fast(data, h_offs, scales, lut_smem, x, row, cols);
     if (codec == 32) return dot_huff_q3_row_fast(data, h_offs, scales, lut_smem, x, row, cols);
-    return dot_huff_q5_magsign_row_fast(data, sign_data, h_offs, s_offs, scales, lut_smem, x, row, cols);
+    if (codec == 31) return dot_huff_q5_magsign_row_fast(data, sign_data, h_offs, s_offs, scales, lut_smem, x, row, cols);
+    return 0.0f;
 }
 
 // ===========================================================================
@@ -1467,41 +1401,6 @@ __device__ __forceinline__ void unpack_one_slab_row(
             dst_bp[3 * b + 1] = p1;
             dst_bp[3 * b + 2] = p2;
         }
-    } else if (src_codec == 20) {
-        const uint8_t* prow = huff_data + static_cast<size_t>(row) * (cols >> 1);
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* bp = prow + b * 16;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                uint8_t byte = __ldg(&bp[i]);
-                u[2 * i] = byte & 0x0Fu;
-                u[2 * i + 1] = byte >> 4;
-            }
-            dst_lo4_row[b] = pack_u32_low4_gemma(u);
-        }
-    } else if (src_codec == 21) {
-        const uint8_t* prow = huff_data + static_cast<size_t>(row) * (cols / 8) * 5;
-        for (int b = 0; b < nb; ++b) {
-            uint32_t hi = 0u;
-#pragma unroll
-            for (int c8 = 0; c8 < 4; ++c8) {
-                const uint8_t* p = prow + (b * 4 + c8) * 5;
-                uint64_t word = static_cast<uint64_t>(__ldg(&p[0]))
-                              | (static_cast<uint64_t>(__ldg(&p[1])) << 8)
-                              | (static_cast<uint64_t>(__ldg(&p[2])) << 16)
-                              | (static_cast<uint64_t>(__ldg(&p[3])) << 24)
-                              | (static_cast<uint64_t>(__ldg(&p[4])) << 32);
-#pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    uint32_t v = static_cast<uint32_t>((word >> (5 * k)) & 0x1Fu);
-                    int idx = c8 * 8 + k;
-                    u[idx] = static_cast<uint8_t>(v & 0x0Fu);
-                    hi |= ((v >> 4) << idx);
-                }
-            }
-            dst_lo4_row[b] = pack_u32_low4_gemma(u);
-            dst_hi1_row[b] = hi;
-        }
     }
 }
 
@@ -1515,16 +1414,14 @@ __device__ __forceinline__ void unpack_one_slab_cta(
 ) {
     const auto* hdr = reinterpret_cast<const ExpertSlabHeaderDev*>(src);
     const uint16_t sc = hdr->codec;
-    if (sc != 20 && sc != 21 && sc != 30 && sc != 31 && sc != 32) return;
-    const int dst_codec = (sc == 32) ? 42 : ((sc == 20 || sc == 30) ? 40 : 41);
+    if (sc != 30 && sc != 31 && sc != 32) return;
+    const int dst_codec = (sc == 32) ? 42 : ((sc == 30) ? 40 : 41);
     const Qwen4FixedExpertHeader fh = make_fixed_header(dst_codec, hidden, inter);
     const int tid = threadIdx.x;
 
-    if (sc == 30 || sc == 31 || sc == 32) {
-        const uint8_t* cb_src = codebooks_lut + static_cast<size_t>(hdr->codebook_id) * HUFF_LUT_SIZE;
-        for (int i = tid; i < HUFF_LUT_SIZE; i += blockDim.x) lut_smem[i] = static_cast<uint32_t>(__ldg(&cb_src[i]));
-        __syncthreads();
-    }
+    const uint8_t* cb_src = codebooks_lut + static_cast<size_t>(hdr->codebook_id) * HUFF_LUT_SIZE;
+    for (int i = tid; i < HUFF_LUT_SIZE; i += blockDim.x) lut_smem[i] = static_cast<uint32_t>(__ldg(&cb_src[i]));
+    __syncthreads();
 
     const int gu_rows = 2 * inter;
     const int dn_rows = hidden;
@@ -2367,17 +2264,13 @@ __global__ void moe_gu_raw_kernel(
     const uint8_t* gu_data = slab + hdr->gate_up_huff_off;
     const uint8_t* gu_sign = slab + hdr->gate_up_sign_off;
 
-    float val;
+    float val = 0.0f;
     if (codec == 30) {
         val = dot_huff_q4_row_fast(gu_data, gu_h_offs, gu_sc, lut_smem, x_smem, row, hidden);
     } else if (codec == 32) {
         val = dot_huff_q3_row_fast(gu_data, gu_h_offs, gu_sc, lut_smem, x_smem, row, hidden);
     } else if (codec == 31) {
         val = dot_huff_q5_magsign_row_fast(gu_data, gu_sign, gu_h_offs, gu_s_offs, gu_sc, lut_smem, x_smem, row, hidden);
-    } else if (codec == 20) {
-        val = dot_marlin_w4_row(gu_data, gu_sc, x_smem, row, hidden);
-    } else {
-        val = dot_marlin_w5_row(gu_data, gu_sc, x_smem, row, hidden);
     }
     gu_raw_out[(static_cast<size_t>(ti) * top_k + k) * (2 * inter) + row] = val;
 }
@@ -2435,17 +2328,13 @@ __global__ void moe_down_weighted_kernel(
         const uint32_t* dn_s_offs = dn_h_offs + hidden;
         const uint8_t* dn_data = slab + hdr->down_huff_off;
         const uint8_t* dn_sign = slab + hdr->down_sign_off;
-        float dv;
+        float dv = 0.0f;
         if (codec == 30) {
             dv = dot_huff_q4_row_fast(dn_data, dn_h_offs, dn_sc, lut_smem, h_smem, d, inter);
         } else if (codec == 32) {
             dv = dot_huff_q3_row_fast(dn_data, dn_h_offs, dn_sc, lut_smem, h_smem, d, inter);
         } else if (codec == 31) {
             dv = dot_huff_q5_magsign_row_fast(dn_data, dn_sign, dn_h_offs, dn_s_offs, dn_sc, lut_smem, h_smem, d, inter);
-        } else if (codec == 20) {
-            dv = dot_marlin_w4_row(dn_data, dn_sc, h_smem, d, inter);
-        } else {
-            dv = dot_marlin_w5_row(dn_data, dn_sc, h_smem, d, inter);
         }
         y_tmp_out[(static_cast<size_t>(ti) * top_k + k) * hidden + d] = wt * dv;
     }
@@ -3042,32 +2931,6 @@ int qwen4_shared_expert_add_ws(
             static_cast<const float*>(sh_down_w), ws.sh_gate, ws.sh_scale, y_inout, m, hidden, inter
         );
     }
-    return check_cuda(cudaGetLastError());
-}
-
-int qwen4_marlin_w4_w5_moe_fused(
-    const float* x,
-    const int32_t* top_experts,
-    const float* top_weights,
-    const uint8_t* const* slab_ptrs,
-    const float* sh_gate_w,
-    const float* sh_up_w,
-    const float* sh_down_w,
-    const float* sh_gate_inp,
-    float* y_out,
-    int t,
-    int hidden,
-    int inter,
-    int top_k,
-    cudaStream_t stream
-) {
-    if (t <= 0) return 0;
-    size_t smem = static_cast<size_t>(inter + hidden) * sizeof(float);
-    any_codec_moe_fused_kernel<<<t, 256, smem, stream>>>(
-        x, top_experts, top_weights, slab_ptrs, nullptr,
-        sh_gate_w, sh_up_w, sh_down_w, sh_gate_inp,
-        y_out, hidden, inter, top_k
-    );
     return check_cuda(cudaGetLastError());
 }
 

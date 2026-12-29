@@ -1,6 +1,9 @@
 #![cfg(not(cpu_only))]
 
-use wife_infer::codec::{dequantize_q6_k, f32_to_f16};
+use wife_infer::codec::{
+    dequantize_q6_k, f32_to_f16, fixed_uniform_huff_4bit_lut, pack_huff_q4_uniform_expert_slab,
+    pack_huff_q5_magsign_uniform_expert_slab, HuffQ3SlabMeta,
+};
 use wife_infer::cuda_ffi::*;
 
 fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
@@ -177,7 +180,6 @@ fn test_step4_grouped_moe_wmma_fixed_q4_q5_accuracy() {
     let fixed_stride = fixed_q4_bytes.max(fixed_q5_bytes);
 
     let pack_slab = |is_q5: bool, seed: &mut u64| -> Vec<u8> {
-        let codec = if is_q5 { 21u16 } else { 20u16 };
         let gu_rows = 2 * inter;
         let dn_rows = hidden;
         let gu_sc: Vec<u16> = (0..gu_rows * (hidden / 128))
@@ -191,7 +193,7 @@ fn test_step4_grouped_moe_wmma_fixed_q4_q5_accuracy() {
                 .map(|_| {
                     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                     if is_q5 {
-                        ((*seed >> 59) as i8) - 16
+                        (((*seed >> 59) as i8) - 16).max(-15)
                     } else {
                         ((*seed >> 60) as i8) - 8
                     }
@@ -200,59 +202,16 @@ fn test_step4_grouped_moe_wmma_fixed_q4_q5_accuracy() {
         };
         let gu_q = gen_q(gu_rows * hidden, seed);
         let dn_q = gen_q(dn_rows * inter, seed);
-        let pack_mat = |q: &[i8]| -> Vec<u8> {
-            let mut out = Vec::new();
-            if !is_q5 {
-                for i in (0..q.len()).step_by(2) {
-                    out.push(((q[i] + 8) as u8 & 0xF) | (((q[i + 1] + 8) as u8 & 0xF) << 4));
-                }
-            } else {
-                for i in (0..q.len()).step_by(8) {
-                    let mut w = 0u64;
-                    for k in 0..8 {
-                        w |= (((q[i + k] + 16) as u64) & 0x1F) << (5 * k);
-                    }
-                    out.extend_from_slice(&w.to_le_bytes()[..5]);
-                }
-            }
-            out
-        };
-        let gu_b = pack_mat(&gu_q);
-        let dn_b = pack_mat(&dn_q);
-        let mut slab = vec![0u8; 64];
-        let align16 = |x: usize| (x + 15) & !15;
-        let gu_sc_off = 64usize;
-        let gu_h_off = align16(gu_sc_off + gu_sc.len() * 2);
-        let dn_sc_off = align16(gu_h_off + gu_b.len());
-        let dn_h_off = align16(dn_sc_off + dn_sc.len() * 2);
-        let total = align16(dn_h_off + dn_b.len());
-        slab.resize(total, 0u8);
-        let hdr = wife_infer::w4m::ExpertSlabHeader {
-            gate_up_scales_off: gu_sc_off as u32,
-            gate_up_tile_offs_off: 0,
-            gate_up_huff_off: gu_h_off as u32,
-            gate_up_sign_off: 0,
-            down_scales_off: dn_sc_off as u32,
-            down_tile_offs_off: 0,
-            down_huff_off: dn_h_off as u32,
-            down_sign_off: 0,
-            gate_up_words: (gu_b.len() / 4) as u32,
-            down_words: (dn_b.len() / 4) as u32,
-            codebook_id: 0,
-            codec,
-            _reserved: [0; 5],
-        };
-        slab[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
-        for (i, &v) in gu_sc.iter().enumerate() {
-            slab[gu_sc_off + 2 * i..gu_sc_off + 2 * i + 2].copy_from_slice(&v.to_le_bytes());
+        let meta = HuffQ3SlabMeta { hidden, inter, codebook_id: 0, residence_tier: 1 };
+        if is_q5 {
+            pack_huff_q5_magsign_uniform_expert_slab(&gu_q, &gu_sc, &dn_q, &dn_sc, meta).unwrap()
+        } else {
+            pack_huff_q4_uniform_expert_slab(&gu_q, &gu_sc, &dn_q, &dn_sc, meta).unwrap()
         }
-        slab[gu_h_off..gu_h_off + gu_b.len()].copy_from_slice(&gu_b);
-        for (i, &v) in dn_sc.iter().enumerate() {
-            slab[dn_sc_off + 2 * i..dn_sc_off + 2 * i + 2].copy_from_slice(&v.to_le_bytes());
-        }
-        slab[dn_h_off..dn_h_off + dn_b.len()].copy_from_slice(&dn_b);
-        slab
     };
+
+    let lut = fixed_uniform_huff_4bit_lut();
+    let d_lut = DeviceBuffer::from_slice(&lut).unwrap();
 
     for is_q5 in [false, true] {
         let raw_slabs: Vec<Vec<u8>> = (0..num_experts).map(|_| pack_slab(is_q5, &mut s)).collect();
@@ -262,7 +221,6 @@ fn test_step4_grouped_moe_wmma_fixed_q4_q5_accuracy() {
         let dst_ptrs: Vec<u64> = d_fixed.iter().map(|b| b.as_ptr() as u64).collect();
         let d_src_ptrs = DeviceBuffer::from_slice(&src_ptrs).unwrap();
         let d_dst_ptrs = DeviceBuffer::from_slice(&dst_ptrs).unwrap();
-        let d_lut = DeviceBuffer::from_slice(&vec![0u8; 256]).unwrap();
 
         check_rt(
             unsafe {
@@ -585,7 +543,6 @@ fn test_m2_union_moe_fixed_q4_q5_accuracy() {
     let fixed_stride = fixed_q4_bytes.max(fixed_q5_bytes);
 
     let pack_slab = |is_q5: bool, seed: &mut u64| -> Vec<u8> {
-        let codec = if is_q5 { 21u16 } else { 20u16 };
         let gu_rows = 2 * inter;
         let dn_rows = hidden;
         let gu_sc: Vec<u16> = (0..gu_rows * (hidden / 128)).map(|_| f32_to_f16(0.03 + 0.01 * lcg(seed))).collect();
@@ -593,55 +550,21 @@ fn test_m2_union_moe_fixed_q4_q5_accuracy() {
         let gen_q = |n: usize, seed: &mut u64| -> Vec<i8> {
             (0..n).map(|_| {
                 *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                if is_q5 { ((*seed >> 59) as i8) - 16 } else { ((*seed >> 60) as i8) - 8 }
+                if is_q5 { (((*seed >> 59) as i8) - 16).max(-15) } else { ((*seed >> 60) as i8) - 8 }
             }).collect()
         };
-        let pack_mat = |q: &[i8]| -> Vec<u8> {
-            let mut out = Vec::new();
-            if !is_q5 {
-                for i in (0..q.len()).step_by(2) {
-                    out.push(((q[i] + 8) as u8 & 0xF) | (((q[i + 1] + 8) as u8 & 0xF) << 4));
-                }
-            } else {
-                for i in (0..q.len()).step_by(8) {
-                    let mut w = 0u64;
-                    for k in 0..8 { w |= (((q[i + k] + 16) as u64) & 0x1F) << (5 * k); }
-                    out.extend_from_slice(&w.to_le_bytes()[..5]);
-                }
-            }
-            out
-        };
-        let gu_b = pack_mat(&gen_q(gu_rows * hidden, seed));
-        let dn_b = pack_mat(&gen_q(dn_rows * inter, seed));
-        let align16 = |x: usize| (x + 15) & !15;
-        let gu_sc_off = 64usize;
-        let gu_h_off = align16(gu_sc_off + gu_sc.len() * 2);
-        let dn_sc_off = align16(gu_h_off + gu_b.len());
-        let dn_h_off = align16(dn_sc_off + dn_sc.len() * 2);
-        let total = align16(dn_h_off + dn_b.len());
-        let mut slab = vec![0u8; total];
-        let hdr = wife_infer::w4m::ExpertSlabHeader {
-            gate_up_scales_off: gu_sc_off as u32,
-            gate_up_tile_offs_off: 0,
-            gate_up_huff_off: gu_h_off as u32,
-            gate_up_sign_off: 0,
-            down_scales_off: dn_sc_off as u32,
-            down_tile_offs_off: 0,
-            down_huff_off: dn_h_off as u32,
-            down_sign_off: 0,
-            gate_up_words: (gu_b.len() / 4) as u32,
-            down_words: (dn_b.len() / 4) as u32,
-            codebook_id: 0,
-            codec,
-            _reserved: [0; 5],
-        };
-        slab[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
-        for (i, &v) in gu_sc.iter().enumerate() { slab[gu_sc_off + 2 * i..gu_sc_off + 2 * i + 2].copy_from_slice(&v.to_le_bytes()); }
-        slab[gu_h_off..gu_h_off + gu_b.len()].copy_from_slice(&gu_b);
-        for (i, &v) in dn_sc.iter().enumerate() { slab[dn_sc_off + 2 * i..dn_sc_off + 2 * i + 2].copy_from_slice(&v.to_le_bytes()); }
-        slab[dn_h_off..dn_h_off + dn_b.len()].copy_from_slice(&dn_b);
-        slab
+        let gu_q = gen_q(gu_rows * hidden, seed);
+        let dn_q = gen_q(dn_rows * inter, seed);
+        let meta = HuffQ3SlabMeta { hidden, inter, codebook_id: 0, residence_tier: 1 };
+        if is_q5 {
+            pack_huff_q5_magsign_uniform_expert_slab(&gu_q, &gu_sc, &dn_q, &dn_sc, meta).unwrap()
+        } else {
+            pack_huff_q4_uniform_expert_slab(&gu_q, &gu_sc, &dn_q, &dn_sc, meta).unwrap()
+        }
     };
+
+    let lut = fixed_uniform_huff_4bit_lut();
+    let d_lut = DeviceBuffer::from_slice(&lut).unwrap();
 
     for is_q5 in [false, true] {
         let raw_slabs: Vec<Vec<u8>> = (0..num_experts).map(|_| pack_slab(is_q5, &mut s)).collect();
@@ -651,7 +574,6 @@ fn test_m2_union_moe_fixed_q4_q5_accuracy() {
         let dst_ptrs: Vec<u64> = d_fixed.iter().map(|b| b.as_ptr() as u64).collect();
         let d_src_ptrs = DeviceBuffer::from_slice(&src_ptrs).unwrap();
         let d_dst_ptrs = DeviceBuffer::from_slice(&dst_ptrs).unwrap();
-        let d_lut = DeviceBuffer::from_slice(&vec![0u8; 256]).unwrap();
         check_rt(
             unsafe {
                 qwen4_unpack_huff_to_fixed_batch(

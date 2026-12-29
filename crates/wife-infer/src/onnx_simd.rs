@@ -276,7 +276,6 @@ enum TensorData {
 }
 
 impl TensorData {
-    #[allow(dead_code)]
     fn len(&self) -> usize {
         match self {
             Self::F32(v) => v.len(),
@@ -432,11 +431,6 @@ impl Tensor {
             shape,
             data: TensorData::Bool(data),
         }
-    }
-    #[inline]
-    #[allow(dead_code)]
-    fn numel(&self) -> usize {
-        self.data.len()
     }
 }
 
