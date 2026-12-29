@@ -726,3 +726,544 @@ fn idle_sleep_hot_index_speculative_recall_is_epoch_safe_readonly_and_submillise
         "speculative_hot_recall must be sub-millisecond, got avg={avg_us:.2}us"
     );
 }
+
+#[test]
+fn regression_b1_hot_index_invalidates_on_same_epoch_delete_supersede_and_misheard() {
+    let db = Arc::new(Database::open(":memory:").unwrap());
+    let mem = Memory::new(Arc::clone(&db), Some(Arc::new(OrthogonalTestEmbedder)), true);
+    let t0 = 1_783_000_000.0;
+
+    let e1 = db
+        .add_event("user", "Shared umbrella in rain", "master", Some(t0), Default::default())
+        .unwrap();
+    let e2 = db
+        .add_event("user", "Watched starlight on rooftop", "master", Some(t0 + 10.0), Default::default())
+        .unwrap();
+    let m1 = mem
+        .remember_rich(&RememberRequest {
+            content: "Shared umbrella in heavy rain",
+            kind: "user_statement",
+            source_event_id: Some(e1),
+            at: Some(t0),
+            emotion_peak: Some(0.8),
+            ..Default::default()
+        })
+        .unwrap();
+    let m2 = mem
+        .remember_rich(&RememberRequest {
+            content: "Watched starlight on the quiet rooftop",
+            kind: "user_statement",
+            source_event_id: Some(e2),
+            at: Some(t0 + 10.0),
+            emotion_peak: Some(0.8),
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = mem.reconsolidate_recalled(&ReconsolidationRequest {
+        memory_ids: &[m1, m2],
+        feedback_gain: 1.0,
+        now: Some(t0 + 20.0),
+    });
+
+    // 1. Same-epoch explicit invalidation must clear BOTH RAM cache and persisted DB row.
+    mem.rebuild_hot_index(11, Some(t0 + 30.0)).unwrap();
+    assert!(speculative_hot_recall(
+        &mem,
+        &SpeculativeHotRecallRequest {
+            character_epoch: 11,
+            query_text: "rain",
+            ..Default::default()
+        }
+    )
+    .epoch_matched);
+    mem.invalidate_hot_index(11);
+    assert!(db.load_hot_index().is_none());
+    let after_same_epoch_inval = speculative_hot_recall(
+        &mem,
+        &SpeculativeHotRecallRequest {
+            character_epoch: 11,
+            query_text: "rain",
+            ..Default::default()
+        },
+    );
+    assert!(!after_same_epoch_inval.epoch_matched);
+    assert!(after_same_epoch_inval.episodes.is_empty());
+
+    // 2. Deleting a memory immediately invalidates both RAM cache and persisted DB hot index.
+    mem.rebuild_hot_index(11, Some(t0 + 40.0)).unwrap();
+    assert!(mem.delete(m2));
+    assert!(db.load_hot_index().is_none());
+    let after_delete = speculative_hot_recall(
+        &mem,
+        &SpeculativeHotRecallRequest {
+            character_epoch: 11,
+            query_text: "starlight",
+            ..Default::default()
+        },
+    );
+    assert!(!after_delete.epoch_matched);
+    assert!(after_delete.episodes.is_empty());
+
+    // 3. Superseding a memory immediately invalidates the hot index.
+    mem.rebuild_hot_index(11, Some(t0 + 50.0)).unwrap();
+    let m1_new = mem
+        .supersede_memory(&wife_mind::domain::memory::SupersedeRequest {
+            old_id: m1,
+            new_content: "Shared umbrella in soft drizzle",
+            source_event_id: Some(e1),
+            source_event_ids: &[e1],
+            hints: HippocampalHints::default(),
+            now: Some(t0 + 60.0),
+            user_only: true,
+        })
+        .unwrap();
+    assert!(m1_new != m1);
+    assert!(db.load_hot_index().is_none());
+    assert!(!speculative_hot_recall(
+        &mem,
+        &SpeculativeHotRecallRequest {
+            character_epoch: 11,
+            query_text: "rain",
+            ..Default::default()
+        }
+    )
+    .epoch_matched);
+
+    // 4. Marking the source event misheard immediately invalidates the hot index,
+    //    and rebuilding afterwards excludes the misheard memory from episodes and anchors.
+    let m3 = mem
+        .remember_rich(&RememberRequest {
+            content: "Violin concert rehearsal",
+            kind: "user_statement",
+            at: Some(t0 + 65.0),
+            emotion_peak: Some(0.8),
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = mem.reconsolidate_recalled(&ReconsolidationRequest {
+        memory_ids: &[m1_new, m3],
+        feedback_gain: 1.0,
+        now: Some(t0 + 70.0),
+    });
+    mem.rebuild_hot_index(11, Some(t0 + 75.0)).unwrap();
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE events SET meta = json_set(meta, '$.misheard', 1) WHERE id = ?1",
+            [e1],
+        )
+        .unwrap();
+    });
+    assert!(db.load_hot_index().is_none());
+    assert!(!speculative_hot_recall(
+        &mem,
+        &SpeculativeHotRecallRequest {
+            character_epoch: 11,
+            query_text: "umbrella",
+            ..Default::default()
+        }
+    )
+    .epoch_matched);
+
+    let rebuilt = mem.rebuild_hot_index(11, Some(t0 + 80.0)).unwrap();
+    assert!(!rebuilt.salient_episodes.iter().any(|e| e.id == m1_new));
+    assert!(!rebuilt.emotional_anchors.iter().any(|a| a.memory_id == m1_new));
+    for anc in &rebuilt.emotional_anchors {
+        assert!(!anc.neighbors.iter().any(|n| n.memory_id == m1_new));
+    }
+}
+
+#[test]
+fn regression_b2_cold_loaded_hot_index_matches_warm_vector_ranking() {
+    let db = Arc::new(Database::open(":memory:").unwrap());
+    let warm_mem = Memory::new(Arc::clone(&db), Some(Arc::new(OrthogonalTestEmbedder)), true);
+    let t0 = 1_784_000_000.0;
+
+    // m_rain (axis 0) has slightly higher emotion_peak than m_star (axis 1),
+    // so WITHOUT vectors m_rain ranks #1; WITH query_vector = axis 1, m_star MUST rank #1!
+    let m_rain = warm_mem
+        .remember_rich(&RememberRequest {
+            content: "Heavy rain outside the station",
+            kind: "experience",
+            at: Some(t0),
+            emotion_peak: Some(0.85),
+            ..Default::default()
+        })
+        .unwrap();
+    let m_star = warm_mem
+        .remember_rich(&RememberRequest {
+            content: "Starlight on the rooftop",
+            kind: "experience",
+            at: Some(t0 - 10.0),
+            emotion_peak: Some(0.75),
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = warm_mem.reconsolidate_recalled(&ReconsolidationRequest {
+        memory_ids: &[m_rain, m_star],
+        feedback_gain: 1.0,
+        now: Some(t0 + 5.0),
+    });
+
+    let att_rain = record_scoped_exposure(
+        &db,
+        &ScopedExposureInput {
+            exposure: ExposureInput {
+                target: "rainy walk",
+                arousal_intensity: 0.85,
+                valence_bias: 0.5,
+                dominant_emotion: "tender",
+                attitude_summary: "Warm umbrella walks",
+                source_event_id: None,
+                embedding: Some(&unit_axis(8, 0)),
+                now: Some(t0),
+            },
+            scope: "daily",
+            state_shift: 0.1,
+        },
+    )
+    .unwrap();
+    let att_star = record_scoped_exposure(
+        &db,
+        &ScopedExposureInput {
+            exposure: ExposureInput {
+                target: "rooftop stargazing",
+                arousal_intensity: 0.70,
+                valence_bias: 0.6,
+                dominant_emotion: "happy",
+                attitude_summary: "Quiet night sky together",
+                source_event_id: None,
+                embedding: Some(&unit_axis(8, 1)),
+                now: Some(t0),
+            },
+            scope: "daily",
+            state_shift: 0.1,
+        },
+    )
+    .unwrap();
+
+    warm_mem.rebuild_hot_index(21, Some(t0 + 10.0)).unwrap();
+
+    let q_star = unit_axis(8, 1);
+    let req = SpeculativeHotRecallRequest {
+        character_epoch: 21,
+        query_text: "",
+        query_vector: Some(&q_star),
+        ..Default::default()
+    };
+    let warm_res = speculative_hot_recall(&warm_mem, &req);
+    assert!(warm_res.epoch_matched && warm_res.cache_hit);
+    assert_eq!(warm_res.episodes[0].id, m_star);
+    assert_eq!(warm_res.anchors[0].memory_id, m_star);
+    assert_eq!(warm_res.attitudes[0].id, att_star.attitude.id);
+    assert_ne!(att_rain.attitude.id, att_star.attitude.id);
+
+    // Cold handle reading the persisted snapshot must hydrate vectors and produce identical ranking.
+    let cold_mem = Memory::new(Arc::clone(&db), None, true);
+    let cold_res = speculative_hot_recall(&cold_mem, &req);
+    assert!(cold_res.epoch_matched && !cold_res.cache_hit);
+    assert_eq!(cold_res.episodes[0].id, warm_res.episodes[0].id);
+    assert_eq!(cold_res.anchors[0].memory_id, warm_res.anchors[0].memory_id);
+    assert_eq!(cold_res.attitudes[0].id, warm_res.attitudes[0].id);
+}
+
+#[test]
+fn regression_b3_protected_memory_never_downgraded_and_unreliable_events_skipped() {
+    let db = Arc::new(Database::open(":memory:").unwrap());
+    let mem = Memory::new(Arc::clone(&db), Some(Arc::new(OrthogonalTestEmbedder)), true);
+    let t0 = 1_785_000_000.0;
+
+    // 1. Unreliable (misheard) source event must be rejected BEFORE mutating surprise_state or memories.
+    let mut bad_meta = serde_json::Map::new();
+    bad_meta.insert("misheard".into(), serde_json::json!(1));
+    let e_bad = db
+        .add_event("user", "Misheard violin concert", "master", Some(t0), bad_meta)
+        .unwrap();
+    let v_concert = unit_axis(8, 3);
+    let skipped = mem
+        .remember_with_surprise(
+            &RememberRequest {
+                content: "Misheard violin concert",
+                kind: "user_statement",
+                source_event_id: Some(e_bad),
+                at: Some(t0),
+                emotion_peak: Some(0.95),
+                ..Default::default()
+            },
+            &SurpriseObservation {
+                scope: "b3_guard",
+                embedding: Some(&v_concert),
+                emotion_peak: 0.95,
+                valence: 0.8,
+                state_shift: 0.9,
+                now: Some(t0),
+            },
+        )
+        .unwrap();
+    assert_eq!(skipped.action, SurpriseEncodingAction::Skipped);
+    assert!(db.load_surprise_state("b3_guard").is_none());
+
+    // 2. Encode a high-emotion / high-surprise protected memory on axis 3.
+    let e_good = db
+        .add_event("user", "Anniversary violin concert tickets", "master", Some(t0 + 10.0), Default::default())
+        .unwrap();
+    let prot = mem
+        .remember_with_surprise(
+            &RememberRequest {
+                content: "Anniversary violin concert tickets",
+                kind: "user_statement",
+                source_event_id: Some(e_good),
+                at: Some(t0 + 10.0),
+                emotion_peak: Some(0.92),
+                ..Default::default()
+            },
+            &SurpriseObservation {
+                scope: "b3_stream",
+                embedding: Some(&v_concert),
+                emotion_peak: 0.92,
+                valence: 0.9,
+                state_shift: 0.8,
+                now: Some(t0 + 10.0),
+            },
+        )
+        .unwrap();
+    let prot_id = match prot.action {
+        SurpriseEncodingAction::EncodedProtected { memory_id } => memory_id,
+        other => panic!("expected EncodedProtected, got {other:?}"),
+    };
+    let (prot_surprise_before, prot_ret_before): (f64, f64) = db.with_conn(|c| {
+        c.query_row(
+            "SELECT surprise_score, retention_factor FROM memories WHERE id=?1",
+            [prot_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert!(prot_ret_before >= 1.5);
+
+    // 3. Repeated low-emotion events with the SAME vector & content drive momentum low,
+    //    yet MUST NEVER downgrade the protected memory's surprise_score or retention_factor.
+    for step in 1..=6 {
+        let _ = mem
+            .remember_with_surprise(
+                &RememberRequest {
+                    content: "Anniversary violin concert tickets",
+                    kind: "user_statement",
+                    at: Some(t0 + 10.0 + (step as f64) * 15.0),
+                    emotion_peak: Some(0.05),
+                    ..Default::default()
+                },
+                &SurpriseObservation {
+                    scope: "b3_stream",
+                    embedding: Some(&v_concert),
+                    emotion_peak: 0.05,
+                    valence: 0.0,
+                    state_shift: 0.0,
+                    now: Some(t0 + 10.0 + (step as f64) * 15.0),
+                },
+            )
+            .unwrap();
+    }
+    let (prot_surprise_after, prot_ret_after): (f64, f64) = db.with_conn(|c| {
+        c.query_row(
+            "SELECT surprise_score, retention_factor FROM memories WHERE id=?1",
+            [prot_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert!(prot_surprise_after >= prot_surprise_before - 1e-9);
+    assert!(prot_ret_after >= prot_ret_before - 1e-9);
+
+    // 4. Habituated merge on a routine non-protected row preserves source_event_ids and hints.
+    let v_routine = unit_axis(8, 2);
+    let e_r1 = db
+        .add_event("user", "Did laundry morning", "master", Some(t0 + 200.0), Default::default())
+        .unwrap();
+    let e_r2 = db
+        .add_event("user", "Did laundry evening", "master", Some(t0 + 230.0), Default::default())
+        .unwrap();
+    // Seed low-momentum routine baseline first.
+    let first_r = mem
+        .remember_with_surprise(
+            &RememberRequest {
+                content: "Routine laundry chores",
+                kind: "user_statement",
+                source_event_id: Some(e_r1),
+                at: Some(t0 + 200.0),
+                emotion_peak: Some(0.05),
+                ..Default::default()
+            },
+            &SurpriseObservation {
+                scope: "b3_routine",
+                embedding: Some(&v_routine),
+                emotion_peak: 0.05,
+                valence: 0.0,
+                state_shift: 0.0,
+                now: Some(t0 + 200.0),
+            },
+        )
+        .unwrap();
+    let routine_id = match first_r.action {
+        SurpriseEncodingAction::EncodedNormal { memory_id } => memory_id,
+        other => panic!("expected EncodedNormal, got {other:?}"),
+    };
+    let mut merged_seen = false;
+    for step in 1..=4 {
+        let extra_entities = vec!["detergent".to_string()];
+        let out = mem
+            .remember_with_surprise(
+                &RememberRequest {
+                    content: &format!("Routine laundry groceries errand {step}"),
+                    kind: "user_statement",
+                    source_event_id: Some(e_r2),
+                    source_event_ids: &[e_r2],
+                    at: Some(t0 + 200.0 + (step as f64) * 20.0),
+                    emotion_peak: Some(0.05),
+                    hints: HippocampalHints {
+                        entities: &extra_entities,
+                        trigger_cues: "laundry_day",
+                    },
+                    ..Default::default()
+                },
+                &SurpriseObservation {
+                    scope: "b3_routine",
+                    embedding: Some(&v_routine),
+                    emotion_peak: 0.05,
+                    valence: 0.0,
+                    state_shift: 0.0,
+                    now: Some(t0 + 200.0 + (step as f64) * 20.0),
+                },
+            )
+            .unwrap();
+        if let SurpriseEncodingAction::HabituatedMerged { existing_id } = out.action {
+            assert_eq!(existing_id, routine_id);
+            merged_seen = true;
+        }
+    }
+    assert!(merged_seen);
+    let (src_ids_raw, ent_raw, cues_raw): (String, String, String) = db.with_conn(|c| {
+        c.query_row(
+            "SELECT source_event_ids, entities, trigger_cues FROM memories WHERE id=?1",
+            [routine_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    });
+    assert!(src_ids_raw.contains(&e_r1.to_string()) && src_ids_raw.contains(&e_r2.to_string()));
+    assert!(ent_raw.contains("detergent"));
+    assert!(cues_raw.contains("laundry_day"));
+}
+
+#[test]
+fn regression_b4_realm_strict_one_hop_no_two_hop_leak_and_atomic_strength_tx() {
+    let db = Arc::new(Database::open(":memory:").unwrap());
+    let mem = Memory::new(Arc::clone(&db), Some(Arc::new(OrthogonalTestEmbedder)), true);
+    let t0 = 1_786_000_000.0;
+
+    // Three lexically & vectorially disjoint memories: A (rain), B (starlight), C (concert).
+    let m_a = mem
+        .remember_rich(&RememberRequest {
+            content: "Heavy rain umbrella outside the station",
+            kind: "experience",
+            at: Some(t0 - 300.0),
+            emotion_peak: Some(0.8),
+            ..Default::default()
+        })
+        .unwrap();
+    let m_b = mem
+        .remember_rich(&RememberRequest {
+            content: "Starlight on the rooftop balcony",
+            kind: "experience",
+            at: Some(t0 - 200.0),
+            emotion_peak: Some(0.8),
+            ..Default::default()
+        })
+        .unwrap();
+    let m_c = mem
+        .remember_rich(&RememberRequest {
+            content: "Violin concert encore in autumn",
+            kind: "experience",
+            at: Some(t0 - 100.0),
+            emotion_peak: Some(0.8),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Build strong 1-hop chains A<->B and B<->C, with NO direct A<->C association edge.
+    for step in 0..8 {
+        let _ = mem.reconsolidate_recalled(&ReconsolidationRequest {
+            memory_ids: &[m_a, m_b],
+            feedback_gain: 1.0,
+            now: Some(t0 + (step as f64) * 5.0),
+        });
+        let _ = mem.reconsolidate_recalled(&ReconsolidationRequest {
+            memory_ids: &[m_b, m_c],
+            feedback_gain: 1.0,
+            now: Some(t0 + (step as f64) * 5.0 + 1.0),
+        });
+    }
+
+    // Querying A must recall A (direct) and B (strict 1-hop), and MUST NOT leak C (2-hop)!
+    let recalled = mem.recall_structured(&RecallRequest {
+        channels: MemoryQueryChannels {
+            primary: "heavy rain umbrella station",
+            recent_context: &[],
+            ambient_cues: &[],
+        },
+        now: Some(t0 + 100.0),
+        ..Default::default()
+    });
+    let ids: Vec<i64> = recalled.iter().filter_map(|v| v["id"].as_i64()).collect();
+    assert!(ids.contains(&m_a));
+    assert!(ids.contains(&m_b), "strict 1-hop neighbor B must be recalled");
+    assert!(
+        !ids.contains(&m_c),
+        "2-hop association C must NOT leak through PPR shared adjacency"
+    );
+
+    // Verify single-transaction atomicity of kv["memory_strength"] + memories + memory_associations:
+    // aborting the memory_associations write must roll back memory_strength and recall_count together.
+    let strength_before = db.get_kv("memory_strength");
+    let count_before: i64 = db.with_conn(|c| {
+        c.query_row("SELECT recall_count FROM memories WHERE id=?1", [m_a], |r| r.get(0)).unwrap()
+    });
+    db.with_conn(|c| {
+        c.execute_batch(
+            "CREATE TRIGGER abort_assoc_write BEFORE UPDATE ON memory_associations \
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+    });
+    let failed_out = mem.reconsolidate_recalled(&ReconsolidationRequest {
+        memory_ids: &[m_a, m_b],
+        feedback_gain: 1.0,
+        now: Some(t0 + 120.0),
+    });
+    assert_eq!(failed_out.memories_boosted, 0);
+    assert_eq!(db.get_kv("memory_strength"), strength_before);
+    let count_after: i64 = db.with_conn(|c| {
+        c.query_row("SELECT recall_count FROM memories WHERE id=?1", [m_a], |r| r.get(0)).unwrap()
+    });
+    assert_eq!(count_after, count_before);
+    db.with_conn(|c| {
+        c.execute_batch("DROP TRIGGER abort_assoc_write;").unwrap();
+    });
+
+    // Verify NaN / Infinity safety across reconsolidation & habituation helpers.
+    let nan_out = mem.reconsolidate_recalled(&ReconsolidationRequest {
+        memory_ids: &[m_a, m_b],
+        feedback_gain: f64::NAN,
+        now: Some(f64::NAN),
+    });
+    assert_eq!(nan_out.memories_boosted, 2);
+    assert!(nan_out.max_salience_after.is_finite());
+    assert!(nan_out.max_edge_weight_after.is_finite());
+    let nan_hab = habituated_arousal_with_surprise(&HabituationCurveInput {
+        prev_arousal: f64::NAN,
+        incoming_arousal: f64::INFINITY,
+        next_count: 3,
+        elapsed_secs: f64::NAN,
+        surprise_momentum: f64::NAN,
+    });
+    assert!(nan_hab.is_finite());
+}

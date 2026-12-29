@@ -3,8 +3,9 @@ use crate::core_types::policy::{PreferenceStore, Settings};
 use parking_lot::{Mutex, ReentrantMutex};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use crate::core_types::clock::now_secs;
@@ -135,6 +136,54 @@ CREATE TABLE IF NOT EXISTS user_understanding(
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS user_understanding_status ON user_understanding(status, facet);
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_mem_ins AFTER INSERT ON memories BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_mem_upd AFTER UPDATE ON memories BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_mem_del AFTER DELETE ON memories BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_assoc_ins AFTER INSERT ON memory_associations BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_assoc_upd AFTER UPDATE ON memory_associations BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_assoc_del AFTER DELETE ON memory_associations BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_att_ins AFTER INSERT ON lived_attitudes BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_att_upd AFTER UPDATE ON lived_attitudes BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_att_del AFTER DELETE ON lived_attitudes BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_thr_ins AFTER INSERT ON threads BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_thr_upd AFTER UPDATE ON threads BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_thr_del AFTER DELETE ON threads BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_prof_ins AFTER INSERT ON user_understanding BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_prof_upd AFTER UPDATE ON user_understanding BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_prof_del AFTER DELETE ON user_understanding BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_ev_upd AFTER UPDATE ON events BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
 ";
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> rusqlite::Result<()> {
@@ -235,6 +284,8 @@ pub struct ReconsolidationDbUpdate<'a> {
     pub salience_step: f64,
     pub salience_max_boost: f64,
     pub salience_half_life_secs: f64,
+    pub strength_step: f64,
+    pub strength_max: f64,
     pub feedback_gain: f64,
     pub max_co_recall_ids: usize,
     pub now: f64,
@@ -374,14 +425,61 @@ fn event_from_row(row: &Row<'_>) -> rusqlite::Result<EventRow> {
 const MEMORY_REVISIONS: &str = "
 CREATE TEMP TABLE recall_revision (value INTEGER NOT NULL);
 INSERT INTO recall_revision VALUES (0);
+CREATE TEMP TABLE hot_revision (value INTEGER NOT NULL);
+INSERT INTO hot_revision VALUES (0);
 CREATE TEMP TRIGGER recall_insert AFTER INSERT ON main.memories BEGIN
     UPDATE recall_revision SET value=value+1;
+    UPDATE hot_revision SET value=value+1;
 END;
 CREATE TEMP TRIGGER recall_update AFTER UPDATE ON main.memories BEGIN
     UPDATE recall_revision SET value=value+1;
+    UPDATE hot_revision SET value=value+1;
 END;
 CREATE TEMP TRIGGER recall_delete AFTER DELETE ON main.memories BEGIN
     UPDATE recall_revision SET value=value+1;
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_assoc_ins AFTER INSERT ON main.memory_associations BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_assoc_upd AFTER UPDATE ON main.memory_associations BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_assoc_del AFTER DELETE ON main.memory_associations BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_att_ins AFTER INSERT ON main.lived_attitudes BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_att_upd AFTER UPDATE ON main.lived_attitudes BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_att_del AFTER DELETE ON main.lived_attitudes BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_thr_ins AFTER INSERT ON main.threads BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_thr_upd AFTER UPDATE ON main.threads BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_thr_del AFTER DELETE ON main.threads BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_prof_ins AFTER INSERT ON main.user_understanding BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_prof_upd AFTER UPDATE ON main.user_understanding BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_prof_del AFTER DELETE ON main.user_understanding BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_ev_upd AFTER UPDATE ON main.events BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_idx_del AFTER DELETE ON main.memory_hot_index BEGIN
+    UPDATE hot_revision SET value=value+1;
 END;";
 
 pub type ChangedCallback = Arc<dyn Fn() + Send + Sync>;
@@ -393,6 +491,7 @@ pub struct Database {
     changed: Mutex<Option<ChangedCallback>>,
     requirement_changed: Mutex<Option<ChangedCallback>>,
     pub(crate) memory_write: Mutex<()>,
+    hot_index_gen: AtomicU64,
     pub desktop: parking_lot::RwLock<DesktopPolicy>,
 }
 
@@ -478,6 +577,7 @@ impl Database {
             changed: Mutex::new(None),
             requirement_changed: Mutex::new(None),
             memory_write: Mutex::new(()),
+            hot_index_gen: AtomicU64::new(1),
         })
     }
 
@@ -520,6 +620,7 @@ impl Database {
             changed: Mutex::new(None),
             requirement_changed: Mutex::new(None),
             memory_write: Mutex::new(()),
+            hot_index_gen: AtomicU64::new(1),
         })
     }
 
@@ -1626,6 +1727,7 @@ impl Database {
     /// Atomically applies post-retrieval reconsolidation (REALM):
     /// 1. Refreshes bounded time-decayed `salience_boost`, `recall_count`, and `last_recalled_at` on recalled memories.
     /// 2. Strengthens symmetric co-retrieval edges in `memory_associations` along a bounded asymptotic curve.
+    /// 3. Updates `kv["memory_strength"]` inside the exact same SQLite transaction under `memory_write` lock.
     pub fn apply_reconsolidation_tx(
         &self,
         req: &ReconsolidationDbUpdate<'_>,
@@ -1644,18 +1746,80 @@ impl Database {
         } else {
             1.0
         };
-        let max_sal = req.salience_max_boost.clamp(0.01, 2.0);
-        let sal_step = req.salience_step.clamp(0.0, max_sal);
-        let sal_hl = req.salience_half_life_secs.max(60.0);
-        let max_w = req.assoc_max_weight.clamp(0.01, 1.0);
-        let assoc_step = req.assoc_step.clamp(0.0, max_w);
-        let assoc_hl = req.assoc_half_life_secs.max(60.0);
-        let now = req.now;
+        let max_sal = if req.salience_max_boost.is_finite() {
+            req.salience_max_boost.clamp(0.01, 2.0)
+        } else {
+            0.60
+        };
+        let sal_step = if req.salience_step.is_finite() {
+            req.salience_step.clamp(0.0, max_sal)
+        } else {
+            0.12
+        };
+        let sal_hl = if req.salience_half_life_secs.is_finite() {
+            req.salience_half_life_secs.max(60.0)
+        } else {
+            7.0 * 86400.0
+        };
+        let max_w = if req.assoc_max_weight.is_finite() {
+            req.assoc_max_weight.clamp(0.01, 1.0)
+        } else {
+            1.0
+        };
+        let assoc_step = if req.assoc_step.is_finite() {
+            req.assoc_step.clamp(0.0, max_w)
+        } else {
+            0.22
+        };
+        let assoc_hl = if req.assoc_half_life_secs.is_finite() {
+            req.assoc_half_life_secs.max(60.0)
+        } else {
+            14.0 * 86400.0
+        };
+        let str_step = if req.strength_step.is_finite() {
+            (req.strength_step * eff_gain).clamp(0.0, 4.0)
+        } else {
+            0.25
+        };
+        let str_max = if req.strength_max.is_finite() {
+            req.strength_max.clamp(1.0, 16.0)
+        } else {
+            4.0
+        };
+        let now = if req.now.is_finite() {
+            req.now
+        } else {
+            now_secs()
+        };
 
         let _write = self.memory_write.lock();
         let stats = {
             let conn = self.conn.lock();
             let tx = conn.unchecked_transaction()?;
+
+            // Update `kv["memory_strength"]` atomically inside the same transaction.
+            let prev_kv: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kv WHERE key='memory_strength'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut strength: HashMap<String, f64> = prev_kv
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            for &id in &uniq {
+                let entry = strength.entry(id.to_string()).or_insert(1.0);
+                *entry = ((*entry + str_step).min(str_max) * 1000.0).round() / 1000.0;
+            }
+            let encoded_strength = serde_json::to_string(&strength)?;
+            tx.execute(
+                "INSERT INTO kv(key, value) VALUES('memory_strength', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![encoded_strength],
+            )?;
+
             let mut valid_ids = Vec::with_capacity(uniq.len());
             let mut out = ReconsolidationDbStats::default();
 
@@ -1672,7 +1836,12 @@ impl Database {
                 };
                 valid_ids.push(id);
                 let dt = (now - last_at.unwrap_or(updated_at)).max(0.0);
-                let decayed = prev_sal.clamp(0.0, max_sal) * 2.0f64.powf(-dt / sal_hl);
+                let prev_clean = if prev_sal.is_finite() {
+                    prev_sal.clamp(0.0, max_sal)
+                } else {
+                    0.0
+                };
+                let decayed = prev_clean * 2.0f64.powf(-dt / sal_hl);
                 let delta = sal_step * eff_gain * (1.0 - decayed / max_sal).max(0.0);
                 let next_sal = (((decayed + delta).clamp(0.0, max_sal)) * 10000.0).round() / 10000.0;
                 tx.execute(
@@ -1701,7 +1870,8 @@ impl Database {
                     let (decayed_w, next_count) = match prev {
                         Some((w, cnt, prev_at)) => {
                             let dt = (now - prev_at).max(0.0);
-                            (w.clamp(0.0, max_w) * 2.0f64.powf(-dt / assoc_hl), cnt.saturating_add(1))
+                            let w_clean = if w.is_finite() { w.clamp(0.0, max_w) } else { 0.0 };
+                            (w_clean * 2.0f64.powf(-dt / assoc_hl), cnt.saturating_add(1))
                         }
                         None => (0.0, 1),
                     };
@@ -1725,6 +1895,7 @@ impl Database {
         };
         drop(_write);
         if stats.memories_boosted > 0 {
+            self.hot_index_gen.fetch_add(1, Ordering::Release);
             self.notify_changed();
         }
         Ok(stats)
@@ -1771,21 +1942,39 @@ impl Database {
         .collect()
     }
 
-    /// Loads strongest co-retrieval association edges across valid memories for hot-index anchor synthesis.
-    pub fn top_memory_associations(&self, limit: usize) -> Vec<MemoryAssociationRow> {
+    /// Loads strongest co-retrieval association edges across currently valid, reliable, non-`self`/`felt`
+    /// memories for hot-index anchor synthesis.
+    pub fn top_memory_associations(&self, now: f64, limit: usize) -> Vec<MemoryAssociationRow> {
+        let when = if now.is_finite() { now } else { now_secs() };
         let cap = limit.max(1) as i64;
         let guard = self.conn.lock();
         let Ok(mut stmt) = guard.prepare(
             "SELECT a.src_id, a.dst_id, a.weight, a.co_recall_count, a.updated_at \
              FROM memory_associations a \
-             JOIN memories s ON s.id = a.src_id AND s.valid_until IS NULL \
-             JOIN memories d ON d.id = a.dst_id AND d.valid_until IS NULL \
+             JOIN memories s ON s.id = a.src_id \
+               AND s.kind NOT IN ('self', 'felt') \
+               AND (s.valid_from IS NULL OR s.valid_from <= ?1) \
+               AND (s.valid_until IS NULL OR s.valid_until > ?1) \
+               AND (s.source_event_id IS NULL OR NOT EXISTS ( \
+                    SELECT 1 FROM events e WHERE e.id = s.source_event_id AND e.kind IN ('user', 'self') \
+                    AND (coalesce(json_extract(e.meta,'$.unsure'),0)<>0 \
+                      OR coalesce(json_extract(e.meta,'$.misheard'),0)<>0 \
+                      OR coalesce(json_extract(e.meta,'$.disputed'),0)<>0))) \
+             JOIN memories d ON d.id = a.dst_id \
+               AND d.kind NOT IN ('self', 'felt') \
+               AND (d.valid_from IS NULL OR d.valid_from <= ?1) \
+               AND (d.valid_until IS NULL OR d.valid_until > ?1) \
+               AND (d.source_event_id IS NULL OR NOT EXISTS ( \
+                    SELECT 1 FROM events e WHERE e.id = d.source_event_id AND e.kind IN ('user', 'self') \
+                    AND (coalesce(json_extract(e.meta,'$.unsure'),0)<>0 \
+                      OR coalesce(json_extract(e.meta,'$.misheard'),0)<>0 \
+                      OR coalesce(json_extract(e.meta,'$.disputed'),0)<>0))) \
              ORDER BY a.weight DESC, a.updated_at DESC, a.src_id ASC, a.dst_id ASC \
-             LIMIT ?1",
+             LIMIT ?2",
         ) else {
             return Vec::new();
         };
-        stmt.query_map([cap], |r| {
+        stmt.query_map(params![when, cap], |r| {
             Ok(MemoryAssociationRow {
                 src_id: r.get(0)?,
                 dst_id: r.get(1)?,
@@ -1808,8 +1997,17 @@ impl Database {
         half_life_secs: f64,
         min_weight: f64,
     ) -> usize {
-        let hl = half_life_secs.max(60.0);
-        let floor = min_weight.clamp(0.0, 0.5);
+        let eff_now = if now.is_finite() { now } else { now_secs() };
+        let hl = if half_life_secs.is_finite() {
+            half_life_secs.max(60.0)
+        } else {
+            14.0 * 86400.0
+        };
+        let floor = if min_weight.is_finite() {
+            min_weight.clamp(0.0, 0.5)
+        } else {
+            0.02
+        };
         let _write = self.memory_write.lock();
         let changed = self
             .with_conn(|conn| -> rusqlite::Result<usize> {
@@ -1819,18 +2017,19 @@ impl Database {
                         "SELECT src_id, dst_id, weight, updated_at FROM memory_associations WHERE updated_at < ?1",
                     )?;
                     let collected = stmt
-                        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .query_map([eff_now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                         .filter_map(Result::ok)
                         .collect();
                     collected
                 };
                 let mut touched = 0usize;
                 for (src_id, dst_id, weight, updated_at) in rows {
-                    let dt = (now - updated_at).max(0.0);
+                    let dt = (eff_now - updated_at).max(0.0);
                     if dt < 3600.0 {
                         continue;
                     }
-                    let next_w = ((weight * 2.0f64.powf(-dt / hl)) * 10000.0).round() / 10000.0;
+                    let w_clean = if weight.is_finite() { weight.clamp(0.0, 1.0) } else { 0.0 };
+                    let next_w = ((w_clean * 2.0f64.powf(-dt / hl)) * 10000.0).round() / 10000.0;
                     if next_w < floor {
                         touched += tx.execute(
                             "DELETE FROM memory_associations WHERE src_id=?1 AND dst_id=?2",
@@ -1839,7 +2038,7 @@ impl Database {
                     } else if (next_w - weight).abs() >= 1e-4 {
                         touched += tx.execute(
                             "UPDATE memory_associations SET weight=?1, updated_at=?2 WHERE src_id=?3 AND dst_id=?4",
-                            params![next_w, now, src_id, dst_id],
+                            params![next_w, eff_now, src_id, dst_id],
                         )?;
                     }
                 }
@@ -1849,6 +2048,7 @@ impl Database {
             .unwrap_or(0);
         drop(_write);
         if changed > 0 {
+            self.hot_index_gen.fetch_add(1, Ordering::Release);
             self.notify_changed();
         }
         changed
@@ -1900,6 +2100,81 @@ impl Database {
         Ok(())
     }
 
+    /// Read-only revision stamp combining external SQLite `data_version`, connection-local
+    /// `temp.hot_revision` (incremented by triggers on all hot-index source tables), and the
+    /// in-process `hot_index_gen` counter. Zero write locks, zero side effects.
+    pub fn hot_index_revision(&self) -> (i64, i64, u64) {
+        let gen = self.hot_index_gen.load(Ordering::Acquire);
+        let guard = self.conn.lock();
+        let external: i64 = guard
+            .query_row("PRAGMA main.data_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        let local: i64 = guard
+            .query_row("SELECT value FROM temp.hot_revision", [], |r| r.get(0))
+            .unwrap_or(0);
+        (external, local, gen)
+    }
+
+    /// Read-only batch lookup of memory embeddings by ID for consistent cold hot-index hydration.
+    pub fn load_memory_embeddings_by_ids(&self, ids: &[i64]) -> HashMap<i64, Vec<u8>> {
+        let mut uniq: Vec<i64> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if id > 0 && !uniq.contains(&id) {
+                uniq.push(id);
+            }
+        }
+        if uniq.is_empty() {
+            return HashMap::new();
+        }
+        let marks = vec!["?"; uniq.len()].join(",");
+        let sql = format!(
+            "SELECT id, embedding FROM memories WHERE id IN ({marks}) AND embedding IS NOT NULL"
+        );
+        let param_refs: Vec<&dyn rusqlite::ToSql> = uniq.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let guard = self.conn.lock();
+        let Ok(mut stmt) = guard.prepare(&sql) else {
+            return HashMap::new();
+        };
+        stmt.query_map(param_refs.as_slice(), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect()
+    }
+
+    /// Read-only batch lookup of lived-attitude embeddings by ID for consistent cold hot-index hydration.
+    pub fn load_attitude_embeddings_by_ids(&self, ids: &[i64]) -> HashMap<i64, Vec<u8>> {
+        let mut uniq: Vec<i64> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if id > 0 && !uniq.contains(&id) {
+                uniq.push(id);
+            }
+        }
+        if uniq.is_empty() {
+            return HashMap::new();
+        }
+        let marks = vec!["?"; uniq.len()].join(",");
+        let sql = format!(
+            "SELECT id, embedding FROM lived_attitudes WHERE id IN ({marks}) AND embedding IS NOT NULL"
+        );
+        let param_refs: Vec<&dyn rusqlite::ToSql> = uniq.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let guard = self.conn.lock();
+        let Ok(mut stmt) = guard.prepare(&sql) else {
+            return HashMap::new();
+        };
+        stmt.query_map(param_refs.as_slice(), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect()
+    }
+
     pub fn save_hot_index(
         &self,
         character_epoch: u64,
@@ -1907,13 +2182,14 @@ impl Database {
         payload_json: &str,
     ) -> anyhow::Result<()> {
         let epoch_i = character_epoch as i64;
+        let when = if built_at.is_finite() { built_at } else { now_secs() };
         let guard = self.conn.lock();
         guard.execute(
             "INSERT INTO memory_hot_index(id, character_epoch, built_at, payload_json) \
              VALUES(1, ?1, ?2, ?3) \
              ON CONFLICT(id) DO UPDATE SET \
              character_epoch=excluded.character_epoch, built_at=excluded.built_at, payload_json=excluded.payload_json",
-            params![epoch_i, built_at, payload_json],
+            params![epoch_i, when, payload_json],
         )?;
         Ok(())
     }
@@ -1940,6 +2216,7 @@ impl Database {
     pub fn clear_hot_index(&self) -> anyhow::Result<()> {
         let guard = self.conn.lock();
         guard.execute("DELETE FROM memory_hot_index WHERE id=1", [])?;
+        self.hot_index_gen.fetch_add(1, Ordering::Release);
         Ok(())
     }
 

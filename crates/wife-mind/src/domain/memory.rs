@@ -3,7 +3,8 @@ use crate::core_types::emotion_constants::{canonical_emotion_name, FeelingId};
 use crate::core_types::sanitize::{clean_model_text, sanitize_untrusted_external_text};
 use crate::core_types::spec::MindSpec;
 use crate::domain::lived_attitudes::{
-    list_scoped_attitudes, update_surprise_momentum, SurpriseObservation, SurpriseUpdate,
+    current_surprise_momentum, list_scoped_attitudes, normalize_scope_key,
+    update_surprise_momentum, SurpriseObservation, SurpriseUpdate,
 };
 use crate::storage::db::{
     Database, MemoryLinkWrite, ReconsolidationDbUpdate, VerbatimWindow,
@@ -1058,6 +1059,7 @@ fn decode_recall_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
 
 struct CompiledHotIndex {
     snapshot: HotIndexSnapshot,
+    db_revision: (i64, i64, u64),
     episode_tokens: Vec<HashSet<String>>,
     episode_vecs: Vec<Option<Vec<f32>>>,
     thread_tokens: Vec<HashSet<String>>,
@@ -1070,6 +1072,7 @@ struct CompiledHotIndex {
 impl CompiledHotIndex {
     fn compile(
         snapshot: HotIndexSnapshot,
+        db_revision: (i64, i64, u64),
         episode_vecs: Vec<Option<Vec<f32>>>,
         anchor_vecs: Vec<Option<Vec<f32>>>,
         attitude_vecs: Vec<Option<Vec<f32>>>,
@@ -1116,6 +1119,7 @@ impl CompiledHotIndex {
             .collect();
         Self {
             snapshot,
+            db_revision,
             episode_tokens,
             episode_vecs,
             thread_tokens,
@@ -1902,36 +1906,20 @@ impl Memory {
     }
 
     /// Post-Retrieval Reconsolidation (REALM):
-    /// Atomically strengthens co-retrieval edges in `memory_associations` and refreshes
-    /// bounded salience boosts (with half-life decay) plus legacy `memory_strength` KV.
+    /// Atomically strengthens co-retrieval edges in `memory_associations`, refreshes bounded
+    /// salience boosts (with half-life decay), and updates `kv["memory_strength"]` in one transaction.
     pub fn reconsolidate_recalled(&self, req: &ReconsolidationRequest<'_>) -> ReconsolidationResult {
         if !self.enabled || req.memory_ids.is_empty() {
             return ReconsolidationResult::default();
         }
         let living = &MindSpec::global().living_memory;
         let decay_spec = &MindSpec::global().memory_decay;
-        let now = req.now.unwrap_or_else(now_secs);
+        let now = req.now.filter(|v| v.is_finite()).unwrap_or_else(now_secs);
         let gain = if req.feedback_gain.is_finite() {
             req.feedback_gain.clamp(0.0, 2.0)
         } else {
             1.0
         };
-
-        let mut strength: HashMap<String, f64> = self
-            .db
-            .get_kv("memory_strength")
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let mut seen = HashSet::new();
-        let step = decay_spec.reinforcement_step * gain.clamp(0.0, 2.0);
-        let max_s = decay_spec.reinforcement_max;
-        for &id in req.memory_ids {
-            if seen.insert(id) {
-                let entry = strength.entry(id.to_string()).or_insert(1.0);
-                *entry = ((*entry + step).min(max_s) * 1000.0).round() / 1000.0;
-            }
-        }
-        self.db.set_kv("memory_strength", &json!(strength));
 
         let db_stats = self
             .db
@@ -1943,6 +1931,8 @@ impl Memory {
                 salience_step: living.salience_step,
                 salience_max_boost: living.salience_max_boost,
                 salience_half_life_secs: living.salience_half_life_secs,
+                strength_step: decay_spec.reinforcement_step,
+                strength_max: decay_spec.reinforcement_max,
                 feedback_gain: gain,
                 max_co_recall_ids: living.assoc_max_co_recall_ids,
                 now,
@@ -1958,19 +1948,63 @@ impl Memory {
     }
 
     /// Titans/MIRAS surprise-momentum encoding gate (pure numeric vector novelty + state shift):
-    /// - Routine low-surprise trivia triggers habituation (merging near-duplicates or encoding with low retention).
-    /// - High-surprise or high-emotional-inflection events receive durable high-salience encoding and long-term retention protection.
+    /// - Rejects unreliable (misheard/unsure/disputed) source events before touching `surprise_state` or memories.
+    /// - Routine low-surprise trivia triggers habituation (merging only into non-protected routine duplicates while preserving provenance).
+    /// - High-surprise or high-emotional-inflection events receive durable high-salience encoding and monotonic retention protection.
     pub fn remember_with_surprise(
         &self,
         req: &RememberRequest<'_>,
         obs: &SurpriseObservation<'_>,
     ) -> Result<SurpriseRememberOutcome> {
-        let now = obs.now.or(req.at).unwrap_or_else(now_secs);
+        let now = obs
+            .now
+            .filter(|v| v.is_finite())
+            .or_else(|| req.at.filter(|v| v.is_finite()))
+            .unwrap_or_else(now_secs);
         let living = &MindSpec::global().living_memory;
-        let peak = req
-            .emotion_peak
-            .unwrap_or(obs.emotion_peak)
-            .clamp(0.0, 1.0);
+        let scope_key = if obs.scope.trim().is_empty() {
+            "global".to_string()
+        } else {
+            normalize_scope_key(obs.scope)
+        };
+
+        // Guard unreliable source events before updating `surprise_state` or touching any memory row.
+        let unreliable_source = req
+            .source_event_id
+            .iter()
+            .chain(req.source_event_ids.iter())
+            .any(|&eid| eid > 0 && self.db.event(eid).is_some_and(|e| !e.reliable()));
+        if !self.enabled || unreliable_source {
+            let cur_mom = current_surprise_momentum(&self.db, &scope_key);
+            let sample_count = self
+                .db
+                .load_surprise_state(&scope_key)
+                .map(|s| s.sample_count)
+                .unwrap_or(0);
+            return Ok(SurpriseRememberOutcome {
+                action: SurpriseEncodingAction::Skipped,
+                surprise: SurpriseUpdate {
+                    scope_key,
+                    novelty: 0.0,
+                    vector_novelty: 0.0,
+                    state_novelty: 0.0,
+                    previous_momentum: cur_mom,
+                    surprise_momentum: cur_mom,
+                    effective_surprise: cur_mom,
+                    sample_count,
+                    updated_at: now,
+                },
+                salience_boost: 0.0,
+                retention_factor: 1.0,
+            });
+        }
+
+        let raw_peak = req.emotion_peak.unwrap_or(obs.emotion_peak);
+        let peak = if raw_peak.is_finite() {
+            raw_peak.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let sanitized = sanitize_untrusted_external_text(clean_model_text(req.content));
         let trimmed = sanitized.trim();
 
@@ -1994,7 +2028,7 @@ impl Memory {
         };
         let surprise = update_surprise_momentum(&self.db, &eff_obs)?;
 
-        if !self.enabled || trimmed.is_empty() {
+        if trimmed.is_empty() {
             return Ok(SurpriseRememberOutcome {
                 action: SurpriseEncodingAction::Skipped,
                 surprise,
@@ -2010,19 +2044,19 @@ impl Memory {
             !is_inflection && eff <= living.surprise_habituation_threshold && peak < 0.35;
 
         if is_habituated {
-            // Check recent valid memories of the same kind for near-duplicate habituation merge.
-            let near_dup = self.find_habituated_duplicate(req.kind, trimmed, eff_emb, now);
-            if let Some(existing_id) = near_dup {
-                let _ = self.db.execute(
-                    "UPDATE memories SET updated_at=?1, surprise_score=MIN(surprise_score, ?2) WHERE id=?3",
-                    &[&now, &eff, &existing_id],
-                );
-                return Ok(SurpriseRememberOutcome {
-                    action: SurpriseEncodingAction::HabituatedMerged { existing_id },
-                    surprise,
-                    salience_boost: 0.0,
-                    retention_factor: living.surprise_habituated_retention_min,
-                });
+            // Only routine, non-protected rows may absorb habituated near-duplicates.
+            if let Some(existing_id) =
+                self.find_habituated_duplicate(req.kind, trimmed, eff_emb, now)
+            {
+                let merged = self.merge_habituated_row(existing_id, req, now);
+                if merged {
+                    return Ok(SurpriseRememberOutcome {
+                        action: SurpriseEncodingAction::HabituatedMerged { existing_id },
+                        surprise,
+                        salience_boost: 0.0,
+                        retention_factor: living.surprise_habituated_retention_min,
+                    });
+                }
             }
         }
 
@@ -2052,13 +2086,28 @@ impl Memory {
             });
         };
 
+        let high_thr = living.surprise_high_threshold;
+        let emo_floor = living.surprise_inflection_emotion_floor;
         let _ = self.db.execute(
             "UPDATE memories \
-             SET surprise_score = CASE WHEN ?1 > surprise_score THEN ?1 ELSE surprise_score END, \
-                 salience_boost = CASE WHEN ?2 > salience_boost THEN ?2 ELSE salience_boost END, \
-                 retention_factor = CASE WHEN ?3 > 1.0 THEN MAX(retention_factor, ?3) ELSE MIN(retention_factor, ?3) END \
+             SET surprise_score = MAX(surprise_score, ?1), \
+                 salience_boost = MAX(salience_boost, ?2), \
+                 retention_factor = CASE \
+                     WHEN retention_factor > 1.0 OR surprise_score >= ?5 OR emotion_peak >= ?6 \
+                         THEN MAX(retention_factor, ?3) \
+                     WHEN ?3 > 1.0 \
+                         THEN MAX(retention_factor, ?3) \
+                     ELSE MIN(retention_factor, ?3) \
+                 END \
              WHERE id = ?4",
-            &[&eff, &initial_salience, &retention_factor, &memory_id],
+            &[
+                &eff,
+                &initial_salience,
+                &retention_factor,
+                &memory_id,
+                &high_thr,
+                &emo_floor,
+            ],
         );
 
         let action = if is_inflection {
@@ -2074,6 +2123,60 @@ impl Memory {
         })
     }
 
+    fn merge_habituated_row(
+        &self,
+        existing_id: i64,
+        req: &RememberRequest<'_>,
+        now: f64,
+    ) -> bool {
+        let _write = self.db.memory_write.lock();
+        let existing: Option<(Option<i64>, String, String, String)> = self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT source_event_id, source_event_ids, entities, trigger_cues \
+                 FROM memories WHERE id=?1",
+                [existing_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+        let Some((cur_src_id, cur_src_ids_raw, cur_ent_json, cur_cues)) = existing else {
+            return false;
+        };
+        let next_src_id = cur_src_id.or(req.source_event_id);
+        let merged_src_ids = merge_event_ids(
+            &parse_event_ids_json(&cur_src_ids_raw),
+            req.source_event_id,
+            req.source_event_ids,
+        );
+        let merged_src_json =
+            serde_json::to_string(&merged_src_ids).unwrap_or_else(|_| "[]".to_string());
+        let (next_ent, next_cues) = merge_entities_and_cues(
+            parse_entities_json(&cur_ent_json),
+            cur_cues,
+            &req.hints,
+        );
+        let next_ent_json =
+            serde_json::to_string(&next_ent).unwrap_or_else(|_| "[]".to_string());
+        self.db
+            .execute(
+                "UPDATE memories \
+                 SET updated_at=?1, source_event_id=?2, source_event_ids=?3, \
+                     entities=?4, trigger_cues=?5 \
+                 WHERE id=?6",
+                &[
+                    &now,
+                    &next_src_id,
+                    &merged_src_json,
+                    &next_ent_json,
+                    &next_cues,
+                    &existing_id,
+                ],
+            )
+            .is_ok()
+    }
+
     fn find_habituated_duplicate(
         &self,
         kind: &str,
@@ -2081,23 +2184,31 @@ impl Memory {
         incoming_emb: Option<&[f32]>,
         now: f64,
     ) -> Option<i64> {
-        let floor = MindSpec::global().living_memory.surprise_duplicate_cosine_floor;
+        let living = &MindSpec::global().living_memory;
+        let floor = living.surprise_duplicate_cosine_floor;
+        let high_thr = living.surprise_high_threshold;
+        let prot_ret = living.surprise_protected_retention_min;
         let incoming_unit = incoming_emb.and_then(normalize_unit_vec);
         let rows: Vec<(i64, String, Option<Vec<u8>>)> = self.db.with_conn(|conn| {
             let sql = format!(
                 "SELECT id, content, embedding FROM memories \
                  WHERE kind=?1 AND {VALID_AT} \
+                   AND emotion_peak < 0.35 \
+                   AND surprise_score < ?4 \
+                   AND retention_factor < ?5 \
                  ORDER BY updated_at DESC, id DESC LIMIT 48"
             );
             let Ok(mut stmt) = conn.prepare(&sql) else {
                 return Vec::new();
             };
-            stmt.query_map(params![kind, now, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .collect()
+            stmt.query_map(params![kind, now, now, high_thr, prot_ret], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .collect()
         });
         for (id, content, emb_blob) in rows {
             if content.eq_ignore_ascii_case(trimmed_content) {
@@ -2117,13 +2228,13 @@ impl Memory {
     /// Deterministic Sleep-time Compute Hot Index builder (Letta):
     /// Precomputes active threads, high-salience recent episodes, strong associative emotional anchors,
     /// core attitudes, and confirmed profiles into a compact snapshot persisted in `wife.db` and
-    /// compiled into the lock-free-read in-memory cache stamped with `character_epoch`.
+    /// compiled into the lock-free-read in-memory cache stamped with `character_epoch` and DB revision.
     pub fn rebuild_hot_index(
         &self,
         character_epoch: u64,
         now: Option<f64>,
     ) -> Result<HotIndexSnapshot> {
-        let when = now.unwrap_or_else(now_secs);
+        let when = now.filter(|v| v.is_finite()).unwrap_or_else(now_secs);
         let spec = MindSpec::global();
         let living = &spec.living_memory;
 
@@ -2216,10 +2327,23 @@ impl Memory {
         }
 
         // 3. Strong associative emotional anchors from `memory_associations` + high-emotion memories.
-        let top_assocs = self.db.top_memory_associations(living.hot_index_max_anchors * 8);
+        let top_assocs = self
+            .db
+            .top_memory_associations(when, living.hot_index_max_anchors * 8);
         let mut assoc_neighbors: HashMap<i64, Vec<HotAnchorNeighbor>> = HashMap::new();
         let mut assoc_sum: HashMap<i64, f64> = HashMap::new();
         for edge in top_assocs {
+            let Some(&src_row) = row_by_id.get(&edge.src_id) else {
+                continue;
+            };
+            let Some(&dst_row) = row_by_id.get(&edge.dst_id) else {
+                continue;
+            };
+            if matches!(src_row.kind.as_str(), "self" | "felt")
+                || matches!(dst_row.kind.as_str(), "self" | "felt")
+            {
+                continue;
+            }
             let dt = (when - edge.updated_at).max(0.0);
             let eff_w = edge.weight.clamp(0.0, living.assoc_max_weight)
                 * 2.0f64.powf(-dt / living.assoc_half_life_secs.max(60.0));
@@ -2331,9 +2455,11 @@ impl Memory {
         };
         let payload = serde_json::to_string(&snapshot)?;
         self.db.save_hot_index(character_epoch, when, &payload)?;
+        let db_revision = self.db.hot_index_revision();
 
         let compiled = Arc::new(CompiledHotIndex::compile(
             snapshot.clone(),
+            db_revision,
             episode_vecs,
             anchor_vecs,
             attitude_vecs,
@@ -2342,19 +2468,17 @@ impl Memory {
         Ok(snapshot)
     }
 
-    /// Safe epoch invalidation: drops the in-memory hot index if its epoch does not match
-    /// `next_character_epoch`, guaranteeing zero cross-character or stale-epoch leakage.
-    pub fn invalidate_hot_index(&self, next_character_epoch: u64) {
-        let mut guard = self.hot_index.write();
-        if guard
-            .as_ref()
-            .is_some_and(|c| c.snapshot.character_epoch != next_character_epoch)
-        {
-            *guard = None;
-        }
+    /// Strict hot-index invalidation: unconditionally clears both the in-memory RAM cache and
+    /// the persisted `memory_hot_index` row (including same-epoch invalidation), guaranteeing zero
+    /// stale or cross-character leakage.
+    pub fn invalidate_hot_index(&self, _next_character_epoch: u64) {
+        *self.hot_index.write() = None;
+        let _ = self.db.clear_hot_index();
     }
 
     /// Read-only cold warm-up from persisted `memory_hot_index` when `character_epoch` matches.
+    /// Hydrates normalized episode, anchor, and attitude vectors via read-only ID lookups so cold
+    /// ranking matches the in-memory warm index identically.
     pub fn load_persisted_hot_index(&self, character_epoch: u64) -> Option<HotIndexSnapshot> {
         let row = self.db.load_hot_index()?;
         if row.character_epoch != character_epoch {
@@ -2364,11 +2488,55 @@ impl Memory {
         if snapshot.character_epoch != character_epoch {
             return None;
         }
-        let ep_vecs = vec![None; snapshot.salient_episodes.len()];
-        let anc_vecs = vec![None; snapshot.emotional_anchors.len()];
-        let att_vecs = vec![None; snapshot.core_attitudes.len()];
+
+        let mut mem_ids: Vec<i64> = Vec::with_capacity(
+            snapshot.salient_episodes.len() + snapshot.emotional_anchors.len(),
+        );
+        for ep in &snapshot.salient_episodes {
+            mem_ids.push(ep.id);
+        }
+        for anc in &snapshot.emotional_anchors {
+            mem_ids.push(anc.memory_id);
+        }
+        let mem_blobs = self.db.load_memory_embeddings_by_ids(&mem_ids);
+        let mem_vecs: HashMap<i64, Vec<f32>> = mem_blobs
+            .into_iter()
+            .filter_map(|(id, blob)| {
+                let v = blob_to_f32(&blob).and_then(|raw| normalize_unit_vec(&raw))?;
+                Some((id, v))
+            })
+            .collect();
+
+        let att_ids: Vec<i64> = snapshot.core_attitudes.iter().map(|a| a.id).collect();
+        let att_blobs = self.db.load_attitude_embeddings_by_ids(&att_ids);
+        let att_map: HashMap<i64, Vec<f32>> = att_blobs
+            .into_iter()
+            .filter_map(|(id, blob)| {
+                let v = blob_to_f32(&blob).and_then(|raw| normalize_unit_vec(&raw))?;
+                Some((id, v))
+            })
+            .collect();
+
+        let ep_vecs: Vec<Option<Vec<f32>>> = snapshot
+            .salient_episodes
+            .iter()
+            .map(|e| mem_vecs.get(&e.id).cloned())
+            .collect();
+        let anc_vecs: Vec<Option<Vec<f32>>> = snapshot
+            .emotional_anchors
+            .iter()
+            .map(|a| mem_vecs.get(&a.memory_id).cloned())
+            .collect();
+        let att_vecs: Vec<Option<Vec<f32>>> = snapshot
+            .core_attitudes
+            .iter()
+            .map(|a| att_map.get(&a.id).cloned())
+            .collect();
+
+        let db_revision = self.db.hot_index_revision();
         let compiled = Arc::new(CompiledHotIndex::compile(
             snapshot.clone(),
+            db_revision,
             ep_vecs,
             anc_vecs,
             att_vecs,
@@ -2380,8 +2548,8 @@ impl Memory {
     /// Deterministic, strictly read-only, sub-millisecond speculative hot recall for `arch8a`
     /// speculative prefill:
     /// - Zero DB write locks and zero side effects.
-    /// - Pure in-RAM scoring on cache hit; read-only cold load on miss only when `character_epoch` matches.
-    /// - Returns `epoch_matched = false` with empty results on any character epoch mismatch.
+    /// - Verifies both `character_epoch` AND live DB mutation revision `(data_version, hot_revision, gen)`.
+    /// - Returns `epoch_matched = false` with empty results on any character epoch or DB mutation invalidation.
     pub fn speculative_hot_recall(
         &self,
         req: &SpeculativeHotRecallRequest<'_>,
@@ -2395,10 +2563,14 @@ impl Memory {
             };
         }
 
+        let live_rev = self.db.hot_index_revision();
         let (compiled_opt, cache_hit) = {
             let guard = self.hot_index.read();
             match guard.as_ref() {
-                Some(c) if c.snapshot.character_epoch == req.character_epoch => {
+                Some(c)
+                    if c.snapshot.character_epoch == req.character_epoch
+                        && c.db_revision == live_rev =>
+                {
                     (Some(Arc::clone(c)), true)
                 }
                 _ => (None, false),
@@ -2416,9 +2588,15 @@ impl Memory {
                         ..Default::default()
                     };
                 }
+                let post_rev = self.db.hot_index_revision();
                 let guard = self.hot_index.read();
                 match guard.as_ref() {
-                    Some(c) if c.snapshot.character_epoch == req.character_epoch => Arc::clone(c),
+                    Some(c)
+                        if c.snapshot.character_epoch == req.character_epoch
+                            && c.db_revision == post_rev =>
+                    {
+                        Arc::clone(c)
+                    }
                     _ => {
                         return SpeculativeHotRecallResult {
                             character_epoch: req.character_epoch,
@@ -3411,7 +3589,9 @@ impl Memory {
                     }
                 }
             }
-            // REALM 1-hop co-retrieval associative spread from `memory_associations` (bounded hop boost).
+            // REALM strictly 1-hop co-retrieval associative spread from `memory_associations`.
+            // Kept separate from the 2-hop PPR adjacency graph so weak co-recalls never inflate
+            // to `edge_floor` or cascade across 2 hops into unrelated noise loops.
             let assoc_edges = self.db.memory_associations_for_seeds(&seed_ids);
             let living = &spec.living_memory;
             let assoc_hl = living.assoc_half_life_secs.max(60.0);
@@ -3427,8 +3607,6 @@ impl Memory {
                                 assoc_hop_boost[di] = (assoc_hop_boost[di] + seed_strength * eff_w)
                                     .min(living.assoc_hop_boost_max);
                             }
-                            let ppr_w = eff_w.max(edge_floor);
-                            merge_edge(&mut adj, si, di, ppr_w, true);
                         }
                     }
                 }
@@ -3554,9 +3732,12 @@ impl Memory {
             max_sim: f64,
         }
 
+        let assoc_cap = spec.living_memory.assoc_hop_boost_max.max(1e-6);
+        let assoc_admit_floor = spec.living_memory.assoc_ppr_floor * 0.5;
         let mut cands: Vec<ScoredCand<'_>> = Vec::new();
         for (idx, [in1, in2, in3]) in ranks.into_iter().enumerate() {
-            if in1.is_none() && in2.is_none() && in3.is_none() {
+            let assoc_only = in1.is_none() && in2.is_none() && in3.is_none();
+            if assoc_only && assoc_hop_boost[idx] < assoc_admit_floor {
                 continue;
             }
             let mut rrf = 0.0f64;
@@ -3573,8 +3754,12 @@ impl Memory {
                 * ((if max_bm25 > 1e-9 { bm25_scores[idx] / max_bm25 } else { 0.0 })
                     + (if max_dense > 1e-9 { dense_scores[idx] / max_dense } else { 0.0 })
                     + ppr_scores[idx].min(1.0));
-            let assoc_cap = spec.living_memory.assoc_hop_boost_max.max(1e-6);
-            let assoc_bonus = 0.025 * (assoc_hop_boost[idx] / assoc_cap).clamp(0.0, 1.0);
+            let assoc_norm = (assoc_hop_boost[idx] / assoc_cap).clamp(0.0, 1.0);
+            let assoc_bonus = if assoc_only {
+                0.035 * assoc_norm
+            } else {
+                0.025 * assoc_norm
+            };
             let (row, freshness) = active_rows[idx];
             let final_score = (rrf + raw_bonus + assoc_bonus) * freshness;
             cands.push(ScoredCand {

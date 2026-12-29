@@ -235,10 +235,20 @@ pub fn build_consolidation_plan(
 
 /// Pure deterministic offline maintenance (runs on every idle/sleep consolidation cycle):
 /// 1. Applies unified reconsolidation decay to `memory_strength` and unreinforced `emotion_peak`
-///    across all non-`self` memory kinds (eliminating eternal `1.0` `user_statement` clutter).
-/// 2. Prunes expired `web_search` rows (`age > web_search_days`).
-/// 3. Prunes stale unconfirmed `tentative` `user_understanding` rows (`locked = 0`, `age > tentative_prune_days`).
+///    across all non-`self` memory kinds (protecting high-surprise/high-retention inflection rows).
+/// 2. Decays and prunes stale `memory_associations` edges past half-life.
+/// 3. Prunes expired `web_search` rows (`age > web_search_days`).
+/// 4. Prunes stale unconfirmed `tentative` `user_understanding` rows (`locked = 0`, `age > tentative_prune_days`).
 pub fn apply_deterministic_maintenance(db: &Database, now: f64) -> ConsolidationReport {
+    apply_deterministic_maintenance_inner(db, now).0
+}
+
+fn apply_deterministic_maintenance_inner(db: &Database, now: f64) -> (ConsolidationReport, usize) {
+    let eff_now = if now.is_finite() && now > 0.0 {
+        now
+    } else {
+        now_secs()
+    };
     let spec = MindSpec::global();
     let mut report = ConsolidationReport::default();
 
@@ -268,7 +278,7 @@ pub fn apply_deterministic_maintenance(db: &Database, now: f64) -> Consolidation
     let emo_decay_habituated = (1.0 - (base_rate * 1.5).min(0.5)).clamp(0.5, 1.0);
     let high_surprise_floor = spec.living_memory.surprise_high_threshold;
     let protected_ret_min = spec.living_memory.surprise_protected_retention_min;
-    let cutoff_stale_emo = now - 86400.0;
+    let cutoff_stale_emo = eff_now - 86400.0;
     let decayed = db
         .with_conn(|conn| {
             conn.execute(
@@ -294,13 +304,13 @@ pub fn apply_deterministic_maintenance(db: &Database, now: f64) -> Consolidation
 
     let living = &spec.living_memory;
     let decayed_assocs = db.decay_and_prune_memory_associations(
-        now,
+        eff_now,
         living.assoc_half_life_secs,
         living.assoc_prune_min_weight,
     );
 
     // 2. Prune expired web_search memories.
-    let web_cutoff = now - spec.memory_decay.web_search_days * 86400.0;
+    let web_cutoff = eff_now - spec.memory_decay.web_search_days * 86400.0;
     let pruned_web = db
         .with_conn(|conn| {
             conn.execute(
@@ -312,13 +322,13 @@ pub fn apply_deterministic_maintenance(db: &Database, now: f64) -> Consolidation
     report.web_search_pruned = pruned_web;
 
     // 3. Prune stale unconfirmed tentative user_understanding rows.
-    let tentative_cutoff = now - spec.consolidation.tentative_prune_days * 86400.0;
+    let tentative_cutoff = eff_now - spec.consolidation.tentative_prune_days * 86400.0;
     let pruned_tentative = db
         .with_conn(|conn| {
             conn.execute(
                 "UPDATE user_understanding SET status='retired', updated_at=?1 \
                  WHERE status='tentative' AND locked=0 AND seen_count <= 1 AND updated_at < ?2",
-                params![now, tentative_cutoff],
+                params![eff_now, tentative_cutoff],
             )
         })
         .unwrap_or(0);
@@ -327,11 +337,11 @@ pub fn apply_deterministic_maintenance(db: &Database, now: f64) -> Consolidation
     if decayed > 0 || decayed_assocs > 0 || pruned_web > 0 || pruned_tentative > 0 {
         db.notify_changed();
     }
-    report
+    (report, decayed_assocs)
 }
 
 /// Deterministic idle sleep-time compute channel (Letta):
-/// Executes offline maintenance, decays stale co-retrieval associations, and precomputes the
+/// Executes offline maintenance once (including association decay) and precomputes the
 /// compact hot index (active threads, high-salience episodes, strong associative emotional anchors,
 /// core attitudes, and confirmed profiles) into both RAM cache and `wife.db`.
 pub fn run_idle_sleep_compute(
@@ -344,13 +354,8 @@ pub fn run_idle_sleep_compute(
     } else {
         now_secs()
     };
-    let living = &MindSpec::global().living_memory;
-    let associations_decayed = memory.db.decay_and_prune_memory_associations(
-        eff_now,
-        living.assoc_half_life_secs,
-        living.assoc_prune_min_weight,
-    );
-    let maintenance = apply_deterministic_maintenance(&memory.db, eff_now);
+    let (maintenance, associations_decayed) =
+        apply_deterministic_maintenance_inner(&memory.db, eff_now);
     let hot_index = memory.rebuild_hot_index(character_epoch, Some(eff_now))?;
     Ok(IdleSleepComputeReport {
         maintenance,

@@ -172,7 +172,10 @@ pub fn update_surprise_momentum(
     } else {
         normalize_scope_key(obs.scope)
     };
-    let now = obs.now.unwrap_or_else(now_secs);
+    let now = obs
+        .now
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(now_secs);
     let peak = if obs.emotion_peak.is_finite() {
         obs.emotion_peak.clamp(0.0, 1.0)
     } else {
@@ -305,12 +308,22 @@ pub fn current_surprise_momentum(db: &Database, scope: &str) -> f64 {
 /// while high surprise momentum provides bounded dishabituation so sudden emotional/contextual
 /// inflection points break through routine numbness.
 pub fn habituated_arousal_with_surprise(input: &HabituationCurveInput) -> f64 {
-    let base = habituated_arousal(
-        input.prev_arousal,
-        input.incoming_arousal,
-        input.next_count,
-        input.elapsed_secs,
-    );
+    let prev = if input.prev_arousal.is_finite() {
+        input.prev_arousal.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let incoming = if input.incoming_arousal.is_finite() {
+        input.incoming_arousal.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let elapsed = if input.elapsed_secs.is_finite() {
+        input.elapsed_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let base = habituated_arousal(prev, incoming, input.next_count, elapsed);
     let living = &MindSpec::global().living_memory;
     let hab = &MindSpec::global().habituation;
     let momentum = if input.surprise_momentum.is_finite() {
@@ -323,7 +336,7 @@ pub fn habituated_arousal_with_surprise(input: &HabituationCurveInput) -> f64 {
     }
     let denom = (1.0 - living.surprise_habituation_threshold).max(0.05);
     let excess = ((momentum - living.surprise_habituation_threshold) / denom).clamp(0.0, 1.0);
-    let lift = living.surprise_dishabituation_gain * excess * input.incoming_arousal.clamp(0.0, 1.0);
+    let lift = living.surprise_dishabituation_gain * excess * incoming;
     (base + lift).clamp(hab.min_arousal_floor, 1.0)
 }
 
@@ -550,9 +563,21 @@ pub fn record_scoped_exposure(
     let summary = sanitize_untrusted_external_text(input.exposure.attitude_summary);
     anyhow::ensure!(!summary.is_empty(), "lived_attitude summary must not be empty");
 
-    let now = input.exposure.now.unwrap_or_else(now_secs);
-    let incoming_arousal = input.exposure.arousal_intensity.clamp(0.0, 1.0);
-    let incoming_valence = input.exposure.valence_bias.clamp(-1.0, 1.0);
+    let now = input
+        .exposure
+        .now
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(now_secs);
+    let incoming_arousal = if input.exposure.arousal_intensity.is_finite() {
+        input.exposure.arousal_intensity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let incoming_valence = if input.exposure.valence_bias.is_finite() {
+        input.exposure.valence_bias.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
     let emo = canonical_emotion_name(input.exposure.dominant_emotion);
     let emb_blob = input.exposure.embedding.filter(|v| !v.is_empty()).map(f32_to_blob);
     let spec = &MindSpec::global().habituation;
