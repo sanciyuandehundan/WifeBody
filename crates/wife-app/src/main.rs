@@ -182,7 +182,48 @@ enum Transition {
     Committing { wake: bool },
 }
 
-/// Holds `Transition::Committing` until released or dropped so concurrent Wake/Rest
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitAcquireError {
+    Aborted,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeIntent {
+    OnlyIfQueued,
+    Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransitionHandoff {
+    Idle,
+    Waking,
+}
+
+/// Atomically transitions `Stopping` or `Committing` into either `Transition::Waking`
+/// (with zero intermediate `Transition::Idle` gap) or `Transition::Idle` under a single lock.
+fn finish_transition_to_waking_or_idle(
+    waking: &Mutex<Transition>,
+    wake_intent: WakeIntent,
+    shutdown_requested: &AtomicBool,
+    runtime_present: impl FnOnce() -> bool,
+) -> TransitionHandoff {
+    let mut phase = waking.lock();
+    let queued_wake = matches!(
+        *phase,
+        Transition::Stopping { wake: true } | Transition::Committing { wake: true }
+    );
+    let wants_wake = matches!(wake_intent, WakeIntent::Always) || queued_wake;
+    if wants_wake && !shutdown_requested.load(Ordering::SeqCst) && !runtime_present() {
+        *phase = Transition::Waking;
+        TransitionHandoff::Waking
+    } else {
+        *phase = Transition::Idle;
+        TransitionHandoff::Idle
+    }
+}
+
+/// Holds `Transition::Committing` until handed off or dropped so concurrent Wake/Rest
 /// clicks cannot race with voice-extraction VRAM release and shutdown always sees
 /// `Transition::Idle` on every exit path.
 struct CommitTransitionGuard {
@@ -196,33 +237,48 @@ impl CommitTransitionGuard {
         timeout: std::time::Duration,
         poll_interval: std::time::Duration,
         mut should_abort: impl FnMut() -> bool,
-    ) -> Option<Self> {
+    ) -> Result<Self, CommitAcquireError> {
         let deadline = Instant::now() + timeout;
         loop {
             if should_abort() {
-                return None;
+                return Err(CommitAcquireError::Aborted);
             }
             {
                 let mut phase = waking.lock();
                 if matches!(*phase, Transition::Idle) {
                     *phase = Transition::Committing { wake: false };
-                    return Some(Self {
+                    return Ok(Self {
                         waking: Arc::clone(waking),
                         released: false,
                     });
                 }
             }
             if Instant::now() >= deadline {
-                return None;
+                return Err(CommitAcquireError::TimedOut);
             }
             std::thread::sleep(poll_interval);
         }
     }
 
-    fn release(mut self) -> bool {
+    fn is_wake_queued(&self) -> bool {
+        matches!(*self.waking.lock(), Transition::Committing { wake: true })
+    }
+
+    /// Atomically finishes `Transition::Committing` into `Transition::Waking` or
+    /// `Transition::Idle` with zero intermediate `Idle` gap.
+    fn finish(
+        mut self,
+        wake_intent: WakeIntent,
+        shutdown_requested: &AtomicBool,
+        runtime_present: impl FnOnce() -> bool,
+    ) -> TransitionHandoff {
         self.released = true;
-        let prev = std::mem::take(&mut *self.waking.lock());
-        matches!(prev, Transition::Committing { wake: true })
+        finish_transition_to_waking_or_idle(
+            &self.waking,
+            wake_intent,
+            shutdown_requested,
+            runtime_present,
+        )
     }
 }
 
@@ -319,6 +375,28 @@ fn spawn_wake_runtime(
     }
     *phase = Transition::Waking;
     drop(phase);
+    launch_wake_runtime_thread(
+        spec,
+        runtime_slot,
+        waking,
+        pending_first_meet_greet,
+        ui_state,
+    );
+}
+
+/// Spawns the background wake thread assuming the caller has ALREADY atomically
+/// transitioned `waking` into `Transition::Waking`.
+fn launch_wake_runtime_thread(
+    spec: DesktopWakeSpec,
+    runtime_slot: Arc<Mutex<Option<Arc<WifeRuntime>>>>,
+    waking: Arc<Mutex<Transition>>,
+    pending_first_meet_greet: Arc<AtomicBool>,
+    ui_state: Arc<Mutex<WifeUiState>>,
+) {
+    if spec.shutdown_requested.load(Ordering::SeqCst) {
+        *waking.lock() = Transition::Idle;
+        return;
+    }
     let rollback = waking.clone();
     let failed_ui = ui_state.clone();
     {
@@ -749,11 +827,14 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
                             wife_ui::voice::clear_tts_client();
                             rt.stop();
                             drop(rt);
-                            let transition = std::mem::take(&mut *lifecycle.lock());
-                            if matches!(transition, Transition::Stopping { wake: true })
-                                && !spec.shutdown_requested.load(Ordering::SeqCst)
-                            {
-                                spawn_wake_runtime(spec, rt_check, lifecycle, greet, st_done);
+                            let handoff = finish_transition_to_waking_or_idle(
+                                &lifecycle,
+                                WakeIntent::OnlyIfQueued,
+                                &spec.shutdown_requested,
+                                || rt_check.lock().is_some(),
+                            );
+                            if handoff == TransitionHandoff::Waking {
+                                launch_wake_runtime_thread(spec, rt_check, lifecycle, greet, st_done);
                             } else if rt_check.lock().is_none() {
                                 let mut st = st_done.lock();
                                 st.awake = false;
@@ -948,7 +1029,7 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
 
                 // Claim Transition::Committing before pausing runtime or writing voice assets so a
                 // concurrent Wake/Rest click cannot race with VRAM release or spawn a second runtime.
-                let Some(commit_guard) = CommitTransitionGuard::acquire(
+                let commit_guard = match CommitTransitionGuard::acquire(
                     &wake_flag,
                     std::time::Duration::from_secs(30),
                     std::time::Duration::from_millis(200),
@@ -956,18 +1037,42 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
                         wake_spec_run.shutdown_requested.load(Ordering::SeqCst)
                             || st_commit.lock().voice_work.revision != revision
                     },
-                ) else {
-                    let mut st = st_commit.lock();
-                    if st.voice_work.revision == revision {
-                        st.voice_work.committing = false;
-                        st.voice_work.progress = None;
+                ) {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        let mut st = st_commit.lock();
+                        if st.voice_work.revision == revision {
+                            st.voice_work.committing = false;
+                            st.voice_work.progress = None;
+                            if err == CommitAcquireError::TimedOut {
+                                st.voice_work.message = his()
+                                    .fmt_voice_ui_commit_fail(
+                                        "timed out waiting for active runtime transition",
+                                    )
+                                    .into_string();
+                            }
+                        }
+                        return;
                     }
-                    return;
                 };
 
                 if wake_spec_run.shutdown_requested.load(Ordering::SeqCst)
                     || st_commit.lock().voice_work.revision != revision
                 {
+                    let handoff = commit_guard.finish(
+                        WakeIntent::OnlyIfQueued,
+                        &wake_spec_run.shutdown_requested,
+                        || rt_slot.lock().is_some(),
+                    );
+                    if handoff == TransitionHandoff::Waking {
+                        launch_wake_runtime_thread(
+                            wake_spec_run.clone(),
+                            Arc::clone(&rt_slot),
+                            Arc::clone(&wake_flag),
+                            Arc::clone(&pending_greet),
+                            Arc::clone(&st_commit),
+                        );
+                    }
                     return;
                 }
 
@@ -987,9 +1092,8 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
                 }
 
                 let commit_res = wife_ui::voice::run_commit_blocking(&st_commit, &voice_dir);
-                let wake_queued_during_commit = commit_guard.release();
-                let should_wake = paused_runtime || wake_queued_during_commit;
-                // If character switched away, only resume services paused for enrollment.
+                // Keep Transition::Committing held across UI state updates and disk asset refresh
+                // so no concurrent Wake/Rest can interleave before atomic handoff to Waking/Idle.
                 let previews = {
                     let mut st = st_commit.lock();
                     if st.voice_work.revision != revision || st.active_voice_dir() != voice_dir {
@@ -1001,8 +1105,9 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
                             Ok(committed) => {
                                 st.voice_work.clear_draft();
                                 st.refresh_voice_assets();
+                                let will_wake = paused_runtime || commit_guard.is_wake_queued();
                                 st.voice_work.message = his()
-                                    .text(if should_wake {
+                                    .text(if will_wake {
                                         UiKey::VoiceUiCommitDoneWaking
                                     } else {
                                         UiKey::VoiceUiCommitDoneSleep
@@ -1017,10 +1122,20 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
                         }
                     }
                 };
-                if !should_wake || wake_spec_run.shutdown_requested.load(Ordering::SeqCst) {
+                let wake_intent = if paused_runtime {
+                    WakeIntent::Always
+                } else {
+                    WakeIntent::OnlyIfQueued
+                };
+                let handoff = commit_guard.finish(
+                    wake_intent,
+                    &wake_spec_run.shutdown_requested,
+                    || rt_slot.lock().is_some(),
+                );
+                if handoff != TransitionHandoff::Waking {
                     return;
                 }
-                spawn_wake_runtime(
+                launch_wake_runtime_thread(
                     wake_spec_run.clone(),
                     Arc::clone(&rt_slot),
                     Arc::clone(&wake_flag),
@@ -1228,16 +1343,22 @@ fn wife_window_focus_priority(candidate: &WindowFocusCandidate<'_>) -> Option<u8
 #[cfg(windows)]
 fn read_window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    const MAX_WINDOW_TITLE_UNITS: usize = 4096;
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
         return String::new();
     }
-    let mut buf = vec![0u16; (len as usize) + 1];
-    let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    let cap = (len as usize).min(MAX_WINDOW_TITLE_UNITS).saturating_add(1);
+    let Ok(cap_i32) = i32::try_from(cap) else {
+        return String::new();
+    };
+    let mut buf = vec![0u16; cap];
+    let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), cap_i32) };
     if copied <= 0 {
         return String::new();
     }
-    String::from_utf16_lossy(&buf[..copied as usize])
+    let copied_len = (copied as usize).min(buf.len());
+    String::from_utf16_lossy(&buf[..copied_len])
 }
 
 #[cfg(windows)]
@@ -2027,6 +2148,7 @@ mod tests {
     #[test]
     fn commit_transition_guard_serializes_concurrent_wake_and_restores_idle_on_drop() {
         let waking = Arc::new(Mutex::new(Transition::Idle));
+        let shutdown = AtomicBool::new(false);
         let guard = CommitTransitionGuard::acquire(
             &waking,
             std::time::Duration::from_millis(100),
@@ -2036,12 +2158,18 @@ mod tests {
         .expect("must acquire Committing from Idle");
 
         assert!(matches!(*waking.lock(), Transition::Committing { wake: false }));
+        assert!(!guard.is_wake_queued());
         // Simulate a concurrent Wake click queueing itself onto Transition::Committing.
         if let Transition::Committing { wake } = &mut *waking.lock() {
             *wake = true;
         }
-        assert!(guard.release(), "release must report queued wake request");
-        assert!(matches!(*waking.lock(), Transition::Idle));
+        assert!(guard.is_wake_queued());
+        // Atomic handoff on early return / commit end must transition directly to Waking
+        // without passing through Idle.
+        let handoff = guard.finish(WakeIntent::OnlyIfQueued, &shutdown, || false);
+        assert_eq!(handoff, TransitionHandoff::Waking);
+        assert!(matches!(*waking.lock(), Transition::Waking));
+        *waking.lock() = Transition::Idle;
 
         // Early return / drop must still restore Idle so shutdown never hangs.
         {
@@ -2055,6 +2183,78 @@ mod tests {
             assert!(matches!(*waking.lock(), Transition::Committing { wake: false }));
         }
         assert!(matches!(*waking.lock(), Transition::Idle));
+    }
+
+    #[test]
+    fn atomic_transition_handoff_covers_stopping_committing_shutdown_and_runtime_present() {
+        let shutdown = AtomicBool::new(false);
+        let shutdown_active = AtomicBool::new(true);
+
+        // 1. Stopping { wake: true } -> Waking atomically (no intermediate Idle gap).
+        let waking = Mutex::new(Transition::Stopping { wake: true });
+        assert_eq!(
+            finish_transition_to_waking_or_idle(&waking, WakeIntent::OnlyIfQueued, &shutdown, || false),
+            TransitionHandoff::Waking
+        );
+        assert!(matches!(*waking.lock(), Transition::Waking));
+
+        // 2. Stopping { wake: false } -> Idle.
+        *waking.lock() = Transition::Stopping { wake: false };
+        assert_eq!(
+            finish_transition_to_waking_or_idle(&waking, WakeIntent::OnlyIfQueued, &shutdown, || false),
+            TransitionHandoff::Idle
+        );
+        assert!(matches!(*waking.lock(), Transition::Idle));
+
+        // 3. Committing { wake: false } + WakeIntent::Always (paused runtime) -> Waking.
+        *waking.lock() = Transition::Committing { wake: false };
+        assert_eq!(
+            finish_transition_to_waking_or_idle(&waking, WakeIntent::Always, &shutdown, || false),
+            TransitionHandoff::Waking
+        );
+        assert!(matches!(*waking.lock(), Transition::Waking));
+
+        // 4. Shutdown requested overrides queued wake -> Idle.
+        *waking.lock() = Transition::Committing { wake: true };
+        assert_eq!(
+            finish_transition_to_waking_or_idle(
+                &waking,
+                WakeIntent::Always,
+                &shutdown_active,
+                || false,
+            ),
+            TransitionHandoff::Idle
+        );
+        assert!(matches!(*waking.lock(), Transition::Idle));
+
+        // 5. Runtime already present suppresses duplicate wake -> Idle.
+        *waking.lock() = Transition::Committing { wake: true };
+        assert_eq!(
+            finish_transition_to_waking_or_idle(&waking, WakeIntent::OnlyIfQueued, &shutdown, || true),
+            TransitionHandoff::Idle
+        );
+        assert!(matches!(*waking.lock(), Transition::Idle));
+    }
+
+    #[test]
+    fn commit_transition_guard_distinguishes_timeout_from_abort() {
+        let busy = Arc::new(Mutex::new(Transition::Waking));
+
+        let timed_out = CommitTransitionGuard::acquire(
+            &busy,
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(5),
+            || false,
+        );
+        assert!(matches!(timed_out, Err(CommitAcquireError::TimedOut)));
+
+        let aborted = CommitTransitionGuard::acquire(
+            &busy,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(5),
+            || true,
+        );
+        assert!(matches!(aborted, Err(CommitAcquireError::Aborted)));
     }
 
     #[test]
