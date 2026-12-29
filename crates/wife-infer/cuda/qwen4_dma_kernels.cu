@@ -270,8 +270,16 @@ __global__ void router_step_top8_kernel(
     const float* x = hidden_states + static_cast<size_t>(ti) * hidden;
     int task_idx = sp->task_mask_idx;
     if (task_idx < 0) task_idx = 0;
-    const uint64_t* mask_u64x4 =
-        all_task_masks + (static_cast<size_t>(task_idx) * num_layers + layer_idx) * 4;
+    const size_t row_off = static_cast<size_t>(task_idx) * num_layers + layer_idx;
+    const uint64_t* mask_u64x4 = all_task_masks + row_off * 4;
+    const float* all_temp = (sp->router_temp_ptr != 0ull)
+        ? reinterpret_cast<const float*>(static_cast<uintptr_t>(sp->router_temp_ptr))
+        : nullptr;
+    const float* all_scale = (sp->routed_scale_ptr != 0ull)
+        ? reinterpret_cast<const float*>(static_cast<uintptr_t>(sp->routed_scale_ptr))
+        : nullptr;
+    const float inv_tau = all_temp ? (1.0f / fmaxf(__ldg(&all_temp[row_off]), 1e-6f)) : 1.0f;
+    const float beta_l = all_scale ? __ldg(&all_scale[row_off]) : 1.0f;
 
     for (int e = tid; e < num_experts; e += blockDim.x) {
         int word = e >> 6;
@@ -283,7 +291,7 @@ __global__ void router_step_top8_kernel(
             const float* wr = gate_weight + static_cast<size_t>(e) * hidden;
             float acc = 0.0f;
             for (int k = 0; k < hidden; ++k) acc += x[k] * wr[k];
-            probs[e] = acc;
+            probs[e] = acc * inv_tau;
         }
     }
     __syncthreads();
@@ -330,7 +338,7 @@ __global__ void router_step_top8_kernel(
                 o_w[k] = 0.0f;
             }
         }
-        float inv_p = (picked_sum > 0.0f) ? (1.0f / picked_sum) : 0.0f;
+        float inv_p = (picked_sum > 0.0f) ? (beta_l / picked_sum) : 0.0f;
         for (int k = 0; k < top_k; ++k) o_w[k] *= inv_p;
     }
 }

@@ -278,19 +278,54 @@ impl ExpertSlabHeader {
 }
 
 /// Optional BLAKE3-protected three-tier metadata stored under `config_json["w4m_v2_three_tier"]`.
+/// Bitmask rows use flexible `Vec<u64>` (`ceil(num_experts / 64)` words, `<= 4`) so both
+/// 256-expert production artifacts (`[u64; 4]`) and smaller synthetic test fixtures (`E <= 192`)
+/// match Python `w4m_format.py::bool_matrix_to_bitmasks` identically.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct W4mThreeTierConfig {
     pub schema_version: u32,
     #[serde(default)]
-    pub pruned_dead_mask: Vec<[u64; 4]>,
+    pub pruned_dead_mask: Vec<Vec<u64>>,
     #[serde(default)]
-    pub vram_resident_mask: Vec<[u64; 4]>,
+    pub vram_resident_mask: Vec<Vec<u64>>,
     #[serde(default)]
-    pub pinned_ram_offload_mask: Vec<[u64; 4]>,
+    pub pinned_ram_offload_mask: Vec<Vec<u64>>,
     #[serde(default)]
     pub per_expert_tier: Vec<Vec<u8>>,
     #[serde(default)]
     pub per_expert_codec: Vec<Vec<u16>>,
+}
+
+/// Normalize flexible `Vec<Vec<u64>>` bitmasks (`ceil(E/64)..=4` words per layer) into `[u64; 4]`.
+fn normalize_flex_bitmasks(
+    rows: &[Vec<u64>],
+    num_layers: usize,
+    num_experts: usize,
+    field_name: &str,
+) -> Result<Vec<[u64; 4]>> {
+    if rows.len() != num_layers {
+        bail!("{field_name} layer len {} != expected {num_layers}", rows.len());
+    }
+    let min_words = num_experts.div_ceil(64).max(1);
+    let mut out = vec![[0u64; 4]; num_layers];
+    for (l, row) in rows.iter().enumerate() {
+        if row.len() < min_words || row.len() > 4 {
+            bail!(
+                "{field_name} layer {l} word count {} outside [{min_words}..=4] for num_experts={num_experts}",
+                row.len()
+            );
+        }
+        for (w, &bits) in row.iter().enumerate() {
+            out[l][w] = bits;
+        }
+        // Reject any stray bits set at expert index >= num_experts.
+        for e in num_experts..256 {
+            if bit_is_set(&out[l], e) {
+                bail!("{field_name} layer {l} sets out-of-range expert bit {e} >= {num_experts}");
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Partition of a layer's Top-K routed experts for ProMoE out-of-order overlap execution.
@@ -426,16 +461,38 @@ impl ThreeTierExpertPlan {
             codecs.push(row_c);
         }
         let plan = Self::from_grids(tiers, codecs)?;
-        if !cfg.pruned_dead_mask.is_empty() && cfg.pruned_dead_mask != plan.pruned_dead_masks {
-            bail!("w4m_v2_three_tier pruned_dead_mask disagrees with per_expert_tier");
+        if !cfg.pruned_dead_mask.is_empty() {
+            let norm = normalize_flex_bitmasks(
+                &cfg.pruned_dead_mask,
+                num_layers,
+                num_experts,
+                "w4m_v2_three_tier.pruned_dead_mask",
+            )?;
+            if norm != plan.pruned_dead_masks {
+                bail!("w4m_v2_three_tier pruned_dead_mask disagrees with per_expert_tier");
+            }
         }
-        if !cfg.vram_resident_mask.is_empty() && cfg.vram_resident_mask != plan.vram_resident_masks {
-            bail!("w4m_v2_three_tier vram_resident_mask disagrees with per_expert_tier");
+        if !cfg.vram_resident_mask.is_empty() {
+            let norm = normalize_flex_bitmasks(
+                &cfg.vram_resident_mask,
+                num_layers,
+                num_experts,
+                "w4m_v2_three_tier.vram_resident_mask",
+            )?;
+            if norm != plan.vram_resident_masks {
+                bail!("w4m_v2_three_tier vram_resident_mask disagrees with per_expert_tier");
+            }
         }
-        if !cfg.pinned_ram_offload_mask.is_empty()
-            && cfg.pinned_ram_offload_mask != plan.pinned_ram_offload_masks
-        {
-            bail!("w4m_v2_three_tier pinned_ram_offload_mask disagrees with per_expert_tier");
+        if !cfg.pinned_ram_offload_mask.is_empty() {
+            let norm = normalize_flex_bitmasks(
+                &cfg.pinned_ram_offload_mask,
+                num_layers,
+                num_experts,
+                "w4m_v2_three_tier.pinned_ram_offload_mask",
+            )?;
+            if norm != plan.pinned_ram_offload_masks {
+                bail!("w4m_v2_three_tier pinned_ram_offload_mask disagrees with per_expert_tier");
+            }
         }
         Ok(plan)
     }
@@ -1305,15 +1362,15 @@ pub struct TaskMaskFileJson {
     /// Optional per-expert tier grid (`0=PrunedDead, 1=VramResident, 2=PinnedRamCleanOffload`).
     #[serde(default)]
     pub tier_map: Option<Vec<Vec<u8>>>,
-    /// Optional per-layer Tier-0 pruned dead bitmask (`[u64; 4]` per layer).
+    /// Optional per-layer Tier-0 pruned dead bitmask (`ceil(E/64)..=4` u64 words per layer).
     #[serde(default)]
-    pub pruned_dead_mask: Option<Vec<[u64; 4]>>,
-    /// Optional per-layer Tier-1 VRAM resident bitmask (`[u64; 4]` per layer).
+    pub pruned_dead_mask: Option<Vec<Vec<u64>>>,
+    /// Optional per-layer Tier-1 VRAM resident bitmask (`ceil(E/64)..=4` u64 words per layer).
     #[serde(default)]
-    pub vram_resident_mask: Option<Vec<[u64; 4]>>,
-    /// Optional per-layer Tier-2 clean Pinned-RAM offload bitmask (`[u64; 4]` per layer).
+    pub vram_resident_mask: Option<Vec<Vec<u64>>>,
+    /// Optional per-layer Tier-2 clean Pinned-RAM offload bitmask (`ceil(E/64)..=4` u64 words per layer).
     #[serde(default)]
-    pub pinned_ram_offload_mask: Option<Vec<[u64; 4]>>,
+    pub pinned_ram_offload_mask: Option<Vec<Vec<u64>>>,
     /// Optional per-expert `WeightCodec` table (`[L][E]`).
     #[serde(default)]
     pub expert_codecs: Option<Vec<Vec<u16>>>,
@@ -1486,10 +1543,13 @@ impl TaskMaskTable {
                 }
             }
             Some(plan)
-        } else if let Some(dead_masks) = parsed.pruned_dead_mask {
-            if dead_masks.len() != num_total_moe_layers {
-                bail!("pruned_dead_mask layer len mismatch");
-            }
+        } else if let Some(dead_masks_raw) = parsed.pruned_dead_mask {
+            let dead_masks = normalize_flex_bitmasks(
+                &dead_masks_raw,
+                num_total_moe_layers,
+                num_experts,
+                "pruned_dead_mask",
+            )?;
             for l in 0..num_total_moe_layers {
                 for w in 0..4 {
                     if (bitmasks[l][w] & dead_masks[l][w]) != 0 {
@@ -2675,7 +2735,7 @@ with open(out, "wb") as f:
                     LayerMaskJson { layer: 0, keep_experts: vec![0, 1], expert_mass: vec![0.5, 0.5] },
                     LayerMaskJson { layer: 1, keep_experts: vec![1, 2], expert_mass: vec![0.5, 0.5] },
                 ],
-                pruned_dead_mask: Some(vec![[1u64 << 0, 0, 0, 0]; 2]),
+                pruned_dead_mask: Some(vec![vec![1u64 << 0]; 2]),
                 ..Default::default()
             },
             1,
@@ -2693,7 +2753,7 @@ with open(out, "wb") as f:
                     LayerMaskJson { layer: 0, keep_experts: vec![1, 2], expert_mass: vec![0.6, 0.4] },
                     LayerMaskJson { layer: 1, keep_experts: vec![1, 3], expert_mass: vec![0.7, 0.3] },
                 ],
-                pruned_dead_mask: Some(vec![[1u64 << 0, 0, 0, 0]; 2]),
+                pruned_dead_mask: Some(vec![vec![1u64 << 0]; 2]),
                 layer_router_temp: Some(vec![1.15, 0.92]),
                 layer_routed_scale: Some(vec![1.05, 0.98]),
                 ..Default::default()
@@ -2703,6 +2763,19 @@ with open(out, "wb") as f:
             4,
         )
         .unwrap();
+        // Verify compact 1-word bitmask (matching Python bool_matrix_to_bitmasks for E <= 64) deserializes cleanly.
+        let compact_cfg: W4mThreeTierConfig = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "pruned_dead_mask": [[1]],
+            "vram_resident_mask": [[6]],
+            "pinned_ram_offload_mask": [[8]],
+            "per_expert_tier": [[0, 1, 1, 2]],
+            "per_expert_codec": [[0, 31, 30, 32]]
+        }))
+        .unwrap();
+        let compact_plan = ThreeTierExpertPlan::from_config(&compact_cfg, 1, 4).unwrap();
+        assert_eq!(compact_plan.tier_of(0, 0), Some(ExpertTier::PrunedDead));
+        assert_eq!(compact_plan.tier_of(0, 3), Some(ExpertTier::PinnedRamCleanOffload));
         assert_eq!(ok_82.layer_router_temp.as_deref(), Some(&[1.15f32, 0.92][..]));
         assert_eq!(ok_82.layer_routed_scale.as_deref(), Some(&[1.05f32, 0.98][..]));
 

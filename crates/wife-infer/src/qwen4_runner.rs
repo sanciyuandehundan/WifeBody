@@ -1211,6 +1211,70 @@ pub(crate) fn promoe_staging_budget_bytes(top_k: usize, strides: &[u32], has_off
     2usize.saturating_mul(top_k).saturating_mul(aligned)
 }
 
+/// Derive the live runtime `ThreeTierExpertPlan` against current `active_hot_bytes`:
+/// - Tier-0 (`PrunedDead`) experts remain permanently dead (NEVER resurrected);
+/// - Clean experts are `VramResident` ONLY when `offsets[l][e]` exists AND `voff + aligned_len <= active_hot_bytes`;
+/// - Clean experts outside `active_hot_bytes` (Daily overflow or Game `cuMemUnmap`) with a valid
+///   Pinned-RAM mirror offset become runtime `PinnedRamCleanOffload`.
+#[cfg(any(not(cpu_only), test))]
+pub(crate) fn derive_runtime_three_tier_plan(
+    static_plan: &crate::w4m::ThreeTierExpertPlan,
+    vram_offsets: &[&[Option<usize>]],
+    aligned_lens: &[Vec<usize>],
+    mirror_offsets: &[Vec<Option<usize>>],
+    active_hot_bytes: usize,
+) -> Result<crate::w4m::ThreeTierExpertPlan> {
+    let num_layers = static_plan.num_layers.min(vram_offsets.len());
+    let num_experts = static_plan.num_experts;
+    let mut tiers = vec![vec![crate::w4m::ExpertTier::PrunedDead; num_experts]; num_layers];
+    let mut codecs = vec![vec![WeightCodec::PrunedDead; num_experts]; num_layers];
+    for l in 0..num_layers {
+        for e in 0..num_experts {
+            if static_plan
+                .tier_of(l, e)
+                .is_none_or(crate::w4m::ExpertTier::is_pruned_dead)
+            {
+                // Hard invariant: Tier-0 dead experts can NEVER be resurrected.
+                continue;
+            }
+            let base_codec = static_plan
+                .codecs
+                .get(l)
+                .and_then(|r| r.get(e))
+                .copied()
+                .unwrap_or(WeightCodec::HuffQ3);
+            if base_codec == WeightCodec::PrunedDead {
+                continue;
+            }
+            let vlen = aligned_lens
+                .get(l)
+                .and_then(|r| r.get(e))
+                .copied()
+                .unwrap_or(0);
+            let mapped_in_vram = vlen > 0
+                && vram_offsets[l]
+                    .get(e)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|voff| voff.saturating_add(vlen) <= active_hot_bytes);
+            if mapped_in_vram {
+                tiers[l][e] = crate::w4m::ExpertTier::VramResident;
+                codecs[l][e] = base_codec;
+            } else if mirror_offsets
+                .get(l)
+                .and_then(|r| r.get(e))
+                .copied()
+                .flatten()
+                .is_some()
+            {
+                tiers[l][e] = crate::w4m::ExpertTier::PinnedRamCleanOffload;
+                codecs[l][e] = base_codec;
+            }
+        }
+    }
+    crate::w4m::ThreeTierExpertPlan::from_grids(tiers, codecs)
+}
+
 #[cfg(not(cpu_only))]
 enum Matrix {
     Packed(DeviceBuffer<u8>),
@@ -1776,6 +1840,7 @@ pub struct Qwen4GpuRunner {
     promoe_planner: crate::dma_pipeline::ProMoEDoubleBufferPlanner,
     promoe_offload: Option<crate::dma_pipeline::ProMoECleanOffloadEngine>,
     three_tier_plan: Option<crate::w4m::ThreeTierExpertPlan>,
+    runtime_three_tier_plan: Option<crate::w4m::ThreeTierExpertPlan>,
     host_expert_mirror: PinnedMappedBuffer<u8>,
     memory:crate::vram_guard::VramGuard,
     strides:[u32;41],
@@ -2711,6 +2776,7 @@ impl Qwen4GpuRunner {
             promoe_planner: crate::dma_pipeline::ProMoEDoubleBufferPlanner::new(top_k_slots),
             promoe_offload: None,
             three_tier_plan,
+            runtime_three_tier_plan: None,
             host_expert_mirror,
             strides:w4m.layer_max_slab_bytes,
             slab_sizes:w4m.expert_index.iter().map(|e|e.byte_len as usize).collect(),
@@ -2874,7 +2940,7 @@ impl Qwen4GpuRunner {
             runner.set_game(true)?;
         } else {
             runner.refresh_tables()?;
-            runner.bind_promoe_offload_if_needed()?;
+            runner.sync_runtime_three_tier_and_promoe()?;
             // The complete hot set is resident. Queue unpack on the same
             // stream while the host finishes the independent vision load.
             if runner.supports_tc_prefill() {
@@ -3479,14 +3545,21 @@ impl Qwen4GpuRunner {
     }
 
     fn refresh_tables(&mut self) -> Result<()> {
-        self.trim_paged_experts()?;
-        self.publish_tables()
+        let trimmed = self.trim_paged_experts()?;
+        self.publish_tables()?;
+        if trimmed {
+            self.sync_runtime_three_tier_and_promoe()?;
+        }
+        Ok(())
     }
 
     fn reconcile_residency(&mut self) -> Result<()> {
         if !self.isolated && !self.branching && self.trim_paged_experts()? {
             self.publish_tables().inspect_err(|e| {
                 self.poisoned = Some(format!("expert addresses unavailable: {e:#}"));
+            })?;
+            self.sync_runtime_three_tier_and_promoe().inspect_err(|e| {
+                self.poisoned = Some(format!("ProMoE runtime plan resync failed: {e:#}"));
             })?;
         }
         Ok(())
@@ -3558,12 +3631,9 @@ impl Qwen4GpuRunner {
         let mut slots = Vec::new();
         let mut table = vec![-1i16; depth * n];
         let mut bindings = Vec::with_capacity(depth);
-        let mut promoe_bindings = Vec::with_capacity(depth);
-        let mut max_stride = 256usize;
         let mut offset = 0usize;
         for (l, block) in self.blocks.iter().enumerate() {
             let stride = self.strides[l] as usize;
-            max_stride = max_stride.max(stride);
             let mut pinned = vec![0; n];
             let mut clean_offload_allowed = [0u64; 4];
             let start = slots.len();
@@ -3595,11 +3665,6 @@ impl Qwen4GpuRunner {
             slots.extend((0..k_lru).map(|s| base.wrapping_add(s * stride) as u64));
             offset += k_lru * stride;
             let lens = self.slab_sizes[l * n..(l + 1) * n].to_vec();
-            promoe_bindings.push(crate::dma_pipeline::ProMoELayerOffloadBinding {
-                pinned_host_ptrs: pinned.clone(),
-                slab_byte_lens: lens.clone(),
-                clean_offload_allowed,
-            });
             // Every layer receives a disjoint segment of exactly k_lru full slabs.
             bindings.push(
                 unsafe {
@@ -3611,19 +3676,7 @@ impl Qwen4GpuRunner {
             );
         }
         debug_assert_eq!(offset, bytes);
-        self.promoe_planner.clear_banks();
-        let has_tier2_offload = promoe_bindings
-            .iter()
-            .any(|b| b.clean_offload_allowed != [0u64; 4]);
-        self.promoe_offload = if has_tier2_offload {
-            Some(crate::dma_pipeline::ProMoECleanOffloadEngine::new(
-                self.cfg.top_k,
-                max_stride,
-                promoe_bindings,
-            )?)
-        } else {
-            None
-        };
+        self.sync_runtime_three_tier_and_promoe()?;
         self.game_cache = Some(GameCache {
             feeder: crate::dma_pipeline::DmaFeeder::start(0, depth, bindings)?,
             _lru: lru,
@@ -4015,7 +4068,11 @@ impl Qwen4GpuRunner {
             self.inactive_task_tables = new_inactive_tables;
         }
         if !self.game {
-            self.bind_promoe_offload_if_needed()?;
+            self.sync_runtime_three_tier_and_promoe()?;
+        } else if self.game_nested_resident {
+            self.promoe_offload = None;
+            self.runtime_three_tier_plan = None;
+            self.promoe_planner.clear_banks();
         }
         self.adapters = adapters;
         self.lora_ranks = ranks;
@@ -4066,12 +4123,32 @@ impl Qwen4GpuRunner {
             .promoe_offload
             .as_ref()
             .map_or(0, crate::dma_pipeline::ProMoECleanOffloadEngine::staging_vram_bytes);
+        let daily_has_offload = self
+            .three_tier_plan
+            .as_ref()
+            .is_some_and(|p| p.pinned_ram_offload_masks.iter().any(|m| *m != [0u64; 4]));
+        let daily_promoe = promoe_staging_budget_bytes(
+            self.cfg.top_k,
+            &self.strides[..self.cfg.num_layers],
+            daily_has_offload,
+        );
+        let game_promoe = promoe_staging_budget_bytes(
+            self.cfg.top_k,
+            &self.strides[..self.cfg.num_layers],
+            !self.game_nested_plan_active && (daily_has_offload || self.game_hot_bytes < self.daily_hot_bytes),
+        );
         crate::vram_guard::TierResidency {
             mapped_bytes: self.memory.expert_pool.mapped_bytes()
                 + self.memory.kv_pool.mapped_bytes()
                 + promoe_bytes,
-            daily_bytes: self.daily_hot_bytes.saturating_add(daily_kv),
-            game_bytes: self.game_hot_bytes.saturating_add(game_kv),
+            daily_bytes: self
+                .daily_hot_bytes
+                .saturating_add(daily_kv)
+                .saturating_add(daily_promoe),
+            game_bytes: self
+                .game_hot_bytes
+                .saturating_add(game_kv)
+                .saturating_add(game_promoe),
             in_game: self.game,
         }
     }
@@ -4139,6 +4216,9 @@ impl Qwen4GpuRunner {
                 .saturating_sub(game_min_free_bytes(total))
                 .saturating_sub(game_kv_bytes);
             if let Some(nested_target) = nested.filter(|target| *target <= budget) {
+                self.promoe_offload = None;
+                self.runtime_three_tier_plan = None;
+                self.promoe_planner.clear_banks();
                 self.memory.transition_daily_to_game_kv_only(
                     nested_target, game_kv_bytes, self.seq_pos, cap, self.row_bytes,
                 )?;
@@ -4264,7 +4344,7 @@ impl Qwen4GpuRunner {
             }
             self.ensure_snap_buffers()?;
             self.refresh_tables()?;
-            self.bind_promoe_offload_if_needed()?;
+            self.sync_runtime_three_tier_and_promoe()?;
         }
         Ok(())
     }
@@ -4273,32 +4353,50 @@ impl Qwen4GpuRunner {
         self.game && self.game_nested_plan_active
     }
 
-    /// Bind `ProMoECleanOffloadEngine` in Daily mode when a `.w4m` v2 three-tier artifact contains
-    /// Tier-2 Pinned-RAM-only clean offload experts (`offsets[l][e] == None` and `mirror_offsets[l][e] == Some`).
-    fn bind_promoe_offload_if_needed(&mut self) -> Result<()> {
-        let Some(ref plan) = self.three_tier_plan else {
+    /// Synchronize the live runtime `ThreeTierExpertPlan` and `ProMoECleanOffloadEngine` against
+    /// current `self.active_hot_bytes`:
+    /// - Tier-0 dead experts stay permanently excluded;
+    /// - Clean experts within `active_hot_bytes` are runtime Tier-1 (`VramResident`);
+    /// - Clean experts outside `active_hot_bytes` (Daily overflow, Game shrink, or static Tier-2)
+    ///   with a valid mirror offset become runtime Tier-2 (`PinnedRamCleanOffload`).
+    fn sync_runtime_three_tier_and_promoe(&mut self) -> Result<()> {
+        let Some(ref static_plan) = self.three_tier_plan else {
+            self.runtime_three_tier_plan = None;
+            self.promoe_offload = None;
+            self.promoe_planner.clear_banks();
             return Ok(());
         };
-        if self.promoe_offload.is_some() {
+        if self.game_nested_resident {
+            self.runtime_three_tier_plan = None;
+            self.promoe_offload = None;
+            self.promoe_planner.clear_banks();
             return Ok(());
         }
+        let vram_refs: Vec<&[Option<usize>]> = self
+            .blocks
+            .iter()
+            .chain(&self.mtp_block)
+            .map(|b| b.moe.offsets.as_slice())
+            .collect();
+        let rt_plan = derive_runtime_three_tier_plan(
+            static_plan,
+            &vram_refs,
+            &self.aligned_lens,
+            &self.mirror_offsets,
+            self.active_hot_bytes,
+        )?;
         let host = self.host_expert_mirror.host_ptr() as usize;
         let n = self.cfg.num_experts;
-        let depth = self.blocks.len();
-        let mut promoe_bindings = Vec::with_capacity(depth);
+        let total_layers = rt_plan.num_layers;
+        let mut promoe_bindings = Vec::with_capacity(total_layers);
         let mut max_stride = 256usize;
         let mut has_tier2 = false;
-        for (l, block) in self.blocks.iter().enumerate() {
+        for l in 0..total_layers {
             max_stride = max_stride.max(self.strides[l] as usize);
             let mut pinned = vec![0usize; n];
             let mut clean_offload_allowed = [0u64; 4];
             for e in 0..n {
-                if block.moe.offsets[e].is_some_and(|off| {
-                    off.saturating_add(self.aligned_lens[l][e]) <= self.active_hot_bytes
-                }) {
-                    continue;
-                }
-                if plan
+                if rt_plan
                     .tier_of(l, e)
                     .is_some_and(crate::w4m::ExpertTier::is_pinned_ram_offload)
                 {
@@ -4319,14 +4417,17 @@ impl Qwen4GpuRunner {
                 clean_offload_allowed,
             });
         }
-        if has_tier2 {
-            self.promoe_planner.clear_banks();
-            self.promoe_offload = Some(crate::dma_pipeline::ProMoECleanOffloadEngine::new(
+        self.promoe_planner.clear_banks();
+        self.promoe_offload = if has_tier2 {
+            Some(crate::dma_pipeline::ProMoECleanOffloadEngine::new(
                 self.cfg.top_k,
                 max_stride,
                 promoe_bindings,
-            )?);
-        }
+            )?)
+        } else {
+            None
+        };
+        self.runtime_three_tier_plan = Some(rt_plan);
         Ok(())
     }
 
@@ -4423,7 +4524,7 @@ impl Qwen4GpuRunner {
         layer: usize,
         predicted_experts: &[i32],
     ) -> Result<Vec<crate::dma_pipeline::StagedExpertSlot>> {
-        let Some(ref plan) = self.three_tier_plan else {
+        let Some(ref plan) = self.runtime_three_tier_plan.as_ref().or(self.three_tier_plan.as_ref()) else {
             return Ok(Vec::new());
         };
         let staged = self
@@ -5855,12 +5956,15 @@ impl Qwen4GpuRunner {
 
     /// True when live ProMoE out-of-order overlap + HOBBIT async PCIe 4.0 DMA is active.
     pub fn has_active_promoe_overlap(&self) -> bool {
-        self.promoe_offload.is_some() && self.three_tier_plan.is_some()
+        self.promoe_offload.is_some()
+            && self.runtime_three_tier_plan.is_some()
+            && !self.game_nested_resident
     }
 
     /// Live per-layer ProMoE Out-of-Order Overlap + HOBBIT Async PCIe 4.0 DMA (`M = 1`):
     ///   Phase 1 (Copy Stream): initiate async H2D of Tier-2 `HuffQ3` misses FIRST;
-    ///   Phase 2 (Compute Stream): execute all Tier-1 VRAM experts + Shared Expert concurrently;
+    ///   Phase 2 (Compute Stream): unconditionally quantize `d_mixed -> d_x_q8`, then execute
+    ///     all live Tier-1 VRAM experts + Shared Expert concurrently;
     ///   Phase 3 (Compute Stream): wait on ALL referenced `wait_banks`, unpack & accumulate Tier-2.
     fn run_layer_moe_promoe_overlap(&mut self, l: usize) -> Result<()> {
         let top_k = self.cfg.top_k;
@@ -5871,9 +5975,9 @@ impl Qwen4GpuRunner {
         let top_ids = self.d_router_ids.read_prefix(top_k)?;
         let sched = {
             let plan = self
-                .three_tier_plan
+                .runtime_three_tier_plan
                 .as_ref()
-                .context("ProMoE overlap requires ThreeTierExpertPlan")?;
+                .context("ProMoE overlap requires live runtime ThreeTierExpertPlan")?;
             self.promoe_planner
                 .plan_layer_overlap(l, &top_ids, plan, stride)?
         };
@@ -5898,6 +6002,12 @@ impl Qwen4GpuRunner {
                 let voff = self.blocks[l].moe.offsets[e].with_context(|| {
                     format!("Tier-1 VRAM expert ({l}, {e}) missing VRAM offset in ProMoE overlap")
                 })?;
+                let end = voff.saturating_add(self.aligned_lens[l][e]);
+                anyhow::ensure!(
+                    end <= self.active_hot_bytes,
+                    "ProMoE Tier-1 expert ({l}, {e}) offset end={end} exceeds live active_hot_bytes={}",
+                    self.active_hot_bytes
+                );
                 eff_ptrs_host[topk_slot] = self.memory.expert_pool.va_base() + voff as u64;
             }
             for t in sched
@@ -5922,6 +6032,21 @@ impl Qwen4GpuRunner {
             "promoe eff_ptrs H2D",
         )?;
 
+        // Unconditionally quantize current-layer `d_mixed -> d_x_q8` BEFORE Phase 2 so
+        // `qwen4_shared_expert_add_ws` NEVER reads stale BlockQ8_1 even when `vram_slot_mask == 0`!
+        check_rt(
+            unsafe {
+                crate::cuda_ffi::qwen4_quantize_q8_1(
+                    self.d_mixed.as_ptr(),
+                    self.d_x_q8.as_ptr() as *mut std::ffi::c_void,
+                    d >> 5,
+                    1,
+                    self.stream.raw(),
+                )
+            },
+            "promoe_quantize_x_q8",
+        )?;
+
         let mws = self.moe_ws();
         let io = crate::cuda_ffi::Qwen4ProMoESubsetIo {
             x: self.d_mixed.as_ptr(),
@@ -5942,7 +6067,7 @@ impl Qwen4GpuRunner {
                             slot_mask: sched.vram_slot_mask,
                             unpack_first: 0,
                             overwrite: 1,
-                            quantize_x: 1,
+                            quantize_x: 0,
                             hidden: d,
                             inter,
                             top_k: top_k as i32,
@@ -6010,7 +6135,7 @@ impl Qwen4GpuRunner {
                                 slot_mask: sched.offload_slot_mask,
                                 unpack_first: 1,
                                 overwrite: 0,
-                                quantize_x: i32::from(sched.vram_slot_mask == 0),
+                                quantize_x: 0,
                                 hidden: d,
                                 inter,
                                 top_k: top_k as i32,
@@ -7222,7 +7347,8 @@ impl Qwen4GpuRunner {
         self.active_hot_bytes = self.memory.expert_pool.resize_mapped(target).inspect_err(|e| {
             self.poisoned = Some(format!("game prefill unmap failed: {e:#}"));
         })?;
-        self.publish_tables()
+        self.publish_tables()?;
+        self.sync_runtime_three_tier_and_promoe()
     }
 
     fn return_game_pages(&mut self, previous: usize) -> Result<()> {
@@ -7232,7 +7358,8 @@ impl Qwen4GpuRunner {
         self.memory.expert_pool.resize_mapped(previous)?;
         self.upload_hot_range(current, previous)?;
         self.active_hot_bytes = previous;
-        self.publish_tables()
+        self.publish_tables()?;
+        self.sync_runtime_three_tier_and_promoe()
     }
 
     /// Derive exact runtime VMM pool sizing dynamically from the loaded `.w4m` geometry and
@@ -8741,6 +8868,11 @@ impl Qwen4GpuRunner {
                 return Err(err);
             }
         } else {
+            // Non-ProMoE path (e.g. M > 1 speculative verification via static CUDA Graph):
+            // clear stale staging bank tracking so unconsumed prefetches never saturate `bank_next_slot`.
+            if self.promoe_offload.is_some() {
+                self.promoe_planner.clear_banks();
+            }
             // All inputs use the same parameterized graph. Intermediate image
             // and cold-cache rows do not require a vocabulary projection.
             let gi = m - 1 + if project_logits { 0 } else { 3 };
@@ -9897,16 +10029,75 @@ impl Qwen4GpuRunner {
         Ok(())
     }
 
-    /// Extract the `blk.40` MTP router's top-K expert predictions right after drafting and
-    /// asynchronously prefetch any Tier-2 clean Pinned-RAM experts into the standby staging bank.
+    /// Prefetch Tier-2 clean experts strictly for `blk.40` (layer `self.cfg.num_layers`) ONLY when
+    /// `blk.40` itself has runtime Tier-2 Pinned-RAM offload experts. Never aliases `blk.40` expert
+    /// IDs onto trunk Layer 0, and avoids any host `stream.sync()` on the MTP hot path when `blk.40`
+    /// is fully VRAM-resident.
     fn trigger_mtp_lookahead_prefetch(&mut self) -> Result<()> {
         if !self.has_active_promoe_overlap() {
             return Ok(());
         }
+        let mtp_layer = self.cfg.num_layers;
+        let mtp_has_tier2 = self
+            .runtime_three_tier_plan
+            .as_ref()
+            .and_then(|p| p.pinned_ram_offload_masks.get(mtp_layer))
+            .is_some_and(|m| *m != [0u64; 4]);
+        if !mtp_has_tier2 {
+            return Ok(());
+        }
         self.stream.sync()?;
         let predicted = self.d_router_ids.read_prefix(self.cfg.top_k)?;
-        let _ = self.prefetch_mtp_tier2_experts(0, &predicted)?;
+        let _ = self.prefetch_mtp_tier2_experts(mtp_layer, &predicted)?;
         Ok(())
+    }
+
+    /// Predict and asynchronously prefetch Tier-2 clean offload experts for a specific trunk `layer`
+    /// using that layer's own router weights (`blocks[layer].moe.gate_w`) over the current draft
+    /// hidden state `d_mixed` (never reusing another layer's expert IDs).
+    pub fn predict_and_prefetch_layer_tier2(
+        &mut self,
+        layer: usize,
+    ) -> Result<Vec<crate::dma_pipeline::StagedExpertSlot>> {
+        if !self.has_active_promoe_overlap() || layer >= self.blocks.len() {
+            return Ok(Vec::new());
+        }
+        let layer_has_tier2 = self
+            .runtime_three_tier_plan
+            .as_ref()
+            .and_then(|p| p.pinned_ram_offload_masks.get(layer))
+            .is_some_and(|m| *m != [0u64; 4]);
+        if !layer_has_tier2 {
+            return Ok(Vec::new());
+        }
+        let c = &self.cfg;
+        let bias_ptr = self.d_router_bias.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+        check_rt(
+            unsafe {
+                qwen4_router_step_top8_ws(
+                    self.d_mixed.as_ptr(),
+                    self.blocks[layer].moe.gate_w.as_ptr(),
+                    self.d_task_masks.as_ptr(),
+                    bias_ptr,
+                    self.d_step_params.as_ptr(),
+                    self.d_router_logits.as_ptr() as *mut f32,
+                    self.d_router_done.as_ptr() as *mut i32,
+                    layer as i32,
+                    self.task_mask_layers() as i32,
+                    self.d_router_ids.as_ptr() as *mut i32,
+                    self.d_router_w.as_ptr() as *mut f32,
+                    1,
+                    c.hidden_size as i32,
+                    c.num_experts as i32,
+                    c.top_k as i32,
+                    self.stream.raw(),
+                )
+            },
+            "predict_layer_tier2_router",
+        )?;
+        self.stream.sync()?;
+        let predicted = self.d_router_ids.read_prefix(c.top_k)?;
+        self.prefetch_mtp_tier2_experts(layer, &predicted)
     }
 
     /// Execute one `blk.40` MTP draft step and sample `(draft_tok, draft_probs)` from the exact
@@ -10791,6 +10982,65 @@ mod arch56_r2_cpu_tests {
         assert_eq!(promoe_staging_budget_bytes(8, &[1024, 2048], true), 2 * 8 * 2048);
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn derive_runtime_three_tier_plan_reclassifies_unmapped_and_preserves_tier0_dead() {
+        use crate::w4m::{ExpertTier, ThreeTierExpertPlan};
+
+        // Static .w4m plan: e0=Tier0(PrunedDead), e1=Tier1(Q5), e2=Tier1(Q4), e3=Tier2(Q3).
+        let static_plan = ThreeTierExpertPlan::from_grids(
+            vec![vec![
+                ExpertTier::PrunedDead,
+                ExpertTier::VramResident,
+                ExpertTier::VramResident,
+                ExpertTier::PinnedRamCleanOffload,
+            ]],
+            vec![vec![
+                WeightCodec::PrunedDead,
+                WeightCodec::HuffQ5MagSign,
+                WeightCodec::HuffQ4,
+                WeightCodec::HuffQ3,
+            ]],
+        )
+        .unwrap();
+
+        // Simulate Game mode cuMemUnmap shrink: active_hot_bytes = 2048.
+        // e1 sits at 0..1024 (in VRAM), e2 sits at 2048..3072 (unmapped! > active_hot_bytes),
+        // e3 has offsets=None (strictly Pinned RAM). All clean experts have mirror_offsets.
+        let vram_row = [None, Some(0usize), Some(2048usize), None];
+        let vram_refs = [&vram_row[..]];
+        let aligned_lens = vec![vec![0usize, 1024, 1024, 1024]];
+        let mirror_offsets = vec![vec![None, Some(0usize), Some(512), Some(1024)]];
+
+        let rt = derive_runtime_three_tier_plan(
+            &static_plan,
+            &vram_refs,
+            &aligned_lens,
+            &mirror_offsets,
+            2048,
+        )
+        .unwrap();
+        assert_eq!(rt.tier_of(0, 0), Some(ExpertTier::PrunedDead), "Tier-0 MUST stay dead forever");
+        assert_eq!(rt.tier_of(0, 1), Some(ExpertTier::VramResident), "e1 fits in active_hot_bytes");
+        assert_eq!(
+            rt.tier_of(0, 2),
+            Some(ExpertTier::PinnedRamCleanOffload),
+            "unmapped e2 MUST demote to runtime PinnedRamCleanOffload (never illegal VRAM deref!)"
+        );
+        assert_eq!(
+            rt.tier_of(0, 3),
+            Some(ExpertTier::PinnedRamCleanOffload),
+            "static Tier-2 e3 remains PinnedRamCleanOffload"
+        );
+
+        // Verify clear_banks prevents saturation across non-ProMoE M>1 steps:
+        let mut planner = crate::dma_pipeline::ProMoEDoubleBufferPlanner::new(2);
+        assert_eq!(planner.enqueue_mtp_lookahead(0, &[2, 3], &rt).unwrap().len(), 2);
+        // Without clear_banks standby bank is full (cap=2); after non-ProMoE M>1 clear_banks it resets cleanly.
+        assert!(planner.enqueue_mtp_lookahead(0, &[2], &rt).unwrap().is_empty());
+        planner.clear_banks();
+        assert_eq!(planner.enqueue_mtp_lookahead(0, &[2, 3], &rt).unwrap().len(), 2);
+    }
 }
 
 #[cfg(all(test, not(cpu_only)))]
@@ -11009,6 +11259,268 @@ mod arch56_r2_gpu_tests {
             assert!(layout.mirror_offsets[l][3].is_some(), "Tier-2 Pinned-RAM expert MUST be placed in mirror_offsets");
         }
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cuda_promoe_all_tier2_vram_mask_zero_shared_expert_matches_reference() {
+        use crate::codec::{fixed_uniform_huff_q3_lut, pack_huff_q3_expert_slab, HuffQ3SlabMeta};
+        use crate::cuda_ffi::{
+            qwen4_fixed_slab_bytes, qwen4_huff_q4_q5magsign_moe_fused,
+            qwen4_promoe_compute_subset_ws, qwen4_quantize_q8_1, qwen4_shared_expert_add_ws,
+            PinnedMappedBuffer, Qwen4MoeWorkspace, Qwen4ProMoESubsetIo, Qwen4ProMoESubsetParams,
+        };
+        use crate::dma_pipeline::{
+            ProMoECleanOffloadEngine, ProMoEDoubleBufferPlanner, ProMoELayerOffloadBinding,
+        };
+        use crate::w4m::{
+            ExpertTier, ThreeTierExpertPlan, GROUP_SIZE, TIER_PINNED_RAM_CLEAN_OFFLOAD,
+        };
+
+        let _g = crate::cuda_ffi::GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _dev = init_cuda_device(0).expect("CUDA device 0");
+        let stream = CudaStream::new_non_blocking().unwrap();
+
+        let (hidden, inter, top_k) = (256usize, 256usize, 2usize);
+        let lut = fixed_uniform_huff_q3_lut();
+        let d_lut = DeviceBuffer::from_slice(&lut).unwrap();
+        let make_slab = |val: i8| -> Vec<u8> {
+            let gu_q = vec![val; 2 * inter * hidden];
+            let dn_q = vec![val; hidden * inter];
+            let gu_sc = vec![f32_to_f16(0.05); 2 * inter * (hidden / GROUP_SIZE)];
+            let dn_sc = vec![f32_to_f16(0.05); hidden * (inter / GROUP_SIZE)];
+            pack_huff_q3_expert_slab(
+                &gu_q,
+                &gu_sc,
+                &dn_q,
+                &dn_sc,
+                HuffQ3SlabMeta {
+                    hidden,
+                    inter,
+                    codebook_id: 0,
+                    residence_tier: TIER_PINNED_RAM_CLEAN_OFFLOAD,
+                },
+            )
+            .unwrap()
+        };
+        let slab1 = make_slab(1);
+        let slab2 = make_slab(-1);
+        let stride = crate::w4m::align_up_usize(slab1.len().max(slab2.len()), 256);
+        let mut pinned = PinnedMappedBuffer::<u8>::alloc(2 * stride).unwrap();
+        pinned.as_mut_slice()[..slab1.len()].copy_from_slice(&slab1);
+        pinned.as_mut_slice()[stride..stride + slab2.len()].copy_from_slice(&slab2);
+        let host_base = pinned.host_ptr() as usize;
+
+        // Layer 0: e0=PrunedDead, e1/e2=Tier-2 Pinned-RAM ONLY -> vram_slot_mask == 0!
+        let plan = ThreeTierExpertPlan::from_grids(
+            vec![vec![
+                ExpertTier::PrunedDead,
+                ExpertTier::PinnedRamCleanOffload,
+                ExpertTier::PinnedRamCleanOffload,
+            ]],
+            vec![vec![
+                WeightCodec::PrunedDead,
+                WeightCodec::HuffQ3,
+                WeightCodec::HuffQ3,
+            ]],
+        )
+        .unwrap();
+        let mut offload = ProMoECleanOffloadEngine::new(
+            top_k,
+            stride,
+            vec![ProMoELayerOffloadBinding {
+                pinned_host_ptrs: vec![0, host_base, host_base + stride],
+                slab_byte_lens: vec![0, slab1.len(), slab2.len()],
+                clean_offload_allowed: plan.pinned_ram_offload_masks[0],
+            }],
+        )
+        .unwrap();
+        let mut planner = ProMoEDoubleBufferPlanner::new(top_k);
+        let top_ids = [1i32, 2];
+        let weights = [0.6f32, 0.4];
+        let sched = planner.plan_layer_overlap(0, &top_ids, &plan, stride).unwrap();
+        assert_eq!(sched.vram_slot_mask, 0, "all Top-K must be Tier-2");
+        assert_eq!(sched.offload_slot_mask, 0b11);
+
+        let x_host: Vec<f32> = (0..hidden).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let d_x = DeviceBuffer::from_slice(&x_host).unwrap();
+        let d_w = DeviceBuffer::from_slice(&weights).unwrap();
+        // Construct real Q6_K shared expert matrices (sh_q6 == 1) so `qwen4_shared_expert_add_ws`
+        // takes the exact `__dp4a` kernel path that reads `ws.x_q8`!
+        let make_q6k = |rows: usize, cols: usize, scale_f32: f32| -> (Vec<u8>, Vec<f32>) {
+            let n_blocks = rows * (cols / 256);
+            let mut raw = vec![0u8; n_blocks * 210];
+            let d_bits = f32_to_f16(scale_f32).to_le_bytes();
+            for b in 0..n_blocks {
+                let blk = &mut raw[b * 210..(b + 1) * 210];
+                blk[..128].fill(0x11); // low nibbles = 1
+                blk[128..192].fill(0xAA); // high 2-bits = 2 -> q = (1 | 32) - 32 = +1
+                blk[192..208].fill(1u8); // int8 scale = +1
+                blk[208] = d_bits[0];
+                blk[209] = d_bits[1];
+            }
+            let mut f32_ref = vec![0.0f32; rows * cols];
+            decode_q6_k_blocks(&raw, &mut f32_ref);
+            (raw, f32_ref)
+        };
+        let (sh_g_q6, sh_g_f32) = make_q6k(inter, hidden, 0.04);
+        let (sh_u_q6, sh_u_f32) = make_q6k(inter, hidden, 0.03);
+        let (sh_d_q6, sh_d_f32) = make_q6k(hidden, inter, 0.02);
+        let d_sh_g_q6 = DeviceBuffer::from_slice(&sh_g_q6).unwrap();
+        let d_sh_u_q6 = DeviceBuffer::from_slice(&sh_u_q6).unwrap();
+        let d_sh_d_q6 = DeviceBuffer::from_slice(&sh_d_q6).unwrap();
+        let d_sh_g = DeviceBuffer::from_slice(&sh_g_f32).unwrap();
+        let d_sh_u = DeviceBuffer::from_slice(&sh_u_f32).unwrap();
+        let d_sh_d = DeviceBuffer::from_slice(&sh_d_f32).unwrap();
+        let d_sh_inp = DeviceBuffer::from_slice(&vec![0.2f32; hidden]).unwrap();
+
+        // Deliberately poison d_x_q8 with garbage bytes to catch any missing pre-Phase-2 quantize!
+        let d_x_q8 = DeviceBuffer::from_slice(&vec![0x7Fu8; (hidden / 32) * 40]).unwrap();
+        let d_h_q8 = DeviceBuffer::<u8>::alloc(top_k * (inter / 32) * 40).unwrap();
+        let fixed_q3_bytes = unsafe { qwen4_fixed_slab_bytes(42, hidden as i32, inter as i32) };
+        let d_unpack = DeviceBuffer::<u8>::alloc(top_k * fixed_q3_bytes).unwrap();
+        let d_sh_gate = DeviceBuffer::<f32>::alloc(inter).unwrap();
+        let d_sh_up = DeviceBuffer::<f32>::alloc(inter).unwrap();
+        let d_sh_scale = DeviceBuffer::<f32>::alloc(1).unwrap();
+        let mut d_y = DeviceBuffer::<f32>::alloc(hidden).unwrap();
+
+        // Phase 1: Async H2D Tier-2 slabs
+        let dma_pairs: Vec<(usize, u16)> = sched
+            .pinned_dma_slots
+            .iter()
+            .map(|t| (t.staging_slot, t.expert_id))
+            .collect();
+        let _ = offload.submit_tier2_async_h2d(0, sched.bank, &dma_pairs).unwrap();
+        let eff_ptrs: Vec<u64> = sched
+            .pinned_dma_slots
+            .iter()
+            .map(|t| offload.staged_slot_ptr(t.bank, t.staging_slot).unwrap() as u64)
+            .collect();
+        let d_eff_ptrs = DeviceBuffer::from_slice(&eff_ptrs).unwrap();
+
+        // Unconditional pre-Phase-2 quantization overwrites poisoned d_x_q8 BEFORE shared_expert!
+        check_rt(
+            unsafe {
+                qwen4_quantize_q8_1(
+                    d_x.as_ptr(),
+                    d_x_q8.as_ptr() as *mut std::ffi::c_void,
+                    (hidden >> 5) as i32,
+                    1,
+                    stream.raw(),
+                )
+            },
+            "pre-phase2 quantize_q8_1",
+        )
+        .unwrap();
+        d_y.zero_async(&stream).unwrap();
+
+        let ws = Qwen4MoeWorkspace {
+            h_act: std::ptr::null_mut(),
+            y_tmp: std::ptr::null_mut(),
+            sh_gate: d_sh_gate.as_ptr() as *mut f32,
+            sh_up: d_sh_up.as_ptr() as *mut f32,
+            sh_scale: d_sh_scale.as_ptr() as *mut f32,
+            router_logits: std::ptr::null_mut(),
+            staging_base: std::ptr::null_mut(),
+            staging_stride: 0,
+            host_base: 0,
+            host_end: 0,
+            all_slab_sizes: std::ptr::null(),
+            effective_ptrs: std::ptr::null_mut(),
+            num_experts: 3,
+            x_q8: d_x_q8.as_ptr() as *mut std::ffi::c_void,
+            h_q8: d_h_q8.as_ptr() as *mut std::ffi::c_void,
+            unpack_scratch: d_unpack.as_ptr() as *mut u8,
+            unpack_stride: fixed_q3_bytes,
+        };
+        check_rt(
+            unsafe {
+                qwen4_shared_expert_add_ws(
+                    d_x.as_ptr(),
+                    d_sh_g_q6.as_ptr().cast(), 1,
+                    d_sh_u_q6.as_ptr().cast(), 1,
+                    d_sh_d_q6.as_ptr().cast(), 1,
+                    d_sh_inp.as_ptr(),
+                    d_y.as_mut_ptr(),
+                    ws, 1, hidden as i32, inter as i32, stream.raw(),
+                )
+            },
+            "phase2 shared_expert",
+        )
+        .unwrap();
+        for &bank in &sched.wait_banks {
+            offload.wait_bank_on_compute(bank, &stream).unwrap();
+        }
+        check_rt(
+            unsafe {
+                qwen4_promoe_compute_subset_ws(
+                    Qwen4ProMoESubsetIo {
+                        x: d_x.as_ptr(),
+                        top_weights: d_w.as_ptr(),
+                        eff_ptrs: d_eff_ptrs.as_ptr().cast(),
+                        codebooks_lut: d_lut.as_ptr(),
+                        y_out: d_y.as_mut_ptr(),
+                    },
+                    ws,
+                    Qwen4ProMoESubsetParams {
+                        slot_mask: sched.offload_slot_mask,
+                        unpack_first: 1,
+                        overwrite: 0,
+                        quantize_x: 0,
+                        hidden: hidden as i32,
+                        inter: inter as i32,
+                        top_k: top_k as i32,
+                    },
+                    stream.raw(),
+                )
+            },
+            "phase3 tier2 all-offload",
+        )
+        .unwrap();
+        for &bank in &sched.wait_banks {
+            offload.record_bank_consumed(bank, &stream).unwrap();
+        }
+
+        // Reference single-pass FP32 HuffQ3 + Shared Expert
+        let d_s1 = DeviceBuffer::from_slice(&slab1).unwrap();
+        let d_s2 = DeviceBuffer::from_slice(&slab2).unwrap();
+        let d_ref_ptrs = DeviceBuffer::from_slice(&[0u64, d_s1.as_ptr() as u64, d_s2.as_ptr() as u64]).unwrap();
+        let d_top_ids = DeviceBuffer::from_slice(&top_ids).unwrap();
+        let mut d_y_ref = DeviceBuffer::<f32>::alloc(hidden).unwrap();
+        check_rt(
+            unsafe {
+                qwen4_huff_q4_q5magsign_moe_fused(
+                    d_x.as_ptr(),
+                    d_top_ids.as_ptr(),
+                    d_w.as_ptr(),
+                    d_ref_ptrs.as_ptr().cast(),
+                    d_lut.as_ptr(),
+                    d_sh_g.as_ptr(),
+                    d_sh_u.as_ptr(),
+                    d_sh_d.as_ptr(),
+                    d_sh_inp.as_ptr(),
+                    d_y_ref.as_mut_ptr(),
+                    1, hidden as i32, inter as i32, top_k as i32, stream.raw(),
+                )
+            },
+            "reference all-tier2 + shared",
+        )
+        .unwrap();
+        stream.sync().unwrap();
+
+        let y_got = d_y.to_vec().unwrap();
+        let y_ref = d_y_ref.to_vec().unwrap();
+        let mut max_diff = 0.0f32;
+        let mut max_ref = 1e-6f32;
+        for (&a, &b) in y_got.iter().zip(&y_ref) {
+            assert!(a.is_finite() && b.is_finite());
+            max_diff = max_diff.max((a - b).abs());
+            max_ref = max_ref.max(b.abs());
+        }
+        let rel_err = max_diff / max_ref;
+        assert!(
+            rel_err < 0.02,
+            "all-Tier-2 (vram_slot_mask==0) + shared_expert diverged: max_diff={max_diff}, rel_err={rel_err}"
+        );
     }
 
     #[test]
