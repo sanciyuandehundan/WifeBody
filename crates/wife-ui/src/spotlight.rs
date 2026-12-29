@@ -42,6 +42,14 @@ pub const CAPSULE_SHADOW_PAD: f32 = 36.0;
 pub const CORNER_DOCK_MARGIN: f32 = 4.0;
 /// Gap in logical pixels between the floating core and the right-click context menu.
 pub const CTX_MENU_GAP: f32 = 6.0;
+/// Transparent drop-shadow apron around the dedicated right-click context menu popup window.
+pub const CTX_MENU_SHADOW_PAD: f32 = 16.0;
+/// Initial logical width of the dedicated right-click context menu surface before JS measurement.
+pub const CTX_MENU_DEFAULT_WIDTH: f32 = 232.0;
+/// Initial logical height of the dedicated right-click context menu surface before JS measurement.
+pub const CTX_MENU_DEFAULT_HEIGHT: f32 = 228.0;
+/// Window title for the dedicated right-click context menu popup window.
+pub const CTX_MENU_WINDOW_TITLE: &str = "WifeContextMenu";
 /// Extra radial tolerance in logical pixels around the visible circular core for OS hit-testing,
 /// allowing WebView to emit clean mouseleave events before click-through re-engages.
 pub const CORE_HIT_SLOP: f32 = 6.0;
@@ -120,21 +128,20 @@ pub struct ExpandDirection {
     pub expand_up: bool,
 }
 
-/// Transient layout request describing current capsule dimensions and optional context menu size.
+/// Transient layout request describing current capsule dimensions (strictly orb + expanded body).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapsuleLayoutRequest {
     pub idle_core_side: f32,
     pub capsule_w: f32,
     pub capsule_h: f32,
     pub expanded: bool,
-    pub ctx_menu_size: Option<Size2>,
 }
 
 /// Complete transient native window geometry and compact interactive hit-testing layout.
 ///
 /// Separates the user's stationary corner dock anchor (`anchor_pos`) from transient expansion
-/// and right-click menu offsets so opening a menu or expanding near any screen edge never
-/// overwrites the saved dock anchor and never shoves the visual core out of its corner.
+/// offsets so expanding near any screen edge never overwrites the saved dock anchor and never
+/// shoves the visual core out of its corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapsuleWindowLayout {
     pub direction: ExpandDirection,
@@ -148,10 +155,6 @@ pub struct CapsuleWindowLayout {
     pub capsule_screen: Rect2,
     /// Capsule body rect in window-local CSS pixels.
     pub capsule_local: Rect2,
-    /// Optional right-click context menu rect in logical screen coordinates.
-    pub ctx_screen: Option<Rect2>,
-    /// Optional right-click context menu rect in window-local CSS pixels.
-    pub ctx_local: Option<Rect2>,
     /// True when expanded body content (typing, speech, recap, reposition, voice confirm) is active.
     pub expanded: bool,
     /// Visible circular avatar diameter in logical pixels.
@@ -164,44 +167,16 @@ impl CapsuleWindowLayout {
         (self.avatar_size * 0.5 + CORE_HIT_SLOP).min(self.core_local.w * 0.5)
     }
 
-    /// Tests whether `local_pt` lies inside the convex hover/pointer corridor connecting
-    /// the circular core to the facing edge of the open context menu.
-    ///
-    /// Eliminates both vertical diagonal dead zones and the circle-vs-square crescent gap
-    /// across all four screen corners without inflating non-facing transparent margins.
-    pub fn contains_ctx_bridge_local(&self, local_pt: Point2) -> bool {
-        let Some(ctx) = self.ctx_local else {
-            return false;
-        };
-        let center = self.core_local.center();
-        let r = self.collapsed_hit_radius();
+    /// Distance from the right edge of the visible core to the right edge of the native window.
+    /// Invariant across expand/collapse when `direction.expand_left` is true.
+    pub fn core_inset_right(&self) -> f32 {
+        (self.window_rect.w - (self.core_local.x + self.core_local.w)).max(0.0)
+    }
 
-        if ctx.x >= self.core_local.x + self.core_local.w {
-            let span = ctx.x - center.x;
-            if span <= 0.0 || local_pt.x < center.x || local_pt.x > ctx.x {
-                return false;
-            }
-            let t = ((local_pt.x - center.x) / span).clamp(0.0, 1.0);
-            let y_top = (center.y - r) + (ctx.y - (center.y - r)) * t;
-            let y_bot = (center.y + r) + ((ctx.y + ctx.h) - (center.y + r)) * t;
-            local_pt.y >= y_top && local_pt.y <= y_bot
-        } else if ctx.x + ctx.w <= self.core_local.x {
-            let ctx_right = ctx.x + ctx.w;
-            let span = center.x - ctx_right;
-            if span <= 0.0 || local_pt.x < ctx_right || local_pt.x > center.x {
-                return false;
-            }
-            let t = ((local_pt.x - ctx_right) / span).clamp(0.0, 1.0);
-            let y_top = ctx.y + ((center.y - r) - ctx.y) * t;
-            let y_bot = (ctx.y + ctx.h) + ((center.y + r) - (ctx.y + ctx.h)) * t;
-            local_pt.y >= y_top && local_pt.y <= y_bot
-        } else {
-            let x0 = (center.x - r).min(ctx.x);
-            let x1 = (center.x + r).max(ctx.x + ctx.w);
-            let y0 = (center.y - r).min(ctx.y);
-            let y1 = (center.y + r).max(ctx.y + ctx.h);
-            local_pt.x >= x0 && local_pt.x <= x1 && local_pt.y >= y0 && local_pt.y <= y1
-        }
+    /// Distance from the bottom edge of the visible core to the bottom edge of the native window.
+    /// Invariant across expand/collapse when `direction.expand_up` is true.
+    pub fn core_inset_bottom(&self) -> f32 {
+        (self.window_rect.h - (self.core_local.y + self.core_local.h)).max(0.0)
     }
 
     /// Tests whether a window-local CSS point lies inside the compact interactive hit region.
@@ -223,11 +198,6 @@ impl CapsuleWindowLayout {
         }
         if self.expanded && self.capsule_local.contains_point(local_pt) {
             return true;
-        }
-        if let Some(ctx) = self.ctx_local {
-            if ctx.contains_point(local_pt) || self.contains_ctx_bridge_local(local_pt) {
-                return true;
-            }
         }
         false
     }
@@ -342,53 +312,16 @@ pub fn compute_capsule_layout(
     let core_screen = Rect2::new(core_x, core_y, idle, idle);
     let capsule_screen = Rect2::new(cap_x, cap_y, cap_w, cap_h);
 
-    let ctx_screen = req.ctx_menu_size.map(|sz| {
-        let cw = if sz.w.is_finite() {
-            sz.w.max(120.0)
-        } else {
-            214.0
-        };
-        let ch = if sz.h.is_finite() {
-            sz.h.max(80.0)
-        } else {
-            216.0
-        };
-        let mut cx = if direction.expand_left {
-            core_x - CTX_MENU_GAP - cw
-        } else {
-            core_x + idle + CTX_MENU_GAP
-        };
-        let mut cy = if direction.expand_up {
-            core_y + idle - ch
-        } else {
-            core_y
-        };
-        if let Some(m) = monitor {
-            let max_cx = (m.x + m.w - cw).max(m.x);
-            let max_cy = (m.y + m.h - ch).max(m.y);
-            cx = cx.clamp(m.x, max_cx);
-            cy = cy.clamp(m.y, max_cy);
-        }
-        Rect2::new(cx, cy, cw, ch)
-    });
-
-    let mut content_min_x = capsule_screen.x;
-    let mut content_min_y = capsule_screen.y;
-    let mut content_max_x = capsule_screen.x + capsule_screen.w;
-    let mut content_max_y = capsule_screen.y + capsule_screen.h;
-
-    if let Some(ctx) = ctx_screen {
-        content_min_x = content_min_x.min(ctx.x);
-        content_min_y = content_min_y.min(ctx.y);
-        content_max_x = content_max_x.max(ctx.x + ctx.w);
-        content_max_y = content_max_y.max(ctx.y + ctx.h);
-    }
-
-    let win_x = (content_min_x - CAPSULE_SHADOW_PAD).floor();
-    let win_y = (content_min_y - CAPSULE_SHADOW_PAD).floor();
-    let win_r = (content_max_x + CAPSULE_SHADOW_PAD).ceil();
-    let win_b = (content_max_y + CAPSULE_SHADOW_PAD).ceil();
-    let window_rect = Rect2::new(win_x, win_y, (win_r - win_x).max(1.0), (win_b - win_y).max(1.0));
+    let win_x = (capsule_screen.x - CAPSULE_SHADOW_PAD).floor();
+    let win_y = (capsule_screen.y - CAPSULE_SHADOW_PAD).floor();
+    let win_r = (capsule_screen.x + capsule_screen.w + CAPSULE_SHADOW_PAD).ceil();
+    let win_b = (capsule_screen.y + capsule_screen.h + CAPSULE_SHADOW_PAD).ceil();
+    let window_rect = Rect2::new(
+        win_x,
+        win_y,
+        (win_r - win_x).max(1.0),
+        (win_b - win_y).max(1.0),
+    );
 
     let core_local = Rect2::new(core_screen.x - win_x, core_screen.y - win_y, idle, idle);
     let capsule_local = Rect2::new(
@@ -397,7 +330,6 @@ pub fn compute_capsule_layout(
         capsule_screen.w,
         capsule_screen.h,
     );
-    let ctx_local = ctx_screen.map(|c| Rect2::new(c.x - win_x, c.y - win_y, c.w, c.h));
 
     CapsuleWindowLayout {
         direction,
@@ -406,11 +338,97 @@ pub fn compute_capsule_layout(
         core_local,
         capsule_screen,
         capsule_local,
-        ctx_screen,
-        ctx_local,
         expanded: req.expanded,
         avatar_size,
     }
+}
+
+/// Computes the outer native popup window rect (including transparent `shadow_pad` apron)
+/// for the dedicated right-click context menu window.
+///
+/// Opens strictly inward from `core_screen` (`expand_left` / `expand_up`), clamps the visible
+/// menu surface inside `monitor` work area across all four corners and multi-monitor layouts
+/// (including negative coordinates), and never mutates `anchor_pos` or `capsule_window` bounds.
+pub fn compute_ctx_menu_popup_rect(
+    core_screen: Rect2,
+    menu_size: Size2,
+    shadow_pad: f32,
+    monitor: Option<Rect2>,
+) -> Rect2 {
+    let core_x = if core_screen.x.is_finite() {
+        core_screen.x
+    } else {
+        0.0
+    };
+    let core_y = if core_screen.y.is_finite() {
+        core_screen.y
+    } else {
+        0.0
+    };
+    let core_w = if core_screen.w.is_finite() {
+        core_screen.w.max(40.0)
+    } else {
+        70.0
+    };
+    let core_h = if core_screen.h.is_finite() {
+        core_screen.h.max(40.0)
+    } else {
+        70.0
+    };
+    let mw = if menu_size.w.is_finite() {
+        menu_size.w.clamp(160.0, 420.0)
+    } else {
+        CTX_MENU_DEFAULT_WIDTH
+    };
+    let mh = if menu_size.h.is_finite() {
+        menu_size.h.clamp(100.0, 420.0)
+    } else {
+        CTX_MENU_DEFAULT_HEIGHT
+    };
+    let pad = if shadow_pad.is_finite() {
+        shadow_pad.clamp(0.0, 48.0)
+    } else {
+        CTX_MENU_SHADOW_PAD
+    };
+
+    let valid_monitor = monitor.filter(|m| {
+        m.x.is_finite()
+            && m.y.is_finite()
+            && m.w.is_finite()
+            && m.h.is_finite()
+            && m.w > 0.0
+            && m.h > 0.0
+    });
+    let direction = resolve_expand_direction(Point2::new(core_x, core_y), core_w, valid_monitor);
+
+    let mut mx = if direction.expand_left {
+        core_x - CTX_MENU_GAP - mw
+    } else {
+        core_x + core_w + CTX_MENU_GAP
+    };
+    let mut my = if direction.expand_up {
+        core_y + core_h - mh
+    } else {
+        core_y
+    };
+
+    if let Some(m) = valid_monitor {
+        let max_mx = (m.x + m.w - mw).max(m.x);
+        let max_my = (m.y + m.h - mh).max(m.y);
+        mx = mx.clamp(m.x, max_mx);
+        my = my.clamp(m.y, max_my);
+    }
+
+    let win_x = (mx - pad).floor();
+    let win_y = (my - pad).floor();
+    let win_r = (mx + mw + pad).ceil();
+    let win_b = (my + mh + pad).ceil();
+    Rect2::new(
+        win_x,
+        win_y,
+        (win_r - win_x).max(1.0),
+        (win_b - win_y).max(1.0),
+    )
 }
 
 /// User-configurable borderless living-core appearance parameters (persisted in `wife_config.json`).
@@ -699,7 +717,6 @@ pub fn compute_capsule_window_bounds(
             capsule_w,
             capsule_h,
             expanded: capsule_w > idle + 1.0 || capsule_h > idle + 1.0,
-            ctx_menu_size: None,
         },
         monitor_bounds,
     );
@@ -1801,7 +1818,6 @@ mod tests {
                     capsule_w: idle,
                     capsule_h: idle,
                     expanded: false,
-                    ctx_menu_size: None,
                 },
                 Some(mon),
             );
@@ -1809,20 +1825,11 @@ mod tests {
             assert_eq!(idle_layout.direction.expand_up, expect_up, "{label}: expand_up");
             assert_eq!(idle_layout.core_screen, Rect2::new(dock.x, dock.y, idle, idle), "{label}: idle core");
 
-            // 2. Right-click context menu flips inward with 0.0 px core shift and stays inside work area
-            let ctx_layout = compute_capsule_layout(
-                sp.anchor_pos,
-                CapsuleLayoutRequest {
-                    idle_core_side: idle,
-                    capsule_w: idle,
-                    capsule_h: idle,
-                    expanded: false,
-                    ctx_menu_size: Some(Size2::new(220.0, 216.0)),
-                },
-                Some(mon),
-            );
-            assert_eq!(ctx_layout.core_screen, idle_layout.core_screen, "{label}: ctx menu shifted core");
-            let ctx = ctx_layout.ctx_screen.expect("ctx rect");
+            // 2. Right-click context menu uses dedicated popup window: capsule layout and anchor NEVER mutate
+            let menu_sz = Size2::new(220.0, 216.0);
+            let pad = CTX_MENU_SHADOW_PAD;
+            let popup = compute_ctx_menu_popup_rect(idle_layout.core_screen, menu_sz, pad, Some(mon));
+            let ctx = Rect2::new(popup.x + pad, popup.y + pad, popup.w - pad * 2.0, popup.h - pad * 2.0);
             assert!(ctx.x >= mon.x && ctx.x + ctx.w <= mon.x + mon.w, "{label}: ctx x inside monitor");
             assert!(ctx.y >= mon.y && ctx.y + ctx.h <= mon.y + mon.h, "{label}: ctx y inside monitor");
             if expect_left {
@@ -1837,7 +1844,7 @@ mod tests {
             }
             assert_eq!(sp.anchor_pos, dock, "{label}: anchor_pos unchanged after ctx open");
 
-            // 3. Expanding (typing / speech / recap) flips inward with 0.0 px core shift
+            // 3. Expanding (typing / speech / recap) flips inward with 0.0 px core shift and invariant edge insets
             let exp_layout = compute_capsule_layout(
                 sp.anchor_pos,
                 CapsuleLayoutRequest {
@@ -1845,11 +1852,32 @@ mod tests {
                     capsule_w: 420.0,
                     capsule_h: 260.0,
                     expanded: true,
-                    ctx_menu_size: None,
                 },
                 Some(mon),
             );
             assert_eq!(exp_layout.core_screen, idle_layout.core_screen, "{label}: expansion shifted core");
+            if expect_left {
+                assert!(
+                    (exp_layout.core_inset_right() - idle_layout.core_inset_right()).abs() < 0.01,
+                    "{label}: core_inset_right must stay invariant during expand_left"
+                );
+            } else {
+                assert!(
+                    (exp_layout.core_local.x - idle_layout.core_local.x).abs() < 0.01,
+                    "{label}: core_local.x must stay invariant during expand_right"
+                );
+            }
+            if expect_up {
+                assert!(
+                    (exp_layout.core_inset_bottom() - idle_layout.core_inset_bottom()).abs() < 0.01,
+                    "{label}: core_inset_bottom must stay invariant during expand_up"
+                );
+            } else {
+                assert!(
+                    (exp_layout.core_local.y - idle_layout.core_local.y).abs() < 0.01,
+                    "{label}: core_local.y must stay invariant during expand_down"
+                );
+            }
             let cap = exp_layout.capsule_screen;
             assert!(cap.x >= mon.x && cap.x + cap.w <= mon.x + mon.w, "{label}: expanded x inside monitor");
             assert!(cap.y >= mon.y && cap.y + cap.h <= mon.y + mon.h, "{label}: expanded y inside monitor");
@@ -1873,7 +1901,6 @@ mod tests {
                     capsule_w: idle,
                     capsule_h: idle,
                     expanded: false,
-                    ctx_menu_size: None,
                 },
                 Some(mon),
             );
@@ -1896,7 +1923,6 @@ mod tests {
                 capsule_w: idle,
                 capsule_h: idle,
                 expanded: false,
-                ctx_menu_size: None,
             },
             Some(mon),
         );
@@ -1907,18 +1933,6 @@ mod tests {
                 capsule_w: 380.0,
                 capsule_h: 160.0,
                 expanded: true,
-                ctx_menu_size: None,
-            },
-            Some(mon),
-        );
-        let with_ctx = compute_capsule_layout(
-            dock,
-            CapsuleLayoutRequest {
-                idle_core_side: idle,
-                capsule_w: idle,
-                capsule_h: idle,
-                expanded: false,
-                ctx_menu_size: Some(Size2::new(220.0, 216.0)),
             },
             Some(mon),
         );
@@ -1927,7 +1941,6 @@ mod tests {
         // Center of visible core hits in all states
         assert!(collapsed.contains_screen_hit_point(core_center));
         assert!(expanded.contains_screen_hit_point(core_center));
-        assert!(with_ctx.contains_screen_hit_point(core_center));
 
         // Transparent shadow pad outside core must NOT hit when collapsed
         let shadow_corner = Point2::new(collapsed.window_rect.x + 6.0, collapsed.window_rect.y + 6.0);
@@ -1970,76 +1983,87 @@ mod tests {
         // Expanded shadow pad outside expanded body must still NOT hit
         let exp_shadow = Point2::new(expanded.window_rect.x + 4.0, expanded.window_rect.y + 4.0);
         assert!(!expanded.contains_screen_hit_point(exp_shadow));
-
-        // Context menu bridge between core and menu must be a hit (zero dead zone)
-        let ctx = with_ctx.ctx_screen.expect("ctx screen rect");
-        let bridge_mid = Point2::new((ctx.x + ctx.w + dock.x) * 0.5, core_center.y);
-        assert!(
-            with_ctx.contains_screen_hit_point(bridge_mid),
-            "gap between core and context menu must have zero dead zone"
-        );
-        assert!(with_ctx.contains_screen_hit_point(ctx.center()));
-        // Transparent shadow pad outside context menu must NOT hit
-        let ctx_shadow = Point2::new(with_ctx.window_rect.x + 4.0, with_ctx.window_rect.y + 4.0);
-        assert!(!with_ctx.contains_screen_hit_point(ctx_shadow));
     }
 
     #[test]
-    fn four_corner_diagonal_paths_from_core_center_to_farthest_ctx_menu_items_have_zero_dead_zones() {
-        let mon = Rect2::new(0.0, 0.0, 1920.0, 1040.0);
+    fn ctx_menu_popup_rect_clamps_across_four_corners_user_repro_and_multi_monitor() {
+        let primary = Rect2::new(0.0, 0.0, 1920.0, 1040.0);
+        let left_neg = Rect2::new(-1920.0, 40.0, 1920.0, 1040.0);
+        let right_mon = Rect2::new(1920.0, 0.0, 2560.0, 1400.0);
+        let menu_sz = Size2::new(232.0, 228.0);
+        let pad = CTX_MENU_SHADOW_PAD;
         let idle = 70.0f32;
-        let m = CORNER_DOCK_MARGIN;
-        let corners = [
-            ("top_left", Point2::new(m, m)),
-            ("top_right", Point2::new(mon.w - idle - m, m)),
-            ("bottom_left", Point2::new(m, mon.h - idle - m)),
-            ("bottom_right", Point2::new(mon.w - idle - m, mon.h - idle - m)),
-        ];
 
-        for (label, dock) in corners {
-            let layout = compute_capsule_layout(
-                dock,
-                CapsuleLayoutRequest {
-                    idle_core_side: idle,
-                    capsule_w: idle,
-                    capsule_h: idle,
-                    expanded: false,
-                    ctx_menu_size: Some(Size2::new(220.0, 216.0)),
-                },
-                Some(mon),
-            );
-            let start = layout.core_local.center();
-            let ctx = layout.ctx_local.expect("ctx_local");
-            let targets = [
-                ("top_item", Point2::new(ctx.x + ctx.w * 0.5, ctx.y + 20.0)),
-                ("mid_item", ctx.center()),
-                ("bottom_item", Point2::new(ctx.x + ctx.w * 0.5, ctx.y + ctx.h - 20.0)),
-                ("facing_top_corner", Point2::new(if layout.direction.expand_left { ctx.x + ctx.w - 1.0 } else { ctx.x + 1.0 }, ctx.y + 1.0)),
-                ("facing_bot_corner", Point2::new(if layout.direction.expand_left { ctx.x + ctx.w - 1.0 } else { ctx.x + 1.0 }, ctx.y + ctx.h - 1.0)),
+        // 1. User's exact bottom-left repro coordinates (243, 907): expand_left=false, expand_up=true
+        let repro_layout = compute_capsule_layout(
+            Point2::new(243.0, 907.0),
+            CapsuleLayoutRequest {
+                idle_core_side: idle,
+                capsule_w: idle,
+                capsule_h: idle,
+                expanded: false,
+            },
+            Some(primary),
+        );
+        let repro_popup =
+            compute_ctx_menu_popup_rect(repro_layout.core_screen, menu_sz, pad, Some(primary));
+        let repro_vis = Rect2::new(
+            repro_popup.x + pad,
+            repro_popup.y + pad,
+            repro_popup.w - pad * 2.0,
+            repro_popup.h - pad * 2.0,
+        );
+        assert!((repro_vis.x - (243.0 + idle + CTX_MENU_GAP)).abs() < 0.01);
+        assert!((repro_vis.y + repro_vis.h - (907.0 + idle)).abs() < 0.01);
+        assert!(repro_vis.x >= primary.x && repro_vis.x + repro_vis.w <= primary.x + primary.w);
+        assert!(repro_vis.y >= primary.y && repro_vis.y + repro_vis.h <= primary.y + primary.h);
+
+        // 2. Multi-monitor (including negative-coordinate left monitor and high-res right monitor)
+        for (label, mon) in [
+            ("primary", primary),
+            ("left_negative", left_neg),
+            ("right_hi_res", right_mon),
+        ] {
+            let m = CORNER_DOCK_MARGIN;
+            let corners = [
+                ("tl", Point2::new(mon.x + m, mon.y + m), false, false),
+                ("tr", Point2::new(mon.x + mon.w - idle - m, mon.y + m), true, false),
+                ("bl", Point2::new(mon.x + m, mon.y + mon.h - idle - m), false, true),
+                (
+                    "br",
+                    Point2::new(mon.x + mon.w - idle - m, mon.y + mon.h - idle - m),
+                    true,
+                    true,
+                ),
             ];
-
-            for (tlabel, end) in targets {
-                for step in 0..=64 {
-                    let frac = (step as f32) / 64.0;
-                    let pt = Point2::new(
-                        start.x + (end.x - start.x) * frac,
-                        start.y + (end.y - start.y) * frac,
-                    );
-                    assert!(
-                        layout.contains_local_hit_point(pt),
-                        "{label}/{tlabel}: dead zone at step {step}/64 local=({:.2}, {:.2})",
-                        pt.x,
-                        pt.y
-                    );
+            for (clabel, dock, expect_left, expect_up) in corners {
+                let core = Rect2::new(dock.x, dock.y, idle, idle);
+                let popup = compute_ctx_menu_popup_rect(core, menu_sz, pad, Some(mon));
+                let vis = Rect2::new(
+                    popup.x + pad,
+                    popup.y + pad,
+                    popup.w - pad * 2.0,
+                    popup.h - pad * 2.0,
+                );
+                assert!(
+                    vis.x >= mon.x && vis.x + vis.w <= mon.x + mon.w,
+                    "{label}/{clabel}: popup x out of monitor work area"
+                );
+                assert!(
+                    vis.y >= mon.y && vis.y + vis.h <= mon.y + mon.h,
+                    "{label}/{clabel}: popup y out of monitor work area"
+                );
+                if expect_left {
+                    assert!(vis.x + vis.w <= core.x, "{label}/{clabel}: must open left");
+                } else {
+                    assert!(vis.x >= core.x + core.w, "{label}/{clabel}: must open right");
+                }
+                if expect_up {
+                    assert!(vis.y <= core.y, "{label}/{clabel}: must open upward");
+                } else {
+                    assert!(vis.y >= core.y, "{label}/{clabel}: must open downward");
                 }
             }
-
-            // Explicit non-facing transparent shadow pad must stay click-through
-            let outer_shadow = Point2::new(4.0, 4.0);
-            assert!(
-                !layout.contains_local_hit_point(outer_shadow),
-                "{label}: outer shadow pad must remain click-through"
-            );
         }
     }
 }

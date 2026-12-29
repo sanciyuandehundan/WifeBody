@@ -4,17 +4,11 @@
   let I18N = {};
   let DATA = null;
   let hovered = false;
-  let ctxOpen = false;
   let lastAvatarSig = "";
   let lastAvatarOpacity = -1;
   let lastReportedW = 0;
   let lastReportedH = 0;
   let lastReportedExpanded = false;
-  let lastReportedCtxOpen = false;
-  let lastReportedCtxW = 0;
-  let lastReportedCtxH = 0;
-  let measuredCtxW = 220;
-  let measuredCtxH = 216;
   let typingIdleTimer = null;
   let typingComposing = false;
   let voiceConfirmComposing = false;
@@ -91,7 +85,6 @@
   const elBtnVoiceCancel = document.getElementById("btnVoiceConfirmCancel");
   const elBtnStopSpeak = document.getElementById("btnStopSpeak");
   const elMirror = document.getElementById("measureMirror");
-  const elCtx = document.getElementById("ctxMenu");
   const elGhostBody = document.getElementById("ghostBody");
   const elRecapDrawer = document.getElementById("recapDrawer");
   const elRecapScroll = document.getElementById("recapScroll");
@@ -195,10 +188,6 @@
 
   function renderRecapDrawer() {
     const open = isRecapOpen();
-    const recapLbl = document.getElementById("ctxRecapLbl");
-    if (recapLbl) {
-      recapLbl.textContent = open ? t("spotlight.close_recap") : t("spotlight.open_recap");
-    }
     elRecapDrawer.classList.toggle("open", open);
     if (!open) {
       elRecapScroll.innerHTML = "";
@@ -669,14 +658,18 @@
         if (!initGl()) return;
       }
 
-      /* 1.0x CSS px backing store independent of DPR */
+      /* 1.0x CSS px backing store locked strictly to explicit CSS px dimensions (zero 100% stretch) */
       const cssW = Math.max(2, Math.round(window.innerWidth));
       const cssH = Math.max(2, Math.round(window.innerHeight));
-      if (cssW !== curW || cssH !== curH) {
+      const cssWStr = cssW + "px";
+      const cssHStr = cssH + "px";
+      if (cssW !== curW || cssH !== curH || targetCanvas.style.width !== cssWStr || targetCanvas.style.height !== cssHStr) {
         curW = cssW;
         curH = cssH;
         targetCanvas.width = cssW;
         targetCanvas.height = cssH;
+        targetCanvas.style.width = cssWStr;
+        targetCanvas.style.height = cssHStr;
         gl.viewport(0, 0, cssW, cssH);
       }
 
@@ -811,18 +804,17 @@
   const layout = {
     expandLeft: false,
     expandUp: false,
+    winW: 142,
+    winH: 142,
     coreX: 36,
     coreY: 36,
+    coreInsetRight: 36,
+    coreInsetBottom: 36,
     coreSize: 70,
     capsuleX: 36,
     capsuleY: 36,
     capsuleW: 70,
-    capsuleH: 70,
-    ctxOpen: false,
-    ctxX: 112,
-    ctxY: 36,
-    ctxW: 220,
-    ctxH: 216
+    capsuleH: 70
   };
 
   function currentIdleSide() {
@@ -830,24 +822,35 @@
     return av + 14;
   }
 
-  function applyDirectionalDomLayout() {
+  /* Derive live core origin from the invariant screen-anchored edge so mid-resize frames
+     before __wifeLayout arrives preserve exact 0.0 px screen-space core position in all 4 quadrants. */
+  function liveCoreOrigin() {
     const idleSide = currentIdleSide();
+    const liveW = Math.max(idleSide, Math.round(window.innerWidth || layout.winW || (idleSide + 72)));
+    const liveH = Math.max(idleSide, Math.round(window.innerHeight || layout.winH || (idleSide + 72)));
+    const coreX = layout.expandLeft
+      ? Math.max(0, liveW - layout.coreInsetRight - idleSide)
+      : layout.coreX;
+    const coreY = layout.expandUp
+      ? Math.max(0, liveH - layout.coreInsetBottom - idleSide)
+      : layout.coreY;
+    return { x: coreX, y: coreY, idleSide: idleSide };
+  }
+
+  function applyDirectionalDomLayout() {
+    const core = liveCoreOrigin();
+    const idleSide = core.idleSide;
     elCapsule.classList.toggle("expand-left", layout.expandLeft);
     elCapsule.classList.toggle("expand-up", layout.expandUp);
-    elCtx.classList.toggle("ctx-left", layout.expandLeft);
 
     const hasBody = elCapsule.classList.contains("has-body");
     const boxW = hasBody ? spring.domW : idleSide;
     const boxH = hasBody ? spring.domH : idleSide;
-    const anchorLeft = layout.expandLeft ? (layout.coreX + idleSide - boxW) : layout.coreX;
-    const anchorTop = layout.expandUp ? (layout.coreY + idleSide - boxH) : layout.coreY;
+    const anchorLeft = layout.expandLeft ? (core.x + idleSide - boxW) : core.x;
+    const anchorTop = layout.expandUp ? (core.y + idleSide - boxH) : core.y;
     if (elAnchor) {
       elAnchor.style.left = Math.round(anchorLeft) + "px";
       elAnchor.style.top = Math.round(anchorTop) + "px";
-    }
-    if (ctxOpen) {
-      elCtx.style.left = Math.round(layout.ctxX) + "px";
-      elCtx.style.top = Math.round(layout.ctxY) + "px";
     }
   }
 
@@ -855,19 +858,22 @@
     if (!next || typeof next !== "object") return;
     layout.expandLeft = Boolean(next.expand_left);
     layout.expandUp = Boolean(next.expand_up);
+    if (typeof next.win_w === "number" && isFinite(next.win_w)) layout.winW = next.win_w;
+    if (typeof next.win_h === "number" && isFinite(next.win_h)) layout.winH = next.win_h;
     if (typeof next.core_x === "number" && isFinite(next.core_x)) layout.coreX = next.core_x;
     if (typeof next.core_y === "number" && isFinite(next.core_y)) layout.coreY = next.core_y;
+    if (typeof next.core_inset_right === "number" && isFinite(next.core_inset_right)) {
+      layout.coreInsetRight = Math.max(0, next.core_inset_right);
+    }
+    if (typeof next.core_inset_bottom === "number" && isFinite(next.core_inset_bottom)) {
+      layout.coreInsetBottom = Math.max(0, next.core_inset_bottom);
+    }
     if (typeof next.core_size === "number" && isFinite(next.core_size)) layout.coreSize = next.core_size;
     if (typeof next.capsule_x === "number" && isFinite(next.capsule_x)) layout.capsuleX = next.capsule_x;
     if (typeof next.capsule_y === "number" && isFinite(next.capsule_y)) layout.capsuleY = next.capsule_y;
     if (typeof next.capsule_w === "number" && isFinite(next.capsule_w)) layout.capsuleW = next.capsule_w;
     if (typeof next.capsule_h === "number" && isFinite(next.capsule_h)) layout.capsuleH = next.capsule_h;
-    layout.ctxOpen = Boolean(next.ctx_open);
-    if (typeof next.ctx_x === "number" && isFinite(next.ctx_x)) layout.ctxX = next.ctx_x;
-    if (typeof next.ctx_y === "number" && isFinite(next.ctx_y)) layout.ctxY = next.ctx_y;
-    if (typeof next.ctx_w === "number" && isFinite(next.ctx_w)) layout.ctxW = next.ctx_w;
-    if (typeof next.ctx_h === "number" && isFinite(next.ctx_h)) layout.ctxH = next.ctx_h;
-    if (!isExpanded() && !elCapsule.classList.contains("has-body") && !ctxOpen && !next.ctx_open) {
+    if (!isExpanded() && !elCapsule.classList.contains("has-body")) {
       if (typeof next.capsule_w === "number" && isFinite(next.capsule_w)) {
         lastReportedW = Math.round(next.capsule_w);
       }
@@ -877,6 +883,7 @@
     }
     applyDirectionalDomLayout();
     measureTextBedRect();
+    renderCanvasSync();
     wake();
   }
 
@@ -894,18 +901,13 @@
 
   /* Native resize discipline: grow eagerly so the envelope is NEVER clipped,
      shrink lazily only when opts.forceShrink is true (after springs settle + 60 ms),
-     and immediately sync expanded/ctx_open flags so OS hit-testing stays tight. */
+     and immediately sync expanded flag so OS hit-testing stays tight. */
   function requestNativeResize(targetCapW, targetCapH, opts) {
     const forceShrink = Boolean(opts && opts.forceShrink);
     const reqW = Math.ceil(targetCapW);
     const reqH = Math.ceil(targetCapH);
     const hitExpanded = (opts && typeof opts.hitExpanded === "boolean") ? opts.hitExpanded : isExpanded();
-    const cW = ctxOpen ? measuredCtxW : 0;
-    const cH = ctxOpen ? measuredCtxH : 0;
-    const metaChanged =
-      hitExpanded !== lastReportedExpanded ||
-      ctxOpen !== lastReportedCtxOpen ||
-      (ctxOpen && (Math.abs(cW - lastReportedCtxW) >= 2 || Math.abs(cH - lastReportedCtxH) >= 2));
+    const metaChanged = hitExpanded !== lastReportedExpanded;
 
     if (forceShrink) {
       const sizeChanged =
@@ -916,17 +918,11 @@
         lastReportedW = reqW;
         lastReportedH = reqH;
         lastReportedExpanded = hitExpanded;
-        lastReportedCtxOpen = ctxOpen;
-        lastReportedCtxW = cW;
-        lastReportedCtxH = cH;
         post({
           type: "resize_capsule",
           width: reqW,
           height: reqH,
-          expanded: hitExpanded,
-          ctx_open: ctxOpen,
-          ctx_w: cW,
-          ctx_h: cH
+          expanded: hitExpanded
         });
       }
       return;
@@ -939,17 +935,11 @@
       lastReportedW = growW;
       lastReportedH = growH;
       lastReportedExpanded = hitExpanded;
-      lastReportedCtxOpen = ctxOpen;
-      lastReportedCtxW = cW;
-      lastReportedCtxH = cH;
       post({
         type: "resize_capsule",
         width: growW,
         height: growH,
-        expanded: hitExpanded,
-        ctx_open: ctxOpen,
-        ctx_w: cW,
-        ctx_h: cH
+        expanded: hitExpanded
       });
     }
   }
@@ -1008,12 +998,12 @@
       } else if (!elCapsule.classList.contains("has-body")) {
         setCapsuleDomSizeOnce(idleSide, idleSide);
         applyDirectionalDomLayout();
-        if (ctxOpen || lastReportedW === 0 || lastReportedH === 0) {
+        if (lastReportedW === 0 || lastReportedH === 0) {
           requestNativeResize(idleSide, idleSide, { forceShrink: true, hitExpanded: false });
         } else if (idleSide > lastReportedW + 1 || idleSide > lastReportedH + 1) {
           spring.collapsePendingShrinkAt = 0;
           requestNativeResize(idleSide, idleSide, { forceShrink: true, hitExpanded: false });
-        } else if (idleSide < lastReportedW - 1 || idleSide < lastReportedH - 1 || lastReportedCtxOpen || lastReportedExpanded) {
+        } else if (idleSide < lastReportedW - 1 || idleSide < lastReportedH - 1 || lastReportedExpanded) {
           if (spring.collapsePendingShrinkAt === 0) {
             spring.collapsePendingShrinkAt = now + SHRINK_SETTLE_GRACE_MS;
           }
@@ -1334,7 +1324,6 @@
       requestNativeResize(spring.tw, spring.th, { forceShrink: true, hitExpanded: false });
     }
 
-    /* Update avatar opacity ONLY when delta > 0.004; resting portrait floor 0.55 */
     const resting = Boolean(DATA && !DATA.awake);
     const portraitFloor = resting ? 0.55 : 0.32;
     const coreMediaOp = Math.min(1.0, Math.max(portraitFloor, spring.op + (1.0 - spring.op) * 0.36));
@@ -1343,22 +1332,29 @@
       elAvatarFrame.style.opacity = coreMediaOp.toFixed(3);
     }
 
+    seaEngine.render(buildSeaRenderState(dt));
+
+    scheduleNextFrame(frameStart);
+  }
+
+  function buildSeaRenderState(dtSec) {
+    const resting = Boolean(DATA && !DATA.awake);
     const shadowPad = (DATA && DATA.shadow_pad) || 36;
     const avSize = (DATA && DATA.appearance && DATA.appearance.avatar_size) || 56;
     const blurPx = (DATA && DATA.appearance && DATA.appearance.glass_blur) || 24;
     const blurNorm = Math.max(0, Math.min(1, (blurPx - 8) / 28));
     const capPad = 7;
-    const idleSide = avSize + capPad * 2;
-    const coreX0 = layout.coreX;
-    const coreY0 = layout.coreY;
+    const core = liveCoreOrigin();
+    const idleSide = core.idleSide;
+    const coreX0 = core.x;
+    const coreY0 = core.y;
     const boxMinX = layout.expandLeft ? (coreX0 + idleSide - spring.w) : coreX0;
     const boxMaxX = layout.expandLeft ? (coreX0 + idleSide) : (coreX0 + spring.w);
     const boxMinY = layout.expandUp ? (coreY0 + idleSide - spring.h) : coreY0;
     const boxMaxY = layout.expandUp ? (coreY0 + idleSide) : (coreY0 + spring.h);
     const isListening = Boolean(DATA && DATA.live && (DATA.live.is_listening || DATA.live.pending_voice));
-
-    seaEngine.render({
-      dtSec: dt,
+    return {
+      dtSec: dtSec,
       coreX: coreX0 + capPad + avSize * 0.5,
       coreY: coreY0 + capPad + avSize * 0.5,
       boxMinX: boxMinX,
@@ -1378,9 +1374,12 @@
       textReveal: spring.textReveal,
       textRect: spring.textRect,
       resting: resting
-    });
+    };
+  }
 
-    scheduleNextFrame(frameStart);
+  function renderCanvasSync() {
+    if (document.hidden) return;
+    seaEngine.render(buildSeaRenderState(0.002));
   }
 
   function clearTypingIdleTimer() {
@@ -1514,7 +1513,6 @@
     elCapsule.classList.toggle("is-repositioning", Boolean(L.reposition_mode));
     if (L.effective_click_through) {
       hovered = false;
-      closeCtxMenu();
       if (localRecapOpen) {
         localRecapOpen = false;
         clearRecapIdleTimer();
@@ -1594,58 +1592,8 @@
     }
     updateSendPillState();
 
-    // Context menu labels (honest stateful toggles)
-    document.getElementById("ctxTypeLbl").textContent = L.typing_open ? t("spotlight.close_typing") : t("spotlight.open_typing");
-    const hkTypeRaw = typeof L.hotkey_type_focus === "string" ? L.hotkey_type_focus.trim() : "Alt+Space";
-    const hkTypeBadge = document.getElementById("ctxHotkeyBadge");
-    if (hkTypeBadge) {
-      hkTypeBadge.textContent = hkTypeRaw.toUpperCase();
-      hkTypeBadge.style.display = hkTypeRaw ? "" : "none";
-    }
-    const recapLbl = document.getElementById("ctxRecapLbl");
-    if (recapLbl) recapLbl.textContent = isRecapOpen() ? t("spotlight.close_recap") : t("spotlight.open_recap");
-    const hkRecapRaw = typeof L.hotkey_toggle_recap === "string" ? L.hotkey_toggle_recap.trim() : "Alt+R";
-    const recapBadge = document.getElementById("ctxRecapBadge");
-    if (recapBadge) {
-      recapBadge.textContent = hkRecapRaw.toUpperCase();
-      recapBadge.style.display = hkRecapRaw ? "" : "none";
-    }
-    document.getElementById("ctxThoughtLbl").textContent = L.show_thought ? t("spotlight.hide_thought") : t("spotlight.show_thought");
-    document.getElementById("ctxWakeLbl").textContent = DATA.awake ? t("main.let_her_rest") : t("main.wake_her");
-    document.getElementById("ctxSettingsLbl").textContent = t("modal.ctx_all_settings");
-
     renderRecapDrawer();
     computeTargetGeometry();
-    wake();
-  }
-
-  function closeCtxMenu() {
-    if (!ctxOpen) return;
-    ctxOpen = false;
-    elCtx.classList.remove("open");
-    const expanded = isExpanded();
-    requestNativeResize(spring.tw, spring.th, { forceShrink: !expanded, hitExpanded: expanded });
-    wake();
-  }
-
-  function openCtxMenu() {
-    if (isGhostPassthrough()) return;
-    ctxOpen = true;
-    elCtx.classList.toggle("ctx-left", layout.expandLeft);
-    elCtx.style.visibility = "hidden";
-    elCtx.classList.add("open");
-    const rect = elCtx.getBoundingClientRect();
-    measuredCtxW = Math.max(214, Math.ceil(rect.width || 220));
-    measuredCtxH = Math.max(120, Math.ceil(rect.height || 216));
-    elCtx.style.visibility = "";
-
-    const idleSide = currentIdleSide();
-    const gap = 6;
-    layout.ctxX = layout.expandLeft ? (layout.coreX - gap - measuredCtxW) : (layout.coreX + idleSide + gap);
-    layout.ctxY = layout.expandUp ? (layout.coreY + idleSide - measuredCtxH) : layout.coreY;
-    applyDirectionalDomLayout();
-    const expanded = isExpanded();
-    requestNativeResize(spring.tw, spring.th, { forceShrink: !expanded, hitExpanded: expanded });
     wake();
   }
 
@@ -1654,7 +1602,7 @@
   elCapsule.addEventListener("pointerdown", function (e) {
     if (e.button !== 0 || isGhostPassthrough()) return;
     if (e.target.closest("button, input, textarea")) return;
-    closeCtxMenu();
+    post({ type: "close_ctx_menu" });
     if (DATA && DATA.live && DATA.live.reposition_mode) {
       ptrDown = null;
       post({ type: "drag_capsule" });
@@ -1707,26 +1655,7 @@
       post({ type: "set_reposition_mode", active: false });
       return;
     }
-    if (ctxOpen) closeCtxMenu();
-    else openCtxMenu();
-  });
-
-  window.addEventListener("click", function (e) {
-    if (ctxOpen && !e.target.closest("#ctxMenu") && !e.target.closest("#avatarWrap") && !e.target.closest("#ghostBody")) {
-      closeCtxMenu();
-    }
-  });
-
-  elCtx.addEventListener("click", function (e) {
-    const btn = e.target.closest(".ctx-item");
-    if (!btn) return;
-    const act = btn.dataset.act;
-    closeCtxMenu();
-    if (act === "type") post({ type: "set_capsule_typing", open: !(DATA && DATA.live && DATA.live.typing_open) });
-    else if (act === "recap") setRecapOpen(!isRecapOpen());
-    else if (act === "thought") post({ type: "toggle_thought" });
-    else if (act === "wake") post({ type: "toggle_wake" });
-    else if (act === "settings") post({ type: "open_modal", mode: "settings", tab: "character" });
+    post({ type: "toggle_ctx_menu" });
   });
 
   elBtnStopSpeak.addEventListener("click", function (e) {
@@ -1842,26 +1771,25 @@
   });
 
   window.addEventListener("resize", function () {
+    applyDirectionalDomLayout();
     if (elCapsule.classList.contains("has-body")) {
       measureTextBedRect();
     }
+    renderCanvasSync();
     wake();
   });
 
   window.addEventListener("blur", function () {
     ptrDown = null;
     hovered = false;
-    closeCtxMenu();
-    if (isRecapOpen()) {
+    if (!hostRecapData() && localRecapOpen) {
       setRecapOpen(false);
     }
   });
 
   window.addEventListener("keydown", function (e) {
     if (e.key === "Escape") {
-      if (ctxOpen) {
-        closeCtxMenu();
-      } else if (isRecapOpen()) {
+      if (isRecapOpen()) {
         setRecapOpen(false);
       } else if (DATA && DATA.live.reposition_mode) {
         post({ type: "set_reposition_mode", active: false });

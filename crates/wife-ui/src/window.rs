@@ -12,12 +12,14 @@
 
 use crate::hotkeys::{resolve_recap_hotkey, HotkeyCallback, HotkeyManager, DEFAULT_HOTKEY_TOGGLE_RECAP};
 use crate::ipc::{
-    build_capsule_snapshot, build_modal_snapshot, current_dark_mode, handle_ui_command,
-    push_json_to_webview, UiCommand,
+    build_capsule_snapshot, build_ctx_menu_snapshot, build_modal_snapshot, current_dark_mode,
+    handle_ui_command, push_json_to_webview, UiCommand,
 };
 use crate::spotlight::{
-    clamp_capsule_to_work_area, compute_capsule_layout, rescale_capsule_for_dpi,
-    CapsuleLayoutRequest, CapsuleWindowLayout, Point2, Rect2, Size2, SPOTLIGHT_WINDOW_TITLE,
+    clamp_capsule_to_work_area, compute_capsule_layout, compute_ctx_menu_popup_rect,
+    rescale_capsule_for_dpi, CapsuleLayoutRequest, CapsuleWindowLayout, Point2, Rect2, Size2,
+    CTX_MENU_DEFAULT_HEIGHT, CTX_MENU_DEFAULT_WIDTH, CTX_MENU_SHADOW_PAD, CTX_MENU_WINDOW_TITLE,
+    SPOTLIGHT_WINDOW_TITLE,
 };
 use crate::state::WifeUiState;
 use crate::theme::load_tao_icon_for_theme;
@@ -48,6 +50,8 @@ use wry::WebViewBuilderExtWindows;
 const THEME_CSS: &str = include_str!("../assets/theme.css");
 const CAPSULE_HTML_TPL: &str = include_str!("../assets/capsule.html");
 const CAPSULE_JS: &str = include_str!("../assets/capsule.js");
+const CTX_MENU_HTML_TPL: &str = include_str!("../assets/ctx_menu.html");
+const CTX_MENU_JS: &str = include_str!("../assets/ctx_menu.js");
 const MODAL_HTML_TPL: &str = include_str!("../assets/modal.html");
 const MODAL_JS: &str = include_str!("../assets/modal.js");
 
@@ -64,6 +68,7 @@ enum UiEvent {
     },
     HitboxChanged(bool),
     DragFinished,
+    ReapplyAfterDpiChange,
     Tick,
 }
 
@@ -71,6 +76,13 @@ fn assemble_capsule_html() -> Vec<u8> {
     CAPSULE_HTML_TPL
         .replace("__WIFE_THEME_CSS__", THEME_CSS)
         .replace("__WIFE_CAPSULE_JS__", CAPSULE_JS)
+        .into_bytes()
+}
+
+fn assemble_ctx_menu_html() -> Vec<u8> {
+    CTX_MENU_HTML_TPL
+        .replace("__WIFE_THEME_CSS__", THEME_CSS)
+        .replace("__WIFE_CTX_MENU_JS__", CTX_MENU_JS)
         .into_bytes()
 }
 
@@ -678,6 +690,46 @@ fn focus_native_window(window: &Window) {
     window.set_focus();
 }
 
+/// Snapshot of OS foreground/focus ownership relative to a top-level host window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowFocusSnapshot {
+    host_is_foreground: bool,
+    focus_is_host_or_child: bool,
+}
+
+/// Returns `true` when focus still belongs to the host window or one of its child HWNDs
+/// (such as WebView2 `Chrome_WidgetWin_*`), meaning `WM_KILLFOCUS` -> `WindowEvent::Focused(false)`
+/// is an internal child-focus transfer rather than real focus loss.
+const fn is_host_or_child_still_focused(snap: WindowFocusSnapshot) -> bool {
+    snap.host_is_foreground || snap.focus_is_host_or_child
+}
+
+#[cfg(windows)]
+fn is_window_or_child_focused(window: &Window) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsChild};
+
+    let hwnd = window.hwnd() as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        let focus = GetFocus();
+        is_host_or_child_still_focused(WindowFocusSnapshot {
+            host_is_foreground: fg == hwnd || (!fg.is_null() && IsChild(hwnd, fg) != 0),
+            focus_is_host_or_child: !focus.is_null()
+                && (focus == hwnd || IsChild(hwnd, focus) != 0),
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn is_window_or_child_focused(_window: &Window) -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ClickThroughInputs {
     ghost: bool,
@@ -1050,7 +1102,33 @@ fn detect_hardware_igpu_luid() -> Option<GpuAdapterLuid> {
     None
 }
 
-fn monitor_work_area_logical(mon: &tao::monitor::MonitorHandle) -> Rect2 {
+/// Physical virtual-screen monitor work area (`rcWork` in device pixels) paired with its scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorWorkArea {
+    pub phys: Rect2,
+    pub scale: f64,
+}
+
+impl MonitorWorkArea {
+    /// Projects this monitor's physical work area into logical coordinates at `target_scale`.
+    /// Projecting all monitors at a single uniform `target_scale` preserves strict disjointness
+    /// across mixed-DPI multi-monitor layouts.
+    pub fn logical_at_scale(self, target_scale: f64) -> Rect2 {
+        let s = if target_scale.is_finite() {
+            target_scale.max(0.5)
+        } else {
+            1.0
+        };
+        Rect2::new(
+            (self.phys.x as f64 / s) as f32,
+            (self.phys.y as f64 / s) as f32,
+            (self.phys.w as f64 / s) as f32,
+            (self.phys.h as f64 / s) as f32,
+        )
+    }
+}
+
+fn monitor_work_area_phys(mon: &tao::monitor::MonitorHandle) -> MonitorWorkArea {
     let scale = mon.scale_factor().max(0.5);
     #[cfg(windows)]
     {
@@ -1062,43 +1140,87 @@ fn monitor_work_area_logical(mon: &tao::monitor::MonitorHandle) -> Rect2 {
             info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
                 let rc = info.rcWork;
-                let w = (rc.right - rc.left).max(1) as f64;
-                let h = (rc.bottom - rc.top).max(1) as f64;
-                return Rect2::new(
-                    (rc.left as f64 / scale) as f32,
-                    (rc.top as f64 / scale) as f32,
-                    (w / scale) as f32,
-                    (h / scale) as f32,
-                );
+                let w = (rc.right - rc.left).max(1) as f32;
+                let h = (rc.bottom - rc.top).max(1) as f32;
+                return MonitorWorkArea {
+                    phys: Rect2::new(rc.left as f32, rc.top as f32, w, h),
+                    scale,
+                };
             }
         }
     }
     let pos = mon.position();
     let sz = mon.size();
-    Rect2::new(
-        (pos.x as f64 / scale) as f32,
-        (pos.y as f64 / scale) as f32,
-        (sz.width as f64 / scale) as f32,
-        (sz.height as f64 / scale) as f32,
-    )
+    MonitorWorkArea {
+        phys: Rect2::new(
+            pos.x as f32,
+            pos.y as f32,
+            sz.width.max(1) as f32,
+            sz.height.max(1) as f32,
+        ),
+        scale,
+    }
 }
 
-fn available_monitor_work_areas(window: &Window) -> Vec<Rect2> {
-    let mut areas: Vec<Rect2> = window
+fn monitor_work_area_logical(mon: &tao::monitor::MonitorHandle) -> Rect2 {
+    let m = monitor_work_area_phys(mon);
+    m.logical_at_scale(m.scale)
+}
+
+fn available_monitor_work_areas_phys(window: &Window) -> Vec<MonitorWorkArea> {
+    let mut areas: Vec<MonitorWorkArea> = window
         .available_monitors()
-        .map(|m| monitor_work_area_logical(&m))
+        .map(|m| monitor_work_area_phys(&m))
         .collect();
     if areas.is_empty() {
         if let Some(m) = window.current_monitor().or_else(|| window.primary_monitor()) {
-            areas.push(monitor_work_area_logical(&m));
+            areas.push(monitor_work_area_phys(&m));
         }
     }
     areas
 }
 
+fn available_monitor_work_areas_at_scale(window: &Window, target_scale: f64) -> Vec<Rect2> {
+    available_monitor_work_areas_phys(window)
+        .into_iter()
+        .map(|m| m.logical_at_scale(target_scale))
+        .collect()
+}
+
 fn monitor_logical_bounds(window: &Window) -> Option<Rect2> {
     let mon = window.current_monitor().or_else(|| window.primary_monitor())?;
     Some(monitor_work_area_logical(&mon))
+}
+
+fn monitor_logical_bounds_at_scale(window: &Window, target_scale: f64) -> Option<Rect2> {
+    let mon = window.current_monitor().or_else(|| window.primary_monitor())?;
+    Some(monitor_work_area_phys(&mon).logical_at_scale(target_scale))
+}
+
+/// Resolves the target monitor work area for `logical_rect` (expressed in `target_scale`
+/// logical coordinates) by hit-testing its physical center against disjoint physical monitor
+/// `rcWork` rects, then projecting the matched monitor into `target_scale` logical space.
+pub fn resolve_monitor_logical_for_rect(
+    logical_rect: Rect2,
+    target_scale: f64,
+    monitors: &[MonitorWorkArea],
+) -> Option<Rect2> {
+    let s = if target_scale.is_finite() {
+        target_scale.max(0.5)
+    } else {
+        1.0
+    };
+    let phys_monitors: Vec<Rect2> = monitors.iter().map(|m| m.phys).collect();
+    let center = logical_rect.center();
+    let phys_pt = Point2::new((center.x as f64 * s) as f32, (center.y as f64 * s) as f32);
+    let matched_phys = monitor_containing_point(phys_pt, &phys_monitors)?;
+    Some(
+        MonitorWorkArea {
+            phys: matched_phys,
+            scale: s,
+        }
+        .logical_at_scale(s),
+    )
 }
 
 /// Selects the monitor work-area rect in `monitors` containing `point` (or the nearest valid
@@ -1154,70 +1276,34 @@ pub fn monitor_containing_point(point: Point2, monitors: &[Rect2]) -> Option<Rec
     Some(best)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CapsuleResizeMeta {
     expanded: Option<bool>,
-    ctx_open: bool,
-    ctx_size: Option<Size2>,
 }
 
 fn parse_capsule_resize_meta(raw: &str) -> CapsuleResizeMeta {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return CapsuleResizeMeta {
-            expanded: None,
-            ctx_open: false,
-            ctx_size: None,
-        };
+        return CapsuleResizeMeta { expanded: None };
     };
     let expanded = val.get("expanded").and_then(Value::as_bool);
-    let ctx_open = val
-        .get("ctx_open")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let ctx_size = if ctx_open {
-        let cw = val
-            .get("ctx_w")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32)
-            .unwrap_or(220.0)
-            .clamp(120.0, 420.0);
-        let ch = val
-            .get("ctx_h")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32)
-            .unwrap_or(216.0)
-            .clamp(80.0, 420.0);
-        Some(Size2::new(cw, ch))
-    } else {
-        None
-    };
-    CapsuleResizeMeta {
-        expanded,
-        ctx_open,
-        ctx_size,
-    }
+    CapsuleResizeMeta { expanded }
 }
 
 fn capsule_layout_to_json(layout: &CapsuleWindowLayout) -> Value {
-    let (ctx_open, ctx_x, ctx_y, ctx_w, ctx_h) = match layout.ctx_local {
-        Some(c) => (true, c.x, c.y, c.w, c.h),
-        None => (false, 0.0, 0.0, 0.0, 0.0),
-    };
     json!({
         "expand_left": layout.direction.expand_left,
         "expand_up": layout.direction.expand_up,
+        "win_w": layout.window_rect.w,
+        "win_h": layout.window_rect.h,
         "core_x": layout.core_local.x,
         "core_y": layout.core_local.y,
+        "core_inset_right": layout.core_inset_right(),
+        "core_inset_bottom": layout.core_inset_bottom(),
         "core_size": layout.core_local.w,
         "capsule_x": layout.capsule_local.x,
         "capsule_y": layout.capsule_local.y,
         "capsule_w": layout.capsule_local.w,
         "capsule_h": layout.capsule_local.h,
-        "ctx_open": ctx_open,
-        "ctx_x": ctx_x,
-        "ctx_y": ctx_y,
-        "ctx_w": ctx_w,
-        "ctx_h": ctx_h,
     })
 }
 
@@ -1231,9 +1317,220 @@ fn push_capsule_layout(wv: &Option<wry::WebView>, layout: &CapsuleWindowLayout) 
     ));
 }
 
-fn set_capsule_window_bounds(window: &Window, next: Rect2, prev: &mut Rect2) -> bool {
-    let size_changed = (next.w - prev.w).abs() >= 1.0 || (next.h - prev.h).abs() >= 1.0;
-    let pos_changed = (next.x - prev.x).abs() >= 1.0 || (next.y - prev.y).abs() >= 1.0;
+const CTX_BLUR_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(200);
+const CTX_FOCUS_GRACE: Duration = Duration::from_millis(120);
+
+/// Physical screen-pixel window bounds used to diff native `SetWindowPos` updates across DPI changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PhysicalWindowBounds {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+fn compute_physical_window_bounds(logical: Rect2, scale: f64) -> PhysicalWindowBounds {
+    let s = if scale.is_finite() {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    PhysicalWindowBounds {
+        x: (logical.x as f64 * s).round() as i32,
+        y: (logical.y as f64 * s).round() as i32,
+        w: (logical.w as f64 * s).round().max(1.0) as i32,
+        h: (logical.h as f64 * s).round().max(1.0) as i32,
+    }
+}
+
+/// Composes deferred post-`WM_DPICHANGED` bounds reapplication so `SetWindowPos` runs strictly
+/// AFTER `tao-0.38.0`'s post-callback `SetWindowPos(suggested_rect)` completes.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct PendingDpiReapply {
+    capsule_transition: Option<(f32, f32)>,
+    ctx_reposition: bool,
+}
+
+impl PendingDpiReapply {
+    /// Records a capsule `ScaleFactorChanged` event. Skips `rescale_capsule_for_dpi` while
+    /// `drag_active` is true to prevent double-scaling `anchor_pos` across a mixed-DPI seam.
+    fn record_capsule_scale_change(
+        &mut self,
+        old_scale: f32,
+        next_scale: f32,
+        drag_active: bool,
+    ) -> bool {
+        if drag_active {
+            return false;
+        }
+        let base_old = self.capsule_transition.map_or(old_scale, |(o, _)| o);
+        self.capsule_transition = Some((base_old, next_scale));
+        true
+    }
+
+    fn record_ctx_scale_change(&mut self, ctx_open: bool) -> bool {
+        if ctx_open {
+            self.ctx_reposition = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.capsule_transition.is_some() || self.ctx_reposition
+    }
+
+    fn take_capsule_transition(&mut self) -> Option<(f32, f32)> {
+        self.capsule_transition.take()
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
+#[cfg(windows)]
+unsafe fn read_window_phys_bounds(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Option<PhysicalWindowBounds> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetWindowRect(hwnd, &mut rc) != 0 {
+        Some(PhysicalWindowBounds {
+            x: rc.left,
+            y: rc.top,
+            w: (rc.right - rc.left).max(1),
+            h: (rc.bottom - rc.top).max(1),
+        })
+    } else {
+        None
+    }
+}
+
+/// Pure-Rust state machine for the dedicated right-click context menu popup window.
+#[derive(Debug, Clone)]
+struct CtxMenuState {
+    open: bool,
+    was_focused: bool,
+    opened_at: Option<Instant>,
+    last_blur_closed_at: Option<Instant>,
+    menu_size: Size2,
+    applied_phys_bounds: Option<PhysicalWindowBounds>,
+}
+
+impl CtxMenuState {
+    fn new() -> Self {
+        Self {
+            open: false,
+            was_focused: false,
+            opened_at: None,
+            last_blur_closed_at: None,
+            menu_size: Size2::new(CTX_MENU_DEFAULT_WIDTH, CTX_MENU_DEFAULT_HEIGHT),
+            applied_phys_bounds: None,
+        }
+    }
+
+    fn invalidate_bounds(&mut self) {
+        self.applied_phys_bounds = None;
+    }
+
+    /// Toggles popup visibility on right-click. Suppresses immediate reopen if the popup
+    /// JUST closed on focus loss because the user right-clicked the orb to dismiss it.
+    fn toggle_requested(&mut self, now: Instant) -> bool {
+        if self.open {
+            self.close_explicit();
+            return false;
+        }
+        if self
+            .last_blur_closed_at
+            .is_some_and(|t| now.saturating_duration_since(t) <= CTX_BLUR_TOGGLE_DEBOUNCE)
+        {
+            self.last_blur_closed_at = None;
+            return false;
+        }
+        self.open = true;
+        self.was_focused = false;
+        self.opened_at = Some(now);
+        self.last_blur_closed_at = None;
+        true
+    }
+
+    /// Handles popup window focus changes. Returns `true` when focus loss dismissed the popup.
+    fn on_focus_changed(&mut self, focused: bool, now: Instant) -> bool {
+        if focused {
+            self.was_focused = true;
+            return false;
+        }
+        if self.open
+            && (self.was_focused
+                || self
+                    .opened_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= CTX_FOCUS_GRACE))
+        {
+            self.open = false;
+            self.was_focused = false;
+            self.opened_at = None;
+            self.last_blur_closed_at = Some(now);
+            return true;
+        }
+        false
+    }
+
+    /// Dismisses the popup immediately on confirmed external focus loss (recording debounce timestamp).
+    fn dismiss_on_external_blur(&mut self, now: Instant) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.open = false;
+        self.was_focused = false;
+        self.opened_at = None;
+        self.last_blur_closed_at = Some(now);
+        true
+    }
+
+    /// Explicitly dismisses the popup (menu click, Esc, left-click/drag, ghost mode, quit).
+    fn close_explicit(&mut self) -> bool {
+        let was_open = self.open;
+        self.open = false;
+        self.was_focused = false;
+        self.opened_at = None;
+        self.last_blur_closed_at = None;
+        was_open
+    }
+
+    fn update_size(&mut self, width: f32, height: f32) -> bool {
+        let next = Size2::new(width.clamp(160.0, 420.0), height.clamp(100.0, 420.0));
+        if (next.w - self.menu_size.w).abs() >= 1.0 || (next.h - self.menu_size.h).abs() >= 1.0 {
+            self.menu_size = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn set_native_window_bounds(
+    window: &Window,
+    next: Rect2,
+    target_scale: f64,
+    prev_phys: &mut Option<PhysicalWindowBounds>,
+) -> bool {
+    let next_phys = compute_physical_window_bounds(next, target_scale);
+    let (pos_changed, size_changed) = match *prev_phys {
+        Some(old) => (
+            old.x != next_phys.x || old.y != next_phys.y,
+            old.w != next_phys.w || old.h != next_phys.h,
+        ),
+        None => (true, true),
+    };
     if !size_changed && !pos_changed {
         return false;
     }
@@ -1245,11 +1542,6 @@ fn set_capsule_window_bounds(window: &Window, next: Rect2, prev: &mut Rect2) -> 
         };
         let hwnd = window.hwnd() as HWND;
         if !hwnd.is_null() {
-            let scale = window.scale_factor().max(0.5);
-            let px = (next.x as f64 * scale).round() as i32;
-            let py = (next.y as f64 * scale).round() as i32;
-            let pw = (next.w as f64 * scale).round().max(1.0) as i32;
-            let ph = (next.h as f64 * scale).round().max(1.0) as i32;
             let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
             if !pos_changed {
                 flags |= SWP_NOMOVE;
@@ -1258,8 +1550,36 @@ fn set_capsule_window_bounds(window: &Window, next: Rect2, prev: &mut Rect2) -> 
                 flags |= SWP_NOSIZE;
             }
             unsafe {
-                SetWindowPos(hwnd, std::ptr::null_mut(), px, py, pw, ph, flags);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    next_phys.x,
+                    next_phys.y,
+                    next_phys.w,
+                    next_phys.h,
+                    flags,
+                );
+                // If crossing a mixed-DPI monitor seam fired synchronous WM_DPICHANGED and
+                // tao overwrote the HWND with Windows's suggested_rect, immediately issue one
+                // corrective SetWindowPos on the target monitor and cache the true GetWindowRect.
+                let actual = read_window_phys_bounds(hwnd);
+                if actual.is_some_and(|a| a != next_phys) {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        next_phys.x,
+                        next_phys.y,
+                        next_phys.w,
+                        next_phys.h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    *prev_phys = read_window_phys_bounds(hwnd);
+                } else {
+                    *prev_phys = actual.or(Some(next_phys));
+                }
             }
+        } else {
+            *prev_phys = None;
         }
     }
     #[cfg(not(windows))]
@@ -1270,8 +1590,8 @@ fn set_capsule_window_bounds(window: &Window, next: Rect2, prev: &mut Rect2) -> 
         if pos_changed {
             window.set_outer_position(LogicalPosition::new(next.x as f64, next.y as f64));
         }
+        *prev_phys = Some(next_phys);
     }
-    *prev = next;
     true
 }
 
@@ -1288,6 +1608,7 @@ struct CapsuleHitState {
 
 struct CapsuleWindowController {
     bounds: Rect2,
+    applied_phys_bounds: Option<PhysicalWindowBounds>,
     scale: f32,
     monitor_areas: Vec<Rect2>,
     layout: CapsuleWindowLayout,
@@ -1344,7 +1665,12 @@ impl CapsuleWindowController {
         wv: &Option<wry::WebView>,
         dpi_transition: Option<(f32, f32)>,
     ) {
-        let monitors = available_monitor_work_areas(cw);
+        let scale = cw.scale_factor().max(0.5);
+        let phys_monitors = available_monitor_work_areas_phys(cw);
+        let monitors: Vec<Rect2> = phys_monitors
+            .iter()
+            .map(|m| m.logical_at_scale(scale))
+            .collect();
         let (anchor, idle_side) = {
             let mut st = state.lock();
             let idle_sz = st.spotlight.idle_core_size();
@@ -1363,10 +1689,12 @@ impl CapsuleWindowController {
             (st.spotlight.anchor_pos, idle_sz.w)
         };
         sync_request_for_idle_side(&mut self.req, idle_side);
-        let target_mon =
-            monitor_containing_point(anchor, &monitors).or_else(|| monitor_logical_bounds(cw));
+        let core_rect = Rect2::new(anchor.x, anchor.y, idle_side, idle_side);
+        let target_mon = resolve_monitor_logical_for_rect(core_rect, scale, &phys_monitors)
+            .or_else(|| monitor_logical_bounds_at_scale(cw, scale));
         let next_layout = compute_capsule_layout(anchor, self.req, target_mon);
-        set_capsule_window_bounds(cw, next_layout.window_rect, &mut self.bounds);
+        set_native_window_bounds(cw, next_layout.window_rect, scale, &mut self.applied_phys_bounds);
+        self.bounds = next_layout.window_rect;
         self.layout = next_layout;
         if !monitors.is_empty() {
             self.monitor_areas = monitors;
@@ -1387,6 +1715,7 @@ impl CapsuleWindowController {
         let ly = (phys_y as f64 / scale) as f32;
         self.bounds.x = lx;
         self.bounds.y = ly;
+        self.applied_phys_bounds = None;
         {
             let mut hs = self.hit_state.lock();
             hs.win_phys_origin = (phys_x, phys_y);
@@ -1395,7 +1724,7 @@ impl CapsuleWindowController {
         // Only genuine user drags may update the stationary docked corner anchor;
         // programmatic window moves from right-click or expansion NEVER overwrite `anchor_pos`.
         if self.drag_active {
-            let monitors = available_monitor_work_areas(cw);
+            let monitors = available_monitor_work_areas_at_scale(cw, scale);
             let new_core = Point2::new(lx + self.layout.core_local.x, ly + self.layout.core_local.y);
             let mut st = state.lock();
             let idle_sz = st.spotlight.idle_core_size();
@@ -1417,7 +1746,8 @@ impl CapsuleWindowController {
             return;
         }
         self.drag_active = false;
-        let monitors = available_monitor_work_areas(cw);
+        let scale = cw.scale_factor().max(0.5);
+        let monitors = available_monitor_work_areas_at_scale(cw, scale);
         {
             let mut st = state.lock();
             if !monitors.is_empty() {
@@ -1511,7 +1841,6 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
         capsule_w: idle_cap_side,
         capsule_h: idle_cap_side,
         expanded: false,
-        ctx_menu_size: None,
     };
     let init_layout = compute_capsule_layout(initial_anchor, init_req, None);
     let init_bounds = init_layout.window_rect;
@@ -1544,7 +1873,43 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
         state.lock().spotlight.apply_capture_exclusion(hwnd);
     }
 
-    // Window 2: On-Demand Borderless Transparent Calm Liquid-Glass Modal (hidden when models ready!)
+    // Window 2: Pre-warmed hidden dedicated Right-Click Context Menu Popup (zero capsule resize!)
+    let init_ctx_bounds = compute_ctx_menu_popup_rect(
+        init_layout.core_screen,
+        Size2::new(CTX_MENU_DEFAULT_WIDTH, CTX_MENU_DEFAULT_HEIGHT),
+        CTX_MENU_SHADOW_PAD,
+        None,
+    );
+    let mut ctx_builder = WindowBuilder::new()
+        .with_title(CTX_MENU_WINDOW_TITLE)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top(true)
+        .with_resizable(false)
+        .with_position(LogicalPosition::new(
+            init_ctx_bounds.x as f64,
+            init_ctx_bounds.y as f64,
+        ))
+        .with_inner_size(LogicalSize::new(
+            init_ctx_bounds.w as f64,
+            init_ctx_bounds.h as f64,
+        ))
+        .with_visible(false);
+    #[cfg(windows)]
+    {
+        ctx_builder = ctx_builder
+            .with_skip_taskbar(true)
+            .with_undecorated_shadow(false);
+    }
+    let ctx_window = ctx_builder.build(&event_loop)?;
+    #[cfg(windows)]
+    {
+        // Exclude ctx_window directly by its own HWND (never reuse spotlight's memoized bool!).
+        let ctx_hwnd = ctx_window.hwnd();
+        let _ = wife_services::vision::exclude_window_from_capture(ctx_hwnd);
+    }
+
+    // Window 3: On-Demand Borderless Transparent Calm Liquid-Glass Modal (hidden when models ready!)
     let modal_w = 980.0;
     let modal_h = 710.0;
     let mut modal_builder = WindowBuilder::new()
@@ -1562,9 +1927,10 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
     center_modal_on_monitor(&modal_window, modal_w, modal_h);
 
     let capsule_html = Arc::new(assemble_capsule_html());
+    let ctx_menu_html = Arc::new(assemble_ctx_menu_html());
     let modal_html = Arc::new(assemble_modal_html());
 
-    // Query DXGI for hardware iGPU LUID once so both WebView2 instances share identical browser args.
+    // Query DXGI for hardware iGPU LUID once so all WebView2 instances share identical browser args.
     let igpu_luid = detect_hardware_igpu_luid();
     let webview2_browser_args = build_webview2_browser_args(igpu_luid);
 
@@ -1604,6 +1970,36 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
         CapsuleClickThroughMode::MarginPassthrough
     };
     apply_capsule_click_through_mode(&capsule_window, initial_ct_mode);
+
+    // Build pre-warmed Right-Click Context Menu WebView2 sharing web_context & iGPU LUID
+    let p_ctx_ipc = proxy.clone();
+    let ctx_html_proto = Arc::clone(&ctx_menu_html);
+    let mut ctx_wv_builder = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_transparent(true)
+        .with_background_color((0, 0, 0, 0))
+        .with_custom_protocol("wife".into(), move |_id, _req| {
+            wry::http::Response::builder()
+                .status(200)
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(Cow::Owned((*ctx_html_proto).clone()))
+                .unwrap()
+        })
+        .with_url("wife://localhost/ctx_menu.html")
+        .with_ipc_handler(move |req| {
+            let _ = p_ctx_ipc.send_event(UiEvent::Ipc {
+                raw: req.into_body(),
+            });
+        });
+    #[cfg(windows)]
+    {
+        ctx_wv_builder = ctx_wv_builder
+            .with_default_context_menus(false)
+            .with_browser_accelerator_keys(false);
+        if let Some(ref args) = webview2_browser_args {
+            ctx_wv_builder = ctx_wv_builder.with_additional_browser_args(args.clone());
+        }
+    }
+    let ctx_webview = ctx_wv_builder.build(&ctx_window)?;
 
     // Build Modal WebView2
     let p_mod_ipc = proxy.clone();
@@ -1699,6 +2095,7 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
     }));
     let mut cap_ctrl = CapsuleWindowController {
         bounds: init_bounds,
+        applied_phys_bounds: None,
         scale: initial_scale as f32,
         monitor_areas: Vec::new(),
         layout: init_layout,
@@ -1807,13 +2204,18 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
         });
 
     let capsule_id = capsule_window.id();
+    let ctx_id = ctx_window.id();
     let modal_id = modal_window.id();
     let _keep_web_context = web_context;
 
     let mut capsule_window = Some(capsule_window);
+    let mut ctx_window = Some(ctx_window);
     let mut modal_window = Some(modal_window);
     let mut capsule_webview = Some(capsule_webview);
+    let mut ctx_webview = Some(ctx_webview);
     let mut modal_webview = Some(modal_webview);
+    let mut ctx_state = CtxMenuState::new();
+    let mut pending_dpi = PendingDpiReapply::default();
 
     let _exit_code = event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1834,6 +2236,14 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
             snap["layout"] = capsule_layout_to_json(layout);
             push_json_to_webview(wv, &snap);
         };
+        let sync_ctx_menu =
+            |st_arc: &Arc<Mutex<WifeUiState>>, wv: &Option<wry::WebView>, dark: bool| {
+                let Some(wv) = wv.as_ref() else {
+                    return;
+                };
+                let snap = build_ctx_menu_snapshot(&st_arc.lock(), dark);
+                push_json_to_webview(wv, &snap);
+            };
         let sync_modal =
             |st_arc: &Arc<Mutex<WifeUiState>>, wv: &Option<wry::WebView>, dark: bool| {
                 let Some(wv) = wv.as_ref() else {
@@ -1842,6 +2252,51 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                 let snap = build_modal_snapshot(&st_arc.lock(), dark);
                 push_json_to_webview(wv, &snap);
             };
+        let position_ctx_popup = |ctrl: &CapsuleWindowController,
+                                  cap_win: &Option<Window>,
+                                  popup_win: &Window,
+                                  cstate: &mut CtxMenuState| {
+            let core_screen = ctrl.layout.core_screen;
+            // Use capsule_window's scale (matching core_screen logical space) instead of
+            // hidden popup_win.scale_factor(), which may still reflect a different DPI monitor.
+            let target_scale = cap_win
+                .as_ref()
+                .map(|cw| cw.scale_factor().max(0.5))
+                .unwrap_or_else(|| popup_win.scale_factor().max(0.5));
+            let phys_monitors = cap_win
+                .as_ref()
+                .map(available_monitor_work_areas_phys)
+                .unwrap_or_default();
+            let target_mon = resolve_monitor_logical_for_rect(
+                core_screen,
+                target_scale,
+                &phys_monitors,
+            )
+            .or_else(|| {
+                cap_win
+                    .as_ref()
+                    .and_then(|cw| monitor_logical_bounds_at_scale(cw, target_scale))
+            })
+            .or_else(|| monitor_logical_bounds_at_scale(popup_win, target_scale));
+            let popup_rect = compute_ctx_menu_popup_rect(
+                core_screen,
+                cstate.menu_size,
+                CTX_MENU_SHADOW_PAD,
+                target_mon,
+            );
+            set_native_window_bounds(
+                popup_win,
+                popup_rect,
+                target_scale,
+                &mut cstate.applied_phys_bounds,
+            );
+        };
+        let close_ctx_popup = |popup_win: &Option<Window>, cstate: &mut CtxMenuState| {
+            cstate.close_explicit();
+            if let Some(ref pw) = popup_win {
+                pw.set_visible(false);
+            }
+        };
         let sync_tray = |st_arc: &Arc<Mutex<WifeUiState>>| {
             let tray_m = st_arc.lock().tray_menu_model();
             tray.update_model(tray_m);
@@ -1878,7 +2333,10 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     if let Some(ref w) = modal_window {
                         w.set_visible(false);
                     }
+                } else if window_id == ctx_id {
+                    close_ctx_popup(&ctx_window, &mut ctx_state);
                 } else if window_id == capsule_id {
+                    close_ctx_popup(&ctx_window, &mut ctx_state);
                     if let Some(ref w) = capsule_window {
                         w.set_visible(false);
                     }
@@ -1889,41 +2347,60 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                 event: WindowEvent::Focused(focused),
                 ..
             } => {
-                if window_id == capsule_id {
+                if window_id == ctx_id {
+                    if !focused
+                        && ctx_window
+                            .as_ref()
+                            .is_some_and(is_window_or_child_focused)
+                    {
+                        // Spurious WM_KILLFOCUS while transferring focus into our own child WebView2.
+                        ctx_state.was_focused = true;
+                    } else if ctx_state.on_focus_changed(focused, Instant::now()) {
+                        if let Some(ref pw) = ctx_window {
+                            pw.set_visible(false);
+                        }
+                    }
+                } else if window_id == capsule_id {
                     if focused {
                         capsule_was_focused = true;
                     } else if capsule_was_focused {
-                        capsule_was_focused = false;
-                        let had_ctx = cap_ctrl.req.ctx_menu_size.take().is_some();
-                        let closed_overlay = {
-                            let mut st = state.lock();
-                            let was_recap = st.spotlight.recap_open;
-                            st.spotlight.on_window_blur();
-                            let closed_typing =
-                                if st.spotlight.typing_open && !st.spotlight.reposition_mode {
-                                    st.spotlight.close_typing();
-                                    true
-                                } else {
-                                    false
+                        if capsule_window
+                            .as_ref()
+                            .is_some_and(is_window_or_child_focused)
+                        {
+                            // Spurious WM_KILLFOCUS while transferring focus into capsule's child WebView2.
+                        } else {
+                            capsule_was_focused = false;
+                            // Keep typing/recap intact while focus transfers to the dedicated context menu popup.
+                            if !ctx_state.open {
+                                let closed_overlay = {
+                                    let mut st = state.lock();
+                                    let was_recap = st.spotlight.recap_open;
+                                    st.spotlight.on_window_blur();
+                                    let closed_typing = if st.spotlight.typing_open
+                                        && !st.spotlight.reposition_mode
+                                    {
+                                        st.spotlight.close_typing();
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    closed_typing || was_recap
                                 };
-                            closed_typing || was_recap
-                        };
-                        if had_ctx {
-                            if let Some(ref cw) = capsule_window {
-                                cap_ctrl.recompute_and_apply(&state, cw, &capsule_webview, None);
+                                if closed_overlay {
+                                    sync_click_through(
+                                        &state,
+                                        &capsule_window,
+                                        &cap_ctrl,
+                                        &mut applied_ct_mode,
+                                        false,
+                                    );
+                                    sync_tray(&state);
+                                    let dark = current_dark_mode(&state.lock());
+                                    sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
+                                    sync_ctx_menu(&state, &ctx_webview, dark);
+                                }
                             }
-                        }
-                        if closed_overlay || had_ctx {
-                            sync_click_through(
-                                &state,
-                                &capsule_window,
-                                &cap_ctrl,
-                                &mut applied_ct_mode,
-                                false,
-                            );
-                            sync_tray(&state);
-                            let dark = current_dark_mode(&state.lock());
-                            sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
                         }
                     }
                 }
@@ -1933,17 +2410,29 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                 event: WindowEvent::ScaleFactorChanged { scale_factor, .. },
                 ..
             } => {
+                // Defer bounds reapplication past tao-0.38.0's post-callback
+                // WM_DPICHANGED SetWindowPos(suggested_rect) so OS never clobbers our layout.
                 if window_id == capsule_id {
                     let next_scale = scale_factor.max(0.5) as f32;
                     let old_scale = cap_ctrl.scale;
                     cap_ctrl.scale = next_scale;
-                    if let Some(ref cw) = capsule_window {
-                        cap_ctrl.recompute_and_apply(
-                            &state,
-                            cw,
-                            &capsule_webview,
-                            Some((old_scale, next_scale)),
-                        );
+                    cap_ctrl.applied_phys_bounds = None;
+                    ctx_state.invalidate_bounds();
+                    let mut need_reapply = pending_dpi.record_capsule_scale_change(
+                        old_scale,
+                        next_scale,
+                        cap_ctrl.drag_active,
+                    );
+                    if pending_dpi.record_ctx_scale_change(ctx_state.open) {
+                        need_reapply = true;
+                    }
+                    if need_reapply {
+                        let _ = proxy.send_event(UiEvent::ReapplyAfterDpiChange);
+                    }
+                } else if window_id == ctx_id {
+                    ctx_state.invalidate_bounds();
+                    if pending_dpi.record_ctx_scale_change(ctx_state.open) {
+                        let _ = proxy.send_event(UiEvent::ReapplyAfterDpiChange);
                     }
                 }
             }
@@ -1953,9 +2442,12 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                 ..
             } => {
                 if window_id == capsule_id {
+                    cap_ctrl.applied_phys_bounds = None;
                     if let Some(ref cw) = capsule_window {
                         cap_ctrl.sync_hit_state(&state, cw);
                     }
+                } else if window_id == ctx_id {
+                    ctx_state.invalidate_bounds();
                 }
             }
             Event::WindowEvent {
@@ -1964,9 +2456,14 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                 ..
             } => {
                 if window_id == capsule_id && phys_pos.x > -10_000 && phys_pos.y > -10_000 {
+                    if cap_ctrl.drag_active && ctx_state.open {
+                        close_ctx_popup(&ctx_window, &mut ctx_state);
+                    }
                     if let Some(ref cw) = capsule_window {
                         cap_ctrl.on_window_moved(&state, cw, phys_pos.x, phys_pos.y);
                     }
+                } else if window_id == ctx_id {
+                    ctx_state.invalidate_bounds();
                 }
             }
             Event::UserEvent(ui_ev) => match ui_ev {
@@ -1992,6 +2489,30 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                         false,
                     );
                 }
+                UiEvent::ReapplyAfterDpiChange => {
+                    let pending = pending_dpi.take();
+                    if let Some(transition) = pending.capsule_transition {
+                        if !cap_ctrl.drag_active {
+                            cap_ctrl.applied_phys_bounds = None;
+                            if let Some(ref cw) = capsule_window {
+                                cap_ctrl.recompute_and_apply(
+                                    &state,
+                                    cw,
+                                    &capsule_webview,
+                                    Some(transition),
+                                );
+                            }
+                        }
+                    }
+                    if (pending.ctx_reposition || pending.capsule_transition.is_some())
+                        && ctx_state.open
+                    {
+                        ctx_state.invalidate_bounds();
+                        if let Some(ref pw) = ctx_window {
+                            position_ctx_popup(&cap_ctrl, &capsule_window, pw, &mut ctx_state);
+                        }
+                    }
+                }
                 UiEvent::SyncAll => {
                     let dark = current_dark_mode(&state.lock());
                     if dark != applied_dark {
@@ -2007,10 +2528,17 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                         &mut applied_ct_mode,
                         false,
                     );
-                    let (modal_open, recap_open) = {
+                    let (modal_open, recap_open, ghost_now) = {
                         let st = state.lock();
-                        (st.is_modal_open(), st.spotlight.recap_open)
+                        (
+                            st.is_modal_open(),
+                            st.spotlight.recap_open,
+                            st.spotlight.effective_click_through(),
+                        )
                     };
+                    if ghost_now && ctx_state.open {
+                        close_ctx_popup(&ctx_window, &mut ctx_state);
+                    }
                     if recap_open {
                         if let Some(ref cw) = capsule_window {
                             cw.set_visible(true);
@@ -2018,11 +2546,13 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     }
                     sync_tray(&state);
                     sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
+                    sync_ctx_menu(&state, &ctx_webview, dark);
                     if modal_open {
                         sync_modal(&state, &modal_webview, dark);
                     }
                 }
                 UiEvent::OpenTyping => {
+                    close_ctx_popup(&ctx_window, &mut ctx_state);
                     let typing_open = state.lock().spotlight.typing_open;
                     sync_click_through(
                         &state,
@@ -2043,8 +2573,10 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     }
                     let dark = current_dark_mode(&state.lock());
                     sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
+                    sync_ctx_menu(&state, &ctx_webview, dark);
                 }
                 UiEvent::ToggleCapsule => {
+                    close_ctx_popup(&ctx_window, &mut ctx_state);
                     let (visible, click_through) = {
                         let st = state.lock();
                         (st.spotlight.visible, st.spotlight.effective_click_through())
@@ -2063,17 +2595,19 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                             focus_native_window(cw);
                         }
                     }
+                    let dark = current_dark_mode(&state.lock());
                     if visible {
                         if !click_through {
                             if let Some(ref cwv) = capsule_webview {
                                 let _ = cwv.focus();
                             }
                         }
-                        let dark = current_dark_mode(&state.lock());
                         sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
                     }
+                    sync_ctx_menu(&state, &ctx_webview, dark);
                 }
                 UiEvent::ToggleRecap => {
+                    close_ctx_popup(&ctx_window, &mut ctx_state);
                     let recap_open = state.lock().spotlight.recap_open;
                     sync_click_through(
                         &state,
@@ -2094,6 +2628,7 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     }
                     let dark = current_dark_mode(&state.lock());
                     sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
+                    sync_ctx_menu(&state, &ctx_webview, dark);
                 }
                 UiEvent::Tray(cmd) => {
                     if cmd == TrayCommand::Quit {
@@ -2108,15 +2643,18 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                             st.close_modal();
                             st.voice_work.stop();
                         }
-                        // 3. Hide and drop both WebView2 controllers before native HWNDs on the STA UI thread.
+                        // 3. Hide and drop all WebView2 controllers before native HWNDs on the STA UI thread.
+                        close_ctx_popup(&ctx_window, &mut ctx_state);
                         if let Some(ref mw) = modal_window {
                             mw.set_visible(false);
                         }
                         if let Some(ref cw) = capsule_window {
                             cw.set_visible(false);
                         }
+                        drop(ctx_webview.take());
                         drop(modal_webview.take());
                         drop(capsule_webview.take());
+                        drop(ctx_window.take());
                         drop(modal_window.take());
                         drop(capsule_window.take());
                         // 4. Stop ticker, hotkeys, and tray icon without deadlocking UI thread.
@@ -2136,6 +2674,7 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                         }
                         return;
                     }
+                    close_ctx_popup(&ctx_window, &mut ctx_state);
                     let bring_modal = {
                         let mut st = state.lock();
                         let backend: Option<&dyn AutoStartBackend> = Some(&Win32RunRegistry);
@@ -2162,6 +2701,7 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                         want_focus_capsule,
                     );
                     sync_tray(&state);
+                    sync_ctx_menu(&state, &ctx_webview, dark);
                     if want_focus_capsule {
                         if let Some(ref cw) = capsule_window {
                             cw.set_visible(true);
@@ -2201,6 +2741,33 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                             let is_appearance_change =
                                 matches!(&cmd, UiCommand::SetGlassAppearance { .. });
                             let fx = handle_ui_command(&state, cmd, true);
+                            if fx.close_ctx_menu {
+                                close_ctx_popup(&ctx_window, &mut ctx_state);
+                            }
+                            if fx.ctx_menu_blur && ctx_state.open {
+                                let still_inside = ctx_window
+                                    .as_ref()
+                                    .is_some_and(is_window_or_child_focused);
+                                if !still_inside
+                                    && ctx_state.dismiss_on_external_blur(Instant::now())
+                                {
+                                    if let Some(ref pw) = ctx_window {
+                                        pw.set_visible(false);
+                                    }
+                                }
+                            }
+                            if let Some((cw, ch)) = fx.resize_ctx_menu {
+                                if ctx_state.update_size(cw, ch) && ctx_state.open {
+                                    if let Some(ref pw) = ctx_window {
+                                        position_ctx_popup(
+                                            &cap_ctrl,
+                                            &capsule_window,
+                                            pw,
+                                            &mut ctx_state,
+                                        );
+                                    }
+                                }
+                            }
                             if fx.drag_capsule {
                                 cap_ctrl.drag_active = true;
                                 cap_ctrl.cursor_in_hitbox = true;
@@ -2221,22 +2788,59 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                                 }
                             }
                             if let Some((w, h)) = fx.resize_capsule {
-                                if let Some(ref cw) = capsule_window {
-                                    let idle_side = state.lock().spotlight.idle_core_size().w;
-                                    cap_ctrl.req = CapsuleLayoutRequest {
-                                        idle_core_side: idle_side,
-                                        capsule_w: w.max(idle_side),
-                                        capsule_h: h.max(idle_side),
-                                        expanded: resize_meta
-                                            .expanded
-                                            .unwrap_or(w > idle_side + 1.0 || h > idle_side + 1.0),
-                                        ctx_menu_size: resize_meta.ctx_size,
-                                    };
-                                    cap_ctrl.recompute_and_apply(&state, cw, &capsule_webview, None);
+                                let idle_side = state.lock().spotlight.idle_core_size().w;
+                                cap_ctrl.req = CapsuleLayoutRequest {
+                                    idle_core_side: idle_side,
+                                    capsule_w: w.max(idle_side),
+                                    capsule_h: h.max(idle_side),
+                                    expanded: resize_meta
+                                        .expanded
+                                        .unwrap_or(w > idle_side + 1.0 || h > idle_side + 1.0),
+                                };
+                                if !cap_ctrl.drag_active {
+                                    if let Some(ref cw) = capsule_window {
+                                        let dpi_tr = pending_dpi.take_capsule_transition();
+                                        cap_ctrl.recompute_and_apply(
+                                            &state,
+                                            cw,
+                                            &capsule_webview,
+                                            dpi_tr,
+                                        );
+                                        if dpi_tr.is_some() && ctx_state.open {
+                                            ctx_state.invalidate_bounds();
+                                            if let Some(ref pw) = ctx_window {
+                                                position_ctx_popup(
+                                                    &cap_ctrl,
+                                                    &capsule_window,
+                                                    pw,
+                                                    &mut ctx_state,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
-                            } else if is_appearance_change || is_capsule_ready {
+                            } else if (is_appearance_change || is_capsule_ready)
+                                && !cap_ctrl.drag_active
+                            {
                                 if let Some(ref cw) = capsule_window {
-                                    cap_ctrl.recompute_and_apply(&state, cw, &capsule_webview, None);
+                                    let dpi_tr = pending_dpi.take_capsule_transition();
+                                    cap_ctrl.recompute_and_apply(
+                                        &state,
+                                        cw,
+                                        &capsule_webview,
+                                        dpi_tr,
+                                    );
+                                    if dpi_tr.is_some() && ctx_state.open {
+                                        ctx_state.invalidate_bounds();
+                                        if let Some(ref pw) = ctx_window {
+                                            position_ctx_popup(
+                                                &cap_ctrl,
+                                                &capsule_window,
+                                                pw,
+                                                &mut ctx_state,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             if fx.click_through_changed || is_capsule_ready || fx.focus_capsule {
@@ -2301,6 +2905,29 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                             }
                             if fx.sync_capsule {
                                 sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
+                            }
+                            if fx.sync_ctx_menu || fx.theme_changed {
+                                sync_ctx_menu(&state, &ctx_webview, dark);
+                            }
+                            if fx.toggle_ctx_menu {
+                                // Dedicated popup toggle: capsule_window is NEVER moved or resized!
+                                if ctx_state.toggle_requested(Instant::now()) {
+                                    if let Some(ref pw) = ctx_window {
+                                        position_ctx_popup(
+                                            &cap_ctrl,
+                                            &capsule_window,
+                                            pw,
+                                            &mut ctx_state,
+                                        );
+                                        pw.set_visible(true);
+                                        focus_native_window(pw);
+                                    }
+                                    if let Some(ref pwv) = ctx_webview {
+                                        let _ = pwv.focus();
+                                    }
+                                } else if let Some(ref pw) = ctx_window {
+                                    pw.set_visible(false);
+                                }
                             }
                             if fx.sync_modal && state.lock().is_modal_open() {
                                 sync_modal(&state, &modal_webview, dark);
@@ -2399,10 +3026,34 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     let modal_open = state.lock().is_modal_open();
                     // Re-clamp stationary dock anchor if active monitor topology or taskbar work areas changed
                     // (e.g. fullscreen game exit, monitor disconnect, display resolution change).
-                    if let Some(ref cw) = capsule_window {
-                        let cur_areas = available_monitor_work_areas(cw);
-                        if !cur_areas.is_empty() && cur_areas != cap_ctrl.monitor_areas {
-                            cap_ctrl.recompute_and_apply(&state, cw, &capsule_webview, None);
+                    // Never fire mid-drag across a mixed-DPI seam or ahead of a queued DPI reapply.
+                    if !cap_ctrl.drag_active && !pending_dpi.is_pending() {
+                        if let Some(ref cw) = capsule_window {
+                            let scale = cw.scale_factor().max(0.5);
+                            let cur_areas = available_monitor_work_areas_at_scale(cw, scale);
+                            if !cur_areas.is_empty() && cur_areas != cap_ctrl.monitor_areas {
+                                close_ctx_popup(&ctx_window, &mut ctx_state);
+                                cap_ctrl.recompute_and_apply(&state, cw, &capsule_webview, None);
+                            }
+                        }
+                    }
+                    if state.lock().spotlight.effective_click_through() && ctx_state.open {
+                        close_ctx_popup(&ctx_window, &mut ctx_state);
+                    }
+                    // Fallback foreground guard: if OS focus moved to another app while WebView2
+                    // swallowed WM_NCACTIVATE(false) after child-focus WM_KILLFOCUS, dismiss cleanly.
+                    #[cfg(windows)]
+                    if ctx_state.open
+                        && ctx_state
+                            .opened_at
+                            .is_some_and(|t| t.elapsed() >= CTX_FOCUS_GRACE)
+                    {
+                        if let Some(ref pw) = ctx_window {
+                            if !is_window_or_child_focused(pw)
+                                && ctx_state.dismiss_on_external_blur(Instant::now())
+                            {
+                                pw.set_visible(false);
+                            }
                         }
                     }
                     sync_click_through(
@@ -2423,6 +3074,7 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     if need_cap_sync {
                         sync_tray(&state);
                         sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
+                        sync_ctx_menu(&state, &ctx_webview, dark);
                     }
                     if need_mod_sync && modal_open {
                         sync_modal(&state, &modal_webview, dark);
@@ -2433,9 +3085,11 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
         }
     });
 
-    // Ensure WebView2 controllers and windows are dropped cleanly before web_context drops.
+    // Ensure all WebView2 controllers and native windows are dropped cleanly before web_context drops.
+    drop(ctx_webview.take());
     drop(modal_webview.take());
     drop(capsule_webview.take());
+    drop(ctx_window.take());
     drop(modal_window.take());
     drop(capsule_window.take());
     {
@@ -2471,6 +3125,7 @@ mod tests {
     #[test]
     fn embedded_webview_html_bundles_are_pure_ascii_and_non_empty() {
         let cap = String::from_utf8(assemble_capsule_html()).expect("utf8 capsule html");
+        let ctx_menu = String::from_utf8(assemble_ctx_menu_html()).expect("utf8 ctx_menu html");
         let modal = String::from_utf8(assemble_modal_html()).expect("utf8 modal html");
         assert!(cap.contains("nebulaCanvas"));
         assert!(cap.contains("ghostCapsule"));
@@ -2488,6 +3143,27 @@ mod tests {
         assert!(
             !nebula_block.contains("filter:"),
             "CSS blur filter on .nebula-canvas must be removed"
+        );
+        assert!(
+            !nebula_block.contains("width: 100%") && !nebula_block.contains("height: 100%"),
+            ".nebula-canvas must NOT stretch 100%x100% via CSS during window resize"
+        );
+        assert!(
+            !CAPSULE_HTML_TPL.contains(".ctx-menu") && !CAPSULE_HTML_TPL.contains("id=\"ctxMenu\""),
+            "capsule.html must NOT embed .ctx-menu (moved to dedicated ctx_window popup)"
+        );
+        assert!(
+            !CAPSULE_JS.contains("openCtxMenu") && CAPSULE_JS.contains("toggle_ctx_menu"),
+            "capsule.js must delegate right-click context menu to Rust popup via toggle_ctx_menu"
+        );
+        assert!(
+            CAPSULE_JS.contains("targetCanvas.style.width = cssWStr")
+                && CAPSULE_JS.contains("targetCanvas.style.height = cssHStr")
+                && CAPSULE_JS.contains("liveCoreOrigin")
+                && CAPSULE_JS.contains("coreInsetRight")
+                && CAPSULE_JS.contains("coreInsetBottom")
+                && CAPSULE_JS.contains("renderCanvasSync"),
+            "capsule.js must lock canvas CSS px to backing store, use invariant edge insets, and redraw synchronously on resize"
         );
         let avatar_img_block = CAPSULE_HTML_TPL
             .split(".avatar-core-media img {")
@@ -2517,9 +3193,60 @@ mod tests {
         assert!(!cap.contains("ctxPhotoLbl"), "capsule photo label must be removed");
         assert!(!cap.contains("spotlight.waiting_type"), "redundant typing state tag must be removed");
         assert!(!cap.contains("modal.ctx_type"), "one-way typing label key must be removed");
-        assert!(cap.contains("spotlight.open_typing") && cap.contains("spotlight.close_typing"));
-        assert!(cap.contains("spotlight.open_recap") && cap.contains("spotlight.close_recap"));
         assert!(cap.contains("__wifePush"));
+
+        // Dedicated ctx_menu.html assertions: zero backdrop-filter, warm opaque var(--modal-bg),
+        // zero flex-shrink clipping on wider locales/hotkeys, exact 5 items + i18n keys.
+        assert!(
+            !CTX_MENU_HTML_TPL.contains("backdrop-filter"),
+            "ctx_menu.html must have zero backdrop-filter blur smear"
+        );
+        assert!(CTX_MENU_HTML_TPL.contains("var(--modal-bg)"));
+        let ctx_body_block = CTX_MENU_HTML_TPL
+            .split("\n  body {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("ctx_menu body css block");
+        assert!(
+            ctx_body_block.contains("display: block;") && !ctx_body_block.contains("display: flex"),
+            "ctx_menu body must use display: block so flex shrink never clips wider locales/hotkeys"
+        );
+        let ctx_card_block = CTX_MENU_HTML_TPL
+            .split(".ctx-menu {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("ctx-menu css block");
+        assert!(
+            ctx_card_block.contains("flex-shrink: 0;")
+                && ctx_card_block.contains("width: max-content;"),
+            ".ctx-menu must lock width: max-content and flex-shrink: 0"
+        );
+        for act in ["data-act=\"type\"", "data-act=\"recap\"", "data-act=\"thought\"", "data-act=\"wake\"", "data-act=\"settings\""] {
+            assert!(ctx_menu.contains(act), "ctx_menu bundle missing {act}");
+        }
+        assert_eq!(
+            CTX_MENU_HTML_TPL.matches("class=\"ctx-item\"").count(),
+            5,
+            "ctx_menu.html must expose exactly 5 single-entry items"
+        );
+        for key in [
+            "spotlight.open_typing",
+            "spotlight.close_typing",
+            "spotlight.open_recap",
+            "spotlight.close_recap",
+            "spotlight.show_thought",
+            "spotlight.hide_thought",
+            "main.wake_her",
+            "main.let_her_rest",
+            "modal.ctx_all_settings",
+        ] {
+            assert!(ctx_menu.contains(key), "ctx_menu bundle missing i18n key {key}");
+        }
+        assert!(!ctx_menu.contains("modal.ctx_type"));
+        assert!(!ctx_menu.contains("upload-photo"));
+        assert!(ctx_menu.contains("__wifePush"));
+        assert!(ctx_menu.is_ascii(), "ctx_menu html bundle must be pure ASCII");
+
         assert!(modal.contains("settingsShell"));
         assert!(modal.contains("tgMouseInvisible"));
         assert!(modal.contains("btnToggleReposition"));
@@ -3034,6 +3761,8 @@ mod tests {
             ("modal.js", MODAL_JS),
             ("capsule.html", CAPSULE_HTML_TPL),
             ("capsule.js", CAPSULE_JS),
+            ("ctx_menu.html", CTX_MENU_HTML_TPL),
+            ("ctx_menu.js", CTX_MENU_JS),
         ] {
             assert!(
                 !src.to_ascii_lowercase().contains("<select"),
@@ -3124,36 +3853,237 @@ mod tests {
     #[test]
     fn capsule_resize_meta_and_layout_json_cover_all_quadrants() {
         let meta = parse_capsule_resize_meta(
-            r#"{"type":"resize_capsule","width":70,"height":70,"expanded":false,"ctx_open":true,"ctx_w":230,"ctx_h":208}"#,
+            r#"{"type":"resize_capsule","width":70,"height":70,"expanded":false}"#,
         );
         assert_eq!(meta.expanded, Some(false));
-        assert!(meta.ctx_open);
-        assert_eq!(meta.ctx_size, Some(Size2::new(230.0, 208.0)));
 
-        let closed = parse_capsule_resize_meta(
-            r#"{"type":"resize_capsule","width":380,"height":140,"expanded":true,"ctx_open":false}"#,
+        let exp = parse_capsule_resize_meta(
+            r#"{"type":"resize_capsule","width":380,"height":140,"expanded":true}"#,
         );
-        assert_eq!(closed.expanded, Some(true));
-        assert!(!closed.ctx_open);
-        assert_eq!(closed.ctx_size, None);
+        assert_eq!(exp.expanded, Some(true));
 
         let mon = Rect2::new(0.0, 0.0, 1920.0, 1040.0);
         let br_layout = compute_capsule_layout(
             Point2::new(1846.0, 966.0),
             CapsuleLayoutRequest {
                 idle_core_side: 70.0,
-                capsule_w: 70.0,
-                capsule_h: 70.0,
-                expanded: false,
-                ctx_menu_size: Some(Size2::new(220.0, 216.0)),
+                capsule_w: 380.0,
+                capsule_h: 220.0,
+                expanded: true,
             },
             Some(mon),
         );
         let j = capsule_layout_to_json(&br_layout);
         assert_eq!(j["expand_left"], json!(true));
         assert_eq!(j["expand_up"], json!(true));
-        assert_eq!(j["ctx_open"], json!(true));
-        assert!(j["core_x"].as_f64().unwrap() > j["ctx_x"].as_f64().unwrap());
+        assert_eq!(j["win_w"], json!(br_layout.window_rect.w));
+        assert_eq!(j["win_h"], json!(br_layout.window_rect.h));
+        assert_eq!(j["core_inset_right"], json!(br_layout.core_inset_right()));
+        assert_eq!(j["core_inset_bottom"], json!(br_layout.core_inset_bottom()));
+        assert!(j.get("ctx_open").is_none());
+        assert!(j.get("ctx_x").is_none());
+    }
+
+    #[test]
+    fn ctx_menu_state_handles_toggle_focus_loss_and_blur_reopen_debounce() {
+        let mut st = CtxMenuState::new();
+        let t0 = Instant::now();
+
+        // First toggle opens popup
+        assert!(st.toggle_requested(t0));
+        assert!(st.open);
+
+        // Premature focus-false before focus-true within grace period does not dismiss
+        assert!(!st.on_focus_changed(false, t0 + Duration::from_millis(20)));
+        assert!(st.open);
+
+        // Once focused, focus loss immediately dismisses popup
+        assert!(!st.on_focus_changed(true, t0 + Duration::from_millis(30)));
+        assert!(st.on_focus_changed(false, t0 + Duration::from_millis(40)));
+        assert!(!st.open);
+
+        // Immediate right-click toggle within debounce window completes dismissal without bouncing open
+        assert!(!st.toggle_requested(t0 + Duration::from_millis(90)));
+        assert!(!st.open);
+
+        // Subsequent right-click opens cleanly again
+        assert!(st.toggle_requested(t0 + Duration::from_millis(120)));
+        assert!(st.open);
+
+        // Confirmed external blur (from WebView2 blur or Tick foreground guard) dismisses and arms debounce
+        assert!(st.dismiss_on_external_blur(t0 + Duration::from_millis(140)));
+        assert!(!st.open);
+        assert!(!st.toggle_requested(t0 + Duration::from_millis(200)));
+        assert!(st.toggle_requested(t0 + Duration::from_millis(220)));
+        assert!(st.open);
+
+        // Explicit close dismisses cleanly
+        assert!(st.close_explicit());
+        assert!(!st.open);
+    }
+
+    #[test]
+    fn mixed_dpi_physical_bounds_and_child_focus_guard_invariants() {
+        let logical = Rect2::new(1280.0, 620.0, 256.0, 252.0);
+        let phys_100 = compute_physical_window_bounds(logical, 1.0);
+        let phys_150 = compute_physical_window_bounds(logical, 1.5);
+        assert_eq!(
+            phys_100,
+            PhysicalWindowBounds {
+                x: 1280,
+                y: 620,
+                w: 256,
+                h: 252,
+            }
+        );
+        assert_eq!(
+            phys_150,
+            PhysicalWindowBounds {
+                x: 1920,
+                y: 930,
+                w: 384,
+                h: 378,
+            }
+        );
+        assert_ne!(
+            phys_100, phys_150,
+            "mixed-DPI scale change (1.0 -> 1.5) must always trigger physical bounds update"
+        );
+
+        // Invalidate bounds clears cached physical bounds on DPI transitions
+        let mut st = CtxMenuState::new();
+        st.applied_phys_bounds = Some(phys_100);
+        st.invalidate_bounds();
+        assert_eq!(st.applied_phys_bounds, None);
+
+        // Child WebView2 WM_KILLFOCUS guard: stays focused if host is foreground OR child owns focus
+        assert!(is_host_or_child_still_focused(WindowFocusSnapshot {
+            host_is_foreground: true,
+            focus_is_host_or_child: false,
+        }));
+        assert!(is_host_or_child_still_focused(WindowFocusSnapshot {
+            host_is_foreground: false,
+            focus_is_host_or_child: true,
+        }));
+        assert!(is_host_or_child_still_focused(WindowFocusSnapshot {
+            host_is_foreground: true,
+            focus_is_host_or_child: true,
+        }));
+        assert!(!is_host_or_child_still_focused(WindowFocusSnapshot {
+            host_is_foreground: false,
+            focus_is_host_or_child: false,
+        }));
+
+        // Structural verification: ctx_window uses direct exclude_window_from_capture (not capsule's memoized bool)
+        let window_src = include_str!("window.rs");
+        let prod_src = window_src.split("#[cfg(test)]").next().unwrap_or(window_src);
+        assert!(
+            prod_src.contains("exclude_window_from_capture(ctx_hwnd)"),
+            "ctx_window must call exclude_window_from_capture(ctx_hwnd) directly"
+        );
+        assert!(
+            !prod_src.contains("apply_capture_exclusion(ctx_hwnd)"),
+            "ctx_window must not reuse spotlight's single memoized capture_excluded bool"
+        );
+        assert!(
+            CTX_MENU_JS.contains("ctx_menu_blur"),
+            "ctx_menu.js must emit ctx_menu_blur on external WebView2 blur"
+        );
+    }
+
+    #[test]
+    fn mixed_dpi_physical_monitor_resolution_prevents_logical_overlap_jump() {
+        // Reproduces Primary 1920x1080 @ 1.0x + Right 4K 3840x2160 @ 1.5x:
+        // In per-monitor logical space, Monitor 1 is [0, 1920) and Monitor 2 is [1280, 3840),
+        // overlapping across logical x in [1280, 1920).
+        let mon1 = MonitorWorkArea {
+            phys: Rect2::new(0.0, 0.0, 1920.0, 1040.0),
+            scale: 1.0,
+        };
+        let mon2 = MonitorWorkArea {
+            phys: Rect2::new(1920.0, 0.0, 3840.0, 2100.0),
+            scale: 1.5,
+        };
+        let monitors = [mon1, mon2];
+
+        // Orb docked at Monitor 2 top-left: physical (1926, 6) -> logical @ 1.5x is (1284, 4, 70, 70).
+        let core_logical = Rect2::new(1284.0, 4.0, 70.0, 70.0);
+        let target_mon =
+            resolve_monitor_logical_for_rect(core_logical, 1.5, &monitors).expect("matched mon2");
+        assert_eq!(
+            target_mon,
+            Rect2::new(1280.0, 0.0, 2560.0, 1400.0),
+            "must match Monitor 2 in physical virtual-screen space without falling back to Monitor 1"
+        );
+
+        let menu_sz = Size2::new(232.0, 228.0);
+        let pad = CTX_MENU_SHADOW_PAD;
+        let popup_logical = compute_ctx_menu_popup_rect(core_logical, menu_sz, pad, Some(target_mon));
+        let popup_phys = compute_physical_window_bounds(popup_logical, 1.5);
+        let vis_phys_x = popup_phys.x + (pad as f64 * 1.5).round() as i32;
+        let vis_phys_right = vis_phys_x + (menu_sz.w as f64 * 1.5).round() as i32;
+
+        // Visible menu MUST open rightward on Monitor 2 (strictly >= 1920 and <= 5760), NEVER jumping onto Monitor 1!
+        assert!(
+            vis_phys_x >= 1920 && vis_phys_right <= 5760,
+            "popup jumped off Monitor 2: vis_phys_x={vis_phys_x}, vis_phys_right={vis_phys_right}"
+        );
+        assert!(
+            vis_phys_x > 1926 + (70.0 * 1.5) as i32,
+            "popup must open rightward of Monitor 2 top-left orb"
+        );
+
+        // Capsule layout on Monitor 2 top-left also stays strictly expand_left=false, expand_up=false.
+        let cap_layout = compute_capsule_layout(
+            Point2::new(1284.0, 4.0),
+            CapsuleLayoutRequest {
+                idle_core_side: 70.0,
+                capsule_w: 380.0,
+                capsule_h: 160.0,
+                expanded: true,
+            },
+            Some(target_mon),
+        );
+        assert!(!cap_layout.direction.expand_left);
+        assert!(!cap_layout.direction.expand_up);
+        assert!((cap_layout.core_screen.x - 1284.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn deferred_dpi_reapply_composes_transitions_and_skips_rescale_while_dragging() {
+        let mut pending = PendingDpiReapply::default();
+
+        // While drag_active is true, capsule scale change MUST NOT queue rescale_capsule_for_dpi
+        assert!(!pending.is_pending());
+        assert!(!pending.record_capsule_scale_change(1.0, 1.5, true));
+        assert_eq!(pending.capsule_transition, None);
+        assert!(!pending.is_pending());
+
+        // When not dragging, consecutive DPI transitions compose preserving original old_scale
+        assert!(pending.record_capsule_scale_change(1.0, 1.25, false));
+        assert!(pending.is_pending());
+        assert!(pending.record_capsule_scale_change(1.25, 1.5, false));
+        assert_eq!(pending.capsule_transition, Some((1.0, 1.5)));
+
+        // Hidden ctx_window does not queue ctx reposition; open ctx_window does
+        assert!(!pending.record_ctx_scale_change(false));
+        assert!(!pending.ctx_reposition);
+        assert!(pending.record_ctx_scale_change(true));
+        assert!(pending.ctx_reposition);
+        assert!(pending.is_pending());
+
+        // If an earlier IPC recompute drains capsule_transition ahead of ReapplyAfterDpiChange,
+        // subsequent ReapplyAfterDpiChange sees None (zero double-shrink!) while preserving ctx_reposition.
+        assert_eq!(pending.take_capsule_transition(), Some((1.0, 1.5)));
+        assert_eq!(pending.take_capsule_transition(), None);
+        assert!(pending.is_pending());
+
+        // take() drains remaining ctx_reposition cleanly and resets state
+        let drained = pending.take();
+        assert_eq!(drained.capsule_transition, None);
+        assert!(drained.ctx_reposition);
+        assert!(!pending.is_pending());
+        assert_eq!(pending, PendingDpiReapply::default());
     }
 
     #[cfg(windows)]
@@ -3233,7 +4163,7 @@ mod tests {
         assert!(cap.contains(".ghost-anchor {"));
         assert!(cap.contains(".ghost-capsule.expand-left .ghost-inner"));
         assert!(cap.contains(".ghost-capsule.expand-up .ghost-inner"));
-        assert!(cap.contains(".ctx-menu.ctx-left.open::before"));
+        assert!(!cap.contains(".ctx-menu"));
         assert!(cap.contains("window.__wifeLayout"));
         let ghost_capsule_block = CAPSULE_HTML_TPL
             .split(".ghost-capsule {")
@@ -3294,7 +4224,6 @@ mod tests {
             capsule_w: 70.0,
             capsule_h: 70.0,
             expanded: false,
-            ctx_menu_size: None,
         };
         let initial = compute_capsule_layout(dock, req, Some(mon));
 
@@ -3316,7 +4245,6 @@ mod tests {
             capsule_w: 380.0,
             capsule_h: 160.0,
             expanded: false,
-            ctx_menu_size: None,
         };
         sync_request_for_idle_side(&mut collapsing, 80.0);
         assert_eq!(collapsing.capsule_w, 380.0);
