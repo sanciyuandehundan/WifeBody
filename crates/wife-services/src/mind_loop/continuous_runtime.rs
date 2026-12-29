@@ -61,7 +61,7 @@ pub fn discover_w4cm_path(home: &AppHome, wife_cfg: &WifeConfig) -> Option<PathB
     let raw = wife_cfg.get_str(CONFIG_KEY_W4CM_PATH).trim();
     if !raw.is_empty() {
         let candidate = PathBuf::from(raw);
-        if candidate.is_file() {
+        if candidate.is_absolute() && candidate.is_file() {
             return Some(candidate);
         }
         let under_root = home.root().join(raw);

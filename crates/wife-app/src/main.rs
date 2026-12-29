@@ -93,8 +93,14 @@ fn resolve_home_and_exe(cli_home: Option<&Path>) -> Result<(wife_core::home::App
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Wife.exe"));
     let home = wife_core::home::AppHome::resolve(cli_home)?;
     home.bootstrap()?;
-    if let Err(err) = wife_services::continuous_runtime::bootstrap_continuous_dirs(&home) {
-        tracing::warn!(%err, "failed to bootstrap continuous directories; continuing startup");
+    let init_cfg = WifeConfig::load(home.root(), None);
+    if init_cfg.get_bool(
+        wife_services::continuous_runtime::CONFIG_KEY_CONTINUOUS_MIND_ENABLED,
+        true,
+    ) {
+        if let Err(err) = wife_services::continuous_runtime::bootstrap_continuous_dirs(&home) {
+            tracing::warn!(%err, "failed to bootstrap continuous directories; continuing startup");
+        }
     }
     let _ = wife_core::character::ensure_default_character(&home)?;
     let cfg_file = home.config_file();

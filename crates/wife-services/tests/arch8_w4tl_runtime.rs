@@ -22,7 +22,8 @@ use wife_mind::brain::{BrainClient, TurnRequest};
 use wife_services::continuous_runtime::{
     bootstrap_continuous_dirs, continuous_models_dir, continuous_timelines_dir, discover_w4cm_path,
     ContinuousRuntimeConfig, CONFIG_KEY_CONTINUOUS_MIND_ENABLED, CONFIG_KEY_TIMELINE_MAX_MIB,
-    CONFIG_KEY_TIMELINE_RECORDING_ENABLED, DEFAULT_W4CM_FILENAME, DEFAULT_W4TL_MAX_MIB,
+    CONFIG_KEY_TIMELINE_RECORDING_ENABLED, CONFIG_KEY_W4CM_PATH, DEFAULT_W4CM_FILENAME,
+    DEFAULT_W4TL_MAX_MIB,
 };
 use wife_services::mind_loop::continuous_ticker::{
     list_timeline_segments, prune_timeline_segments, ContinuousTickerMode,
@@ -669,6 +670,188 @@ fn flush_continuous_timeline_operates_without_blocking_telemetry_reads() {
     let raw = std::fs::read(&segments[0].path).unwrap();
     let frames = decode_timeline_bytes(&raw, Some(ChannelManifest::locked_v1().fnv64)).unwrap();
     assert!(!frames.is_empty());
+
+    runtime.stop();
+    runtime.bus.stop();
+}
+
+#[test]
+fn flush_returns_false_when_recorder_write_fails_instead_of_fake_success() {
+    let tmp = TempPortableHome::new("flush_error_prop");
+    let home = tmp.app_home();
+    let tokio_rt = tokio::runtime::Runtime::new().unwrap();
+    let brain = Arc::new(SpyBrain::new(false));
+    let runtime = boot_test_runtime(
+        &home,
+        Arc::clone(&brain) as Arc<dyn BrainClient>,
+        tokio_rt.handle().clone(),
+    );
+
+    let wife_cfg = WifeConfig::load(home.root(), None);
+    assert!(runtime
+        .coordinator
+        .start_continuous_ticker_for_home(&home, &wife_cfg)
+        .unwrap());
+    assert!(runtime.coordinator.has_continuous_timeline_recorder());
+    thread::sleep(Duration::from_millis(140));
+
+    // Remove the empty timelines dir and replace it with a regular file so atomic segment write fails.
+    let dir = continuous_timelines_dir(&home);
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"blocked").unwrap();
+
+    assert!(
+        !runtime
+            .coordinator
+            .flush_continuous_timeline(Duration::from_secs(2)),
+        "flush must return false when write_segment_atomic fails"
+    );
+
+    let _ = std::fs::remove_file(&dir);
+    runtime.stop();
+    runtime.bus.stop();
+}
+
+#[test]
+fn locked_older_segment_never_causes_newest_segment_to_be_pruned() {
+    let tmp = TempPortableHome::new("locked_oldest_prune");
+    let home = tmp.app_home();
+    home.bootstrap().unwrap();
+    bootstrap_continuous_dirs(&home).unwrap();
+    let dir = continuous_timelines_dir(&home);
+
+    let manifest_hash = ChannelManifest::locked_v1().fnv64;
+    let frame = TimelineFrame {
+        mono_secs: 1.0,
+        wall_unix_secs: 1_770_000_000.0,
+        dt: 0.05,
+        obs_mask: 1,
+        features: [0.0; INPUT_FEATURE_DIM],
+    };
+    let payload = encode_timeline_bytes(&[frame], manifest_hash).unwrap();
+    let oldest_path = dir.join(format!("{DEFAULT_W4TL_FILE_PREFIX}_20261230_000000.w4tl"));
+    let newest_path = dir.join(format!("{DEFAULT_W4TL_FILE_PREFIX}_20261230_000001.w4tl"));
+    std::fs::write(&oldest_path, &payload).unwrap();
+    std::fs::write(&newest_path, &payload).unwrap();
+
+    #[cfg(windows)]
+    let _lock_guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&oldest_path)
+            .unwrap()
+    };
+
+    // Even under extreme caps (max_files=1, max_total_bytes=1) and a locked older file that
+    // cannot be deleted, the newest segment MUST be structurally immune from deletion.
+    let _ = prune_timeline_segments(&dir, DEFAULT_W4TL_FILE_PREFIX, 1, 1);
+    assert!(
+        newest_path.is_file(),
+        "newest segment must never be deleted when older segment removal fails"
+    );
+}
+
+#[test]
+fn discover_w4cm_path_resolves_relative_config_against_home_not_cwd() {
+    let tmp = TempPortableHome::new("rel_w4cm_cwd");
+    let home = tmp.app_home();
+    home.bootstrap().unwrap();
+    bootstrap_continuous_dirs(&home).unwrap();
+
+    // "Cargo.toml" exists in process CWD during cargo test, but NOT inside TempPortableHome.
+    assert!(std::path::Path::new("Cargo.toml").is_file());
+    write_text_atomic(
+        &home.config_file(),
+        &serde_json::to_string_pretty(&json!({
+            CONFIG_KEY_W4CM_PATH: "Cargo.toml",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_cwd_trap = WifeConfig::load(home.root(), None);
+    assert_eq!(
+        discover_w4cm_path(&home, &cfg_cwd_trap),
+        None,
+        "relative continuous_w4cm_path must never resolve against process CWD"
+    );
+
+    // Relative path under home.root() MUST resolve cleanly.
+    let home_rel = home.root().join("custom.w4cm");
+    std::fs::write(&home_rel, b"placeholder").unwrap();
+    write_text_atomic(
+        &home.config_file(),
+        &serde_json::to_string_pretty(&json!({
+            CONFIG_KEY_W4CM_PATH: "custom.w4cm",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_rel = WifeConfig::load(home.root(), None);
+    assert_eq!(discover_w4cm_path(&home, &cfg_rel), Some(home_rel));
+}
+
+#[cfg(windows)]
+#[test]
+fn existing_write_denied_timelines_dir_fails_probe_and_degrades_to_recorder_off() {
+    struct AclRestoreGuard {
+        dir: PathBuf,
+        user: String,
+    }
+    impl Drop for AclRestoreGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.dir)
+                .arg("/remove:d")
+                .arg(&self.user)
+                .output();
+        }
+    }
+
+    let tmp = TempPortableHome::new("write_denied_dir");
+    let home = tmp.app_home();
+    let tokio_rt = tokio::runtime::Runtime::new().unwrap();
+    let brain = Arc::new(SpyBrain::new(false));
+    let runtime = boot_test_runtime(
+        &home,
+        Arc::clone(&brain) as Arc<dyn BrainClient>,
+        tokio_rt.handle().clone(),
+    );
+
+    let dir = continuous_timelines_dir(&home);
+    assert!(dir.is_dir());
+    let Ok(user) = std::env::var("USERNAME") else {
+        runtime.stop();
+        runtime.bus.stop();
+        return;
+    };
+    let deny_arg = format!("{user}:(W)");
+    let status = std::process::Command::new("icacls")
+        .arg(&dir)
+        .arg("/deny")
+        .arg(&deny_arg)
+        .output()
+        .expect("run icacls");
+    assert!(status.status.success(), "icacls deny failed");
+    let _restore = AclRestoreGuard {
+        dir: dir.clone(),
+        user,
+    };
+
+    // create_dir_all succeeds on the existing dir, so the write probe MUST catch the deny ACL
+    // and cleanly degrade to recorder = None without failing ticker startup.
+    assert!(std::fs::create_dir_all(&dir).is_ok());
+    let wife_cfg = WifeConfig::load(home.root(), None);
+    assert!(runtime
+        .coordinator
+        .start_continuous_ticker_for_home(&home, &wife_cfg)
+        .unwrap());
+    assert!(runtime.coordinator.is_continuous_ticker_running());
+    assert!(
+        !runtime.coordinator.has_continuous_timeline_recorder(),
+        "write-denied existing dir must fail write probe and degrade to recorder = None"
+    );
 
     runtime.stop();
     runtime.bus.stop();

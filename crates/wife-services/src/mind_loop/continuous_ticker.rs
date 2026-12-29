@@ -353,9 +353,28 @@ impl AtomicContinuousTelemetry {
     }
 }
 
+static RECORDER_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn probe_dir_writable(dir: &Path) -> Result<()> {
+    let seq = RECORDER_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(
+        ".wife_w4tl_probe_{}_{}.tmp",
+        std::process::id(),
+        seq
+    ));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .with_context(|| format!("w4tl timeline recorder dir is not writable: {}", dir.display()))?;
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
 enum RecorderMsg {
     Frame(TimelineFrame),
-    Flush(Option<SyncSender<()>>),
+    Flush(Option<SyncSender<bool>>),
     Shutdown,
 }
 
@@ -373,6 +392,7 @@ impl AsyncTimelineRecorderHandle {
                 cfg.dir.display()
             )
         })?;
+        probe_dir_writable(&cfg.dir)?;
         let (tx, rx) = mpsc::sync_channel::<RecorderMsg>(cfg.channel_capacity);
         let join = thread::Builder::new()
             .name("wife-w4tl-recorder".to_string())
@@ -399,11 +419,11 @@ impl AsyncTimelineRecorderHandle {
         let Some(ref tx) = self.tx else {
             return false;
         };
-        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<bool>(1);
         if tx.send(RecorderMsg::Flush(Some(ack_tx))).is_err() {
             return false;
         }
-        ack_rx.recv_timeout(timeout).is_ok()
+        ack_rx.recv_timeout(timeout).unwrap_or(false)
     }
 
     fn shutdown(&mut self) {
@@ -505,6 +525,7 @@ fn recorder_worker_loop(cfg: TimelineRecorderConfig, rx: mpsc::Receiver<Recorder
                 }
             }
             RecorderMsg::Flush(ack) => {
+                let mut ok = true;
                 if dirty && !active_frames.is_empty() {
                     let target = SegmentWriteTarget {
                         dir: &cfg.dir,
@@ -514,6 +535,7 @@ fn recorder_worker_loop(cfg: TimelineRecorderConfig, rx: mpsc::Receiver<Recorder
                     };
                     if let Err(err) = write_segment_atomic(&target, &active_frames, manifest_hash) {
                         tracing::warn!(%err, day = current_day, seq, "w4tl explicit flush failed");
+                        ok = false;
                     } else {
                         prune_timeline_segments(
                             &cfg.dir,
@@ -525,7 +547,7 @@ fn recorder_worker_loop(cfg: TimelineRecorderConfig, rx: mpsc::Receiver<Recorder
                     }
                 }
                 if let Some(tx) = ack {
-                    let _ = tx.send(());
+                    let _ = tx.send(ok);
                 }
             }
             RecorderMsg::Shutdown => {
@@ -665,8 +687,9 @@ pub fn prune_timeline_segments(
     let effective_max_files = max_files.max(1);
     let mut remaining = files.len();
     let mut total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+    let prunable_count = files.len().saturating_sub(1);
     let mut removed = 0usize;
-    for seg in files {
+    for seg in files.into_iter().take(prunable_count) {
         let over_count = remaining > effective_max_files;
         let over_bytes = total_bytes > max_total_bytes && remaining > 1;
         if !over_count && !over_bytes {
