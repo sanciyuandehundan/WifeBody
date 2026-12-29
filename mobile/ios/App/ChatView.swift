@@ -20,6 +20,7 @@ struct ChatView: View {
 
     @State private var voicePopoverOpen = false
     @State private var voiceButtonPressed = false
+    @GestureState private var voiceTouchActive = false
     @State private var isHoldingVoice = false
     @State private var holdCancelling = false
     @State private var holdTimer: DispatchWorkItem?
@@ -37,6 +38,7 @@ struct ChatView: View {
     private static let holdHapticGenerator = UIImpactFeedbackGenerator(style: .medium)
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -137,13 +139,20 @@ struct ChatView: View {
             }
         }
         .onDisappear {
-            holdTimer?.cancel()
-            holdTimer = nil
-            voiceButtonPressed = false
-            holdPointerDownAt = nil
-            if isHoldingVoice || recorder.recording {
-                holdCancelling = true
-                finishHoldVoice()
+            cancelHoldVoiceInteraction()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active {
+                cancelHoldVoiceInteraction()
+            }
+        }
+        .onChange(of: voiceTouchActive) { active in
+            guard !active else { return }
+            DispatchQueue.main.async {
+                guard !voiceTouchActive else { return }
+                if holdPointerDownAt != nil || voiceButtonPressed || isHoldingVoice || recorder.recording {
+                    cancelHoldVoiceInteraction()
+                }
             }
         }
     }
@@ -585,6 +594,9 @@ struct ChatView: View {
         .accessibilityLabel(voiceAccessibilityLabel)
         .gesture(
             DragGesture(minimumDistance: 0)
+                .updating($voiceTouchActive) { _, state, _ in
+                    state = true
+                }
                 .onChanged { value in
                     if holdPointerDownAt == nil {
                         holdPointerDownAt = Date()
@@ -651,6 +663,17 @@ struct ChatView: View {
             AVCaptureDevice.requestAccess(for: .audio) { _ in }
         default:
             wife.note = L("chat.record.mic_denied")
+        }
+    }
+
+    private func cancelHoldVoiceInteraction() {
+        holdTimer?.cancel()
+        holdTimer = nil
+        voiceButtonPressed = false
+        holdPointerDownAt = nil
+        if isHoldingVoice || recorder.recording {
+            holdCancelling = true
+            finishHoldVoice()
         }
     }
 

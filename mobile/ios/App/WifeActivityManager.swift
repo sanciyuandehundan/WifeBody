@@ -22,7 +22,9 @@ final class WifeActivityManager {
     static let shared = WifeActivityManager()
 
     #if canImport(ActivityKit)
-    private var lastContentHash: Int?
+    private let stateLock = NSLock()
+    private var generation: UInt64 = 0
+    private var desiredEnabled = false
     private var pendingTask: Task<Void, Never>?
     #endif
 
@@ -47,6 +49,28 @@ final class WifeActivityManager {
             }
         }
     }
+
+    #if canImport(ActivityKit)
+    private func nextGeneration(enabled: Bool) -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        generation &+= 1
+        desiredEnabled = enabled
+        return generation
+    }
+
+    private func isCurrentSync(generation expected: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return desiredEnabled && generation == expected
+    }
+
+    private func isDesiredEnabled() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return desiredEnabled
+    }
+    #endif
 
     private func syncOnMain(_ snapshot: WifeActivitySnapshot) {
         #if canImport(ActivityKit)
@@ -73,20 +97,15 @@ final class WifeActivityManager {
             avatarKey: snapshot.avatarKey
         )
 
-        let stateHash = state.hashValue
-        let existingAll = Activity<WifeActivityAttributes>.activities
-        let liveActivities = existingAll.filter { $0.activityState == .active || $0.activityState == .stale }
-        let staleActivities = existingAll.filter { $0.activityState != .active && $0.activityState != .stale }
-
-        if let primary = liveActivities.first, liveActivities.count == 1, staleActivities.isEmpty,
-           lastContentHash == stateHash, Self.currentState(of: primary) == state {
-            return
-        }
-        lastContentHash = stateHash
-
+        let myGen = nextGeneration(enabled: true)
         let previousTask = pendingTask
-        pendingTask = Task {
+        pendingTask = Task { [weak self] in
             await previousTask?.value
+            guard let self, self.isCurrentSync(generation: myGen) else { return }
+
+            let existingAll = Activity<WifeActivityAttributes>.activities
+            let liveActivities = existingAll.filter { $0.activityState == .active || $0.activityState == .stale }
+            let staleActivities = existingAll.filter { $0.activityState != .active && $0.activityState != .stale }
 
             for defunct in staleActivities {
                 await Self.endActivity(defunct)
@@ -97,7 +116,10 @@ final class WifeActivityManager {
                 }
             }
 
+            guard self.isCurrentSync(generation: myGen) else { return }
+
             if let primary = liveActivities.first {
+                guard Self.currentState(of: primary) != state else { return }
                 if #available(iOS 16.2, *) {
                     await primary.update(ActivityContent(state: state, staleDate: nil))
                 } else {
@@ -106,18 +128,22 @@ final class WifeActivityManager {
             } else {
                 let attrs = WifeActivityAttributes(companionId: safeCompanionId)
                 do {
+                    let created: Activity<WifeActivityAttributes>
                     if #available(iOS 16.2, *) {
-                        _ = try Activity<WifeActivityAttributes>.request(
+                        created = try Activity<WifeActivityAttributes>.request(
                             attributes: attrs,
                             content: ActivityContent(state: state, staleDate: nil),
                             pushType: nil
                         )
                     } else {
-                        _ = try Activity<WifeActivityAttributes>.request(
+                        created = try Activity<WifeActivityAttributes>.request(
                             attributes: attrs,
                             contentState: state,
                             pushType: nil
                         )
+                    }
+                    if !self.isDesiredEnabled() {
+                        await Self.endActivity(created)
                     }
                 } catch {
                     // Ignore Live Activity launch rejection while backgrounded or restricted.
@@ -130,12 +156,12 @@ final class WifeActivityManager {
     private func endAllOnMain() {
         #if canImport(ActivityKit)
         guard #available(iOS 16.1, *) else { return }
-        lastContentHash = nil
-        let activities = Activity<WifeActivityAttributes>.activities
-        guard !activities.isEmpty else { return }
+        _ = nextGeneration(enabled: false)
         let previousTask = pendingTask
-        pendingTask = Task {
+        pendingTask = Task { [weak self] in
             await previousTask?.value
+            guard let self, !self.isDesiredEnabled() else { return }
+            let activities = Activity<WifeActivityAttributes>.activities
             for activity in activities {
                 await Self.endActivity(activity)
             }

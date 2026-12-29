@@ -127,21 +127,55 @@ enum WifeSharedAvatarStore {
     static func sanitizedKey(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        var out = ""
-        out.reserveCapacity(min(trimmed.count, 64))
+
+        var allSafeAscii = true
         for scalar in trimmed.unicodeScalars {
-            let v = scalar.value
-            let isDigit = (v >= 48 && v <= 57)
-            let isUpper = (v >= 65 && v <= 90)
-            let isLower = (v >= 97 && v <= 122)
-            if isDigit || isUpper || isLower || v == 45 || v == 95 {
-                out.unicodeScalars.append(scalar)
-            } else {
-                out.append("_")
+            if !isSafeKeyScalar(scalar) {
+                allSafeAscii = false
+                break
             }
-            if out.count >= 64 { break }
         }
-        return out.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        if allSafeAscii && trimmed.count <= 64 && !trimmed.hasPrefix("_") && !trimmed.hasSuffix("_") {
+            return trimmed
+        }
+
+        var prefix = ""
+        prefix.reserveCapacity(47)
+        var prevUnderscore = false
+        for scalar in trimmed.unicodeScalars {
+            if isSafeKeyScalar(scalar) && scalar.value != 95 {
+                prefix.unicodeScalars.append(scalar)
+                prevUnderscore = false
+            } else if !prefix.isEmpty && !prevUnderscore {
+                prefix.append("_")
+                prevUnderscore = true
+            }
+            if prefix.count >= 47 { break }
+        }
+        let cleanPrefix = prefix.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let suffix = fnv1a64Hex(trimmed)
+        return cleanPrefix.isEmpty ? suffix : "\(cleanPrefix)_\(suffix)"
+    }
+
+    private static func isSafeKeyScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        let isDigit = (v >= 48 && v <= 57)
+        let isUpper = (v >= 65 && v <= 90)
+        let isLower = (v >= 97 && v <= 122)
+        return isDigit || isUpper || isLower || v == 45 || v == 95
+    }
+
+    private static func fnv1a64Hex(_ text: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        let hex = String(hash, radix: 16, uppercase: false)
+        if hex.count < 16 {
+            return String(repeating: "0", count: 16 - hex.count) + hex
+        }
+        return hex
     }
 
     static func thumbnailJPEG(from image: UIImage, maxDimension: CGFloat = 160, quality: CGFloat = 0.80) -> Data? {

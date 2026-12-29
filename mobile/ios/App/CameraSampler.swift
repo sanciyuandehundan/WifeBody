@@ -22,7 +22,7 @@ final class CameraSampler: NSObject, AVCapturePhotoCaptureDelegate {
         didSet {
             UserDefaults.standard.set(periodicIntervalSecs, forKey: "cameraPeriodicIntervalSecs")
             queue.async { [weak self] in
-                guard let self, self.active else { return }
+                guard let self, self.active, !self.suspendedForForeground else { return }
                 self.rescheduleTimerLocked()
             }
         }

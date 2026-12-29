@@ -502,6 +502,7 @@ final class Wife: ObservableObject {
             resetChatPlayback()
             typing = ""
             items = chat.items
+            syncLiveActivity()
         } catch {
             note = L("note.clear_chat_failed")
         }

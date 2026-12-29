@@ -28,9 +28,73 @@ final class LiveCameraController: NSObject, ObservableObject, AVCapturePhotoCapt
     private var configured = false
     private var shouldRun = false
     private var captureCompletion: ((UIImage?) -> Void)?
+    private var observers: [NSObjectProtocol] = []
+
+    override init() {
+        super.init()
+        registerSessionObservers()
+    }
+
+    deinit {
+        let center = NotificationCenter.default
+        for token in observers {
+            center.removeObserver(token)
+        }
+        observers.removeAll()
+    }
+
+    private func registerSessionObservers() {
+        let center = NotificationCenter.default
+        observers.append(
+            center.addObserver(
+                forName: .AVCaptureSessionDidStartRunning,
+                object: session,
+                queue: .main
+            ) { [weak self] _ in
+                self?.isRunning = true
+            }
+        )
+        observers.append(
+            center.addObserver(
+                forName: .AVCaptureSessionDidStopRunning,
+                object: session,
+                queue: .main
+            ) { [weak self] _ in
+                self?.isRunning = false
+            }
+        )
+        observers.append(
+            center.addObserver(
+                forName: .AVCaptureSessionWasInterrupted,
+                object: session,
+                queue: .main
+            ) { [weak self] _ in
+                self?.isRunning = false
+            }
+        )
+        observers.append(
+            center.addObserver(
+                forName: .AVCaptureSessionInterruptionEnded,
+                object: session,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.sessionQueue.async { [weak self] in
+                    guard let self, self.shouldRun, self.configured else { return }
+                    if !self.session.isRunning {
+                        self.session.startRunning()
+                    }
+                    let running = self.session.isRunning
+                    DispatchQueue.main.async { self.isRunning = running }
+                }
+            }
+        )
+    }
 
     func start() {
-        shouldRun = true
+        sessionQueue.async { [weak self] in
+            self?.shouldRun = true
+        }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             authState = .authorized
@@ -38,16 +102,15 @@ final class LiveCameraController: NSObject, ObservableObject, AVCapturePhotoCapt
         case .notDetermined:
             authState = .checking
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    if granted {
-                        self.authState = .authorized
-                        if self.shouldRun {
-                            self.configureAndRun()
-                        }
-                    } else {
-                        self.authState = .denied
+                guard let self else { return }
+                if granted {
+                    DispatchQueue.main.async { self.authState = .authorized }
+                    self.sessionQueue.async { [weak self] in
+                        guard let self, self.shouldRun else { return }
+                        self.configureAndRunLocked()
                     }
+                } else {
+                    DispatchQueue.main.async { self.authState = .denied }
                 }
             }
         case .denied, .restricted:
@@ -57,10 +120,14 @@ final class LiveCameraController: NSObject, ObservableObject, AVCapturePhotoCapt
         }
     }
 
-    func stop() {
-        shouldRun = false
+    func stop(completion: (() -> Void)? = nil) {
         sessionQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                if let completion { DispatchQueue.main.async(execute: completion) }
+                return
+            }
+            self.shouldRun = false
+            let pending = self.captureCompletion
             self.captureCompletion = nil
             if self.session.isRunning {
                 self.session.stopRunning()
@@ -68,33 +135,46 @@ final class LiveCameraController: NSObject, ObservableObject, AVCapturePhotoCapt
             DispatchQueue.main.async {
                 self.isRunning = false
                 self.isCapturing = false
+                pending?(nil)
+                completion?()
             }
         }
     }
 
     func pausePreview() {
         sessionQueue.async { [weak self] in
-            guard let self, self.session.isRunning else { return }
-            self.session.stopRunning()
+            guard let self else { return }
+            self.shouldRun = false
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
             DispatchQueue.main.async { self.isRunning = false }
         }
     }
 
     func resumePreview() {
         guard authState == .authorized else { return }
-        shouldRun = true
         sessionQueue.async { [weak self] in
-            guard let self, self.configured, !self.session.isRunning else { return }
-            self.session.startRunning()
-            DispatchQueue.main.async { self.isRunning = self.session.isRunning }
+            guard let self else { return }
+            self.shouldRun = true
+            if self.configured {
+                if !self.session.isRunning {
+                    self.session.startRunning()
+                }
+                let running = self.session.isRunning
+                DispatchQueue.main.async { self.isRunning = running }
+            } else {
+                self.configureAndRunLocked()
+            }
         }
     }
 
     func flipCamera() {
         guard canSwitchCamera, !isCapturing else { return }
-        let nextPosition: AVCaptureDevice.Position = (position == .back) ? .front : .back
         sessionQueue.async { [weak self] in
             guard let self, self.configured else { return }
+            let currentPos = self.videoInput?.device.position ?? .back
+            let nextPosition: AVCaptureDevice.Position = (currentPos == .back) ? .front : .back
             guard let nextDevice = Self.cameraDevice(for: nextPosition),
                   let nextInput = try? AVCaptureDeviceInput(device: nextDevice) else { return }
             self.session.beginConfiguration()
@@ -110,7 +190,7 @@ final class LiveCameraController: NSObject, ObservableObject, AVCapturePhotoCapt
             self.session.commitConfiguration()
             let activeDevice = self.videoInput?.device
             let supportsFlash = activeDevice?.hasFlash ?? false
-            let activePos = activeDevice?.position ?? self.position
+            let activePos = activeDevice?.position ?? currentPos
             DispatchQueue.main.async {
                 self.position = activePos
                 self.hasFlash = supportsFlash
@@ -160,7 +240,6 @@ final class LiveCameraController: NSObject, ObservableObject, AVCapturePhotoCapt
         guard !isCapturing else { return }
         isCapturing = true
         let desiredFlash = flashMode
-        let currentPos = position
         sessionQueue.async { [weak self] in
             guard let self, self.configured, self.session.isRunning else {
                 DispatchQueue.main.async {
@@ -174,6 +253,7 @@ final class LiveCameraController: NSObject, ObservableObject, AVCapturePhotoCapt
             if self.photoOutput.supportedFlashModes.contains(desiredFlash) {
                 settings.flashMode = desiredFlash
             }
+            let isFront = (self.videoInput?.device.position == .front)
             if let connection = self.photoOutput.connection(with: .video) {
                 if #available(iOS 17.0, *) {
                     if connection.isVideoRotationAngleSupported(90) {
@@ -186,7 +266,7 @@ final class LiveCameraController: NSObject, ObservableObject, AVCapturePhotoCapt
                 }
                 if connection.isVideoMirroringSupported {
                     connection.automaticallyAdjustsVideoMirroring = false
-                    connection.isVideoMirrored = (currentPos == .front)
+                    connection.isVideoMirrored = isFront
                 }
             }
             self.photoOutput.capturePhoto(with: settings, delegate: self)
@@ -211,46 +291,65 @@ final class LiveCameraController: NSObject, ObservableObject, AVCapturePhotoCapt
         }
     }
 
-    private func configureAndRun() {
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: Error?
+    ) {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            if !self.configured {
-                let backDevice = Self.cameraDevice(for: .back)
-                let frontDevice = Self.cameraDevice(for: .front)
-                guard let initialDevice = backDevice ?? frontDevice ?? AVCaptureDevice.default(for: .video),
-                      let input = try? AVCaptureDeviceInput(device: initialDevice) else {
-                    DispatchQueue.main.async { self.authState = .unavailable }
-                    return
-                }
-                self.session.beginConfiguration()
-                self.session.sessionPreset = .photo
-                guard self.session.canAddInput(input), self.session.canAddOutput(self.photoOutput) else {
-                    self.session.commitConfiguration()
-                    DispatchQueue.main.async { self.authState = .unavailable }
-                    return
-                }
-                self.session.addInput(input)
-                self.session.addOutput(self.photoOutput)
-                self.videoInput = input
-                self.session.commitConfiguration()
-                self.configured = true
-
-                let initialPos = initialDevice.position
-                let supportsFlash = initialDevice.hasFlash
-                let canSwitch = (backDevice != nil && frontDevice != nil)
-                DispatchQueue.main.async {
-                    self.position = initialPos
-                    self.hasFlash = supportsFlash
-                    self.canSwitchCamera = canSwitch
-                }
-            }
-            if self.shouldRun && !self.session.isRunning {
-                self.session.startRunning()
-            }
-            let running = self.session.isRunning
+            let unconsumed = self.captureCompletion
+            self.captureCompletion = nil
             DispatchQueue.main.async {
-                self.isRunning = running
+                self.isCapturing = false
+                unconsumed?(nil)
             }
+        }
+    }
+
+    private func configureAndRun() {
+        sessionQueue.async { [weak self] in
+            self?.configureAndRunLocked()
+        }
+    }
+
+    private func configureAndRunLocked() {
+        if !configured {
+            let backDevice = Self.cameraDevice(for: .back)
+            let frontDevice = Self.cameraDevice(for: .front)
+            guard let initialDevice = backDevice ?? frontDevice ?? AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: initialDevice) else {
+                DispatchQueue.main.async { self.authState = .unavailable }
+                return
+            }
+            session.beginConfiguration()
+            session.sessionPreset = .photo
+            guard session.canAddInput(input), session.canAddOutput(photoOutput) else {
+                session.commitConfiguration()
+                DispatchQueue.main.async { self.authState = .unavailable }
+                return
+            }
+            session.addInput(input)
+            session.addOutput(photoOutput)
+            videoInput = input
+            session.commitConfiguration()
+            configured = true
+
+            let initialPos = initialDevice.position
+            let supportsFlash = initialDevice.hasFlash
+            let canSwitch = (backDevice != nil && frontDevice != nil)
+            DispatchQueue.main.async {
+                self.position = initialPos
+                self.hasFlash = supportsFlash
+                self.canSwitchCamera = canSwitch
+            }
+        }
+        if shouldRun && !session.isRunning {
+            session.startRunning()
+        }
+        let running = session.isRunning
+        DispatchQueue.main.async {
+            self.isRunning = running
         }
     }
 
@@ -362,12 +461,16 @@ struct InAppCameraSheet: View {
             sheetActive = false
             focusHideWork?.cancel()
             focusHideWork = nil
-            camera.stop()
-            wife.resumeBackgroundCamera()
+            camera.stop {
+                wife.resumeBackgroundCamera()
+            }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active && sheetActive && camera.authState == .denied {
+            guard phase == .active && sheetActive else { return }
+            if camera.authState == .denied {
                 camera.start()
+            } else if camera.authState == .authorized && previewImage == nil && !camera.isRunning {
+                camera.resumePreview()
             }
         }
         .onChange(of: pickedItem) { item in
@@ -539,7 +642,7 @@ struct InAppCameraSheet: View {
     private var flashIconName: String {
         switch camera.flashMode {
         case .off: return "bolt.slash"
-        case .auto: return "bolt.badge.automatic"
+        case .auto: return "bolt.badge.a"
         case .on: return "bolt.fill"
         @unknown default: return "bolt.slash"
         }
@@ -675,7 +778,7 @@ struct InAppCameraSheet: View {
             }
         }
         camera.capturePhoto { image in
-            guard let image else { return }
+            guard sheetActive, previewImage == nil, let image else { return }
             camera.pausePreview()
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                 previewImage = image
