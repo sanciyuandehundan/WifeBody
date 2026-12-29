@@ -35,6 +35,12 @@ pub fn register_tts_client(client: TTSClient) {
     *ACTIVE_TTS_CLIENT.lock() = Some(client);
 }
 
+/// Clear the host's in-process `TTSClient` so `Arc<Zonos3Runtime>` weights are
+/// released on Rest, voice-extraction pause, and desktop shutdown.
+pub fn clear_tts_client() {
+    *ACTIVE_TTS_CLIENT.lock() = None;
+}
+
 fn active_tts_client() -> TTSClient {
     ACTIVE_TTS_CLIENT
         .lock()
@@ -423,6 +429,22 @@ pub fn resolve_preview_text(custom: &str, emotion: &str, lang: &str) -> (String,
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SynthReadiness {
+    Sleeping,
+    AwakeNotReady,
+    Ready,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SynthPreviewInput<'a> {
+    pub readiness: SynthReadiness,
+    pub custom_text: &'a str,
+    pub emotion: &'a str,
+    pub lang: &'a str,
+    pub preview_synth_path: &'a Path,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SynthPreviewPlan {
     LiveSynthesize { text: String, cache_default: bool },
@@ -432,23 +454,16 @@ pub enum SynthPreviewPlan {
 
 /// Strictly resolves the Preview button path: allows only live Zonos3 synthesis or cached `preview_synth.wav`.
 /// Never falls back to raw `reference.wav` to masquerade as synthesized output.
-pub fn decide_synth_preview_plan(
-    awake: bool,
-    tts_ready: bool,
-    custom_text: &str,
-    emotion: &str,
-    lang: &str,
-    preview_synth_path: &Path,
-) -> SynthPreviewPlan {
-    let (text, is_default) = resolve_preview_text(custom_text, emotion, lang);
-    if awake && tts_ready {
+pub fn decide_synth_preview_plan(input: &SynthPreviewInput<'_>) -> SynthPreviewPlan {
+    let (text, is_default) = resolve_preview_text(input.custom_text, input.emotion, input.lang);
+    if input.readiness == SynthReadiness::Ready {
         return SynthPreviewPlan::LiveSynthesize {
             text,
             cache_default: is_default,
         };
     }
-    if is_default && preview_synth_path.is_file() {
-        return SynthPreviewPlan::PlayCachedSynth(preview_synth_path.to_path_buf());
+    if is_default && input.preview_synth_path.is_file() {
+        return SynthPreviewPlan::PlayCachedSynth(input.preview_synth_path.to_path_buf());
     }
     SynthPreviewPlan::BlockedNeedWake {
         reason: msg_need_wake_for_synth(),
@@ -648,20 +663,21 @@ pub fn preview(state: &State, path: &Path) {
         };
 
         let client = active_tts_client();
-        let tts_ready = if awake {
-            rt.block_on(client.is_ready())
+        let readiness = if !awake {
+            SynthReadiness::Sleeping
+        } else if rt.block_on(client.is_ready()) {
+            SynthReadiness::Ready
         } else {
-            false
+            SynthReadiness::AwakeNotReady
         };
 
-        let plan = decide_synth_preview_plan(
-            awake,
-            tts_ready,
-            &custom_text,
-            &emotion,
+        let plan = decide_synth_preview_plan(&SynthPreviewInput {
+            readiness,
+            custom_text: &custom_text,
+            emotion: &emotion,
             lang,
-            &cache_path,
-        );
+            preview_synth_path: &cache_path,
+        });
 
         let mut final_msg: Option<String> = None;
         match plan {
@@ -1180,14 +1196,13 @@ mod tests {
         assert!(!is_def2);
         assert_eq!(custom, fx("custom_preview"));
 
-        let plan = decide_synth_preview_plan(
-            true,
-            true,
-            fx("custom_preview"),
-            "happy",
-            "ja",
-            Path::new("nonexistent.wav"),
-        );
+        let plan = decide_synth_preview_plan(&SynthPreviewInput {
+            readiness: SynthReadiness::Ready,
+            custom_text: fx("custom_preview"),
+            emotion: "happy",
+            lang: "ja",
+            preview_synth_path: Path::new("nonexistent.wav"),
+        });
         assert_eq!(
             plan,
             SynthPreviewPlan::LiveSynthesize {
@@ -1206,7 +1221,13 @@ mod tests {
         let cache = tmp.join("preview_synth.wav");
         let _ = std::fs::remove_file(&cache);
 
-        let plan_no_cache = decide_synth_preview_plan(false, false, "", "happy", "zh", &cache);
+        let plan_no_cache = decide_synth_preview_plan(&SynthPreviewInput {
+            readiness: SynthReadiness::Sleeping,
+            custom_text: "",
+            emotion: "happy",
+            lang: "zh",
+            preview_synth_path: &cache,
+        });
         assert_eq!(
             plan_no_cache,
             SynthPreviewPlan::BlockedNeedWake {
@@ -1214,14 +1235,49 @@ mod tests {
             }
         );
 
-        // Once preview_synth.wav exists, asleep + empty custom text plays cached synth
+        // Awake while TTS is still warming up without cache also stays blocked rather than playing reference.wav.
+        let plan_warming = decide_synth_preview_plan(&SynthPreviewInput {
+            readiness: SynthReadiness::AwakeNotReady,
+            custom_text: "",
+            emotion: "happy",
+            lang: "zh",
+            preview_synth_path: &cache,
+        });
+        assert_eq!(
+            plan_warming,
+            SynthPreviewPlan::BlockedNeedWake {
+                reason: msg_need_wake_for_synth(),
+            }
+        );
+
+        // Once preview_synth.wav exists, asleep or awake-not-ready + empty custom text plays cached synth.
         std::fs::write(&cache, b"RIFF0000WAVE").unwrap();
-        let plan_cached = decide_synth_preview_plan(false, false, "", "happy", "zh", &cache);
+        let plan_cached = decide_synth_preview_plan(&SynthPreviewInput {
+            readiness: SynthReadiness::Sleeping,
+            custom_text: "",
+            emotion: "happy",
+            lang: "zh",
+            preview_synth_path: &cache,
+        });
         assert_eq!(plan_cached, SynthPreviewPlan::PlayCachedSynth(cache.clone()));
 
-        // Asleep + custom text still requires waking up (cannot synthesize custom text offline)
-        let plan_custom =
-            decide_synth_preview_plan(false, false, fx("custom_line_offline"), "happy", "zh", &cache);
+        let plan_warming_cached = decide_synth_preview_plan(&SynthPreviewInput {
+            readiness: SynthReadiness::AwakeNotReady,
+            custom_text: "",
+            emotion: "happy",
+            lang: "zh",
+            preview_synth_path: &cache,
+        });
+        assert_eq!(plan_warming_cached, SynthPreviewPlan::PlayCachedSynth(cache.clone()));
+
+        // Asleep + custom text still requires waking up (cannot synthesize custom text offline).
+        let plan_custom = decide_synth_preview_plan(&SynthPreviewInput {
+            readiness: SynthReadiness::Sleeping,
+            custom_text: fx("custom_line_offline"),
+            emotion: "happy",
+            lang: "zh",
+            preview_synth_path: &cache,
+        });
         assert_eq!(
             plan_custom,
             SynthPreviewPlan::BlockedNeedWake {
@@ -1230,6 +1286,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clear_tts_client_clears_active_slot() {
+        register_tts_client(TTSClient::unavailable());
+        assert!(
+            ACTIVE_TTS_CLIENT.lock().is_some(),
+            "register_tts_client must populate ACTIVE_TTS_CLIENT"
+        );
+        clear_tts_client();
+        assert!(
+            ACTIVE_TTS_CLIENT.lock().is_none(),
+            "clear_tts_client must drop the registered TTSClient from ACTIVE_TTS_CLIENT"
+        );
+        assert!(!active_tts_client().is_ready_sync());
     }
 
     #[test]
@@ -1345,17 +1416,19 @@ mod tests {
         assert!(work.candidates.is_empty());
     }
 
-    fn synth_speech_like_clip(
+    struct SyntheticClipSpec {
         sr: u32,
         lead_ms: usize,
         speech_ms: usize,
         trail_ms: usize,
         amp: f32,
         noise_amp: f32,
-    ) -> Vec<f32> {
-        let lead = (sr as usize * lead_ms) / 1000;
-        let speech = (sr as usize * speech_ms) / 1000;
-        let trail = (sr as usize * trail_ms) / 1000;
+    }
+
+    fn synth_speech_like_clip(spec: SyntheticClipSpec) -> Vec<f32> {
+        let lead = (spec.sr as usize * spec.lead_ms) / 1000;
+        let speech = (spec.sr as usize * spec.speech_ms) / 1000;
+        let trail = (spec.sr as usize * spec.trail_ms) / 1000;
         let total = lead + speech + trail;
         let mut out = Vec::with_capacity(total);
         let mut state = 0x1234_5678_9ABC_DEF0u64;
@@ -1364,11 +1437,12 @@ mod tests {
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
             let white = ((state >> 33) as f32 / (u32::MAX as f32 / 2.0)) - 1.0;
-            let noise = noise_amp * white;
+            let noise = spec.noise_amp * white;
             let sig = if i >= lead && i < lead + speech {
-                let t = (i - lead) as f32 / sr as f32;
+                let t = (i - lead) as f32 / spec.sr as f32;
                 let env = 0.7 + 0.3 * (2.0 * std::f32::consts::PI * 4.0 * t).sin();
-                amp * env
+                spec.amp
+                    * env
                     * (0.7 * (2.0 * std::f32::consts::PI * 240.0 * t).sin()
                         + 0.3 * (2.0 * std::f32::consts::PI * 480.0 * t).sin())
             } else {
@@ -1382,7 +1456,14 @@ mod tests {
     #[test]
     fn voice_clip_health_clean_noisy_clipped_silent_and_leading_silence() {
         // 1. Clean 24 kHz clip: 200 ms lead + 3600 ms speech + 200 ms trail, low noise floor
-        let clean = synth_speech_like_clip(24_000, 200, 3_600, 200, 0.28, 0.0002);
+        let clean = synth_speech_like_clip(SyntheticClipSpec {
+            sr: 24_000,
+            lead_ms: 200,
+            speech_ms: 3_600,
+            trail_ms: 200,
+            amp: 0.28,
+            noise_amp: 0.0002,
+        });
         let r_clean = analyze_voice_clip_health(&clean, 24_000);
         assert_eq!(r_clean.severity, ClipHealthSeverity::Clean, "{r_clean:?}");
         assert!(r_clean.issues.is_empty(), "{r_clean:?}");
@@ -1394,14 +1475,28 @@ mod tests {
         assert!(r_clean.quality_score >= 0.95);
 
         // 2. Noisy clip: strong background noise (~ -24 dBFS) with speech (~ -18 dBFS) -> SNR < 10 dB
-        let noisy = synth_speech_like_clip(24_000, 400, 3_200, 400, 0.22, 0.12);
+        let noisy = synth_speech_like_clip(SyntheticClipSpec {
+            sr: 24_000,
+            lead_ms: 400,
+            speech_ms: 3_200,
+            trail_ms: 400,
+            amp: 0.22,
+            noise_amp: 0.12,
+        });
         let r_noisy = analyze_voice_clip_health(&noisy, 24_000);
         assert!(r_noisy.has_issue(ClipHealthIssue::Noisy), "{r_noisy:?}");
         assert_ne!(r_noisy.severity, ClipHealthSeverity::Clean);
         assert!(r_noisy.snr_db < 15.0, "expected low SNR: {r_noisy:?}");
 
         // 3. Clipped clip: overdriven samples saturating at +/-1.0
-        let clipped: Vec<f32> = synth_speech_like_clip(24_000, 100, 3_000, 100, 2.2, 0.0001)
+        let clipped: Vec<f32> = synth_speech_like_clip(SyntheticClipSpec {
+            sr: 24_000,
+            lead_ms: 100,
+            speech_ms: 3_000,
+            trail_ms: 100,
+            amp: 2.2,
+            noise_amp: 0.0001,
+        })
             .into_iter()
             .map(|x| x.clamp(-1.0, 1.0))
             .collect();
@@ -1423,7 +1518,14 @@ mod tests {
         assert_eq!(r_empty.severity, ClipHealthSeverity::Error);
 
         // 5. Excessive leading silence (1800 ms) + inadequate 8 kHz sample rate
-        let lead_heavy = synth_speech_like_clip(8_000, 1_800, 3_000, 200, 0.25, 0.0002);
+        let lead_heavy = synth_speech_like_clip(SyntheticClipSpec {
+            sr: 8_000,
+            lead_ms: 1_800,
+            speech_ms: 3_000,
+            trail_ms: 200,
+            amp: 0.25,
+            noise_amp: 0.0002,
+        });
         let r_lead = analyze_voice_clip_health(&lead_heavy, 8_000);
         assert!(r_lead.has_issue(ClipHealthIssue::ExcessiveLeadingSilence));
         assert!(r_lead.has_issue(ClipHealthIssue::LowSampleRate));
@@ -1437,7 +1539,14 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("wife_ui_health_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let wav_path = tmp.join("clean_ref.wav");
-        let clean = synth_speech_like_clip(24_000, 100, 3_200, 100, 0.25, 0.0001);
+        let clean = synth_speech_like_clip(SyntheticClipSpec {
+            sr: 24_000,
+            lead_ms: 100,
+            speech_ms: 3_200,
+            trail_ms: 100,
+            amp: 0.25,
+            noise_amp: 0.0001,
+        });
         let pcm: Vec<u8> = clean
             .iter()
             .flat_map(|&x| ((x.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes())
