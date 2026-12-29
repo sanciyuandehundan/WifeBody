@@ -3,7 +3,7 @@ import WifeLink
 
 /// Pure-Typography 5-Group Thin-Terminal Settings Modal Sheet (1:1 v5 blueprint):
 /// - ZERO colored icon squares next to settings rows
-/// - Persistent `< Back` on every sub-page and restrained minimalist `X` close icon (NOT text "Done")
+/// - Persistent icon-only chevron back button on every sub-page and restrained minimalist `X` close icon (NOT text "Done")
 /// - Top read-only PC Sync Status Banner (her photo, name, and memories live on the PC)
 /// - Strictly 5 Thin-Terminal Groups: PC Connection, Audio & Headphones, Quick Wake, Phone Sensor Sync, Terminal Appearance
 struct SettingsView: View {
@@ -681,16 +681,14 @@ private func centerActionRow(label: String, destructive: Bool = false, action: @
 
 private func backButton(action: @escaping () -> Void) -> some View {
     Button(action: action) {
-        HStack(spacing: 4) {
-            Image(systemName: "chevron.left")
-                .font(.system(size: 15, weight: .semibold))
-            Text(L("common.back"))
-                .font(.system(size: 17))
-        }
-        .foregroundStyle(T.accent)
-        .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+        Image(systemName: "chevron.left")
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(T.accent)
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
     }
     .buttonStyle(.plain)
+    .accessibilityLabel(L("common.back"))
 }
 
 private func closeIconButton(action: @escaping () -> Void) -> some View {

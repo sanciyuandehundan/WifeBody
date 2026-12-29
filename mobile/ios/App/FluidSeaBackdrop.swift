@@ -16,7 +16,7 @@ struct FluidSeaBackdrop: View {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-            Canvas(rendersAsynchronously: true) { ctx, size in
+            Canvas(rendersAsynchronously: false) { ctx, size in
                 let isLight = colorScheme == .light
                 engine.step(
                     now: context.date.timeIntervalSinceReferenceDate,

@@ -6,16 +6,18 @@ let package = Package(
     name: "WifeLink",
     platforms: [.iOS(.v16), .macOS(.v13)],
     products: [.library(name: "WifeLink", targets: ["WifeLink"]),
+               .library(name: "WifeLocale", targets: ["WifeLocale"]),
                .library(name: "AudioRing", targets: ["AudioRing"])],
     targets: [
         .target(
             name: "WifeLink",
             resources: [.process("Resources")]
         ),
+        .target(name: "WifeLocale"),
         .target(name: "AudioRing"),
         .testTarget(
             name: "WifeLinkTests",
-            dependencies: ["WifeLink", "AudioRing"],
+            dependencies: ["WifeLink", "WifeLocale", "AudioRing"],
             exclude: ["fixtures"]
         ),
     ],

@@ -24,6 +24,8 @@ targets:
       - package: WifeLink
         product: WifeLink
       - package: WifeLink
+        product: WifeLocale
+      - package: WifeLink
         product: AudioRing
       - package: Opus
         product: Copus
@@ -73,6 +75,9 @@ targets:
     sources:
       - path: Widgets
       - path: Shared
+    dependencies:
+      - package: WifeLink
+        product: WifeLocale
     info:
       path: Widgets/Info.plist
       properties:

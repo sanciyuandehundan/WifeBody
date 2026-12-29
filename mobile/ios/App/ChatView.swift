@@ -546,6 +546,7 @@ struct ChatView: View {
             Text(title)
                 .font(.system(size: 14, weight: selected ? .semibold : .medium))
                 .foregroundStyle(selected ? T.onAccent : T.textSecondary)
+                .lineLimit(1)
                 .padding(.horizontal, 14)
                 .frame(minWidth: 70, minHeight: 44)
                 .background {
@@ -808,6 +809,7 @@ struct ChatView: View {
                 }
                 .font(.system(size: 16))
                 .foregroundStyle(T.accent)
+                .lineLimit(1)
                 .frame(minWidth: 44, minHeight: 44)
 
                 Spacer()
@@ -863,6 +865,7 @@ struct ChatView: View {
                     Text(L("camera.pick_album"))
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(T.textPrimary)
+                        .lineLimit(1)
                         .padding(.horizontal, 16)
                         .frame(minWidth: 98, minHeight: 44)
                         .liquidGlass(Capsule(), strong: false)
@@ -979,17 +982,49 @@ struct AnimatedWaveBars: View {
     }
 }
 
-/// Full-screen photo viewer; a tap closes it.
+/// Full-screen photo viewer; safely dismisses when the backing image is missing.
 struct PhotoView: View {
     let image: UIImage?
     @Environment(\.dismiss) var dismiss
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            if let image { Image(uiImage: image).resizable().scaledToFit() }
+        ZStack(alignment: .topTrailing) {
+            (image != nil ? Color.black : T.seaBase).ignoresSafeArea()
+
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: 36, weight: .light))
+                    .foregroundStyle(T.textSecondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(image != nil ? Color.white : T.textPrimary)
+                    .frame(width: 44, height: 44)
+                    .background(Color.black.opacity(image != nil ? 0.45 : 0.12), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("common.cancel"))
+            .padding(.top, 12)
+            .padding(.trailing, 16)
         }
+        .contentShape(Rectangle())
         .onTapGesture { dismiss() }
+        .onAppear {
+            if image == nil {
+                dismiss()
+            }
+        }
     }
 }
 

@@ -158,7 +158,12 @@ final class Wife: ObservableObject {
 
     @Published var inCall = false
     @Published var near = true
-    @Published var speaker = true { didSet { voice?.speaker = speaker } }
+    @Published var speaker = true {
+        didSet {
+            voice?.speaker = speaker
+            syncProximityMonitoring()
+        }
+    }
     @Published var voiceReplies = UserDefaults.standard.bool(forKey: "voiceReplies") {
         didSet {
             UserDefaults.standard.set(voiceReplies, forKey: "voiceReplies")
@@ -373,7 +378,9 @@ final class Wife: ObservableObject {
         muted = (voiceMode == .off)
         _ = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
                                                 queue: .main) { [weak self] change in
-            guard let self, self.bedtime != nil,
+            guard let self else { return }
+            self.syncProximityMonitoring()
+            guard self.bedtime != nil,
                   change.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ==
                     AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
             self.send(["type": "sleep", "on": false])
@@ -466,6 +473,7 @@ final class Wife: ObservableObject {
 
     func foreground() {
         front = true
+        syncProximityMonitoring()
         endBackgroundReconnectTask()
         phoneAudio.stay(false)
         refresh()
@@ -487,6 +495,7 @@ final class Wife: ObservableObject {
 
     func background() {
         front = false
+        syncProximityMonitoring()
         autoVoiceQueue.removeAll()
         flushAllBufferedText()
         scheduleFetch()
@@ -1754,6 +1763,7 @@ final class Wife: ObservableObject {
                 }
                 self.voice = voice
                 self.inCall = true
+                self.syncProximityMonitoring()
                 self.updateNetworkWatch()
                 self.updateSensors()
                 if self.cameraEnabled && self.hostAllows("camera") { self.cameraSampler.captureNow(trigger: "speech") }
@@ -1800,6 +1810,7 @@ final class Wife: ObservableObject {
         typing = ""
         inCall = false
         sleeping = false
+        syncProximityMonitoring()
         updateNetworkWatch()
         updateSensors()
         if !front, let session {
@@ -1940,21 +1951,32 @@ final class Wife: ObservableObject {
     }
 
     private func configureProximityMonitoring() {
-        UIDevice.current.isProximityMonitoringEnabled = true
+        UIDevice.current.isProximityMonitoringEnabled = false
         proximityObserver = NotificationCenter.default.addObserver(
             forName: UIDevice.proximityStateDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            let nearEar = UIDevice.current.proximityState
-            guard !PhoneAudio.shared.stereoHeadphones else { return }
-            let audioSession = AVAudioSession.sharedInstance()
-            if nearEar {
-                try? audioSession.overrideOutputAudioPort(.none)
-            } else if self.outputDevice == .speaker {
-                try? audioSession.overrideOutputAudioPort(.speaker)
+            guard self.inCall, self.front, !PhoneAudio.shared.stereoHeadphones,
+                  self.outputDevice == .earpiece, !self.speaker else {
+                self.syncProximityMonitoring()
+                return
             }
+            if UIDevice.current.proximityState {
+                try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
+            }
+        }
+    }
+
+    private func syncProximityMonitoring() {
+        let shouldEnable = inCall
+            && front
+            && !PhoneAudio.shared.stereoHeadphones
+            && outputDevice == .earpiece
+            && !speaker
+        if UIDevice.current.isProximityMonitoringEnabled != shouldEnable {
+            UIDevice.current.isProximityMonitoringEnabled = shouldEnable
         }
     }
 
@@ -2024,6 +2046,7 @@ final class Wife: ObservableObject {
         case .earpiece, .headphones:
             speaker = false
         }
+        syncProximityMonitoring()
         guard !inCall else { return }
         let audioSession = AVAudioSession.sharedInstance()
         switch outputDevice {
