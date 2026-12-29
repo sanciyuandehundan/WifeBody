@@ -84,6 +84,11 @@ enum L10n {
         if let path = base.path(forResource: localization, ofType: "lproj"),
            let subBundle = Bundle(path: path) {
             bundle = subBundle
+        } else if let hyphenPath = base.path(
+            forResource: localization.replacingOccurrences(of: "_", with: "-"),
+            ofType: "lproj"
+        ), let subBundle = Bundle(path: hyphenPath) {
+            bundle = subBundle
         } else {
             bundle = base
         }

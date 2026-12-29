@@ -9,9 +9,14 @@ enum T {
     static let groupHover = dynamic(0xFCF3F2, 0x2E2137)
 
     static let glass = dynamicRGBA(255, 251, 249, 0.68, 34, 22, 42, 0.56)
-    static let glassStrong = dynamicRGBA(255, 251, 249, 0.90, 34, 22, 42, 0.80)
-    static let glassLiquid = dynamicRGBA(255, 252, 250, 0.66, 40, 26, 50, 0.52)
-    static let glassSubtle = dynamicRGBA(165, 114, 210, 0.08, 255, 220, 210, 0.08)
+    static let glassStrong = dynamicRGBA(255, 251, 249, 0.88, 30, 19, 38, 0.76)
+    static let glassLiquid = dynamicRGBA(255, 252, 250, 0.64, 38, 24, 48, 0.48)
+    static let glassTint = dynamicRGBA(255, 250, 248, 0.30, 38, 24, 48, 0.34)
+    static let glassStrongTint = dynamicRGBA(255, 250, 248, 0.46, 30, 19, 38, 0.48)
+    static let glassSubtle = dynamicRGBA(165, 114, 210, 0.08, 255, 220, 210, 0.09)
+    static let controlWell = dynamicRGBA(165, 114, 210, 0.09, 255, 228, 220, 0.10)
+    static let sheetBackdrop = dynamicRGBA(246, 236, 234, 0.90, 22, 15, 29, 0.88)
+    static let cameraOverlay = Color(red: 18 / 255, green: 12 / 255, blue: 24 / 255).opacity(0.46)
 
     static let rimGlass = dynamicRGBA(224, 124, 156, 0.24, 255, 210, 198, 0.24)
     static let rimSpecular = dynamicRGBA(255, 255, 255, 0.94, 255, 242, 238, 0.34)
@@ -86,16 +91,14 @@ enum T {
     }
 }
 
-/// Liquid-Glass floating surface with iOS 26 native glassEffect and warm specular fallback on iOS 16-18.
+/// Liquid-Glass floating surface with iOS 26 native glassEffect and soft warm specular fallback on iOS 16-18.
 extension View {
     @ViewBuilder
     func liquidGlass<S: InsettableShape>(_ shape: S, strong: Bool = false, opaque: Bool = false) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), !opaque {
             self
-                .background(strong ? T.glassStrong : T.glassLiquid, in: shape)
-                .glassEffect(.regular, in: shape)
-                .overlay(shape.strokeBorder(T.rimGlass, lineWidth: 0.9))
+                .glassEffect(.regular.tint(strong ? T.glassStrongTint : T.glassTint), in: shape)
         } else {
             self
                 .background(
@@ -109,11 +112,11 @@ extension View {
                 .overlay(
                     shape.strokeBorder(
                         LinearGradient(
-                            colors: [T.rimSpecular.opacity(0.65), T.rimGlass, T.rimSubtle],
+                            colors: [T.rimSpecular.opacity(0.42), T.rimSubtle.opacity(0.65), .clear],
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        lineWidth: 0.9
+                        lineWidth: 0.5
                     )
                 )
         }
@@ -130,11 +133,11 @@ extension View {
             .overlay(
                 shape.strokeBorder(
                     LinearGradient(
-                        colors: [T.rimSpecular.opacity(0.65), T.rimGlass, T.rimSubtle],
+                        colors: [T.rimSpecular.opacity(0.42), T.rimSubtle.opacity(0.65), .clear],
                         startPoint: .top,
                         endPoint: .bottom
                     ),
-                    lineWidth: 0.9
+                    lineWidth: 0.5
                 )
             )
         #endif

@@ -96,6 +96,13 @@
 "camera.sheet_title" = "彼女に見せる";
 "camera.sheet_hint" = "目の前の景色を撮るか、アルバムから選んでね";
 "camera.pick_album" = "アルバムから";
+"camera.flip" = "カメラ切替";
+"camera.flash" = "フラッシュ";
+"camera.shutter" = "撮影";
+"camera.retake" = "撮り直す";
+"camera.open_settings" = "設定を開く";
+"camera.permission_denied" = "iPhone の設定でカメラを許可するか、アルバムから選んでね。";
+"camera.unavailable" = "この端末ではカメラを使えません。アルバムから選んでね。";
 
 /* イヤホン中継と空間オーディオ */
 "relay.toggle_usb" = "PC 音声をイヤホンへ中継（USB）";

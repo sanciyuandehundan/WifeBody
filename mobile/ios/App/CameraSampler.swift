@@ -22,7 +22,7 @@ final class CameraSampler: NSObject, AVCapturePhotoCaptureDelegate {
         didSet {
             UserDefaults.standard.set(periodicIntervalSecs, forKey: "cameraPeriodicIntervalSecs")
             queue.async { [weak self] in
-                guard let self, self.active else { return }
+                guard let self, self.active, !self.suspendedForForeground else { return }
                 self.rescheduleTimerLocked()
             }
         }
@@ -58,6 +58,7 @@ final class CameraSampler: NSObject, AVCapturePhotoCaptureDelegate {
     private var timer: DispatchSourceTimer?
     private var active = false
     private var desiredActive = false
+    private var suspendedForForeground = false
     private var authGeneration: UInt64 = 0
     private var inFlight = false
     private var pendingTrigger = "periodic"
@@ -92,6 +93,39 @@ final class CameraSampler: NSObject, AVCapturePhotoCaptureDelegate {
         }
     }
 
+    /// Releases the camera hardware immediately so an in-app live viewfinder never contends with background sampling.
+    func pauseForForegroundCamera(completion: (() -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else {
+                if let completion { DispatchQueue.main.async(execute: completion) }
+                return
+            }
+            self.suspendedForForeground = true
+            self.warmup?.cancel()
+            self.warmup = nil
+            self.timer?.cancel()
+            self.timer = nil
+            self.session?.stopRunning()
+            self.session = nil
+            self.output = nil
+            self.inFlight = false
+            if let completion {
+                DispatchQueue.main.async(execute: completion)
+            }
+        }
+    }
+
+    /// Resumes background sampling after the in-app live camera sheet closes.
+    func resumeAfterForegroundCamera() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.suspendedForForeground = false
+            if self.active {
+                self.rescheduleTimerLocked()
+            }
+        }
+    }
+
     func stop() {
         queue.async { [weak self] in
             guard let self else { return }
@@ -111,7 +145,9 @@ final class CameraSampler: NSObject, AVCapturePhotoCaptureDelegate {
         queue.async { [weak self] in
             guard let self, !self.active else { return }
             self.active = true
-            self.rescheduleTimerLocked()
+            if !self.suspendedForForeground {
+                self.rescheduleTimerLocked()
+            }
         }
     }
 
@@ -149,7 +185,7 @@ final class CameraSampler: NSObject, AVCapturePhotoCaptureDelegate {
     private func shoot(trigger: String) {
         let now = ProcessInfo.processInfo.systemUptime
         let minInterval = max(0.5, minCaptureIntervalSecs)
-        guard active, !inFlight, now - lastCaptureAt >= minInterval else { return }
+        guard active, !suspendedForForeground, !inFlight, now - lastCaptureAt >= minInterval else { return }
         guard let (session, output) = prepareSession() else { return }
         inFlight = true
         pendingTrigger = trigger
