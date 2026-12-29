@@ -979,7 +979,7 @@ pub fn handle_ui_command(
                 st.config
                     .values
                     .insert("show_inner_thought".into(), json!(show));
-                let _ = st.config.save();
+                st.save_config_logged("toggle_thought");
                 fx.sync_capsule = true;
                 fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
@@ -1120,7 +1120,7 @@ pub fn handle_ui_command(
                         fx.close_ctx_menu = true;
                     }
                 }
-                let _ = st.config.save();
+                st.save_config_logged("set_glass_appearance");
                 fx.sync_capsule = true;
                 fx.sync_modal = true;
             }
@@ -1134,7 +1134,7 @@ pub fn handle_ui_command(
                     st.config
                         .values
                         .insert("show_inner_thought".into(), json!(v));
-                    let _ = st.config.save();
+                    st.save_config_logged("set_subtitles_thought");
                 }
                 let mut policy_dirty = false;
                 if let Some(v) = reply_subtitles {

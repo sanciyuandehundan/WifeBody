@@ -10,7 +10,11 @@ struct WifeApp: App {
     init() {
         // iOS wakes the app periodically to fetch new messages from the home PC without a third-party push relay.
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Wife.fetchTask, using: nil) { task in
-            Wife.shared.fetch(task as! BGAppRefreshTask)
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Wife.shared.fetch(refreshTask)
         }
     }
 

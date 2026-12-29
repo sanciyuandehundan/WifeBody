@@ -11,6 +11,13 @@ use wife_core::config::WifeConfig;
 use wife_i18n::{his, ErrKey, UiKey};
 use wife_services::mobile_service::{MobileClient, MobileService};
 
+/// Visibility and enablement context for polling mobile status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MobileTickContext {
+    pub enabled: bool,
+    pub active_view: bool,
+}
+
 /// Standard well-known IMAP provider table (TLS port 993).
 pub fn infer_imap_from_known_domain(domain: &str) -> Option<(&'static str, u16)> {
     match domain.trim().to_ascii_lowercase().as_str() {
@@ -313,9 +320,13 @@ impl MobilePanel {
     }
 
     /// Polls any completed async response and schedules periodic status refresh when active.
-    pub(crate) fn tick(&mut self, enabled: bool, active_view: bool) -> bool {
+    pub(crate) fn tick(&mut self, ctx: MobileTickContext) -> bool {
         let mut changed = self.receive();
-        if enabled && active_view && self.pending.is_none() && self.next.is_none_or(|t| t <= Instant::now()) {
+        if ctx.enabled
+            && ctx.active_view
+            && self.pending.is_none()
+            && self.next.is_none_or(|t| t <= Instant::now())
+        {
             self.send(MobileAction::Status);
             changed = true;
         }

@@ -29,8 +29,6 @@ use wife_services::{
     her_world::HerWorldConfig,
     models_shelf,
 };
-#[allow(unused_imports)]
-pub use wife_services::lookup::{discover_cloud_models, parse_discovered_models};
 
 const EMBEDDED_CLOUD_PROVIDERS_JSON: &str = include_str!("../assets/cloud_providers.json");
 
@@ -126,16 +124,20 @@ pub struct IgpuAssignedItem {
     pub dgpu_mib: u64,
 }
 
-pub fn classify_igpu_runtime_state(
-    pref_applied: bool,
-    is_running: bool,
-    dgpu_mib: u64,
-) -> IgpuRuntimeState {
-    if !pref_applied {
+/// Live probe snapshot used to classify an app's iGPU offload runtime state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IgpuRuntimeProbe {
+    pub pref_applied: bool,
+    pub is_running: bool,
+    pub dgpu_mib: u64,
+}
+
+pub fn classify_igpu_runtime_state(probe: IgpuRuntimeProbe) -> IgpuRuntimeState {
+    if !probe.pref_applied {
         IgpuRuntimeState::PrefMissing
-    } else if !is_running && dgpu_mib == 0 {
+    } else if !probe.is_running && probe.dgpu_mib == 0 {
         IgpuRuntimeState::Stopped
-    } else if dgpu_mib > 0 {
+    } else if probe.dgpu_mib > 0 {
         IgpuRuntimeState::RunningDgpu
     } else {
         IgpuRuntimeState::RunningIgpu
@@ -187,7 +189,11 @@ pub fn build_igpu_assigned(
             let norm = normalize_exe_path(path);
             let dgpu_mib = dgpu_map.get(&norm).copied().unwrap_or(0);
             let is_running = snapshot.running_exe_paths.contains(&norm) || dgpu_mib > 0;
-            let state = classify_igpu_runtime_state(pref_applied, is_running, dgpu_mib);
+            let state = classify_igpu_runtime_state(IgpuRuntimeProbe {
+                pref_applied,
+                is_running,
+                dgpu_mib,
+            });
             IgpuAssignedItem {
                 path: path.clone(),
                 name: exe_file_name(path),
@@ -383,6 +389,7 @@ pub(crate) fn save_policy(st: &mut WifeUiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wife_services::lookup::parse_discovered_models;
 
     #[test]
     fn test_cloud_providers_loaded_from_external_json_and_model_discovery_parser() {

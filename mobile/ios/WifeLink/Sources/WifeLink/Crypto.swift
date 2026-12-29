@@ -28,14 +28,23 @@ public enum Crypto {
 
     // -- sealed JSON --
 
-    public static func seal(_ key: Data, json: Data, aad: Data, nonce: Data? = nil) -> Data {
-        let box = try! ChaChaPoly.seal(json, using: SymmetricKey(data: key),
-                                       nonce: try! ChaChaPoly.Nonce(data: nonce ?? bytes(12)), authenticating: aad)
+    public static func sealThrowing(_ key: Data, json: Data, aad: Data, nonce: Data? = nil) throws -> Data {
+        let resolvedNonce = try ChaChaPoly.Nonce(data: nonce ?? bytes(12))
+        let box = try ChaChaPoly.seal(json, using: SymmetricKey(data: key),
+                                      nonce: resolvedNonce, authenticating: aad)
         return box.combined
     }
 
+    public static func sealThrowing(_ key: Data, _ message: [String: Any], aad: Data) throws -> Data {
+        try sealThrowing(key, json: JSON.data(message), aad: aad)
+    }
+
+    public static func seal(_ key: Data, json: Data, aad: Data, nonce: Data? = nil) -> Data {
+        (try? sealThrowing(key, json: json, aad: aad, nonce: nonce)) ?? Data()
+    }
+
     public static func seal(_ key: Data, _ message: [String: Any], aad: Data) -> Data {
-        seal(key, json: JSON.data(message), aad: aad)
+        (try? sealThrowing(key, message, aad: aad)) ?? Data()
     }
 
     /// nil when the key or the data is wrong.

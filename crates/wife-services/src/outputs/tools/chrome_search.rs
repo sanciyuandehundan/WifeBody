@@ -5,6 +5,9 @@
 //! if Google returns `/sorry` or a CAPTCHA, gracefully falls back to Bing Search, and aborts
 //! honestly if Bing is also blocked.
 
+use crate::outputs::tools::browser_common::{
+    block_on_async, find_browser_binary, BrowserDiscoverySpec, DiscoveryFallbackOrder,
+};
 use anyhow::{bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
@@ -318,129 +321,19 @@ pub fn filter_hits(raw_items: &[RawSearchItem]) -> Vec<SearchHit> {
     hits
 }
 
-#[cfg(windows)]
-fn query_windows_app_paths_chrome() -> Option<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    const HKEY_CURRENT_USER: isize = -2_147_483_647; // 0x80000001
-    const HKEY_LOCAL_MACHINE: isize = -2_147_483_646; // 0x80000002
-    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegGetValueW(
-            hkey: isize,
-            lp_sub_key: *const u16,
-            lp_value: *const u16,
-            dw_flags: u32,
-            pdw_type: *mut u32,
-            pv_data: *mut u8,
-            pcb_data: *mut u32,
-        ) -> i32;
-    }
-    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe\0"
-        .encode_utf16()
-        .collect();
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        let mut size: u32 = 0;
-        let rc = unsafe {
-            RegGetValueW(
-                root,
-                subkey.as_ptr(),
-                std::ptr::null(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut size,
-            )
-        };
-        if rc == 0 && size >= 2 {
-            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-            let rc2 = unsafe {
-                RegGetValueW(
-                    root,
-                    subkey.as_ptr(),
-                    std::ptr::null(),
-                    RRF_RT_REG_SZ,
-                    std::ptr::null_mut(),
-                    buf.as_mut_ptr() as *mut u8,
-                    &mut size,
-                )
-            };
-            if rc2 == 0 {
-                let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                let raw = OsString::from_wide(&buf[..nul]);
-                let candidate = PathBuf::from(raw.to_string_lossy().trim().trim_matches('"'));
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Discover Chrome dynamically via explicit env/config -> Windows `App Paths` registry ->
 /// `%LOCALAPPDATA%` / `%PROGRAMFILES%` / `%PROGRAMFILES(X86)%` -> `PATH` (zero hardcoded drive paths).
 pub fn find_chrome() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("WIFE_CHROME_PATH") {
-        let p = PathBuf::from(explicit.trim().trim_matches('"'));
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    #[cfg(windows)]
-    if let Some(reg_path) = query_windows_app_paths_chrome() {
-        return Some(reg_path);
-    }
-    for env_key in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
-        if let Ok(base) = std::env::var(env_key) {
-            let candidate = PathBuf::from(base)
-                .join("Google")
-                .join("Chrome")
-                .join("Application")
-                .join("chrome.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for bin in ["chrome.exe", "google-chrome", "chromium"] {
-                let candidate = dir.join(bin);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn block_on_async<F, T>(fut: F) -> Result<T>
-where
-    F: std::future::Future<Output = Result<T>> + Send + 'static,
-    T: Send + 'static,
-{
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| h.block_on(fut))
-        }
-        Ok(_) => std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(fut)
-        })
-        .join()
-        .map_err(|_| anyhow::anyhow!("blocking async worker thread panicked"))?,
-        Err(_) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(fut)
-        }
-    }
+    const CHROME_REL_PATHS: &[&[&str]] = &[&["Google", "Chrome", "Application", "chrome.exe"]];
+    find_browser_binary(&BrowserDiscoverySpec {
+        configured: None,
+        env_override: "WIFE_CHROME_PATH",
+        registry_exes: &["chrome.exe"],
+        path_bins: &["chrome.exe", "google-chrome", "chromium"],
+        install_env_vars: &["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"],
+        install_rel_paths: CHROME_REL_PATHS,
+        fallback_order: DiscoveryFallbackOrder::InstallDirsThenPath,
+    })
 }
 
 pub trait SearchBackend: Send + Sync {

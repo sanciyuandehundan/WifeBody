@@ -816,6 +816,31 @@ impl Default for SpotlightState {
     }
 }
 
+/// Subtitle display switches controlling desktop spotlight expansion and layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubtitleVisibility {
+    pub reply: bool,
+    pub voice: bool,
+}
+
+impl SubtitleVisibility {
+    pub const ALL: Self = Self {
+        reply: true,
+        voice: true,
+    };
+    pub const NONE: Self = Self {
+        reply: false,
+        voice: false,
+    };
+}
+
+/// Delivery phase and expected audio behavior for a companion reply update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyDelivery {
+    pub is_final: bool,
+    pub expect_audio: bool,
+}
+
 impl SpotlightState {
     /// Effective OS-level click-through state for the floating companion window.
     ///
@@ -944,7 +969,7 @@ impl SpotlightState {
     /// Returns true whenever any body content (typing box, reposition hint, light-recap,
     /// voice confirm, recognized speech, streaming reply, or visible inner thought) requires
     /// expanding past the core.
-    pub fn is_expanded(&self, reply_subtitles: bool, voice_subtitles: bool) -> bool {
+    pub fn is_expanded(&self, subtitles: SubtitleVisibility) -> bool {
         self.typing_open
             || self.reposition_mode
             || self.recap_open
@@ -953,8 +978,8 @@ impl SpotlightState {
             || self.is_listening
             || self.is_speaking
             || self.audio_playing
-            || (voice_subtitles && !self.voice_partial.is_empty())
-            || (reply_subtitles && !self.her_reply.is_empty())
+            || (subtitles.voice && !self.voice_partial.is_empty())
+            || (subtitles.reply && !self.her_reply.is_empty())
             || (self.show_inner_thought && !self.her_inner_thought.is_empty())
     }
 
@@ -963,13 +988,12 @@ impl SpotlightState {
     /// horizontal shift when opening the typing box or streaming text.
     pub fn compute_target_geometry(
         &self,
-        reply_subtitles: bool,
-        voice_subtitles: bool,
+        subtitles: SubtitleVisibility,
     ) -> (f32, f32, f32, f32) {
         let av = self.appearance.avatar_size.clamp(40.0, 84.0);
         let idle_side = av + AVATAR_INSET * 2.0;
 
-        if !self.is_expanded(reply_subtitles, voice_subtitles) {
+        if !self.is_expanded(subtitles) {
             let op = if self.hovered {
                 self.appearance.idle_opacity.max(0.88)
             } else {
@@ -978,9 +1002,9 @@ impl SpotlightState {
             return (idle_side, idle_side, idle_side * 0.5, op);
         }
 
-        let show_his = voice_subtitles && !self.voice_partial.is_empty();
+        let show_his = subtitles.voice && !self.voice_partial.is_empty();
         let show_thought = self.show_inner_thought && !self.her_inner_thought.is_empty();
-        let show_her = reply_subtitles && !self.her_reply.is_empty();
+        let show_her = subtitles.reply && !self.her_reply.is_empty();
 
         let longest_chars = [
             if show_his { self.voice_partial.chars().count() + 6 } else { 0 },
@@ -1072,8 +1096,8 @@ impl SpotlightState {
     }
 
     /// Updates spring targets and steps spring interpolation by elapsed time.
-    pub fn step_animation(&mut self, reply_subtitles: bool, voice_subtitles: bool, now: Instant) {
-        let (tw, th, tr, top) = self.compute_target_geometry(reply_subtitles, voice_subtitles);
+    pub fn step_animation(&mut self, subtitles: SubtitleVisibility, now: Instant) {
+        let (tw, th, tr, top) = self.compute_target_geometry(subtitles);
         self.spring.target_width = tw;
         self.spring.target_height = th;
         self.spring.target_radius = tr;
@@ -1186,8 +1210,7 @@ impl SpotlightState {
         &mut self,
         turn_id: i64,
         text: &str,
-        is_final: bool,
-        expect_audio: bool,
+        delivery: ReplyDelivery,
         now: Instant,
     ) {
         let trimmed = text.trim();
@@ -1200,11 +1223,11 @@ impl SpotlightState {
         self.visible = true;
 
         let hold = self.subtitle_hold_duration();
-        if self.audio_done || (is_final && !expect_audio) {
+        if self.audio_done || (delivery.is_final && !delivery.expect_audio) {
             self.is_speaking = false;
             self.audio_playing = false;
             self.subtitle_hold_until = hold.map(|d| now + d);
-        } else if !is_final {
+        } else if !delivery.is_final {
             self.is_speaking = true;
             self.subtitle_hold_until = None;
         } else {
@@ -1434,7 +1457,7 @@ mod tests {
         // 1. Default state: typing box hidden, idle circular avatar geometry
         assert!(sp.visible, "zero-UI floating avatar should be visible on normal startup");
         assert!(!sp.typing_open);
-        assert!(!sp.is_expanded(true, true));
+        assert!(!sp.is_expanded(SubtitleVisibility::ALL));
         let idle_capsule = sp.capsule_rect();
         let idle_avatar = sp.avatar_rect();
         let idle_window =
@@ -1453,7 +1476,10 @@ mod tests {
         assert!(sp.typing_open);
         assert!(sp.focus_input_next_frame);
         for step in 1..=30 {
-            sp.step_animation(true, true, t0 + Duration::from_millis(step * 16));
+            sp.step_animation(
+                SubtitleVisibility::ALL,
+                t0 + Duration::from_millis(step * 16),
+            );
             let cap = sp.capsule_rect();
             let av = sp.avatar_rect();
             let win = compute_capsule_window_bounds(sp.anchor_pos, cap.w, cap.h, monitor);
@@ -1508,38 +1534,70 @@ mod tests {
         let t0 = Instant::now();
 
         sp.open_typing(t0);
-        sp.update_reply_with_voice_mode(42, "hello", true, false, t0);
+        sp.update_reply_with_voice_mode(
+            42,
+            "hello",
+            ReplyDelivery {
+                is_final: true,
+                expect_audio: false,
+            },
+            t0,
+        );
         assert!(sp.typing_open);
         assert!(sp.subtitle_hold_until.is_some());
 
         let later = t0 + Duration::from_secs(60);
         assert_eq!(sp.tick(later), None);
         assert!(sp.typing_open);
-        assert!(sp.is_expanded(true, true));
+        assert!(sp.is_expanded(SubtitleVisibility::ALL));
         assert!(!sp.her_reply.is_empty());
 
         // Closing typing explicitly allows normal subtitle expiry on subsequent ticks
         sp.close_typing();
         assert_eq!(sp.tick(later), None);
         assert!(sp.her_reply.is_empty());
-        assert!(!sp.is_expanded(true, true));
+        assert!(!sp.is_expanded(SubtitleVisibility::ALL));
     }
 
     #[test]
     fn test_spotlight_streaming_and_voice_confirm_flow() {
         let mut sp = SpotlightState::default();
         let t0 = Instant::now();
-        sp.update_reply_with_voice_mode(2, fx("reply_half"), false, true, t0);
+        sp.update_reply_with_voice_mode(
+            2,
+            fx("reply_half"),
+            ReplyDelivery {
+                is_final: false,
+                expect_audio: true,
+            },
+            t0,
+        );
         assert!(sp.visible);
         assert!(sp.is_speaking);
         assert!(!sp.typing_open, "voice reply must NOT open typing box");
         assert_eq!(sp.her_reply, fx("reply_half"));
 
         // Stale turn id is ignored
-        sp.update_reply_with_voice_mode(1, fx("reply_stale"), true, true, t0);
+        sp.update_reply_with_voice_mode(
+            1,
+            fx("reply_stale"),
+            ReplyDelivery {
+                is_final: true,
+                expect_audio: true,
+            },
+            t0,
+        );
         assert_eq!(sp.her_reply, fx("reply_half"));
 
-        sp.update_reply_with_voice_mode(2, fx("reply_done"), true, true, t0);
+        sp.update_reply_with_voice_mode(
+            2,
+            fx("reply_done"),
+            ReplyDelivery {
+                is_final: true,
+                expect_audio: true,
+            },
+            t0,
+        );
         assert!(!sp.is_speaking);
         assert_eq!(sp.her_reply, fx("reply_done"));
 
@@ -1584,18 +1642,26 @@ mod tests {
     fn test_subtitle_holds_two_seconds_after_audio_done_then_collapses_to_avatar() {
         let mut sp = SpotlightState::default();
         let t0 = Instant::now();
-        sp.update_reply_with_voice_mode(10, fx("reply_done"), true, true, t0);
+        sp.update_reply_with_voice_mode(
+            10,
+            fx("reply_done"),
+            ReplyDelivery {
+                is_final: true,
+                expect_audio: true,
+            },
+            t0,
+        );
         assert!(sp.visible);
-        assert!(sp.is_expanded(true, true));
+        assert!(sp.is_expanded(SubtitleVisibility::ALL));
         assert_eq!(sp.subtitle_hold_until, None);
         assert_eq!(sp.tick(t0 + Duration::from_secs(10)), None);
-        assert!(sp.is_expanded(true, true));
+        assert!(sp.is_expanded(SubtitleVisibility::ALL));
 
         let t_done = t0 + Duration::from_secs(12);
         sp.on_reply_audio_done(10, t_done);
         assert!(sp.subtitle_hold_until.is_some());
         assert!(sp.tick(t_done + Duration::from_secs(1)).is_some());
-        assert!(sp.is_expanded(true, true));
+        assert!(sp.is_expanded(SubtitleVisibility::ALL));
 
         assert_eq!(
             sp.tick(t_done + SUBTITLE_HOLD_AFTER_AUDIO + Duration::from_millis(5)),
@@ -1604,7 +1670,7 @@ mod tests {
         // Zero-UI floating avatar stays visible on desktop, cleanly collapsed back to idle circle!
         assert!(sp.visible);
         assert!(sp.her_reply.is_empty());
-        assert!(!sp.is_expanded(true, true));
+        assert!(!sp.is_expanded(SubtitleVisibility::ALL));
     }
 
     #[test]
@@ -1621,7 +1687,15 @@ mod tests {
         // 2. Voice speaking / listening stays 100% click-through
         sp.set_voice_partial("hello");
         assert!(sp.effective_click_through());
-        sp.update_reply_with_voice_mode(1, "hi there", false, true, t0);
+        sp.update_reply_with_voice_mode(
+            1,
+            "hi there",
+            ReplyDelivery {
+                is_final: false,
+                expect_audio: true,
+            },
+            t0,
+        );
         assert!(sp.effective_click_through());
 
         // 3. Summoning typing via global hotkey disables click-through
@@ -1748,7 +1822,7 @@ mod tests {
         // Toggle open -> expands capsule & temporarily disables click-through
         assert_eq!(sp.toggle_recap(t0), RecapAction::Toggled(true));
         assert!(sp.recap_open);
-        assert!(sp.is_expanded(false, false));
+        assert!(sp.is_expanded(SubtitleVisibility::NONE));
         assert!(!sp.effective_click_through());
 
         // Scrolling / activity refreshes timeout

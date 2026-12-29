@@ -755,7 +755,14 @@ impl WifeUiState {
         wife_i18n::global().set_his_lang(config.ui_language());
         let character = load_or_create_default_character(&config)?;
         let db = Arc::new(Database::open(character.db_path())?);
-        let mut state = Self::from_parts(project_root, exe_path, config, character, db, bus);
+        let mut state = Self::from_parts(WifeUiStateParts {
+            project_root,
+            exe_path,
+            config,
+            character,
+            db,
+            bus,
+        });
         state.load_device_settings_from_config(autostart_backend);
         state.refresh_all();
         state.refresh_model_catalog_status();
@@ -784,14 +791,15 @@ impl WifeUiState {
         Ok(state)
     }
 
-    fn from_parts(
-        project_root: PathBuf,
-        exe_path: PathBuf,
-        config: WifeConfig,
-        character: Character,
-        db: Arc<Database>,
-        bus: Bus,
-    ) -> Self {
+    fn from_parts(parts: WifeUiStateParts) -> Self {
+        let WifeUiStateParts {
+            project_root,
+            exe_path,
+            config,
+            character,
+            db,
+            bus,
+        } = parts;
         Self {
             project_root,
             exe_path,
@@ -1786,6 +1794,13 @@ impl WifeUiState {
         Ok(())
     }
 
+    pub(crate) fn save_config_logged(&mut self, context: &'static str) {
+        if let Err(err) = self.config.save() {
+            tracing::warn!(context, error = %err, "failed to persist wife config");
+            self.status_message = his().fmt_error_config_save(&err.to_string()).into_string();
+        }
+    }
+
     /// Completes the First-Launch modal and reveals the warm liquid-glass floating avatar strip.
     pub fn complete_first_launch_and_reveal_avatar(&mut self) {
         self.first_launch.open = false;
@@ -1794,7 +1809,7 @@ impl WifeUiState {
         self.config
             .values
             .insert("first_launch_completed".into(), json!(true));
-        let _ = self.config.save();
+        self.save_config_logged("complete_first_launch");
         self.spotlight.visible = true;
         self.spotlight.close_typing();
     }
@@ -1870,7 +1885,7 @@ impl WifeUiState {
         self.config
             .values
             .insert("theme_mode".into(), json!(pref.as_config_str()));
-        let _ = self.config.save();
+        self.save_config_logged("set_theme_preference");
     }
 
     pub fn clear_voiceprint(&mut self) -> Result<()> {
@@ -2253,7 +2268,7 @@ impl WifeUiState {
         self.config
             .values
             .insert("capsule_anchor_y".into(), json!(self.spotlight.anchor_pos.y));
-        let _ = self.config.save();
+        self.save_config_logged("save_capsule_anchor");
     }
 
     /// Handles a system tray command; returns `true` if the main window should be brought to the foreground.
@@ -2304,7 +2319,7 @@ impl WifeUiState {
                 self.config
                     .values
                     .insert("mouse_invisible".into(), json!(enable));
-                let _ = self.config.save();
+                self.save_config_logged("tray_toggle_mouse_invisible");
                 false
             }
             TrayCommand::ToggleRepositionMode => {
@@ -2325,7 +2340,7 @@ impl WifeUiState {
             TrayCommand::ToggleAutoWake(enable) => {
                 self.devices.auto_wake = enable;
                 self.config.values.insert("auto_wake".into(), json!(enable));
-                let _ = self.config.save();
+                self.save_config_logged("tray_toggle_auto_wake");
                 false
             }
             TrayCommand::Quit => {
@@ -2337,6 +2352,15 @@ impl WifeUiState {
 }
 
 // -- Internal helpers --
+
+struct WifeUiStateParts {
+    project_root: PathBuf,
+    exe_path: PathBuf,
+    config: WifeConfig,
+    character: Character,
+    db: Arc<Database>,
+    bus: Bus,
+}
 
 fn humanize_thought_trigger(trigger: &str) -> String {
     let his = his();

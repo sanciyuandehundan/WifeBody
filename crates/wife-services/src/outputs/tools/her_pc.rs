@@ -4,6 +4,9 @@
 //! Her clicks and keystrokes go only to her own page (never his desktop/mouse/keyboard),
 //! downloads are denied, and only `http://` / `https://` pages can open.
 
+use crate::outputs::tools::browser_common::{
+    block_on_async, find_browser_binary, BrowserDiscoverySpec, DiscoveryFallbackOrder,
+};
 use anyhow::{bail, Result};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -220,127 +223,21 @@ pub fn resolve_open_url_with_search_base(raw: &str, search_base: Option<&str>) -
     Ok(url.into())
 }
 
-#[cfg(windows)]
-fn query_windows_app_path(exe_name: &str) -> Option<PathBuf> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegGetValueW(
-            hkey: isize,
-            lp_sub_key: *const u16,
-            lp_value: *const u16,
-            dw_flags: u32,
-            pdw_type: *mut u32,
-            pv_data: *mut u8,
-            pcb_data: *mut u32,
-        ) -> i32;
-    }
-    const HKEY_CURRENT_USER: isize = -2147483647;
-    const HKEY_LOCAL_MACHINE: isize = -2147483646;
-    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
-    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
-    let subkey: Vec<u16> = OsStr::new(&format!(
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
-    ))
-    .encode_wide()
-    .chain(Some(0))
-    .collect();
-    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        let mut size: u32 = 0;
-        let rc = unsafe {
-            RegGetValueW(
-                root,
-                subkey.as_ptr(),
-                std::ptr::null(),
-                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut size,
-            )
-        };
-        if rc != 0 || size < 2 {
-            continue;
-        }
-        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-        let rc2 = unsafe {
-            RegGetValueW(
-                root,
-                subkey.as_ptr(),
-                std::ptr::null(),
-                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr() as *mut u8,
-                &mut size,
-            )
-        };
-        if rc2 == 0 {
-            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-            let raw = String::from_utf16_lossy(&buf[..end]).trim().trim_matches('"').to_string();
-            let pb = PathBuf::from(raw);
-            if pb.is_file() {
-                return Some(pb);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(not(windows))]
-fn query_windows_app_path(_exe_name: &str) -> Option<PathBuf> {
-    None
-}
-
 pub fn find_browser_with_override(configured: Option<&str>) -> Option<PathBuf> {
-    if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    if let Ok(env_p) = std::env::var("WIFE_HER_PC_BROWSER") {
-        let pb = PathBuf::from(env_p.trim());
-        if pb.is_file() {
-            return Some(pb);
-        }
-    }
-    // 1. Windows App Paths registry (zero hardcoded drive letters)
-    for exe in BROWSER_EXECUTABLES {
-        if let Some(found) = query_windows_app_path(exe) {
-            return Some(found);
-        }
-    }
-    // 2. PATH environment variable
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            for exe in BROWSER_EXECUTABLES {
-                let cand = dir.join(exe);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    // 3. Env-derived standard install directories (ProgramFiles(x86), ProgramFiles, LOCALAPPDATA)
-    let rel_paths = [
-        &["Microsoft", "Edge", "Application", "msedge.exe"][..],
-        &["Google", "Chrome", "Application", "chrome.exe"][..],
-        &["BraveSoftware", "Brave-Browser", "Application", "brave.exe"][..],
+    const HER_PC_REL_PATHS: &[&[&str]] = &[
+        &["Microsoft", "Edge", "Application", "msedge.exe"],
+        &["Google", "Chrome", "Application", "chrome.exe"],
+        &["BraveSoftware", "Brave-Browser", "Application", "brave.exe"],
     ];
-    for env_var in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
-        if let Ok(base) = std::env::var(env_var) {
-            for rel in &rel_paths {
-                let mut cand = PathBuf::from(&base);
-                for seg in *rel {
-                    cand.push(seg);
-                }
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    None
+    find_browser_binary(&BrowserDiscoverySpec {
+        configured,
+        env_override: "WIFE_HER_PC_BROWSER",
+        registry_exes: BROWSER_EXECUTABLES,
+        path_bins: BROWSER_EXECUTABLES,
+        install_env_vars: &["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"],
+        install_rel_paths: HER_PC_REL_PATHS,
+        fallback_order: DiscoveryFallbackOrder::PathThenInstallDirs,
+    })
 }
 
 pub fn find_browser() -> Option<PathBuf> {
@@ -371,32 +268,6 @@ pub trait HerPcLauncher: Send + Sync {
     fn sleep(&self, dur: Duration) {
         if !dur.is_zero() {
             std::thread::sleep(dur);
-        }
-    }
-}
-
-fn block_on_async<F, T>(fut: F) -> Result<T>
-where
-    F: std::future::Future<Output = Result<T>> + Send + 'static,
-    T: Send + 'static,
-{
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| h.block_on(fut))
-        }
-        Ok(_) => std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(fut)
-        })
-        .join()
-        .map_err(|_| anyhow::anyhow!("blocking async worker thread panicked"))?,
-        Err(_) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(fut)
         }
     }
 }
