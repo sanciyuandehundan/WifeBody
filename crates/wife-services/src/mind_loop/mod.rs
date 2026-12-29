@@ -4,6 +4,7 @@
 //! and 2b (`outputs`). ZERO imports of Layer 4 (`bootstrap`).
 
 pub mod characters;
+pub mod continuous_bridge;
 pub mod continuous_mind;
 pub mod external_attention;
 mod inbox;

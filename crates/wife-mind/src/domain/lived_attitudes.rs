@@ -7,6 +7,9 @@
 //! Imports ONLY Layers 0-1 (zero sibling cycles, zero upper-layer imports).
 
 use crate::core_types::clock::now_secs;
+use crate::core_types::continuous::{
+    FastWeightConsolidationReport, FastWeightConsolidationSummary,
+};
 use crate::core_types::emotion_constants::{canonical_emotion_name, FeelingId};
 use crate::core_types::sanitize::sanitize_untrusted_external_text;
 use crate::core_types::spec::MindSpec;
@@ -949,4 +952,89 @@ pub fn render_active_attitudes_for_locale(
 /// Formats active lived attitudes for concise L3/L5 context injection using the global `her_lang`.
 pub fn render_active_attitudes(db: &Database, limit: usize) -> Vec<String> {
     render_active_attitudes_for_locale(db, &wife_i18n::her(), limit)
+}
+
+/// Pure Layer-2 sleep-time behavioral consolidation mapping high-surprise waking fast-weight
+/// summaries into scoped `lived_attitudes` updates without cross-habituating distinct scopes.
+pub fn consolidate_fast_weight_summaries(
+    db: &Database,
+    summaries: &[FastWeightConsolidationSummary],
+    now: f64,
+) -> FastWeightConsolidationReport {
+    let eff_now = if now.is_finite() && now > 0.0 {
+        now
+    } else {
+        now_secs()
+    };
+    let surprise_floor = MindSpec::global()
+        .living_memory
+        .surprise_habituation_threshold
+        .clamp(0.0, 1.0);
+    let mut report = FastWeightConsolidationReport::default();
+
+    for item in summaries {
+        report.summaries_considered += 1;
+        let surprise = if item.peak_surprise.is_finite() {
+            item.peak_surprise.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let f_norm = if item.frobenius_norm.is_finite() {
+            item.frobenius_norm.max(0.0)
+        } else {
+            0.0
+        };
+        if surprise < surprise_floor || f_norm <= 1e-6 || item.active_head_count == 0 {
+            report.skipped_low_surprise += 1;
+            continue;
+        }
+        let target = item.target.trim();
+        let summary = item.summary.trim();
+        if target.is_empty() || summary.is_empty() {
+            report.skipped_low_surprise += 1;
+            continue;
+        }
+        let scope = if item.scope.trim().is_empty() {
+            "daily"
+        } else {
+            item.scope.trim()
+        };
+        let arousal = if item.mean_arousal.is_finite() {
+            item.mean_arousal.clamp(0.0, 1.0)
+        } else {
+            surprise
+        };
+        let valence = if item.valence_bias.is_finite() {
+            item.valence_bias.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let ts = if item.observed_at.is_finite() && item.observed_at > 0.0 {
+            item.observed_at
+        } else {
+            eff_now
+        };
+        let updated = record_scoped_exposure(
+            db,
+            &ScopedExposureInput {
+                exposure: ExposureInput {
+                    target,
+                    arousal_intensity: arousal,
+                    valence_bias: valence,
+                    dominant_emotion: item.dominant_emotion.trim(),
+                    attitude_summary: summary,
+                    source_event_id: item.source_event_id,
+                    embedding: None,
+                    now: Some(ts),
+                },
+                scope,
+                state_shift: surprise,
+            },
+        );
+        if updated.is_ok() {
+            report.attitudes_updated += 1;
+        }
+    }
+
+    report
 }

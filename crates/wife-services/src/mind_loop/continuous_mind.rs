@@ -73,6 +73,9 @@ use wife_mind::steering::{self, ControlVectorEntry, CANONICAL_EMOTIONS_16};
 use crate::engines::livekit_turn::LiveKitTurnOrt;
 use crate::engines::rgb_frame::RgbFrame;
 use crate::engines::traits::{CapabilityHealth, ServicesSpec};
+use crate::mind_loop::continuous_bridge::{
+    AtomicMindPhase, ContinuousEventDirective, ContinuousMindBridge, MindPhase,
+};
 use crate::mind_loop::external_attention::{
     AttentionSelectRequest, AttentionSelection, ExternalAttention,
 };
@@ -997,6 +1000,8 @@ pub struct ContinuousMind {
     speculative_metrics: SpeculativeMetricsCounters,
     epoch_counter: Arc<AtomicU64>,
     busy: Arc<AtomicBool>,
+    mind_phase: Arc<AtomicMindPhase>,
+    continuous_bridge: Arc<ContinuousMindBridge>,
     cvec_table: RwLock<Vec<ControlVectorEntry>>,
     total_l1_cap: RwLock<Option<f64>>,
     sleep_runner: RwLock<Option<Arc<SleepAmbienceRunner>>>,
@@ -1040,6 +1045,8 @@ impl ContinuousMind {
             speculative_metrics: SpeculativeMetricsCounters::default(),
             epoch_counter: Arc::new(AtomicU64::new(init_epoch)),
             busy: Arc::new(AtomicBool::new(false)),
+            mind_phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
+            continuous_bridge: Arc::new(ContinuousMindBridge::new_default(init_epoch)),
             cvec_table: RwLock::new(default_control_vector_table()),
             total_l1_cap: RwLock::new(Some(steering::default_total_l1_cap())),
             sleep_runner: RwLock::new(None),
@@ -1116,6 +1123,52 @@ impl ContinuousMind {
 
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
+    }
+
+    /// Lock-free explicit consciousness phase that closes the async TTS "false-idle" gap.
+    pub fn mind_phase(&self) -> MindPhase {
+        let phase = self.mind_phase.load();
+        if phase == MindPhase::Idle && self.voice_out.is_speaking() {
+            MindPhase::Speaking
+        } else {
+            phase
+        }
+    }
+
+    pub fn continuous_bridge(&self) -> &Arc<ContinuousMindBridge> {
+        &self.continuous_bridge
+    }
+
+    /// Apply a P4 continuous expression directive (`Slow / Pause / Revise / Stop / Replan`)
+    /// during active generation, beat gap, or async TTS playback without leaking `backchannel_duck`
+    /// and while preserving exact `commit_delivered_text` rollback semantics.
+    pub fn apply_continuous_directive(
+        &self,
+        directive: ContinuousEventDirective,
+        reason: &str,
+    ) -> bool {
+        if directive.should_slow_tts {
+            if let Some(tid) = self.state.lock().active_turn_id {
+                self.voice_out.update_tts_options(tid, |opts| {
+                    if let Some(serde_json::Value::Object(ref mut m)) = opts.motion {
+                        m.insert("pace".into(), json!("slow"));
+                    }
+                });
+            }
+        }
+        if directive.should_interrupt_audio {
+            if directive.should_replan {
+                self.mind_phase.store(MindPhase::Replanning);
+            }
+            let _ = self.interrupt_active_turn(None);
+            tracing::debug!(
+                action = directive.action.as_str(),
+                privacy_guarded = directive.privacy_guarded,
+                reason,
+                "applied continuous mid-utterance interrupt directive"
+            );
+        }
+        directive.should_replan
     }
 
     pub fn last_turn_at(&self) -> f64 {
@@ -1288,6 +1341,7 @@ impl ContinuousMind {
         }
         self.external_attention.reset_proactive_cooldown();
         self.subconscious.reset();
+        self.mind_phase.store(MindPhase::Idle);
         switch_outputs();
         let tier = self.context_tier();
         let n_ctx = match tier {
@@ -1296,6 +1350,7 @@ impl ContinuousMind {
         };
         let owner = self.world.activate(&new_mind.character.id);
         let next_epoch = owner.character_activation_epoch;
+        self.continuous_bridge.reset_for_epoch(next_epoch);
         let next = MindLoopState::new(new_mind, n_ctx, owner);
         let prev_mind = {
             let mut st = self.state.lock();
@@ -3056,6 +3111,7 @@ impl ContinuousMind {
             state: &self.state,
             turn_id: turn.id,
         };
+        let _phase_guard = MindPhaseGuard::enter(&self.mind_phase, MindPhase::Thinking);
 
         let brain = self.brain();
         let _fg_guard = brain.register_foreground_guard();
@@ -3257,6 +3313,7 @@ impl ContinuousMind {
                     tail.clone()
                 };
                 if sink_started {
+                    self.mind_phase.store(MindPhase::BeatGap);
                     self.voice_out
                         .set_follow_beat(turn.id, pause_ms, &tail, Some(tail.as_str()));
                     self.voice_out
@@ -3306,6 +3363,7 @@ impl ContinuousMind {
                     }
                     self.voice_out.begin_follow_beat(turn.id, pause_ms);
                     self.voice_out.deliver_follow_beat(&turn, &tail);
+                    self.mind_phase.store(MindPhase::Speaking);
                 } else if turn.cancel.load(Ordering::Acquire) || !owner.is_current() {
                     return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {
                         owner: &owner,
@@ -4125,6 +4183,23 @@ impl<'a> BusyFlagGuard<'a> {
 impl Drop for BusyFlagGuard<'_> {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::Release);
+    }
+}
+
+struct MindPhaseGuard<'a> {
+    phase: &'a AtomicMindPhase,
+}
+
+impl<'a> MindPhaseGuard<'a> {
+    fn enter(phase: &'a AtomicMindPhase, initial: MindPhase) -> Self {
+        phase.store(initial);
+        Self { phase }
+    }
+}
+
+impl Drop for MindPhaseGuard<'_> {
+    fn drop(&mut self) {
+        self.phase.store(MindPhase::Idle);
     }
 }
 

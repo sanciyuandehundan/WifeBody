@@ -320,6 +320,7 @@ impl SubconsciousAttention {
             }
         }
 
+        let mut habituation_pushed = false;
         if let Some((dom_emo, eff_arousal, summary)) = habituated_scale {
             {
                 let mut st = self.state.write();
@@ -328,10 +329,11 @@ impl SubconsciousAttention {
                     (st.attention_tension + eff_arousal * 0.70).clamp(0.0, 1.0);
             }
             self.push_live_emotion(&dom_emo, eff_arousal, at);
-            return;
+            habituation_pushed = true;
         }
 
         // 2. EmbeddingGemma-2 mmproj Proust flash (cross-modal image/text memory resonance).
+        // Always runs even when a lived attitude matched so memory flashbacks are never suppressed.
         if let (Some(emb), Some(mem)) = (self.embedder.as_ref(), memory) {
             let probe_vec = frame
                 .and_then(|f| emb.embed_image_rgb(f).ok())
@@ -373,16 +375,20 @@ impl SubconsciousAttention {
         }
 
         // 3. SensoryIntuition 16D immediate feeling impulse.
+        // Preserves habituated arousal ceiling when a lived attitude already set the emotion.
         if let Some(ref intui) = self.intuition {
             if !trimmed.is_empty() {
                 if let Some(hit) = intui.react(trimmed, "", None, None, Some(at)) {
                     let strength = (hit.strength as f32).clamp(0.1, 1.0);
                     {
                         let mut st = self.state.write();
+                        let gain = if habituation_pushed { 0.20 } else { 0.50 };
                         st.attention_tension =
-                            (st.attention_tension + strength * 0.50).clamp(0.0, 1.0);
+                            (st.attention_tension + strength * gain).clamp(0.0, 1.0);
                     }
-                    self.push_live_emotion(&hit.feeling, strength, at);
+                    if !habituation_pushed {
+                        self.push_live_emotion(&hit.feeling, strength, at);
+                    }
                 }
             }
         }

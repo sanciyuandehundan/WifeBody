@@ -23,12 +23,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use parking_lot::{Condvar, Mutex};
 use serde_json::json;
 use tokio::sync::{mpsc, Notify};
+use wife_continuous::ChannelId;
 use wife_core::bus::Topic;
 use wife_mind::daily_slices;
 use wife_mind::life;
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::snapshot::BeatMode;
 
+use crate::engines::traits::VocalEventKind;
+use crate::mind_loop::continuous_bridge::VocalBurstEvalInput;
 use crate::mind_loop::continuous_mind::{
     ContinuousMind, InputKind, ProactiveTurnRequest, UserInputOptions,
 };
@@ -343,26 +346,34 @@ fn handle_pulse_nonblocking(
             ..
         } => {
             let snap = sub.absorb_pulse(&owned.pulse, None, None, now);
-            if snap.should_wake_conscious() && !cm.is_busy() && owned.owner.is_current() {
+            if owned.owner.is_current() {
                 let reason = if !snap.third_person_reason.is_empty() {
                     snap.third_person_reason.clone()
                 } else {
                     pulse_reason(&owned.pulse)
                 };
-                proactive_slot.push(PendingProactive {
-                    owner: Arc::clone(&owned.owner),
-                    req: ProactiveTurnRequest {
-                        beat_mode: BeatMode::Silent,
-                        trigger_note: reason.clone(),
-                        reason,
-                        attach_camera: false,
-                        attach_screen: false,
-                        route: None,
-                        voice: false,
-                        ..Default::default()
-                    },
-                    relax_factor: 0.25,
-                });
+                let phase = cm.mind_phase();
+                let tts_speaking = cm.voice_out().is_speaking();
+                let directive = cm
+                    .continuous_bridge()
+                    .evaluate_third_person(phase, tts_speaking, now);
+                let should_replan = cm.apply_continuous_directive(directive, &reason);
+                if (should_replan || snap.should_wake_conscious()) && owned.owner.is_current() {
+                    proactive_slot.push(PendingProactive {
+                        owner: Arc::clone(&owned.owner),
+                        req: ProactiveTurnRequest {
+                            beat_mode: BeatMode::Silent,
+                            trigger_note: reason.clone(),
+                            reason,
+                            attach_camera: false,
+                            attach_screen: false,
+                            route: None,
+                            voice: false,
+                            ..Default::default()
+                        },
+                        relax_factor: 0.25,
+                    });
+                }
             }
             return;
         }
@@ -395,6 +406,59 @@ fn absorb_and_maybe_wake(
     let is_user_voice = matches!(owned.pulse, SensoryPulse::UserVoice { .. });
     let snap = sub.absorb_pulse(&owned.pulse, Some(&active.db), Some(&active.memory), now);
     if is_user_voice || !owned.owner.is_current() {
+        return;
+    }
+    // Route VocalBurst (e.g. cough/sigh) through the continuous Arch-8 policy head even while
+    // `cm.is_busy()` or async TTS playback is active, instead of silently dropping it.
+    if let SensoryPulse::VocalBurst {
+        ref description,
+        kind,
+        ..
+    } = owned.pulse
+    {
+        let (channel, intensity) = match kind {
+            VocalEventKind::Cough | VocalEventKind::Sneeze => (ChannelId::AmbientCough, 1.0),
+            VocalEventKind::ThroatClear => (ChannelId::AmbientCough, 0.70),
+            VocalEventKind::LongSigh | VocalEventKind::Sob => (ChannelId::AmbientSigh, 0.90),
+            VocalEventKind::Sigh | VocalEventKind::Yawn | VocalEventKind::Sniff => {
+                (ChannelId::AmbientSigh, 0.65)
+            }
+            _ => (ChannelId::AmbientNoiseFloor, 0.45),
+        };
+        let phase = cm.mind_phase();
+        let tts_speaking = cm.voice_out().is_speaking();
+        let directive = cm.continuous_bridge().evaluate_vocal_burst(VocalBurstEvalInput {
+            channel,
+            intensity,
+            phase,
+            tts_speaking,
+            now,
+        });
+        let reason = format!("vocal: {description}");
+        let should_replan = cm.apply_continuous_directive(directive, &reason);
+        if should_replan && owned.owner.is_current() {
+            let beat_mode = if snap.privacy_guarded {
+                BeatMode::Silent
+            } else if directive.should_interrupt_audio {
+                BeatMode::Continue
+            } else {
+                BeatMode::Proactive
+            };
+            proactive_slot.push(PendingProactive {
+                owner: Arc::clone(&owned.owner),
+                req: ProactiveTurnRequest {
+                    beat_mode,
+                    trigger_note: reason.clone(),
+                    reason,
+                    attach_camera: false,
+                    attach_screen: false,
+                    route: None,
+                    voice: !snap.privacy_guarded,
+                    ..Default::default()
+                },
+                relax_factor: 0.25,
+            });
+        }
         return;
     }
     if snap.should_wake_conscious() && !cm.is_busy() {
