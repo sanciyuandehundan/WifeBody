@@ -229,12 +229,14 @@ struct DesktopShell {
     capsule_id: WindowId,
     ctx_id: WindowId,
     modal_id: WindowId,
-    capsule_window: Option<Window>,
-    ctx_window: Option<Window>,
-    modal_window: Option<Window>,
-    capsule_webview: Option<WebView>,
+    // Drop order invariant (RFC 1857): WebView2 controllers MUST drop before host HWNDs and WebContext.
     ctx_webview: Option<WebView>,
     modal_webview: Option<WebView>,
+    capsule_webview: Option<WebView>,
+    ctx_window: Option<Window>,
+    modal_window: Option<Window>,
+    capsule_window: Option<Window>,
+    _keep_web_context: WebContext,
     cap_ctrl: CapsuleWindowController,
     ctx_state: CtxMenuState,
     pending_dpi: PendingDpiReapply,
@@ -1022,6 +1024,12 @@ impl DesktopShell {
     }
 }
 
+impl Drop for DesktopShell {
+    fn drop(&mut self) {
+        self.teardown_windows_and_services();
+    }
+}
+
 /// Launches the clean-room native `tao` + `wry` (WebView2) Zero-UI desktop shell.
 pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
     let (
@@ -1296,7 +1304,6 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
     let capsule_id = capsule_window.id();
     let ctx_id = ctx_window.id();
     let modal_id = modal_window.id();
-    let _keep_web_context = web_context;
 
     let mut shell = DesktopShell {
         state,
@@ -1308,12 +1315,13 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
         capsule_id,
         ctx_id,
         modal_id,
-        capsule_window: Some(capsule_window),
-        ctx_window: Some(ctx_window),
-        modal_window: Some(modal_window),
-        capsule_webview: Some(capsule_webview),
         ctx_webview: Some(ctx_webview),
         modal_webview: Some(modal_webview),
+        capsule_webview: Some(capsule_webview),
+        ctx_window: Some(ctx_window),
+        modal_window: Some(modal_window),
+        capsule_window: Some(capsule_window),
+        _keep_web_context: web_context,
         cap_ctrl,
         ctx_state: CtxMenuState::new(),
         pending_dpi: PendingDpiReapply::default(),

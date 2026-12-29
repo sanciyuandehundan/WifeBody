@@ -1183,3 +1183,47 @@ fn idle_avatar_size_roundtrip_shrinks_request_without_stale_window_bloat() {
     assert_eq!(collapsing.capsule_w, 380.0);
     assert_eq!(collapsing.capsule_h, 160.0);
 }
+
+#[test]
+fn desktop_shell_drops_webviews_before_windows_and_implements_drop() {
+    let shell_src = include_str!("shell.rs");
+    let struct_body = shell_src
+        .split("struct DesktopShell {")
+        .nth(1)
+        .and_then(|s| s.split("\n}").next())
+        .expect("DesktopShell struct definition");
+
+    let field_pos = |name: &str| {
+        struct_body
+            .find(name)
+            .unwrap_or_else(|| panic!("DesktopShell missing field {name}"))
+    };
+    let webviews = [
+        field_pos("ctx_webview:"),
+        field_pos("modal_webview:"),
+        field_pos("capsule_webview:"),
+    ];
+    let windows = [
+        field_pos("ctx_window:"),
+        field_pos("modal_window:"),
+        field_pos("capsule_window:"),
+    ];
+    let web_ctx = field_pos("_keep_web_context:");
+
+    let last_webview = *webviews.iter().max().unwrap();
+    let first_window = *windows.iter().min().unwrap();
+    let last_window = *windows.iter().max().unwrap();
+    assert!(
+        last_webview < first_window,
+        "RFC 1857 drop order: all WebView2 controllers must be declared before host HWNDs"
+    );
+    assert!(
+        last_window < web_ctx,
+        "RFC 1857 drop order: _keep_web_context must be declared after all WebView2s and host HWNDs"
+    );
+    assert!(
+        shell_src.contains("impl Drop for DesktopShell")
+            && shell_src.contains("self.teardown_windows_and_services();"),
+        "DesktopShell must implement Drop calling idempotent teardown_windows_and_services()"
+    );
+}
