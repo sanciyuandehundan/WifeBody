@@ -23,7 +23,7 @@
 ### 2.1 `pack_w4m.py`
 - Streams official BF16 `Qwen4-35B-A3B` (or approved open-weight purity variants) directly on `/mnt/work`.
 - Enforces all 4 offline normalizations from [01_w4m_format_and_task_masks.md](01_w4m_format_and_task_masks.md): Gemma `1+w` folding (excluding `linear_attn.norm.weight`), native HF GDN `h_k = h_v >> 1`, exact `uint64` PLE hash tables, and 4096B aligned slabs with 64B `ExpertSlabHeader`, 16B `uint4` guards, and `layer_max_slab_bytes[41]`.
-- Supports `--codec marlin` (uncompressed 4/5-bit reference) and `--codec huff` (production `HuffQ5MagSign` on `L0–3`/`L34–40` + `HuffQ4` on `L4–33`, optional `imatrix` scale optimization).
+- Uses `--codec huff` (production `HuffQ5MagSign` on `L0–3`/`L34–40` + `HuffQ4` on `L4–33`, optional `imatrix` scale optimization; retired Marlin codecs are rejected).
 - Built-in self-check: 0-bit per-slab round-trip verification, `header_blake3` + `slab_crc32`, and live probe parity (`e2e_logits_cos >= 0.992`, `JS_div <= 0.02 nats` vs. BF16).
 
 ### 2.2 `export_golden_refs.py` (~20 MB Permanent Unit-Test Suite)
