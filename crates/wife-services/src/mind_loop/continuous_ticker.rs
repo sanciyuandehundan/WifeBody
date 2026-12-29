@@ -241,6 +241,7 @@ pub struct ContinuousTickerCallbacks {
 }
 
 /// External lock-free dependencies injected into `ContinuousMindTicker::spawn`.
+#[derive(Clone)]
 pub struct ContinuousTickerDeps {
     pub world: Arc<SpatiotemporalWorld>,
     pub brain: Arc<dyn BrainClient>,
@@ -661,11 +662,12 @@ pub fn prune_timeline_segments(
     max_total_bytes: u64,
 ) -> usize {
     let files = list_timeline_segments(dir, prefix);
+    let effective_max_files = max_files.max(1);
     let mut remaining = files.len();
     let mut total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
     let mut removed = 0usize;
     for seg in files {
-        let over_count = remaining > max_files;
+        let over_count = remaining > effective_max_files;
         let over_bytes = total_bytes > max_total_bytes && remaining > 1;
         if !over_count && !over_bytes {
             break;
@@ -701,11 +703,28 @@ enum TickerCommand {
     Shutdown,
 }
 
+/// Lightweight clonable handle for flushing the async `.w4tl` recorder without holding caller locks.
+#[derive(Clone)]
+pub struct TickerFlushHandle {
+    cmd_tx: SyncSender<TickerCommand>,
+}
+
+impl TickerFlushHandle {
+    pub fn flush_blocking(&self, timeout: Duration) -> bool {
+        let (tx, rx) = mpsc::sync_channel::<bool>(1);
+        if self.cmd_tx.send(TickerCommand::FlushRecorder(tx)).is_err() {
+            return false;
+        }
+        rx.recv_timeout(timeout).unwrap_or(false)
+    }
+}
+
 /// Dedicated 20Hz OS-thread driver owning `ContinuousMindEngine` exclusively (zero hot-loop locks).
 pub struct ContinuousMindTicker {
     cmd_tx: SyncSender<TickerCommand>,
     stop_flag: Arc<AtomicBool>,
     mode_atomic: Arc<AtomicU8>,
+    has_recorder: bool,
     telemetry: Arc<AtomicContinuousTelemetry>,
     join: Option<JoinHandle<()>>,
 }
@@ -722,6 +741,7 @@ impl ContinuousMindTicker {
             Some(rec_cfg) => Some(AsyncTimelineRecorderHandle::spawn(rec_cfg)?),
             None => None,
         };
+        let has_recorder = recorder.is_some();
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<TickerCommand>(DEFAULT_COMMAND_CHANNEL_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mode_atomic = Arc::new(AtomicU8::new(cfg.mode as u8));
@@ -749,9 +769,14 @@ impl ContinuousMindTicker {
             cmd_tx,
             stop_flag,
             mode_atomic,
+            has_recorder,
             telemetry,
             join: Some(join),
         })
+    }
+
+    pub fn has_recorder(&self) -> bool {
+        self.has_recorder
     }
 
     /// Current operating mode (`TrainedNeural` vs `ScalarCaptureOnly`).
@@ -816,13 +841,16 @@ impl ContinuousMindTicker {
             .context("timed out waiting for fast-weight summary from ticker")
     }
 
+    /// Return a lock-free clonable flush handle for waiting on `.w4tl` flushes outside outer locks.
+    pub fn flush_handle(&self) -> TickerFlushHandle {
+        TickerFlushHandle {
+            cmd_tx: self.cmd_tx.clone(),
+        }
+    }
+
     /// Flush the async `.w4tl` recorder thread (if active) so buffered segments land atomically.
     pub fn flush_recorder(&self, timeout: Duration) -> bool {
-        let (tx, rx) = mpsc::sync_channel::<bool>(1);
-        if self.cmd_tx.send(TickerCommand::FlushRecorder(tx)).is_err() {
-            return false;
-        }
-        rx.recv_timeout(timeout).unwrap_or(false)
+        self.flush_handle().flush_blocking(timeout)
     }
 
     /// Deterministically stop and join both the 20Hz ticker thread and `.w4tl` recorder thread.

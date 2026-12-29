@@ -253,7 +253,7 @@ impl SubconsciousPump {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
-        self.mind_loop.stop_continuous_ticker();
+        self.mind_loop.close_continuous_ticker();
         self.world.close_voice_queue();
         for h in self.tasks.lock().drain(..) {
             h.abort();

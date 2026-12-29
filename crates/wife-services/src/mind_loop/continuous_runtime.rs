@@ -200,8 +200,34 @@ pub fn spawn_ticker_for_runtime(
     let mut cfg = ContinuousTickerConfig::default();
     cfg.initial_epoch = initial_epoch.max(1);
     cfg.mode = mode;
-    cfg.recorder = runtime_cfg.to_recorder_config();
+
+    if let Some(rec_cfg) = runtime_cfg.to_recorder_config() {
+        let mut cfg_with_rec = cfg.clone();
+        cfg_with_rec.recorder = Some(rec_cfg);
+        match ContinuousMindTicker::spawn(weights.clone(), deps.clone(), cfg_with_rec) {
+            Ok(ticker) => return Ok(ticker),
+            Err(err) => {
+                tracing::warn!(
+                    dir = %runtime_cfg.timelines_dir.display(),
+                    %err,
+                    "failed to start .w4tl timeline recorder; degrading cleanly to recorder-off mode"
+                );
+            }
+        }
+    }
+    cfg.recorder = None;
     ContinuousMindTicker::spawn(weights, deps, cfg)
+}
+
+fn ensure_models_dir_best_effort(home: &AppHome) {
+    let dir = continuous_models_dir(home);
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(
+            dir = %dir.display(),
+            %err,
+            "failed to create continuous models directory; continuing"
+        );
+    }
 }
 
 /// Runtime wiring bundle passed from `ContinuousMind` into `ContinuousTickerSlot`.
@@ -233,6 +259,7 @@ impl RunningContinuousTicker {
 #[derive(Default)]
 pub struct ContinuousTickerSlot {
     lifecycle_lock: Mutex<()>,
+    closed: AtomicBool,
     inner: Mutex<Option<RunningContinuousTicker>>,
 }
 
@@ -241,12 +268,36 @@ impl ContinuousTickerSlot {
         Self::default()
     }
 
+    pub fn start_for_home(
+        &self,
+        home: &AppHome,
+        wife_cfg: &WifeConfig,
+        handles: TickerLiveHandles,
+    ) -> Result<bool> {
+        let runtime_cfg = ContinuousRuntimeConfig::from_home_and_config(home, wife_cfg);
+        let _life = self.lifecycle_lock.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !runtime_cfg.enabled {
+            if let Some(prev) = self.inner.lock().take() {
+                prev.shutdown();
+            }
+            return Ok(false);
+        }
+        ensure_models_dir_best_effort(home);
+        self.apply_config_locked(runtime_cfg, handles)
+    }
+
     pub fn start_with_config(
         &self,
         runtime_cfg: ContinuousRuntimeConfig,
         handles: TickerLiveHandles,
     ) -> Result<bool> {
         let _life = self.lifecycle_lock.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         self.apply_config_locked(runtime_cfg, handles)
     }
 
@@ -258,6 +309,9 @@ impl ContinuousTickerSlot {
     ) -> Result<bool> {
         let next_cfg = ContinuousRuntimeConfig::from_home_and_config(home, wife_cfg);
         let _life = self.lifecycle_lock.lock();
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let unchanged = {
             let guard = self.inner.lock();
             match (&*guard, next_cfg.enabled) {
@@ -269,9 +323,13 @@ impl ContinuousTickerSlot {
         if unchanged {
             return Ok(next_cfg.enabled);
         }
-        if next_cfg.enabled {
-            bootstrap_continuous_dirs(home)?;
+        if !next_cfg.enabled {
+            if let Some(prev) = self.inner.lock().take() {
+                prev.shutdown();
+            }
+            return Ok(false);
         }
+        ensure_models_dir_best_effort(home);
         self.apply_config_locked(next_cfg, handles)
     }
 
@@ -283,7 +341,7 @@ impl ContinuousTickerSlot {
         if let Some(prev) = self.inner.lock().take() {
             prev.shutdown();
         }
-        if !runtime_cfg.enabled {
+        if self.closed.load(Ordering::Acquire) || !runtime_cfg.enabled {
             return Ok(false);
         }
 
@@ -322,6 +380,7 @@ impl ContinuousTickerSlot {
         }
     }
 
+    /// Stop the current ticker (remains restartable until `close()` is called).
     pub fn stop(&self) {
         let _life = self.lifecycle_lock.lock();
         if let Some(running) = self.inner.lock().take() {
@@ -329,12 +388,24 @@ impl ContinuousTickerSlot {
         }
     }
 
-    pub fn flush(&self, timeout: Duration) -> bool {
+    /// Permanently close this slot and stop any active ticker so concurrent `reconfigure_for_home`
+    /// or `start_*` calls after runtime teardown can never resurrect threads or bus subscriptions.
+    pub fn close(&self) {
         let _life = self.lifecycle_lock.lock();
-        self.inner
-            .lock()
-            .as_ref()
-            .is_some_and(|r| r.ticker.flush_recorder(timeout))
+        self.closed.store(true, Ordering::Release);
+        if let Some(running) = self.inner.lock().take() {
+            running.shutdown();
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Flush buffered `.w4tl` frames without holding `inner` or `lifecycle_lock` across disk I/O.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let handle = self.inner.lock().as_ref().map(|r| r.ticker.flush_handle());
+        handle.is_some_and(|h| h.flush_blocking(timeout))
     }
 
     pub fn is_running(&self) -> bool {
@@ -342,6 +413,13 @@ impl ContinuousTickerSlot {
             .lock()
             .as_ref()
             .is_some_and(|r| r.ticker.is_running())
+    }
+
+    pub fn has_recorder(&self) -> bool {
+        self.inner
+            .lock()
+            .as_ref()
+            .is_some_and(|r| r.ticker.has_recorder())
     }
 
     pub fn mode(&self) -> Option<ContinuousTickerMode> {
@@ -368,6 +446,6 @@ impl ContinuousTickerSlot {
 
 impl Drop for ContinuousTickerSlot {
     fn drop(&mut self) {
-        self.stop();
+        self.close();
     }
 }

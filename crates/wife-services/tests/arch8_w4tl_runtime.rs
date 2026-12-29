@@ -483,3 +483,194 @@ fn multi_day_retention_prune_removes_oldest_days_first_and_preserves_newest() {
     assert!(total_after <= cap);
 }
 
+#[test]
+fn closed_slot_prevents_resurrection_after_runtime_stop() {
+    let tmp = TempPortableHome::new("no_resurrect");
+    let home = tmp.app_home();
+    let tokio_rt = tokio::runtime::Runtime::new().unwrap();
+    let brain = Arc::new(SpyBrain::new(false));
+    let runtime = boot_test_runtime(
+        &home,
+        Arc::clone(&brain) as Arc<dyn BrainClient>,
+        tokio_rt.handle().clone(),
+    );
+
+    let wife_cfg = WifeConfig::load(home.root(), None);
+    assert!(runtime
+        .coordinator
+        .start_continuous_ticker_for_home(&home, &wife_cfg)
+        .unwrap());
+    assert!(runtime.coordinator.is_continuous_ticker_running());
+
+    // Runtime teardown permanently closes the ticker slot via SubconsciousPump::stop().
+    runtime.stop();
+    runtime.bus.stop();
+    assert!(runtime.coordinator.is_continuous_ticker_closed());
+    assert!(!runtime.coordinator.is_continuous_ticker_running());
+
+    // Racing policy reload or start attempts MUST return Ok(false) and spawn zero threads.
+    assert!(!runtime
+        .coordinator
+        .reconfigure_continuous_ticker_for_home(&home, &wife_cfg)
+        .unwrap());
+    assert!(!runtime
+        .coordinator
+        .start_continuous_ticker_for_home(&home, &wife_cfg)
+        .unwrap());
+    let explicit_cfg = ContinuousRuntimeConfig::from_home_and_config(&home, &wife_cfg);
+    assert!(!runtime
+        .coordinator
+        .start_continuous_ticker_with_config(explicit_cfg)
+        .unwrap());
+    assert!(!runtime.coordinator.is_continuous_ticker_running());
+    assert!(runtime.coordinator.continuous_ticker_telemetry().is_none());
+}
+
+#[test]
+fn disabled_config_touches_zero_disk_and_unwritable_timelines_degrades_cleanly() {
+    let tmp = TempPortableHome::new("readonly_and_disabled");
+    let home = tmp.app_home();
+    home.bootstrap().unwrap();
+    let _ = ensure_default_character(&home).unwrap();
+    let tokio_rt = tokio::runtime::Runtime::new().unwrap();
+    let brain = Arc::new(SpyBrain::new(false));
+    let bus = Bus::new();
+    bus.start();
+    let runtime = WifeRuntime::bootstrap_with_brain(
+        WifeRuntimeConfig {
+            project_root: home.root().to_path_buf(),
+            character_id: None,
+            brain_manifest: None,
+            enable_tts: false,
+            addon_port: 0,
+            rt_handle: tokio_rt.handle().clone(),
+            bus: Some(bus),
+        },
+        Some(brain),
+    )
+    .unwrap();
+
+    // Part A: With continuous_mind_enabled = false, neither directory may be created on disk.
+    assert!(!continuous_timelines_dir(&home).exists());
+    assert!(!continuous_models_dir(&home).exists());
+    write_text_atomic(
+        &home.config_file(),
+        &serde_json::to_string_pretty(&json!({
+            CONFIG_KEY_CONTINUOUS_MIND_ENABLED: false,
+            CONFIG_KEY_TIMELINE_RECORDING_ENABLED: true,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_off = WifeConfig::load(home.root(), None);
+    assert!(!runtime
+        .coordinator
+        .start_continuous_ticker_for_home(&home, &cfg_off)
+        .unwrap());
+    assert!(!runtime
+        .coordinator
+        .reconfigure_continuous_ticker_for_home(&home, &cfg_off)
+        .unwrap());
+    assert!(!continuous_timelines_dir(&home).exists());
+    assert!(!continuous_models_dir(&home).exists());
+
+    // Part B: Block timelines_dir with a regular file so directory creation fails; startup MUST
+    // still succeed with recorder degraded to None.
+    std::fs::write(continuous_timelines_dir(&home), b"blocker-file").unwrap();
+    write_text_atomic(
+        &home.config_file(),
+        &serde_json::to_string_pretty(&json!({
+            CONFIG_KEY_CONTINUOUS_MIND_ENABLED: true,
+            CONFIG_KEY_TIMELINE_RECORDING_ENABLED: true,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg_on = WifeConfig::load(home.root(), None);
+    assert!(runtime
+        .coordinator
+        .start_continuous_ticker_for_home(&home, &cfg_on)
+        .unwrap());
+    assert!(runtime.coordinator.is_continuous_ticker_running());
+    assert!(
+        !runtime.coordinator.has_continuous_timeline_recorder(),
+        "unwritable timelines path must degrade cleanly to recorder = None"
+    );
+    thread::sleep(Duration::from_millis(140));
+    assert!(
+        runtime
+            .coordinator
+            .continuous_ticker_telemetry()
+            .unwrap()
+            .tick_count
+            >= 2
+    );
+
+    runtime.stop();
+    runtime.bus.stop();
+}
+
+#[test]
+fn prune_with_zero_max_files_preserves_newest_segment() {
+    let tmp = TempPortableHome::new("prune_zero_floor");
+    let home = tmp.app_home();
+    home.bootstrap().unwrap();
+    bootstrap_continuous_dirs(&home).unwrap();
+    let dir = continuous_timelines_dir(&home);
+
+    let manifest_hash = ChannelManifest::locked_v1().fnv64;
+    let frame = TimelineFrame {
+        mono_secs: 1.0,
+        wall_unix_secs: 1_770_000_000.0,
+        dt: 0.05,
+        obs_mask: 1,
+        features: [0.0; INPUT_FEATURE_DIM],
+    };
+    let payload = encode_timeline_bytes(&[frame], manifest_hash).unwrap();
+    for seq in 0..3u64 {
+        let name = format!("{DEFAULT_W4TL_FILE_PREFIX}_20261230_{seq:06}.w4tl");
+        std::fs::write(dir.join(name), &payload).unwrap();
+    }
+
+    let removed = prune_timeline_segments(&dir, DEFAULT_W4TL_FILE_PREFIX, 0, u64::MAX);
+    assert_eq!(removed, 2);
+    let after = list_timeline_segments(&dir, DEFAULT_W4TL_FILE_PREFIX);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].seq, 2);
+}
+
+#[test]
+fn flush_continuous_timeline_operates_without_blocking_telemetry_reads() {
+    let tmp = TempPortableHome::new("lockfree_flush");
+    let home = tmp.app_home();
+    let tokio_rt = tokio::runtime::Runtime::new().unwrap();
+    let brain = Arc::new(SpyBrain::new(false));
+    let runtime = boot_test_runtime(
+        &home,
+        Arc::clone(&brain) as Arc<dyn BrainClient>,
+        tokio_rt.handle().clone(),
+    );
+
+    let wife_cfg = WifeConfig::load(home.root(), None);
+    assert!(runtime
+        .coordinator
+        .start_continuous_ticker_for_home(&home, &wife_cfg)
+        .unwrap());
+    assert!(runtime.coordinator.has_continuous_timeline_recorder());
+    thread::sleep(Duration::from_millis(140));
+
+    assert!(runtime
+        .coordinator
+        .flush_continuous_timeline(Duration::from_secs(2)));
+    assert!(runtime.coordinator.continuous_ticker_telemetry().is_some());
+
+    let segments = list_timeline_segments(&continuous_timelines_dir(&home), DEFAULT_W4TL_FILE_PREFIX);
+    assert_eq!(segments.len(), 1);
+    let raw = std::fs::read(&segments[0].path).unwrap();
+    let frames = decode_timeline_bytes(&raw, Some(ChannelManifest::locked_v1().fnv64)).unwrap();
+    assert!(!frames.is_empty());
+
+    runtime.stop();
+    runtime.bus.stop();
+}
+

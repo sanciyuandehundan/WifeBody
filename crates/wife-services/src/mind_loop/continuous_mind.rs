@@ -79,7 +79,7 @@ use crate::mind_loop::continuous_bridge::{
     AtomicMindPhase, ContinuousEventDirective, ContinuousMindBridge, MindPhase,
 };
 use crate::mind_loop::continuous_runtime::{
-    bootstrap_continuous_dirs, ContinuousRuntimeConfig, ContinuousTickerSlot, TickerLiveHandles,
+    ContinuousRuntimeConfig, ContinuousTickerSlot, TickerLiveHandles,
 };
 use crate::mind_loop::continuous_ticker::{ContinuousTelemetrySnapshot, ContinuousTickerMode};
 use crate::mind_loop::external_attention::{
@@ -1195,10 +1195,8 @@ impl ContinuousMind {
         home: &AppHome,
         wife_cfg: &WifeConfig,
     ) -> Result<bool> {
-        bootstrap_continuous_dirs(home)?;
-        let cfg = ContinuousRuntimeConfig::from_home_and_config(home, wife_cfg);
         self.continuous_ticker
-            .start_with_config(cfg, self.ticker_live_handles())
+            .start_for_home(home, wife_cfg, self.ticker_live_handles())
     }
 
     pub fn reconfigure_continuous_ticker_for_home(
@@ -1222,12 +1220,26 @@ impl ContinuousMind {
         self.continuous_ticker.stop();
     }
 
+    /// Permanently close the continuous ticker slot during runtime teardown so no concurrent
+    /// callback can resurrect threads or bus subscriptions.
+    pub fn close_continuous_ticker(&self) {
+        self.continuous_ticker.close();
+    }
+
+    pub fn is_continuous_ticker_closed(&self) -> bool {
+        self.continuous_ticker.is_closed()
+    }
+
     pub fn flush_continuous_timeline(&self, timeout: Duration) -> bool {
         self.continuous_ticker.flush(timeout)
     }
 
     pub fn is_continuous_ticker_running(&self) -> bool {
         self.continuous_ticker.is_running()
+    }
+
+    pub fn has_continuous_timeline_recorder(&self) -> bool {
+        self.continuous_ticker.has_recorder()
     }
 
     pub fn continuous_ticker_mode(&self) -> Option<ContinuousTickerMode> {
@@ -4280,7 +4292,7 @@ impl ContinuousMind {
 
 impl Drop for ContinuousMind {
     fn drop(&mut self) {
-        self.stop_continuous_ticker();
+        self.close_continuous_ticker();
     }
 }
 
