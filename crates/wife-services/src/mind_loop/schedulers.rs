@@ -86,6 +86,7 @@ impl CoalescedProactiveSlot {
 pub struct SubconsciousPump {
     stop: Arc<AtomicBool>,
     world: Arc<LiveWorld>,
+    mind_loop: Arc<ContinuousMind>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     voice_worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -213,6 +214,7 @@ impl SubconsciousPump {
 
         // 4. Non-blocking `<1 ms` pulse pump loop: NEVER `.await`s blocking turns or embeddings!
         let stop_pump = Arc::clone(&stop);
+        let cm_pump = Arc::clone(&mind_loop);
         let mut rx = world.subscribe_owned();
         let pump_task = rt_handle.spawn(async move {
             while !stop_pump.load(Ordering::Acquire) {
@@ -226,7 +228,7 @@ impl SubconsciousPump {
                         }
                         handle_pulse_nonblocking(
                             &subconscious,
-                            &mind_loop,
+                            &cm_pump,
                             owned,
                             &proactive_slot,
                             &absorb_tx,
@@ -243,6 +245,7 @@ impl SubconsciousPump {
         Self {
             stop,
             world,
+            mind_loop,
             tasks: Mutex::new(vec![pump_task, absorb_task, proactive_task]),
             voice_worker: Mutex::new(voice_worker),
         }
@@ -250,6 +253,7 @@ impl SubconsciousPump {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.mind_loop.close_continuous_ticker();
         self.world.close_voice_queue();
         for h in self.tasks.lock().drain(..) {
             h.abort();
@@ -279,6 +283,9 @@ fn handle_pulse_nonblocking(
     let now = unix_now();
     match &owned.pulse {
         SensoryPulse::BargeIn { .. } => {
+            cm.world()
+                .spatiotemporal()
+                .publish_continuous_scalar(ChannelId::MicVad, 1.0, now);
             let _ = cm.interrupt_active_turn(None);
             let _ = sub.absorb_pulse(&owned.pulse, None, None, now);
             return;

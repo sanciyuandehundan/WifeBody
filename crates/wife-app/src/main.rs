@@ -93,6 +93,15 @@ fn resolve_home_and_exe(cli_home: Option<&Path>) -> Result<(wife_core::home::App
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Wife.exe"));
     let home = wife_core::home::AppHome::resolve(cli_home)?;
     home.bootstrap()?;
+    let init_cfg = WifeConfig::load(home.root(), None);
+    if init_cfg.get_bool(
+        wife_services::continuous_runtime::CONFIG_KEY_CONTINUOUS_MIND_ENABLED,
+        true,
+    ) {
+        if let Err(err) = wife_services::continuous_runtime::bootstrap_continuous_dirs(&home) {
+            tracing::warn!(%err, "failed to bootstrap continuous directories; continuing startup");
+        }
+    }
     let _ = wife_core::character::ensure_default_character(&home)?;
     let cfg_file = home.config_file();
     if !cfg_file.exists() {
@@ -235,6 +244,16 @@ fn spawn_wake_runtime(
                     bus: Some(spec.bus.clone()),
                 };
                 let rt = WifeRuntime::bootstrap(rt_cfg)?;
+                if !spec.shutdown_requested.load(Ordering::SeqCst) {
+                    if let Err(err) = rt
+                        .coordinator
+                        .start_continuous_ticker_for_home(&home, &cfg_store)
+                    {
+                        let msg = format!("arch8 continuous ticker startup warning: {err}");
+                        tracing::warn!("{msg}");
+                        log_startup_error(&spec.project_root, &msg);
+                    }
+                }
                 Ok(rt)
             })();
             match res {
@@ -528,6 +547,13 @@ fn wire_ui_callbacks(
         on_policy_changed: Some(Arc::new(move |_| {
             if let Some(rt) = rt_policy.lock().as_ref().cloned() {
                 let _ = rt.reload_policy();
+                let cfg_store = WifeConfig::load(rt.home.root(), None);
+                if let Err(err) = rt
+                    .coordinator
+                    .reconfigure_continuous_ticker_for_home(&rt.home, &cfg_store)
+                {
+                    tracing::warn!(%err, "failed to reconfigure arch8 continuous ticker");
+                }
             }
         })),
         on_ui_language_changed: Some(Arc::new(move |lang| {
@@ -1171,6 +1197,12 @@ fn main() -> Result<()> {
                     bus: Some(bus),
                 };
                 let runtime = WifeRuntime::bootstrap(rt_cfg)?;
+                if let Err(err) = runtime
+                    .coordinator
+                    .start_continuous_ticker_for_home(&home, &cfg_store)
+                {
+                    tracing::warn!(%err, "arch8 continuous ticker startup warning");
+                }
                 println!(
                     "WifeBody runtime started in CLI mode (addon ws://127.0.0.1:{}/v1/addon). Type messages + Enter or /quit to exit:",
                     runtime.bound_addon_addr.port()

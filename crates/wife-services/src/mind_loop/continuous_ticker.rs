@@ -21,6 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Context, Result};
+use chrono::Datelike;
 use wife_continuous::kinematic::{
     encode_timeline_bytes, TimelineFrame, W4TL_FOOTER_BYTES, W4TL_FRAME_BYTES, W4TL_HEADER_BYTES,
 };
@@ -38,15 +39,22 @@ use crate::senses::spatiotemporal::SpatiotemporalWorld;
 
 pub const DEFAULT_TICK_INTERVAL_MS: u64 = 50;
 pub const DEFAULT_W4TL_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
-pub const DEFAULT_W4TL_MAX_ROLLING_FILES: usize = 4;
+pub const DEFAULT_W4TL_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_W4TL_MAX_ROLLING_FILES: usize = 512;
 pub const DEFAULT_W4TL_CHANNEL_CAPACITY: usize = 512;
 pub const DEFAULT_COMMAND_CHANNEL_CAPACITY: usize = 64;
+pub const DEFAULT_W4TL_FILE_PREFIX: &str = "timeline";
 
 fn unix_now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+fn local_day_yyyymmdd() -> u32 {
+    let d = chrono::Local::now().date_naive();
+    (d.year().max(0) as u32) * 10_000 + d.month() * 100 + d.day()
 }
 
 fn sanitize_ascii_prefix(raw: &str) -> String {
@@ -56,20 +64,44 @@ fn sanitize_ascii_prefix(raw: &str) -> String {
         .take(32)
         .collect();
     if clean.is_empty() {
-        "timeline".to_string()
+        DEFAULT_W4TL_FILE_PREFIX.to_string()
     } else {
         clean
     }
 }
 
+/// Operating mode of `ContinuousMindTicker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ContinuousTickerMode {
+    /// Trained `.w4cm` weights active: full 20Hz neural stepping pushing EMA-smoothed 16D live
+    /// emotions and `.w4cv v2` axes into `BrainClient` plus hysteresis callbacks and `.w4tl`.
+    #[default]
+    TrainedNeural = 0,
+    /// No trained `.w4cm` weights present yet: deterministic baseline stepping for pure-scalar
+    /// `.w4tl` kinematic recording and wait-free telemetry without mutating `BrainClient` live
+    /// emotions or `.w4cv v2` steering axes with untrained random weights.
+    ScalarCaptureOnly = 1,
+}
+
+impl ContinuousTickerMode {
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::ScalarCaptureOnly,
+            _ => Self::TrainedNeural,
+        }
+    }
+}
+
 /// Configuration for the dedicated background `.w4tl` binary timeline recorder.
-/// Writes each bounded segment once on rotation (strict O(N) SSD writes) plus final tail
-/// flush on explicit `flush_recorder()`, `Shutdown`, or sender disconnect.
+/// Writes each bounded daily segment once on rotation (strict O(N) SSD writes) plus final tail
+/// flush on explicit `flush_recorder()`, day rollover, `Shutdown`, or sender disconnect.
 #[derive(Debug, Clone)]
 pub struct TimelineRecorderConfig {
     pub dir: PathBuf,
     pub file_prefix: String,
     pub max_file_bytes: usize,
+    pub max_total_bytes: u64,
     pub max_rolling_files: usize,
     pub channel_capacity: usize,
 }
@@ -78,8 +110,9 @@ impl TimelineRecorderConfig {
     pub fn with_dir(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            file_prefix: "timeline".to_string(),
+            file_prefix: DEFAULT_W4TL_FILE_PREFIX.to_string(),
             max_file_bytes: DEFAULT_W4TL_MAX_FILE_BYTES,
+            max_total_bytes: DEFAULT_W4TL_MAX_TOTAL_BYTES,
             max_rolling_files: DEFAULT_W4TL_MAX_ROLLING_FILES,
             channel_capacity: DEFAULT_W4TL_CHANNEL_CAPACITY,
         }
@@ -90,6 +123,12 @@ impl TimelineRecorderConfig {
         ensure!(
             self.max_file_bytes >= min_bytes,
             "w4tl max_file_bytes ({}) must be >= {min_bytes} (1 frame + header/footer)",
+            self.max_file_bytes
+        );
+        ensure!(
+            self.max_total_bytes >= self.max_file_bytes as u64,
+            "w4tl max_total_bytes ({}) must be >= max_file_bytes ({})",
+            self.max_total_bytes,
             self.max_file_bytes
         );
         ensure!(
@@ -120,6 +159,7 @@ pub struct ContinuousTickerConfig {
     pub overdue_reset_threshold: f32,
     pub overdue_cooldown: Duration,
     pub directive_min_dwell: Duration,
+    pub mode: ContinuousTickerMode,
     pub recorder: Option<TimelineRecorderConfig>,
 }
 
@@ -134,6 +174,7 @@ impl Default for ContinuousTickerConfig {
             overdue_reset_threshold: 0.40,
             overdue_cooldown: Duration::from_secs(60),
             directive_min_dwell: Duration::from_millis(200),
+            mode: ContinuousTickerMode::TrainedNeural,
             recorder: None,
         }
     }
@@ -200,6 +241,7 @@ pub struct ContinuousTickerCallbacks {
 }
 
 /// External lock-free dependencies injected into `ContinuousMindTicker::spawn`.
+#[derive(Clone)]
 pub struct ContinuousTickerDeps {
     pub world: Arc<SpatiotemporalWorld>,
     pub brain: Arc<dyn BrainClient>,
@@ -311,9 +353,28 @@ impl AtomicContinuousTelemetry {
     }
 }
 
+static RECORDER_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn probe_dir_writable(dir: &Path) -> Result<()> {
+    let seq = RECORDER_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(
+        ".wife_w4tl_probe_{}_{}.tmp",
+        std::process::id(),
+        seq
+    ));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .with_context(|| format!("w4tl timeline recorder dir is not writable: {}", dir.display()))?;
+    drop(file);
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
 enum RecorderMsg {
     Frame(TimelineFrame),
-    Flush(Option<SyncSender<()>>),
+    Flush(Option<SyncSender<bool>>),
     Shutdown,
 }
 
@@ -331,6 +392,7 @@ impl AsyncTimelineRecorderHandle {
                 cfg.dir.display()
             )
         })?;
+        probe_dir_writable(&cfg.dir)?;
         let (tx, rx) = mpsc::sync_channel::<RecorderMsg>(cfg.channel_capacity);
         let join = thread::Builder::new()
             .name("wife-w4tl-recorder".to_string())
@@ -357,11 +419,11 @@ impl AsyncTimelineRecorderHandle {
         let Some(ref tx) = self.tx else {
             return false;
         };
-        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<bool>(1);
         if tx.send(RecorderMsg::Flush(Some(ack_tx))).is_err() {
             return false;
         }
-        ack_rx.recv_timeout(timeout).is_ok()
+        ack_rx.recv_timeout(timeout).unwrap_or(false)
     }
 
     fn shutdown(&mut self) {
@@ -383,30 +445,79 @@ impl Drop for AsyncTimelineRecorderHandle {
     }
 }
 
+/// Metadata for one persisted `.w4tl` timeline segment on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineSegmentEntry {
+    pub day_yyyymmdd: u32,
+    pub seq: u64,
+    pub size_bytes: u64,
+    pub path: PathBuf,
+}
+
+struct SegmentWriteTarget<'a> {
+    dir: &'a Path,
+    prefix: &'a str,
+    day_yyyymmdd: u32,
+    seq: u64,
+}
+
 fn recorder_worker_loop(cfg: TimelineRecorderConfig, rx: mpsc::Receiver<RecorderMsg>) {
     let prefix = sanitize_ascii_prefix(&cfg.file_prefix);
     let max_frames = cfg.max_frames_per_file();
     let manifest_hash = ChannelManifest::locked_v1().fnv64;
-    let mut seq: u64 = find_next_rolling_seq(&cfg.dir, &prefix);
+    prune_timeline_segments(&cfg.dir, &prefix, cfg.max_rolling_files, cfg.max_total_bytes);
+    let mut current_day = local_day_yyyymmdd();
+    let mut seq: u64 = find_next_daily_seq(&cfg.dir, &prefix, current_day);
     let mut active_frames: Vec<TimelineFrame> = Vec::with_capacity(max_frames.min(4096));
     let mut dirty = false;
 
     while let Ok(msg) = rx.recv() {
         match msg {
             RecorderMsg::Frame(frame) => {
+                let day_now = local_day_yyyymmdd();
+                if day_now != current_day {
+                    if dirty && !active_frames.is_empty() {
+                        let target = SegmentWriteTarget {
+                            dir: &cfg.dir,
+                            prefix: &prefix,
+                            day_yyyymmdd: current_day,
+                            seq,
+                        };
+                        if let Err(err) =
+                            write_segment_atomic(&target, &active_frames, manifest_hash)
+                        {
+                            tracing::warn!(%err, day = current_day, seq, "w4tl day rollover write failed");
+                        } else {
+                            prune_timeline_segments(
+                                &cfg.dir,
+                                &prefix,
+                                cfg.max_rolling_files,
+                                cfg.max_total_bytes,
+                            );
+                        }
+                    }
+                    active_frames.clear();
+                    current_day = day_now;
+                    seq = find_next_daily_seq(&cfg.dir, &prefix, current_day);
+                }
                 active_frames.push(frame);
                 dirty = true;
                 if active_frames.len() >= max_frames {
-                    if let Err(err) = write_segment_atomic(
-                        &cfg.dir,
-                        &prefix,
+                    let target = SegmentWriteTarget {
+                        dir: &cfg.dir,
+                        prefix: &prefix,
+                        day_yyyymmdd: current_day,
                         seq,
-                        &active_frames,
-                        manifest_hash,
-                    ) {
-                        tracing::warn!(%err, seq, "w4tl segment rotation write failed");
+                    };
+                    if let Err(err) = write_segment_atomic(&target, &active_frames, manifest_hash) {
+                        tracing::warn!(%err, day = current_day, seq, "w4tl segment rotation write failed");
                     } else {
-                        prune_rolling_files(&cfg.dir, &prefix, cfg.max_rolling_files);
+                        prune_timeline_segments(
+                            &cfg.dir,
+                            &prefix,
+                            cfg.max_rolling_files,
+                            cfg.max_total_bytes,
+                        );
                         seq = seq.saturating_add(1);
                     }
                     active_frames.clear();
@@ -414,22 +525,29 @@ fn recorder_worker_loop(cfg: TimelineRecorderConfig, rx: mpsc::Receiver<Recorder
                 }
             }
             RecorderMsg::Flush(ack) => {
+                let mut ok = true;
                 if dirty && !active_frames.is_empty() {
-                    if let Err(err) = write_segment_atomic(
-                        &cfg.dir,
-                        &prefix,
+                    let target = SegmentWriteTarget {
+                        dir: &cfg.dir,
+                        prefix: &prefix,
+                        day_yyyymmdd: current_day,
                         seq,
-                        &active_frames,
-                        manifest_hash,
-                    ) {
-                        tracing::warn!(%err, seq, "w4tl explicit flush failed");
+                    };
+                    if let Err(err) = write_segment_atomic(&target, &active_frames, manifest_hash) {
+                        tracing::warn!(%err, day = current_day, seq, "w4tl explicit flush failed");
+                        ok = false;
                     } else {
-                        prune_rolling_files(&cfg.dir, &prefix, cfg.max_rolling_files);
+                        prune_timeline_segments(
+                            &cfg.dir,
+                            &prefix,
+                            cfg.max_rolling_files,
+                            cfg.max_total_bytes,
+                        );
                         dirty = false;
                     }
                 }
                 if let Some(tx) = ack {
-                    let _ = tx.send(());
+                    let _ = tx.send(ok);
                 }
             }
             RecorderMsg::Shutdown => {
@@ -440,89 +558,159 @@ fn recorder_worker_loop(cfg: TimelineRecorderConfig, rx: mpsc::Receiver<Recorder
 
     // Flush any remaining dirty tail once on both explicit Shutdown and sender disconnect/unwind.
     if dirty && !active_frames.is_empty() {
-        if let Err(err) = write_segment_atomic(
-            &cfg.dir,
-            &prefix,
+        let target = SegmentWriteTarget {
+            dir: &cfg.dir,
+            prefix: &prefix,
+            day_yyyymmdd: current_day,
             seq,
-            &active_frames,
-            manifest_hash,
-        ) {
-            tracing::warn!(%err, seq, "w4tl final flush failed");
+        };
+        if let Err(err) = write_segment_atomic(&target, &active_frames, manifest_hash) {
+            tracing::warn!(%err, day = current_day, seq, "w4tl final flush failed");
         } else {
-            prune_rolling_files(&cfg.dir, &prefix, cfg.max_rolling_files);
+            prune_timeline_segments(
+                &cfg.dir,
+                &prefix,
+                cfg.max_rolling_files,
+                cfg.max_total_bytes,
+            );
         }
     }
 }
 
-fn segment_file_path(dir: &Path, prefix: &str, seq: u64) -> PathBuf {
-    dir.join(format!("{prefix}_{seq:06}.w4tl"))
+fn segment_file_path(target: &SegmentWriteTarget<'_>) -> PathBuf {
+    target.dir.join(format!(
+        "{}_{:08}_{:06}.w4tl",
+        target.prefix, target.day_yyyymmdd, target.seq
+    ))
 }
 
 fn write_segment_atomic(
-    dir: &Path,
-    prefix: &str,
-    seq: u64,
+    target: &SegmentWriteTarget<'_>,
     frames: &[TimelineFrame],
     manifest_hash: u64,
 ) -> Result<()> {
     let bytes = encode_timeline_bytes(frames, manifest_hash)?;
-    let final_path = segment_file_path(dir, prefix, seq);
-    let tmp_path = dir.join(format!("{prefix}_{seq:06}.w4tl.tmp"));
+    let final_path = segment_file_path(target);
+    let tmp_path = target.dir.join(format!(
+        "{}_{:08}_{:06}.w4tl.tmp",
+        target.prefix, target.day_yyyymmdd, target.seq
+    ));
     std::fs::write(&tmp_path, bytes)
         .with_context(|| format!("failed to write temp w4tl file {}", tmp_path.display()))?;
     if final_path.exists() {
         let _ = std::fs::remove_file(&final_path);
     }
-    std::fs::rename(&tmp_path, &final_path).with_context(|| {
-        format!(
-            "failed to rename temp w4tl {} -> {}",
-            tmp_path.display(),
-            final_path.display()
-        )
-    })?;
+    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to rename temp w4tl {} -> {}",
+                tmp_path.display(),
+                final_path.display()
+            )
+        });
+    }
     Ok(())
 }
 
-fn list_rolling_segments(dir: &Path, prefix: &str) -> Vec<(u64, PathBuf)> {
+fn parse_segment_filename(name: &str, prefix: &str) -> Option<(u32, u64)> {
     let head = format!("{prefix}_");
+    let rest = name.strip_prefix(&head)?.strip_suffix(".w4tl")?;
+    if let Some((day_str, seq_str)) = rest.split_once('_') {
+        if day_str.len() == 8
+            && day_str.bytes().all(|b| b.is_ascii_digit())
+            && !seq_str.is_empty()
+            && seq_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            let day = day_str.parse::<u32>().ok()?;
+            let seq = seq_str.parse::<u64>().ok()?;
+            return Some((day, seq));
+        }
+        return None;
+    }
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        let seq = rest.parse::<u64>().ok()?;
+        return Some((0, seq));
+    }
+    None
+}
+
+/// List all `.w4tl` timeline segments under `dir` matching `prefix`, sorted oldest-first
+/// chronologically by `(day_yyyymmdd, seq)`.
+pub fn list_timeline_segments(dir: &Path, prefix: &str) -> Vec<TimelineSegmentEntry> {
+    let clean_prefix = sanitize_ascii_prefix(prefix);
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut found = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some(rest) = name.strip_prefix(&head) else {
+        let Some((day_yyyymmdd, seq)) = parse_segment_filename(name, &clean_prefix) else {
             continue;
         };
-        let Some(num_str) = rest.strip_suffix(".w4tl") else {
-            continue;
-        };
-        if let Ok(seq) = num_str.parse::<u64>() {
-            found.push((seq, path));
-        }
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        found.push(TimelineSegmentEntry {
+            day_yyyymmdd,
+            seq,
+            size_bytes,
+            path,
+        });
     }
-    found.sort_by_key(|(seq, _)| *seq);
+    found.sort_by_key(|s| (s.day_yyyymmdd, s.seq));
     found
 }
 
-fn find_next_rolling_seq(dir: &Path, prefix: &str) -> u64 {
-    list_rolling_segments(dir, prefix)
-        .last()
-        .map_or(0, |(seq, _)| seq.saturating_add(1))
+fn find_next_daily_seq(dir: &Path, prefix: &str, day_yyyymmdd: u32) -> u64 {
+    list_timeline_segments(dir, prefix)
+        .into_iter()
+        .filter(|s| s.day_yyyymmdd == day_yyyymmdd)
+        .map(|s| s.seq)
+        .max()
+        .map_or(0, |seq| seq.saturating_add(1))
 }
 
-fn prune_rolling_files(dir: &Path, prefix: &str, max_files: usize) {
-    let files = list_rolling_segments(dir, prefix);
-    if files.len() <= max_files {
-        return;
+/// Prune oldest `.w4tl` segments so both `remaining <= max_files` and `total_bytes <= max_total_bytes`
+/// hold while preserving at least the newest segment. Returns the number of removed files.
+pub fn prune_timeline_segments(
+    dir: &Path,
+    prefix: &str,
+    max_files: usize,
+    max_total_bytes: u64,
+) -> usize {
+    let files = list_timeline_segments(dir, prefix);
+    let effective_max_files = max_files.max(1);
+    let mut remaining = files.len();
+    let mut total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+    let prunable_count = files.len().saturating_sub(1);
+    let mut removed = 0usize;
+    for seg in files.into_iter().take(prunable_count) {
+        let over_count = remaining > effective_max_files;
+        let over_bytes = total_bytes > max_total_bytes && remaining > 1;
+        if !over_count && !over_bytes {
+            break;
+        }
+        match std::fs::remove_file(&seg.path) {
+            Ok(()) => {
+                remaining = remaining.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(seg.size_bytes);
+                removed += 1;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %seg.path.display(),
+                    %err,
+                    "failed to prune oldest w4tl timeline segment"
+                );
+            }
+        }
     }
-    let to_remove = files.len() - max_files;
-    for (_, path) in files.into_iter().take(to_remove) {
-        let _ = std::fs::remove_file(path);
-    }
+    removed
 }
 
 enum TickerCommand {
@@ -538,10 +726,28 @@ enum TickerCommand {
     Shutdown,
 }
 
+/// Lightweight clonable handle for flushing the async `.w4tl` recorder without holding caller locks.
+#[derive(Clone)]
+pub struct TickerFlushHandle {
+    cmd_tx: SyncSender<TickerCommand>,
+}
+
+impl TickerFlushHandle {
+    pub fn flush_blocking(&self, timeout: Duration) -> bool {
+        let (tx, rx) = mpsc::sync_channel::<bool>(1);
+        if self.cmd_tx.send(TickerCommand::FlushRecorder(tx)).is_err() {
+            return false;
+        }
+        rx.recv_timeout(timeout).unwrap_or(false)
+    }
+}
+
 /// Dedicated 20Hz OS-thread driver owning `ContinuousMindEngine` exclusively (zero hot-loop locks).
 pub struct ContinuousMindTicker {
     cmd_tx: SyncSender<TickerCommand>,
     stop_flag: Arc<AtomicBool>,
+    mode_atomic: Arc<AtomicU8>,
+    has_recorder: bool,
     telemetry: Arc<AtomicContinuousTelemetry>,
     join: Option<JoinHandle<()>>,
 }
@@ -558,11 +764,14 @@ impl ContinuousMindTicker {
             Some(rec_cfg) => Some(AsyncTimelineRecorderHandle::spawn(rec_cfg)?),
             None => None,
         };
+        let has_recorder = recorder.is_some();
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<TickerCommand>(DEFAULT_COMMAND_CHANNEL_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let mode_atomic = Arc::new(AtomicU8::new(cfg.mode as u8));
         let telemetry = Arc::new(AtomicContinuousTelemetry::new(cfg.initial_epoch));
 
         let stop_clone = Arc::clone(&stop_flag);
+        let mode_clone = Arc::clone(&mode_atomic);
         let tel_clone = Arc::clone(&telemetry);
         let thread_ctx = TickerThreadContext {
             weights,
@@ -570,6 +779,7 @@ impl ContinuousMindTicker {
             cfg,
             cmd_rx,
             stop_flag: stop_clone,
+            mode_atomic: mode_clone,
             telemetry: tel_clone,
             recorder,
         };
@@ -581,9 +791,20 @@ impl ContinuousMindTicker {
         Ok(Self {
             cmd_tx,
             stop_flag,
+            mode_atomic,
+            has_recorder,
             telemetry,
             join: Some(join),
         })
+    }
+
+    pub fn has_recorder(&self) -> bool {
+        self.has_recorder
+    }
+
+    /// Current operating mode (`TrainedNeural` vs `ScalarCaptureOnly`).
+    pub fn mode(&self) -> ContinuousTickerMode {
+        ContinuousTickerMode::from_u8(self.mode_atomic.load(Ordering::Acquire))
     }
 
     /// Wait-free snapshot of latest 20Hz neural telemetry (action, hazard, surprise, latency).
@@ -628,6 +849,11 @@ impl ContinuousMindTicker {
             .map_err(|_| anyhow::anyhow!("continuous ticker thread is not running"))
     }
 
+    /// Non-blocking variant of `notify_user_event` safe to call from latency-critical turn paths.
+    pub fn try_notify_user_event(&self) -> bool {
+        self.cmd_tx.try_send(TickerCommand::NotifyUserEvent).is_ok()
+    }
+
     /// Request a synchronous snapshot of fast-weight consolidation stats from the ticker thread.
     pub fn extract_fast_weight_summary(&self, timeout: Duration) -> Result<FastWeightSummaryRecord> {
         let (tx, rx) = mpsc::sync_channel::<FastWeightSummaryRecord>(1);
@@ -638,13 +864,16 @@ impl ContinuousMindTicker {
             .context("timed out waiting for fast-weight summary from ticker")
     }
 
+    /// Return a lock-free clonable flush handle for waiting on `.w4tl` flushes outside outer locks.
+    pub fn flush_handle(&self) -> TickerFlushHandle {
+        TickerFlushHandle {
+            cmd_tx: self.cmd_tx.clone(),
+        }
+    }
+
     /// Flush the async `.w4tl` recorder thread (if active) so buffered segments land atomically.
     pub fn flush_recorder(&self, timeout: Duration) -> bool {
-        let (tx, rx) = mpsc::sync_channel::<bool>(1);
-        if self.cmd_tx.send(TickerCommand::FlushRecorder(tx)).is_err() {
-            return false;
-        }
-        rx.recv_timeout(timeout).unwrap_or(false)
+        self.flush_handle().flush_blocking(timeout)
     }
 
     /// Deterministically stop and join both the 20Hz ticker thread and `.w4tl` recorder thread.
@@ -665,6 +894,7 @@ impl Drop for ContinuousMindTicker {
 
 struct TickerLoopState {
     engine: ContinuousMindEngine,
+    mode: ContinuousTickerMode,
     mono_origin: Instant,
     last_tick: Instant,
     last_action: ExpressionAction,
@@ -675,16 +905,23 @@ struct TickerLoopState {
     overdue_latched: bool,
     last_overdue_at: Option<Instant>,
     pending_event_reset: bool,
+    last_tts_speaking: Option<bool>,
 }
 
 impl TickerLoopState {
-    fn new(weights: ContinuousMindWeights, epoch: u64, ring_capacity: usize) -> Self {
+    fn new(
+        weights: ContinuousMindWeights,
+        epoch: u64,
+        ring_capacity: usize,
+        mode: ContinuousTickerMode,
+    ) -> Self {
         let now = Instant::now();
         let mut cvec_v2_axes = HashMap::with_capacity(2);
         cvec_v2_axes.insert(JA_LOCK_AXIS.to_string(), 0.0);
         cvec_v2_axes.insert(ANTI_ASSISTANT_AXIS.to_string(), 0.0);
         Self {
             engine: ContinuousMindEngine::new(weights, epoch, ring_capacity),
+            mode,
             mono_origin: now,
             last_tick: now,
             last_action: ExpressionAction::Continue,
@@ -695,6 +932,7 @@ impl TickerLoopState {
             overdue_latched: false,
             last_overdue_at: None,
             pending_event_reset: false,
+            last_tts_speaking: None,
         }
     }
 
@@ -707,6 +945,7 @@ impl TickerLoopState {
         self.overdue_latched = false;
         self.last_overdue_at = None;
         self.pending_event_reset = false;
+        self.last_tts_speaking = None;
     }
 }
 
@@ -716,6 +955,7 @@ struct TickerThreadContext {
     cfg: ContinuousTickerConfig,
     cmd_rx: mpsc::Receiver<TickerCommand>,
     stop_flag: Arc<AtomicBool>,
+    mode_atomic: Arc<AtomicU8>,
     telemetry: Arc<AtomicContinuousTelemetry>,
     recorder: Option<AsyncTimelineRecorderHandle>,
 }
@@ -727,10 +967,16 @@ fn ticker_thread_main(ctx: TickerThreadContext) {
         cfg,
         cmd_rx,
         stop_flag,
+        mode_atomic,
         telemetry,
         mut recorder,
     } = ctx;
-    let mut state = TickerLoopState::new(weights, cfg.initial_epoch, cfg.timeline_ring_capacity);
+    let mut state = TickerLoopState::new(
+        weights,
+        cfg.initial_epoch,
+        cfg.timeline_ring_capacity,
+        cfg.mode,
+    );
     let mut next_deadline = Instant::now() + cfg.tick_interval;
 
     loop {
@@ -741,14 +987,14 @@ fn ticker_thread_main(ctx: TickerThreadContext) {
         let wait = next_deadline.saturating_duration_since(now);
         match cmd_rx.recv_timeout(wait) {
             Ok(cmd) => {
-                if handle_command(cmd, &mut state, &cfg, &mut recorder) {
+                if handle_command(cmd, &mut state, &cfg, &mode_atomic, &mut recorder) {
                     break;
                 }
                 while !stop_flag.load(Ordering::Acquire) {
                     let Ok(more) = cmd_rx.try_recv() else {
                         break;
                     };
-                    if handle_command(more, &mut state, &cfg, &mut recorder) {
+                    if handle_command(more, &mut state, &cfg, &mode_atomic, &mut recorder) {
                         stop_flag.store(true, Ordering::Release);
                         break;
                     }
@@ -769,7 +1015,7 @@ fn ticker_thread_main(ctx: TickerThreadContext) {
             let Ok(cmd) = cmd_rx.try_recv() else {
                 break;
             };
-            if handle_command(cmd, &mut state, &cfg, &mut recorder) {
+            if handle_command(cmd, &mut state, &cfg, &mode_atomic, &mut recorder) {
                 stop_flag.store(true, Ordering::Release);
                 break;
             }
@@ -796,6 +1042,7 @@ fn handle_command(
     cmd: TickerCommand,
     state: &mut TickerLoopState,
     cfg: &ContinuousTickerConfig,
+    mode_atomic: &AtomicU8,
     recorder: &mut Option<AsyncTimelineRecorderHandle>,
 ) -> bool {
     match cmd {
@@ -806,6 +1053,8 @@ fn handle_command(
         }
         TickerCommand::ReloadWeights { weights, epoch } => {
             state.engine = ContinuousMindEngine::new(*weights, epoch, cfg.timeline_ring_capacity);
+            state.mode = ContinuousTickerMode::TrainedNeural;
+            mode_atomic.store(ContinuousTickerMode::TrainedNeural as u8, Ordering::Release);
             state.reset_runtime_markers();
             false
         }
@@ -815,7 +1064,6 @@ fn handle_command(
         }
         TickerCommand::NotifyUserEvent => {
             state.pending_event_reset = true;
-            state.overdue_latched = false;
             false
         }
         TickerCommand::ExtractFastWeightSummary(reply) => {
@@ -848,11 +1096,18 @@ fn run_single_tick(
     state.last_tick = tick_start;
 
     // 1. Lock-free scalar world read-and-clear so obs_mask never latches across silent ticks.
-    let scalars = deps.world.take_continuous_scalars();
+    let mut scalars = deps.world.take_continuous_scalars();
     // 2. Lock-free GDN DeltaS surprise drift read from live GPU runner.
     let gdn_drift = deps.brain.last_gdn_surprise_drift();
     let phase = deps.phase.load();
     let tts_speaking = deps.tts_speaking.load(Ordering::Acquire);
+    if state.last_tts_speaking.is_some_and(|prev| prev != tts_speaking)
+        && scalars.obs_mask[ChannelId::TtsSpeaking.index()] == 0.0
+    {
+        scalars.x_obs[ChannelId::TtsSpeaking.index()] = if tts_speaking { 1.0 } else { 0.0 };
+        scalars.obs_mask[ChannelId::TtsSpeaking.index()] = 1.0;
+    }
+    state.last_tts_speaking = Some(tts_speaking);
     let active_audio = tts_speaking || matches!(phase, MindPhase::Speaking | MindPhase::BeatGap);
     let dwell_ms = tick_start
         .saturating_duration_since(state.last_action_at)
@@ -900,22 +1155,25 @@ fn run_single_tick(
         state.last_action_at = tick_start;
     }
 
-    // 4. Push EMA-smoothed 16D live emotions lock-free into BrainClient + non-blocking .w4cv v2 axes.
-    let alpha = cfg.emotion_ema_alpha;
-    for dim in 0..NUM_EMOTION_DIMS {
-        let target = snap.live_emotions_16[dim];
-        let next = state.smoothed_emotions[dim] + alpha * (target - state.smoothed_emotions[dim]);
-        state.smoothed_emotions[dim] = next;
-        deps.brain.set_live_emotion(dim, next);
-    }
-    if deps.brain.has_cvec_v2_bundle() {
-        if let Some(slot) = state.cvec_v2_axes.get_mut(JA_LOCK_AXIS) {
-            *slot = snap.cvec_weights_18[16];
+    // 4. Push EMA-smoothed 16D live emotions + .w4cv v2 axes ONLY when trained .w4cm weights are active.
+    if state.mode == ContinuousTickerMode::TrainedNeural {
+        let alpha = cfg.emotion_ema_alpha;
+        for dim in 0..NUM_EMOTION_DIMS {
+            let target = snap.live_emotions_16[dim];
+            let next =
+                state.smoothed_emotions[dim] + alpha * (target - state.smoothed_emotions[dim]);
+            state.smoothed_emotions[dim] = next;
+            deps.brain.set_live_emotion(dim, next);
         }
-        if let Some(slot) = state.cvec_v2_axes.get_mut(ANTI_ASSISTANT_AXIS) {
-            *slot = snap.cvec_weights_18[17];
+        if deps.brain.has_cvec_v2_bundle() {
+            if let Some(slot) = state.cvec_v2_axes.get_mut(JA_LOCK_AXIS) {
+                *slot = snap.cvec_weights_18[16];
+            }
+            if let Some(slot) = state.cvec_v2_axes.get_mut(ANTI_ASSISTANT_AXIS) {
+                *slot = snap.cvec_weights_18[17];
+            }
+            let _ = deps.brain.set_cvec_v2_axis_weights(&state.cvec_v2_axes);
         }
-        let _ = deps.brain.set_cvec_v2_axis_weights(&state.cvec_v2_axes);
     }
 
     // 5. Publish atomic wait-free telemetry including tick latency in microseconds.
@@ -931,9 +1189,17 @@ fn run_single_tick(
         }
     }
 
+    if state.mode != ContinuousTickerMode::TrainedNeural {
+        return;
+    }
+
     // 7. Hysteresis-gated overdue-silence proactive callback & expression directive callback.
     let overdue = (1.0 - snap.hazard.survival_prob).clamp(0.0, 1.0);
-    if overdue <= cfg.overdue_reset_threshold {
+    if event_reset.is_some() {
+        // `step()` computed `snap.hazard` from pre-reset `wait_elapsed_secs` before resetting
+        // the wait timer to 0.0; unlatch hysteresis now and skip firing on this reset tick.
+        state.overdue_latched = false;
+    } else if overdue <= cfg.overdue_reset_threshold {
         state.overdue_latched = false;
     } else if overdue >= cfg.overdue_trigger_threshold && !state.overdue_latched {
         let cooldown_ok = state
@@ -1160,6 +1426,7 @@ mod tests {
             dir: dir.clone(),
             file_prefix: "test_run".to_string(),
             max_file_bytes: max_bytes,
+            max_total_bytes: (max_bytes * 3) as u64,
             max_rolling_files: 3,
             channel_capacity: 128,
         };
@@ -1194,7 +1461,7 @@ mod tests {
         assert!(tel.tick_count >= 8, "expected >=8 ticks, got {}", tel.tick_count);
         assert_eq!(tel.recorder_dropped_frames, 0);
 
-        let segments = list_rolling_segments(&dir, "test_run");
+        let segments = list_timeline_segments(&dir, "test_run");
         assert!(
             !segments.is_empty() && segments.len() <= 3,
             "expected 1..=3 rolling w4tl files, got {}",
@@ -1202,12 +1469,14 @@ mod tests {
         );
         let manifest_hash = ChannelManifest::locked_v1().fnv64;
         let mut total_decoded = 0usize;
-        for (_, path) in &segments {
-            let raw = std::fs::read(path).unwrap();
+        let today = local_day_yyyymmdd();
+        for seg in &segments {
+            assert_eq!(seg.day_yyyymmdd, today);
+            let raw = std::fs::read(&seg.path).unwrap();
             assert!(
                 raw.len() <= max_bytes,
                 "w4tl file {} exceeded cap ({} > {max_bytes})",
-                path.display(),
+                seg.path.display(),
                 raw.len()
             );
             let frames = decode_timeline_bytes(&raw, Some(manifest_hash)).unwrap();
@@ -1306,6 +1575,7 @@ mod tests {
             dir: dir.clone(),
             file_prefix: "panic_safe".to_string(),
             max_file_bytes: max_bytes,
+            max_total_bytes: (max_bytes * 3) as u64,
             max_rolling_files: 3,
             channel_capacity: 128,
         };
@@ -1359,7 +1629,7 @@ mod tests {
         ticker.stop();
         assert!(!ticker.is_running());
 
-        let segments = list_rolling_segments(&dir, "panic_safe");
+        let segments = list_timeline_segments(&dir, "panic_safe");
         assert!(
             !segments.is_empty() && segments.len() <= 3,
             "expected valid flushed w4tl segments on disk, got {}",
@@ -1367,8 +1637,8 @@ mod tests {
         );
         let manifest_hash = ChannelManifest::locked_v1().fnv64;
         let mut decoded_frames = 0usize;
-        for (_, path) in &segments {
-            let raw = std::fs::read(path).unwrap();
+        for seg in &segments {
+            let raw = std::fs::read(&seg.path).unwrap();
             assert!(raw.len() <= max_bytes);
             let frames = decode_timeline_bytes(&raw, Some(manifest_hash)).unwrap();
             assert!(!frames.is_empty());
@@ -1376,5 +1646,92 @@ mod tests {
         }
         assert!(decoded_frames >= 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_user_event_does_not_spuriously_fire_overdue_on_reset_tick() {
+        let world = Arc::new(SpatiotemporalWorld::new());
+        let brain = Arc::new(MockArch8Brain::new(false, 0.1));
+        let overdue_hits = Arc::new(AtomicUsize::new(0));
+        let overdue_hits_cb = Arc::clone(&overdue_hits);
+
+        let mut weights =
+            ContinuousMindWeights::deterministic_seeded(32, 4, 8, 8, 20261235).unwrap();
+        weights.haz.b2.fill(20.0);
+
+        let mut cfg = ContinuousTickerConfig::default();
+        cfg.overdue_trigger_threshold = 0.70;
+        cfg.overdue_reset_threshold = 0.25;
+        cfg.overdue_cooldown = Duration::from_millis(1);
+
+        let deps = ContinuousTickerDeps {
+            world,
+            brain,
+            phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
+            tts_speaking: Arc::new(AtomicBool::new(false)),
+            callbacks: ContinuousTickerCallbacks {
+                on_overdue_silence: Some(Arc::new(move |_ev| {
+                    overdue_hits_cb.fetch_add(1, Ordering::AcqRel);
+                })),
+                on_expression_directive: None,
+            },
+        };
+        let telemetry = AtomicContinuousTelemetry::new(1);
+        let mode_atomic = AtomicU8::new(ContinuousTickerMode::TrainedNeural as u8);
+        let mut recorder = None;
+        let mut state = TickerLoopState::new(
+            weights,
+            1,
+            cfg.timeline_ring_capacity,
+            ContinuousTickerMode::TrainedNeural,
+        );
+
+        // Prime hazard rates with an initial user event, then accrue >200ms silence -> 1st overdue hit.
+        assert!(!handle_command(
+            TickerCommand::NotifyUserEvent,
+            &mut state,
+            &cfg,
+            &mode_atomic,
+            &mut recorder,
+        ));
+        run_single_tick(&mut state, &deps, &cfg, &telemetry, None);
+        assert_eq!(overdue_hits.load(Ordering::Acquire), 0);
+
+        state.last_tick = Instant::now() - Duration::from_millis(250);
+        run_single_tick(&mut state, &deps, &cfg, &telemetry, None);
+        assert_eq!(overdue_hits.load(Ordering::Acquire), 1);
+        assert!(state.overdue_latched);
+
+        // Expire cooldown while silence is still overdue, then deliver NotifyUserEvent.
+        state.last_overdue_at = Some(Instant::now() - Duration::from_secs(60));
+        assert!(!handle_command(
+            TickerCommand::NotifyUserEvent,
+            &mut state,
+            &cfg,
+            &mode_atomic,
+            &mut recorder,
+        ));
+        assert!(
+            state.overdue_latched,
+            "NotifyUserEvent must not clear overdue_latched before pre-reset tick runs"
+        );
+
+        // The reset tick evaluates pre-reset overdue >= threshold; MUST NOT fire callback!
+        state.last_tick = Instant::now() - Duration::from_millis(50);
+        run_single_tick(&mut state, &deps, &cfg, &telemetry, None);
+        assert_eq!(
+            overdue_hits.load(Ordering::Acquire),
+            1,
+            "overdue callback must NOT spuriously fire on the user-event reset tick"
+        );
+        assert!(
+            !state.overdue_latched,
+            "reset tick must unlatch overdue hysteresis for subsequent fresh silence"
+        );
+
+        // Fresh silence accruing from wait_elapsed_secs = 0.0 MUST fire the 2nd overdue hit.
+        state.last_tick = Instant::now() - Duration::from_millis(250);
+        run_single_tick(&mut state, &deps, &cfg, &telemetry, None);
+        assert_eq!(overdue_hits.load(Ordering::Acquire), 2);
     }
 }

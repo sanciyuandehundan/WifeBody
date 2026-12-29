@@ -38,6 +38,7 @@ pub use engines::timing;
 pub use engines::tts_zonos as tts_client;
 pub use mind_loop::characters;
 pub use mind_loop::continuous_mind as conversation;
+pub use mind_loop::continuous_runtime;
 pub use outputs::addons as addon_api;
 pub use outputs::tools::bilibili;
 pub use outputs::tools::chrome_search;
