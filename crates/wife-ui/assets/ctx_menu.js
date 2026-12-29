@@ -98,6 +98,10 @@
     e.preventDefault();
   });
 
+  window.addEventListener("blur", function () {
+    post({ type: "ctx_menu_blur" });
+  });
+
   window.addEventListener("keydown", function (e) {
     if (e.key === "Escape") {
       e.preventDefault();

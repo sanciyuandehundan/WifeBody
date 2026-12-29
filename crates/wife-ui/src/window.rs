@@ -689,6 +689,46 @@ fn focus_native_window(window: &Window) {
     window.set_focus();
 }
 
+/// Snapshot of OS foreground/focus ownership relative to a top-level host window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowFocusSnapshot {
+    host_is_foreground: bool,
+    focus_is_host_or_child: bool,
+}
+
+/// Returns `true` when focus still belongs to the host window or one of its child HWNDs
+/// (such as WebView2 `Chrome_WidgetWin_*`), meaning `WM_KILLFOCUS` -> `WindowEvent::Focused(false)`
+/// is an internal child-focus transfer rather than real focus loss.
+const fn is_host_or_child_still_focused(snap: WindowFocusSnapshot) -> bool {
+    snap.host_is_foreground || snap.focus_is_host_or_child
+}
+
+#[cfg(windows)]
+fn is_window_or_child_focused(window: &Window) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsChild};
+
+    let hwnd = window.hwnd() as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        let focus = GetFocus();
+        is_host_or_child_still_focused(WindowFocusSnapshot {
+            host_is_foreground: fg == hwnd || (!fg.is_null() && IsChild(hwnd, fg) != 0),
+            focus_is_host_or_child: !focus.is_null()
+                && (focus == hwnd || IsChild(hwnd, focus) != 0),
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn is_window_or_child_focused(_window: &Window) -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ClickThroughInputs {
     ghost: bool,
@@ -1209,6 +1249,29 @@ fn push_capsule_layout(wv: &Option<wry::WebView>, layout: &CapsuleWindowLayout) 
 const CTX_BLUR_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(200);
 const CTX_FOCUS_GRACE: Duration = Duration::from_millis(120);
 
+/// Physical screen-pixel window bounds used to diff native `SetWindowPos` updates across DPI changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PhysicalWindowBounds {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+fn compute_physical_window_bounds(logical: Rect2, scale: f64) -> PhysicalWindowBounds {
+    let s = if scale.is_finite() {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    PhysicalWindowBounds {
+        x: (logical.x as f64 * s).round() as i32,
+        y: (logical.y as f64 * s).round() as i32,
+        w: (logical.w as f64 * s).round().max(1.0) as i32,
+        h: (logical.h as f64 * s).round().max(1.0) as i32,
+    }
+}
+
 /// Pure-Rust state machine for the dedicated right-click context menu popup window.
 #[derive(Debug, Clone)]
 struct CtxMenuState {
@@ -1217,19 +1280,23 @@ struct CtxMenuState {
     opened_at: Option<Instant>,
     last_blur_closed_at: Option<Instant>,
     menu_size: Size2,
-    bounds: Rect2,
+    applied_phys_bounds: Option<PhysicalWindowBounds>,
 }
 
 impl CtxMenuState {
-    fn new(bounds: Rect2) -> Self {
+    fn new() -> Self {
         Self {
             open: false,
             was_focused: false,
             opened_at: None,
             last_blur_closed_at: None,
             menu_size: Size2::new(CTX_MENU_DEFAULT_WIDTH, CTX_MENU_DEFAULT_HEIGHT),
-            bounds,
+            applied_phys_bounds: None,
         }
+    }
+
+    fn invalidate_bounds(&mut self) {
+        self.applied_phys_bounds = None;
     }
 
     /// Toggles popup visibility on right-click. Suppresses immediate reopen if the popup
@@ -1274,6 +1341,18 @@ impl CtxMenuState {
         false
     }
 
+    /// Dismisses the popup immediately on confirmed external focus loss (recording debounce timestamp).
+    fn dismiss_on_external_blur(&mut self, now: Instant) -> bool {
+        if !self.open {
+            return false;
+        }
+        self.open = false;
+        self.was_focused = false;
+        self.opened_at = None;
+        self.last_blur_closed_at = Some(now);
+        true
+    }
+
     /// Explicitly dismisses the popup (menu click, Esc, left-click/drag, ghost mode, quit).
     fn close_explicit(&mut self) -> bool {
         let was_open = self.open;
@@ -1295,9 +1374,20 @@ impl CtxMenuState {
     }
 }
 
-fn set_native_window_bounds(window: &Window, next: Rect2, prev: &mut Rect2) -> bool {
-    let size_changed = (next.w - prev.w).abs() >= 1.0 || (next.h - prev.h).abs() >= 1.0;
-    let pos_changed = (next.x - prev.x).abs() >= 1.0 || (next.y - prev.y).abs() >= 1.0;
+fn set_native_window_bounds(
+    window: &Window,
+    next: Rect2,
+    target_scale: f64,
+    prev_phys: &mut Option<PhysicalWindowBounds>,
+) -> bool {
+    let next_phys = compute_physical_window_bounds(next, target_scale);
+    let (pos_changed, size_changed) = match *prev_phys {
+        Some(old) => (
+            old.x != next_phys.x || old.y != next_phys.y,
+            old.w != next_phys.w || old.h != next_phys.h,
+        ),
+        None => (true, true),
+    };
     if !size_changed && !pos_changed {
         return false;
     }
@@ -1309,11 +1399,6 @@ fn set_native_window_bounds(window: &Window, next: Rect2, prev: &mut Rect2) -> b
         };
         let hwnd = window.hwnd() as HWND;
         if !hwnd.is_null() {
-            let scale = window.scale_factor().max(0.5);
-            let px = (next.x as f64 * scale).round() as i32;
-            let py = (next.y as f64 * scale).round() as i32;
-            let pw = (next.w as f64 * scale).round().max(1.0) as i32;
-            let ph = (next.h as f64 * scale).round().max(1.0) as i32;
             let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
             if !pos_changed {
                 flags |= SWP_NOMOVE;
@@ -1322,7 +1407,15 @@ fn set_native_window_bounds(window: &Window, next: Rect2, prev: &mut Rect2) -> b
                 flags |= SWP_NOSIZE;
             }
             unsafe {
-                SetWindowPos(hwnd, std::ptr::null_mut(), px, py, pw, ph, flags);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    next_phys.x,
+                    next_phys.y,
+                    next_phys.w,
+                    next_phys.h,
+                    flags,
+                );
             }
         }
     }
@@ -1335,7 +1428,7 @@ fn set_native_window_bounds(window: &Window, next: Rect2, prev: &mut Rect2) -> b
             window.set_outer_position(LogicalPosition::new(next.x as f64, next.y as f64));
         }
     }
-    *prev = next;
+    *prev_phys = Some(next_phys);
     true
 }
 
@@ -1352,6 +1445,7 @@ struct CapsuleHitState {
 
 struct CapsuleWindowController {
     bounds: Rect2,
+    applied_phys_bounds: Option<PhysicalWindowBounds>,
     scale: f32,
     monitor_areas: Vec<Rect2>,
     layout: CapsuleWindowLayout,
@@ -1430,7 +1524,9 @@ impl CapsuleWindowController {
         let target_mon =
             monitor_containing_point(anchor, &monitors).or_else(|| monitor_logical_bounds(cw));
         let next_layout = compute_capsule_layout(anchor, self.req, target_mon);
-        set_native_window_bounds(cw, next_layout.window_rect, &mut self.bounds);
+        let scale = cw.scale_factor().max(0.5);
+        set_native_window_bounds(cw, next_layout.window_rect, scale, &mut self.applied_phys_bounds);
+        self.bounds = next_layout.window_rect;
         self.layout = next_layout;
         if !monitors.is_empty() {
             self.monitor_areas = monitors;
@@ -1451,6 +1547,7 @@ impl CapsuleWindowController {
         let ly = (phys_y as f64 / scale) as f32;
         self.bounds.x = lx;
         self.bounds.y = ly;
+        self.applied_phys_bounds = None;
         {
             let mut hs = self.hit_state.lock();
             hs.win_phys_origin = (phys_x, phys_y);
@@ -1638,8 +1735,9 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
     let ctx_window = ctx_builder.build(&event_loop)?;
     #[cfg(windows)]
     {
+        // Exclude ctx_window directly by its own HWND (never reuse spotlight's memoized bool!).
         let ctx_hwnd = ctx_window.hwnd();
-        state.lock().spotlight.apply_capture_exclusion(ctx_hwnd);
+        let _ = wife_services::vision::exclude_window_from_capture(ctx_hwnd);
     }
 
     // Window 3: On-Demand Borderless Transparent Calm Liquid-Glass Modal (hidden when models ready!)
@@ -1828,6 +1926,7 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
     }));
     let mut cap_ctrl = CapsuleWindowController {
         bounds: init_bounds,
+        applied_phys_bounds: None,
         scale: initial_scale as f32,
         monitor_areas: Vec::new(),
         layout: init_layout,
@@ -1946,7 +2045,7 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
     let mut capsule_webview = Some(capsule_webview);
     let mut ctx_webview = Some(ctx_webview);
     let mut modal_webview = Some(modal_webview);
-    let mut ctx_state = CtxMenuState::new(init_ctx_bounds);
+    let mut ctx_state = CtxMenuState::new();
 
     let _exit_code = event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1998,13 +2097,24 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
             )
             .or_else(|| cap_win.as_ref().and_then(monitor_logical_bounds))
             .or_else(|| monitor_logical_bounds(popup_win));
+            // Use capsule_window's scale (matching core_screen logical space) instead of
+            // hidden popup_win.scale_factor(), which may still reflect a different DPI monitor.
+            let target_scale = cap_win
+                .as_ref()
+                .map(|cw| cw.scale_factor().max(0.5))
+                .unwrap_or_else(|| popup_win.scale_factor().max(0.5));
             let popup_rect = compute_ctx_menu_popup_rect(
                 core_screen,
                 cstate.menu_size,
                 CTX_MENU_SHADOW_PAD,
                 target_mon,
             );
-            set_native_window_bounds(popup_win, popup_rect, &mut cstate.bounds);
+            set_native_window_bounds(
+                popup_win,
+                popup_rect,
+                target_scale,
+                &mut cstate.applied_phys_bounds,
+            );
         };
         let close_ctx_popup = |popup_win: &Option<Window>, cstate: &mut CtxMenuState| {
             cstate.close_explicit();
@@ -2063,7 +2173,14 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                 ..
             } => {
                 if window_id == ctx_id {
-                    if ctx_state.on_focus_changed(focused, Instant::now()) {
+                    if !focused
+                        && ctx_window
+                            .as_ref()
+                            .is_some_and(is_window_or_child_focused)
+                    {
+                        // Spurious WM_KILLFOCUS while transferring focus into our own child WebView2.
+                        ctx_state.was_focused = true;
+                    } else if ctx_state.on_focus_changed(focused, Instant::now()) {
                         if let Some(ref pw) = ctx_window {
                             pw.set_visible(false);
                         }
@@ -2072,35 +2189,42 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     if focused {
                         capsule_was_focused = true;
                     } else if capsule_was_focused {
-                        capsule_was_focused = false;
-                        // Keep typing/recap intact while focus transfers to the dedicated context menu popup.
-                        if !ctx_state.open {
-                            let closed_overlay = {
-                                let mut st = state.lock();
-                                let was_recap = st.spotlight.recap_open;
-                                st.spotlight.on_window_blur();
-                                let closed_typing = if st.spotlight.typing_open
-                                    && !st.spotlight.reposition_mode
-                                {
-                                    st.spotlight.close_typing();
-                                    true
-                                } else {
-                                    false
+                        if capsule_window
+                            .as_ref()
+                            .is_some_and(is_window_or_child_focused)
+                        {
+                            // Spurious WM_KILLFOCUS while transferring focus into capsule's child WebView2.
+                        } else {
+                            capsule_was_focused = false;
+                            // Keep typing/recap intact while focus transfers to the dedicated context menu popup.
+                            if !ctx_state.open {
+                                let closed_overlay = {
+                                    let mut st = state.lock();
+                                    let was_recap = st.spotlight.recap_open;
+                                    st.spotlight.on_window_blur();
+                                    let closed_typing = if st.spotlight.typing_open
+                                        && !st.spotlight.reposition_mode
+                                    {
+                                        st.spotlight.close_typing();
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    closed_typing || was_recap
                                 };
-                                closed_typing || was_recap
-                            };
-                            if closed_overlay {
-                                sync_click_through(
-                                    &state,
-                                    &capsule_window,
-                                    &cap_ctrl,
-                                    &mut applied_ct_mode,
-                                    false,
-                                );
-                                sync_tray(&state);
-                                let dark = current_dark_mode(&state.lock());
-                                sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
-                                sync_ctx_menu(&state, &ctx_webview, dark);
+                                if closed_overlay {
+                                    sync_click_through(
+                                        &state,
+                                        &capsule_window,
+                                        &cap_ctrl,
+                                        &mut applied_ct_mode,
+                                        false,
+                                    );
+                                    sync_tray(&state);
+                                    let dark = current_dark_mode(&state.lock());
+                                    sync_capsule(&state, &capsule_webview, &cap_ctrl.layout, dark);
+                                    sync_ctx_menu(&state, &ctx_webview, dark);
+                                }
                             }
                         }
                     }
@@ -2115,6 +2239,8 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     let next_scale = scale_factor.max(0.5) as f32;
                     let old_scale = cap_ctrl.scale;
                     cap_ctrl.scale = next_scale;
+                    cap_ctrl.applied_phys_bounds = None;
+                    ctx_state.invalidate_bounds();
                     if let Some(ref cw) = capsule_window {
                         cap_ctrl.recompute_and_apply(
                             &state,
@@ -2122,6 +2248,18 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                             &capsule_webview,
                             Some((old_scale, next_scale)),
                         );
+                    }
+                    if ctx_state.open {
+                        if let Some(ref pw) = ctx_window {
+                            position_ctx_popup(&cap_ctrl, &capsule_window, pw, &mut ctx_state);
+                        }
+                    }
+                } else if window_id == ctx_id {
+                    ctx_state.invalidate_bounds();
+                    if ctx_state.open {
+                        if let Some(ref pw) = ctx_window {
+                            position_ctx_popup(&cap_ctrl, &capsule_window, pw, &mut ctx_state);
+                        }
                     }
                 }
             }
@@ -2403,6 +2541,18 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                             if fx.close_ctx_menu {
                                 close_ctx_popup(&ctx_window, &mut ctx_state);
                             }
+                            if fx.ctx_menu_blur && ctx_state.open {
+                                let still_inside = ctx_window
+                                    .as_ref()
+                                    .is_some_and(is_window_or_child_focused);
+                                if !still_inside
+                                    && ctx_state.dismiss_on_external_blur(Instant::now())
+                                {
+                                    if let Some(ref pw) = ctx_window {
+                                        pw.set_visible(false);
+                                    }
+                                }
+                            }
                             if let Some((cw, ch)) = fx.resize_ctx_menu {
                                 if ctx_state.update_size(cw, ch) && ctx_state.open {
                                     if let Some(ref pw) = ctx_window {
@@ -2644,6 +2794,22 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     }
                     if state.lock().spotlight.effective_click_through() && ctx_state.open {
                         close_ctx_popup(&ctx_window, &mut ctx_state);
+                    }
+                    // Fallback foreground guard: if OS focus moved to another app while WebView2
+                    // swallowed WM_NCACTIVATE(false) after child-focus WM_KILLFOCUS, dismiss cleanly.
+                    #[cfg(windows)]
+                    if ctx_state.open
+                        && ctx_state
+                            .opened_at
+                            .is_some_and(|t| t.elapsed() >= CTX_FOCUS_GRACE)
+                    {
+                        if let Some(ref pw) = ctx_window {
+                            if !is_window_or_child_focused(pw)
+                                && ctx_state.dismiss_on_external_blur(Instant::now())
+                            {
+                                pw.set_visible(false);
+                            }
+                        }
                     }
                     sync_click_through(
                         &state,
@@ -3455,7 +3621,7 @@ mod tests {
 
     #[test]
     fn ctx_menu_state_handles_toggle_focus_loss_and_blur_reopen_debounce() {
-        let mut st = CtxMenuState::new(Rect2::new(0.0, 0.0, 256.0, 252.0));
+        let mut st = CtxMenuState::new();
         let t0 = Instant::now();
 
         // First toggle opens popup
@@ -3479,9 +3645,85 @@ mod tests {
         assert!(st.toggle_requested(t0 + Duration::from_millis(120)));
         assert!(st.open);
 
+        // Confirmed external blur (from WebView2 blur or Tick foreground guard) dismisses and arms debounce
+        assert!(st.dismiss_on_external_blur(t0 + Duration::from_millis(140)));
+        assert!(!st.open);
+        assert!(!st.toggle_requested(t0 + Duration::from_millis(200)));
+        assert!(st.toggle_requested(t0 + Duration::from_millis(220)));
+        assert!(st.open);
+
         // Explicit close dismisses cleanly
         assert!(st.close_explicit());
         assert!(!st.open);
+    }
+
+    #[test]
+    fn mixed_dpi_physical_bounds_and_child_focus_guard_invariants() {
+        let logical = Rect2::new(1280.0, 620.0, 256.0, 252.0);
+        let phys_100 = compute_physical_window_bounds(logical, 1.0);
+        let phys_150 = compute_physical_window_bounds(logical, 1.5);
+        assert_eq!(
+            phys_100,
+            PhysicalWindowBounds {
+                x: 1280,
+                y: 620,
+                w: 256,
+                h: 252,
+            }
+        );
+        assert_eq!(
+            phys_150,
+            PhysicalWindowBounds {
+                x: 1920,
+                y: 930,
+                w: 384,
+                h: 378,
+            }
+        );
+        assert_ne!(
+            phys_100, phys_150,
+            "mixed-DPI scale change (1.0 -> 1.5) must always trigger physical bounds update"
+        );
+
+        // Invalidate bounds clears cached physical bounds on DPI transitions
+        let mut st = CtxMenuState::new();
+        st.applied_phys_bounds = Some(phys_100);
+        st.invalidate_bounds();
+        assert_eq!(st.applied_phys_bounds, None);
+
+        // Child WebView2 WM_KILLFOCUS guard: stays focused if host is foreground OR child owns focus
+        assert!(is_host_or_child_still_focused(WindowFocusSnapshot {
+            host_is_foreground: true,
+            focus_is_host_or_child: false,
+        }));
+        assert!(is_host_or_child_still_focused(WindowFocusSnapshot {
+            host_is_foreground: false,
+            focus_is_host_or_child: true,
+        }));
+        assert!(is_host_or_child_still_focused(WindowFocusSnapshot {
+            host_is_foreground: true,
+            focus_is_host_or_child: true,
+        }));
+        assert!(!is_host_or_child_still_focused(WindowFocusSnapshot {
+            host_is_foreground: false,
+            focus_is_host_or_child: false,
+        }));
+
+        // Structural verification: ctx_window uses direct exclude_window_from_capture (not capsule's memoized bool)
+        let window_src = include_str!("window.rs");
+        let prod_src = window_src.split("#[cfg(test)]").next().unwrap_or(window_src);
+        assert!(
+            prod_src.contains("exclude_window_from_capture(ctx_hwnd)"),
+            "ctx_window must call exclude_window_from_capture(ctx_hwnd) directly"
+        );
+        assert!(
+            !prod_src.contains("apply_capture_exclusion(ctx_hwnd)"),
+            "ctx_window must not reuse spotlight's single memoized capture_excluded bool"
+        );
+        assert!(
+            CTX_MENU_JS.contains("ctx_menu_blur"),
+            "ctx_menu.js must emit ctx_menu_blur on external WebView2 blur"
+        );
     }
 
     #[cfg(windows)]

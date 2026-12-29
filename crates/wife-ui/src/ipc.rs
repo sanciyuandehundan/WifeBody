@@ -30,6 +30,7 @@ pub struct CommandSideEffects {
     pub resize_capsule: Option<(f32, f32)>,
     pub toggle_ctx_menu: bool,
     pub close_ctx_menu: bool,
+    pub ctx_menu_blur: bool,
     pub resize_ctx_menu: Option<(f32, f32)>,
     pub sync_capsule: bool,
     pub sync_ctx_menu: bool,
@@ -59,6 +60,7 @@ pub enum UiCommand {
     },
     ToggleCtxMenu,
     CloseCtxMenu,
+    CtxMenuBlur,
     ResizeCtxMenu {
         width: f32,
         height: f32,
@@ -877,6 +879,9 @@ pub fn handle_ui_command(
             UiCommand::CloseCtxMenu => {
                 fx.close_ctx_menu = true;
             }
+            UiCommand::CtxMenuBlur => {
+                fx.ctx_menu_blur = true;
+            }
             UiCommand::ResizeCtxMenu { width, height } => {
                 let w = width.clamp(160.0, 420.0);
                 let h = height.clamp(100.0, 420.0);
@@ -935,6 +940,7 @@ pub fn handle_ui_command(
                 }
                 fx.click_through_changed = true;
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
             }
             UiCommand::InterruptSpeaking => {
                 st.spotlight.is_speaking = false;
@@ -1144,6 +1150,7 @@ pub fn handle_ui_command(
                     crate::settings::save_policy(&mut st);
                 }
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::SetHotkeys {
@@ -1165,6 +1172,7 @@ pub fn handle_ui_command(
                 let _ = st.save_device_settings(autostart);
                 fx.hotkeys_changed = true;
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::SetStartup {
@@ -1201,6 +1209,7 @@ pub fn handle_ui_command(
                     }
                 }
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::UpdateCharacterProfile {
@@ -1242,6 +1251,7 @@ pub fn handle_ui_command(
                     }
                 }
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::ImportCharacterCard {
@@ -1266,6 +1276,7 @@ pub fn handle_ui_command(
                     }
                 }
                 fx.sync_capsule = true;
+                fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
             }
             UiCommand::AddRequirement { text } => {
@@ -2442,11 +2453,45 @@ mod tests {
         assert!(fx_ready.sync_ctx_menu);
         assert!(!fx_ready.sync_capsule);
 
-        // 6. CloseCtxMenu & DragCapsule both close popup cleanly
+        // 6. CloseCtxMenu, CtxMenuBlur & DragCapsule
         assert!(handle_ui_command(&state, UiCommand::CloseCtxMenu, false).close_ctx_menu);
+        assert!(handle_ui_command(&state, UiCommand::CtxMenuBlur, false).ctx_menu_blur);
         assert!(handle_ui_command(&state, UiCommand::DragCapsule, false).close_ctx_menu);
 
-        // 7. Re-enabling mouse_invisible closes popup cleanly
+        // 7. Label/badge/state mutations keep pre-warmed ctx_window snapshot synced
+        let fx_sub = handle_ui_command(
+            &state,
+            UiCommand::SetSubtitles {
+                show_thought: Some(true),
+                reply_subtitles: None,
+                voice_subtitles: None,
+            },
+            false,
+        );
+        assert!(fx_sub.sync_ctx_menu);
+        let fx_hk = handle_ui_command(
+            &state,
+            UiCommand::SetHotkeys {
+                type_focus: "ctrl+alt+t".into(),
+                toggle_window: "rctrl".into(),
+                toggle_recap: Some("alt+h".into()),
+                toggle_mic: String::new(),
+                push_to_talk: String::new(),
+                spotlight_pinned: false,
+            },
+            false,
+        );
+        assert!(fx_hk.sync_ctx_menu);
+        let fx_submit = handle_ui_command(
+            &state,
+            UiCommand::SubmitText {
+                text: "hello".into(),
+            },
+            false,
+        );
+        assert!(fx_submit.sync_ctx_menu);
+
+        // 8. Re-enabling mouse_invisible closes popup cleanly
         let fx_reghost = handle_ui_command(
             &state,
             UiCommand::SetGlassAppearance {
