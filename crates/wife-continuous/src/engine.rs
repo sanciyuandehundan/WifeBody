@@ -27,7 +27,7 @@ use crate::w4cm::{W4cmArchive, W4cmHeader, W4cmTensor, W4CM_VERSION};
 pub const NUM_CVEC_DIMS: usize = 18;
 pub const DEFAULT_CVEC_SCALE: f32 = 1.5;
 
-/// Immutable FP32 parameter bundle loaded strictly from `.w4cm` v1.
+/// Immutable FP32 parameter bundle loaded strictly from `.w4cm` v2.
 #[derive(Debug, Clone)]
 pub struct ContinuousMindWeights {
     pub hidden_dim: usize,
@@ -46,7 +46,7 @@ pub struct ContinuousMindWeights {
 }
 
 impl ContinuousMindWeights {
-    /// Load and strictly validate all 30 canonical `.w4cm` v1 FP32 tensors (zero fallback).
+    /// Load and strictly validate all 30 canonical `.w4cm` v2 FP32 tensors (zero fallback).
     pub fn from_archive(archive: &W4cmArchive) -> Result<Self> {
         let hdr = &archive.header;
         hdr.validate(Some(ChannelManifest::locked_v1().fnv64))?;
@@ -409,6 +409,7 @@ impl Default for ContinuousSnapshot {
                 survival_prob: 1.0,
                 wait_elapsed_secs: 0.0,
                 d_cum_hazard: 0.0,
+                inst_hazard_rate: crate::hazard::INITIAL_NEUTRAL_HAZARD_RATE,
             },
             hazard_rates: [crate::hazard::INITIAL_NEUTRAL_HAZARD_RATE; HAZARD_BINS],
         }
@@ -611,7 +612,8 @@ impl ContinuousMindEngine {
             &mut self.scratch.h_pre,
         );
 
-        // P3a: Fast-weight associative readout BEFORE jump.
+        // P3a: Flow-Then-Jump fast weights: decay M_prev -> M_pre first, then read r_t = M_pre @ q_hat.
+        self.weights.fw.decay_in_place(&mut self.fw_state, input.dt);
         let fw_conf = self.weights.fw.read_into(
             &mut self.fw_state,
             &self.scratch.h_pre,
@@ -641,8 +643,8 @@ impl ContinuousMindEngine {
         );
         self.h.copy_from_slice(&self.scratch.h_post);
 
-        // P3b: Continuous-time decay + surprise-gated Delta-Rule write (zero write when silent).
-        let surprise_err = self.weights.fw.write(
+        // P3b: Event-triggered Delta-Rule write on M_pre (zero lam attenuation, zero write when silent).
+        let surprise_err = self.weights.fw.write_decayed(
             &mut self.fw_state,
             &FastWeightWriteInput {
                 h_post: &self.h,
@@ -973,7 +975,7 @@ mod tests {
             println!("[parity] step {idx} ({step_name}): max_abs={step_max:.3e} at {step_lbl}");
         }
         println!(
-            "[parity] PyTorch <-> Rust .w4cm v1 across {} steps: worst_abs={worst_err:.3e} ({worst_desc}) | worst_rel={worst_rel:.3e} ({worst_rel_desc}) | worst_tol_ratio={worst_tol_ratio:.4} ({worst_tol_desc})",
+            "[parity] PyTorch <-> Rust .w4cm v2 across {} steps: worst_abs={worst_err:.3e} ({worst_desc}) | worst_rel={worst_rel:.3e} ({worst_rel_desc}) | worst_tol_ratio={worst_tol_ratio:.4} ({worst_tol_desc})",
             steps.len()
         );
         assert!(
@@ -1091,5 +1093,100 @@ mod tests {
             (total_params as f64) / 1e6,
             1e6 / us_per_tick.max(1e-6),
         );
+    }
+
+    #[test]
+    fn full_engine_silent_step_invariance_1x600s_vs_600x1s() {
+        let mut weights = ContinuousMindWeights::deterministic_seeded(32, 4, 8, 8, 20261230).unwrap();
+        // Part A: Full weights (non-zero void_w): kinematic, hazard u_void (all 4 dims!),
+        // and fast-weight matrices M_t must be strictly step-size invariant between 1x600s and 600x1s.
+        let mut prime = ContinuousStepInput::default();
+        prime.dt = 0.05;
+        prime.x_obs[0] = 0.9;
+        prime.obs_mask[0] = 1.0;
+        prime.x_obs[3] = 0.6;
+        prime.obs_mask[3] = 1.0;
+
+        let mut eng_1 = ContinuousMindEngine::new(weights.clone(), 1, 64);
+        let mut eng_600 = ContinuousMindEngine::new(weights.clone(), 1, 64);
+        let _ = eng_1.step(&prime);
+        let _ = eng_600.step(&prime);
+
+        let mut silent_600 = ContinuousStepInput::default();
+        silent_600.dt = 600.0;
+        let snap_1 = eng_1.step(&silent_600);
+
+        let mut silent_1 = ContinuousStepInput::default();
+        silent_1.dt = 1.0;
+        let mut snap_600 = ContinuousSnapshot::default();
+        for _ in 0..600 {
+            snap_600 = eng_600.step(&silent_1);
+        }
+
+        for d in 0..4 {
+            assert!(
+                (snap_1.hazard.u_void[d] - snap_600.hazard.u_void[d]).abs() < 1e-5,
+                "u_void[{d}] not step-size invariant: 1x600={} vs 600x1={}",
+                snap_1.hazard.u_void[d],
+                snap_600.hazard.u_void[d]
+            );
+        }
+        assert!((snap_1.hazard.cum_hazard - snap_600.hazard.cum_hazard).abs() < 1e-4);
+        assert!((snap_1.hazard.survival_prob - snap_600.hazard.survival_prob).abs() < 1e-5);
+        assert!((snap_1.hazard.wait_elapsed_secs - snap_600.hazard.wait_elapsed_secs).abs() < 1e-4);
+
+        let fw_err = eng_1
+            .fast_weights_state()
+            .matrices
+            .iter()
+            .zip(eng_600.fast_weights_state().matrices.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(fw_err < 1e-5, "fast-weight M_t silent invariance error={fw_err}");
+
+        let f1 = eng_1.timeline().latest().unwrap().features;
+        let f600 = eng_600.timeline().latest().unwrap().features;
+        let kin_err = f1
+            .iter()
+            .zip(f600.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(kin_err < 1e-4, "kinematic silent invariance error={kin_err}");
+
+        // Part B: Autonomous semigroup (zero void_w): ENTIRE engine output (h, logits, cvec, fw_conf)
+        // must match 1x600s vs 600x1s within 1e-5!
+        weights.cfc.void_w.fill(0.0);
+        let mut auto_1 = ContinuousMindEngine::new(weights.clone(), 1, 64);
+        let mut auto_600 = ContinuousMindEngine::new(weights, 1, 64);
+        let _ = auto_1.step(&prime);
+        let _ = auto_600.step(&prime);
+
+        let sa_1 = auto_1.step(&silent_600);
+        let mut sa_600 = ContinuousSnapshot::default();
+        for _ in 0..600 {
+            sa_600 = auto_600.step(&silent_1);
+        }
+        let h_err = auto_1
+            .hidden_state()
+            .iter()
+            .zip(auto_600.hidden_state().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let logit_err = sa_1
+            .action_logits
+            .iter()
+            .zip(sa_600.action_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let cvec_err = sa_1
+            .cvec_weights_18
+            .iter()
+            .zip(sa_600.cvec_weights_18.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(h_err < 1e-5, "autonomous h(t) invariance error={h_err}");
+        assert!(logit_err < 1e-5, "autonomous logits invariance error={logit_err}");
+        assert!(cvec_err < 1e-5, "autonomous cvec invariance error={cvec_err}");
+        assert!((sa_1.fw_confidence - sa_600.fw_confidence).abs() < 1e-5);
     }
 }

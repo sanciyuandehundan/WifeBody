@@ -1,9 +1,11 @@
-//! P3: Stabilized multi-head continuous-time Delta-Rule Fast Weights (`M_t`).
+//! P3: Stabilized multi-head continuous-time Flow-Then-Jump Delta-Rule Fast Weights (`M_t`).
 //!
-//! Guarantees:
-//! - Exact continuous exponential decay `lambda_h(dt) = exp(-dt / tau_mem_h)`.
-//! - Zero write on silent steps (`has_obs == 0.0` -> pure decay).
-//! - Non-oscillatory convex update along normalized keys (`0 <= eta_h <= lambda_h <= 1`).
+//! Guarantees (`.w4cm` v2):
+//! - Flow first: exact continuous exponential decay `M_pre = exp(-max(dt, 0) / tau_mem_h) * M_prev`.
+//! - Read from decayed memory `r_t = M_pre @ q_hat`, `fw_conf = ||r_flat||_2 / sqrt(Nh)`.
+//! - Event-triggered write gate WITHOUT `lambda` attenuation: `eta_t = sigmoid(eta_logits) * obs_f` in `[0, 1]`.
+//! - Delta-rule update on `M_pre`: `M_post = M_pre + eta_t * (v_t - M_pre @ k_hat) @ k_hat^T`,
+//!   zero write on silent steps (`has_obs == 0.0` -> pure decay).
 //! - Strict per-head Frobenius bound `||M_h||_F <= max_fro = 4.0 * sqrt(V)`.
 //! - Explicit epoch-scoped reset on character/session switch.
 
@@ -29,7 +31,7 @@ fn normalize_l2_in_place(v: &mut [f32]) {
     }
 }
 
-/// Immutable FP32 weights matching `.w4cm` v1 tensors:
+/// Immutable FP32 weights matching `.w4cm` v2 tensors:
 /// `fw.tau_mem [Nh]`, `fw.q_w/b [Nh*K, 2H]`, `fw.k_w/b [Nh*K, 2H]`,
 /// `fw.v_w/b [Nh*V, 2H]`, `fw.eta_w/b [Nh, H+Nh+4]`, `fw.out_w/b [D_fw, Nh*V]`.
 #[derive(Debug, Clone)]
@@ -228,8 +230,25 @@ pub struct FastWeightWriteInput<'a> {
 }
 
 impl FastWeightsWeights {
-    /// Query `M_{t-1}` with L2-normalized per-head keys BEFORE jump.
-    /// Writes `out_readout[D_fw]` and returns retrieval `confidence`.
+    /// Flow step (before read and jump): exact continuous exponential decay
+    /// `M_pre = exp(-max(dt, 0) / tau_mem_h) * M_prev`.
+    pub fn decay_in_place(&self, state: &mut FastWeightsState, dt: f32) {
+        let dt_c = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        if dt_c == 0.0 {
+            return;
+        }
+        let stride = self.val_dim * self.key_dim;
+        for head in 0..self.num_heads {
+            let lam = (-dt_c / self.tau_mem[head]).exp();
+            let m_head = &mut state.matrices[head * stride..(head + 1) * stride];
+            for v in m_head.iter_mut() {
+                *v *= lam;
+            }
+        }
+    }
+
+    /// Query decayed `M_pre` with L2-normalized per-head keys BEFORE jump.
+    /// Writes `out_readout[D_fw]` and returns retrieval `confidence = ||r_flat||_2 / sqrt(Nh)`.
     pub fn read_into(
         &self,
         state: &mut FastWeightsState,
@@ -270,19 +289,16 @@ impl FastWeightsWeights {
         conf
     }
 
-    /// Continuous-time decay + surprise-gated Delta-Rule update + Frobenius soft-clip AFTER jump.
+    /// Event-triggered Delta-Rule write on ALREADY-decayed `M_pre` (Flow-Then-Jump step 4):
+    /// `eta_t = sigmoid(W_eta [h_post, err_norm, u_void]) * has_obs` (zero `lam` attenuation),
+    /// `M_post = soft_fro_clip(M_pre + eta_t * (v_t - M_pre @ k_hat) @ k_hat^T)`.
     /// Returns mean prediction-error surprise scalar across heads.
-    pub fn write(
+    pub fn write_decayed(
         &self,
         state: &mut FastWeightsState,
         input: &FastWeightWriteInput<'_>,
         scratch: &mut FastWeightsScratch,
     ) -> f32 {
-        let dt_c = if input.dt.is_finite() && input.dt > 0.0 {
-            input.dt
-        } else {
-            0.0
-        };
         let has_obs = if input.has_obs.is_finite() && input.has_obs > 0.0 {
             input.has_obs.clamp(0.0, 1.0)
         } else {
@@ -295,7 +311,7 @@ impl FastWeightsWeights {
         let v_dim = self.val_dim;
         let stride = v_dim * k_dim;
 
-        // Prepare k_hat, v, pred_v, err, err_norm (matches PyTorch even on silent steps for exact parity).
+        // Prepare k_hat, v_t, pred_v = M_pre @ k_hat, err, err_norm.
         scratch.qkv_in[..h].copy_from_slice(input.h_post);
         scratch.qkv_in[h..].copy_from_slice(input.x_enc);
         linear_add_bias(&self.k_w, &self.k_b, &scratch.qkv_in, &mut scratch.k_buf);
@@ -327,16 +343,14 @@ impl FastWeightsWeights {
         }
         mean_err_norm /= nh as f32;
 
-        // Compute surprise-gated learning rate eta_h = lam_h * sigmoid(W_eta [h_post, err_norm, u_void]) * has_obs.
+        // Event-triggered write gate WITHOUT lam attenuation: eta_h = sigmoid(...) * has_obs.
         scratch.eta_in[..h].copy_from_slice(input.h_post);
         scratch.eta_in[h..h + nh].copy_from_slice(&scratch.err_norm);
         scratch.eta_in[h + nh..h + nh + 4].copy_from_slice(input.u_void);
         linear_add_bias(&self.eta_w, &self.eta_b, &scratch.eta_in, &mut scratch.eta_out);
 
         for head in 0..nh {
-            let lam = (-dt_c / self.tau_mem[head]).exp();
-            let eta_tilde = sigmoid(scratch.eta_out[head]);
-            let eta = lam * eta_tilde * has_obs;
+            let eta = sigmoid(scratch.eta_out[head]) * has_obs;
             let kh = &scratch.k_buf[head * k_dim..(head + 1) * k_dim];
             let eh = &scratch.err_buf[head * v_dim..(head + 1) * v_dim];
             let m_head = &mut state.matrices[head * stride..(head + 1) * stride];
@@ -346,7 +360,7 @@ impl FastWeightsWeights {
                 let e_scaled = eta * eh[row];
                 let m_row = &mut m_head[row * k_dim..(row + 1) * k_dim];
                 for col in 0..k_dim {
-                    let val = lam * m_row[col] + e_scaled * kh[col];
+                    let val = m_row[col] + e_scaled * kh[col];
                     m_row[col] = val;
                     fro_sq += val * val;
                 }
@@ -369,6 +383,18 @@ impl FastWeightsWeights {
         }
 
         mean_err_norm
+    }
+
+    /// Combined standalone Flow-Then-Jump decay + write helper (decays by `input.dt`, then writes).
+    /// Callers using `decay_in_place` before `read_into` should invoke `write_decayed` directly.
+    pub fn write(
+        &self,
+        state: &mut FastWeightsState,
+        input: &FastWeightWriteInput<'_>,
+        scratch: &mut FastWeightsScratch,
+    ) -> f32 {
+        self.decay_in_place(state, input.dt);
+        self.write_decayed(state, input, scratch)
     }
 }
 
@@ -452,5 +478,97 @@ mod tests {
         assert_eq!(st.epoch, 2);
         assert_eq!(st.total_frobenius_norm(), 0.0);
         assert_eq!(st.write_steps, 0);
+    }
+
+    #[test]
+    fn flow_then_jump_eliminates_post_silence_write_starvation() {
+        let mut w = FastWeightsWeights::zero_initialized(16, 4, 8, 8, 16);
+        for i in 0..w.k_w.len() {
+            w.k_w[i] = ((i % 7) as f32 - 3.0) * 0.25;
+        }
+        for i in 0..w.v_w.len() {
+            w.v_w[i] = ((i % 5) as f32 - 2.0) * 0.8;
+        }
+        for i in 0..w.q_w.len() {
+            w.q_w[i] = ((i % 11) as f32 - 5.0) * 0.2;
+        }
+        w.eta_b.fill(1.5);
+
+        let h_post = vec![0.35f32; 16];
+        let x_enc = vec![-0.45f32; 16];
+        let u_void = [0.2f32, 0.5, 0.1, 0.6];
+
+        // Prime both states identically with an initial observation.
+        let mut st_direct = FastWeightsState::new(1, 4, 8, 8);
+        let mut sc_direct = FastWeightsScratch::new(&w);
+        let _ = w.write(
+            &mut st_direct,
+            &FastWeightWriteInput {
+                h_post: &h_post,
+                x_enc: &x_enc,
+                u_void: &u_void,
+                dt: 0.05,
+                has_obs: 1.0,
+            },
+            &mut sc_direct,
+        );
+        let mut st_split = st_direct.clone();
+        let mut sc_split = FastWeightsScratch::new(&w);
+
+        // Path A: single (dt=600s, obs=1) arrival after 10 minutes of silence.
+        let h_new = vec![-0.6f32; 16];
+        let x_new = vec![0.7f32; 16];
+        let _ = w.write(
+            &mut st_direct,
+            &FastWeightWriteInput {
+                h_post: &h_new,
+                x_enc: &x_new,
+                u_void: &u_void,
+                dt: 600.0,
+                has_obs: 1.0,
+            },
+            &mut sc_direct,
+        );
+
+        // Path B: (dt=600s, obs=0) silence followed immediately by (dt=0s, obs=1) arrival.
+        let _ = w.write(
+            &mut st_split,
+            &FastWeightWriteInput {
+                h_post: &h_new,
+                x_enc: &x_new,
+                u_void: &u_void,
+                dt: 600.0,
+                has_obs: 0.0,
+            },
+            &mut sc_split,
+        );
+        let _ = w.write(
+            &mut st_split,
+            &FastWeightWriteInput {
+                h_post: &h_new,
+                x_enc: &x_new,
+                u_void: &u_void,
+                dt: 0.0,
+                has_obs: 1.0,
+            },
+            &mut sc_split,
+        );
+
+        let max_err = st_direct
+            .matrices
+            .iter()
+            .zip(st_split.matrices.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-5,
+            "Flow-Then-Jump (dt=600,obs=1) vs (dt=600,obs=0)+(dt=0,obs=1) diverged: max_err={max_err}"
+        );
+        // Fast head 0 (tau_mem=30s) has exp(-600/30) ~ 2e-9, yet MUST still write strongly!
+        assert!(
+            st_direct.head_frobenius_norm(0) > 0.5,
+            "head 0 starved after 600s silence: fro={}",
+            st_direct.head_frobenius_norm(0)
+        );
     }
 }

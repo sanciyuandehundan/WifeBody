@@ -127,6 +127,10 @@ impl PolicyHeadWeights {
             w1.len() == pol_hidden_dim * in_dim && b1.len() == pol_hidden_dim,
             "pol.w1/b1 shape mismatch"
         );
+        ensure!(
+            w1.iter().all(|v| v.is_finite()) && b1.iter().all(|v| v.is_finite()),
+            "pol.w1/b1 contain non-finite FP32 value"
+        );
         Ok(Self {
             hidden_dim,
             fw_out_dim,
@@ -150,6 +154,12 @@ impl PolicyHeadWeights {
             w2.len() == NUM_POLICY_ACTIONS * self.pol_hidden_dim
                 && b2.len() == NUM_POLICY_ACTIONS,
             "pol.w2/b2 shape mismatch"
+        );
+        ensure!(
+            w2.iter().all(|v| v.is_finite())
+                && b2.iter().all(|v| v.is_finite())
+                && stay_b.iter().all(|v| v.is_finite()),
+            "pol.w2/b2/stay_b contain non-finite FP32 value"
         );
         self.w2 = w2;
         self.b2 = b2;
@@ -309,5 +319,13 @@ mod tests {
         // select_action must ignore NaN logits even when logits[0] is NaN.
         let nan_logits = [f32::NAN, -2.0, 0.75, f32::NAN, -1.0, 0.2, -3.0];
         assert_eq!(PolicyHeadWeights::select_action(&nan_logits), ExpressionAction::Pause);
+
+        // Non-finite policy weights must be rejected by new/with_head.
+        let mut bad_w1 = vec![0.0; 8 * in_dim];
+        bad_w1[0] = f32::NAN;
+        assert!(PolicyHeadWeights::new(16, 16, 8, bad_w1, vec![0.0; 8]).is_err());
+        let ok_base = PolicyHeadWeights::new(16, 16, 8, vec![0.0; 8 * in_dim], vec![0.0; 8]).unwrap();
+        assert!(ok_base.clone().with_head(vec![f32::INFINITY; 7 * 8], vec![0.0; 7], [0.0; 7]).is_err());
+        assert!(ok_base.with_head(vec![0.0; 7 * 8], vec![0.0; 7], [f32::NAN; 7]).is_err());
     }
 }

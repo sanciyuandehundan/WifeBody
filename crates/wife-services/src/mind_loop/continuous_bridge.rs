@@ -15,6 +15,9 @@ use wife_continuous::{
 use wife_mind::continuous::FastWeightConsolidationSummary;
 
 use crate::drivers::waveout_sink::WAVEOUT_SLICE_MS;
+use crate::mind_loop::continuous_ticker::{
+    ContinuousMindTicker, ContinuousTickerConfig, ContinuousTickerDeps,
+};
 
 /// Hardware waveOut ring irrevocable horizon (~8 slots x 30 ms = 240 ms).
 pub const WAVEOUT_RING_HORIZON_MS: f32 = (WAVEOUT_SLICE_MS * 8) as f32;
@@ -154,6 +157,21 @@ impl ContinuousMindBridge {
 
     pub fn last_snapshot(&self) -> ContinuousSnapshot {
         self.inner.lock().engine.last_snapshot()
+    }
+
+    /// Spawn a dedicated single-owner 20Hz OS-thread ticker initialized from this bridge's
+    /// current weights and epoch (zero `Mutex` contention on the 20Hz hot loop).
+    pub fn spawn_ticker(
+        &self,
+        deps: ContinuousTickerDeps,
+        mut cfg: ContinuousTickerConfig,
+    ) -> anyhow::Result<ContinuousMindTicker> {
+        let (weights, epoch) = {
+            let g = self.inner.lock();
+            (g.engine.weights().clone(), g.engine.fast_weights_state().epoch)
+        };
+        cfg.initial_epoch = epoch;
+        ContinuousMindTicker::spawn(weights, deps, cfg)
     }
 
     /// Step the continuous neural kernel from a lock-free `SpatiotemporalWorld` scalar frame.

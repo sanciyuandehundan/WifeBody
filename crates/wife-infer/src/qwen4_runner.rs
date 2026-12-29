@@ -1936,6 +1936,8 @@ pub struct Qwen4GpuRunner {
     d_cvec_deltas: DeviceBuffer<f32>,
     // Opt-in Arch-7 runtime state (SEKA, QSA L1 pin, GDN DeltaS, Memory Inception, .w4cv v2)
     arch7: crate::arch7_seka::Arch7RuntimeState,
+    last_gdn_surprise_drift_bits: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    last_gdn_group_layers: usize,
     adapters:Vec<HashMap<String,AdapterMatrix>>,
     lora_ranks:Vec<i32>,
     // Persistent recurrent & KV states
@@ -2790,6 +2792,23 @@ impl Qwen4GpuRunner {
         let vis_toks = crate::vision::VisionSpecialTokens::from_w4m(&w4m.header, &w4m.config_json);
         let top_k_slots = cfg.top_k;
         let three_tier_plan = w4m.three_tier_plan.clone();
+        let last_gdn_group_layers = cfg
+            .layer_is_qsa
+            .iter()
+            .rposition(|&is_qsa| is_qsa)
+            .map(|last_qsa| {
+                let mut count = 0usize;
+                let mut l = last_qsa;
+                while l > 0 {
+                    l -= 1;
+                    if cfg.layer_is_qsa[l] {
+                        break;
+                    }
+                    count += 1;
+                }
+                count.max(1)
+            })
+            .unwrap_or(1);
         let mut runner=Self {
             cfg,
             stream,
@@ -2866,6 +2885,10 @@ impl Qwen4GpuRunner {
             d_cvec_f16,
             d_cvec_deltas,
             arch7: crate::arch7_seka::Arch7RuntimeState::default(),
+            last_gdn_surprise_drift_bits: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
+                0.0f32.to_bits(),
+            )),
+            last_gdn_group_layers,
             adapters,
             lora_ranks,
             gdn_states,
@@ -4486,10 +4509,94 @@ impl Qwen4GpuRunner {
         self.graph_exec_mtp_m2 = None;
     }
 
+    /// Bind a shared lock-free `AtomicU32` handle so `LivingBrain` and `WifeBrainKernel` can read
+    /// the latest bounded GDN `DeltaS` surprise drift scalar in `[0.0, 1.0]` without locking.
+    pub fn bind_gdn_surprise_drift_handle(
+        &mut self,
+        handle: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) {
+        let cur = self
+            .last_gdn_surprise_drift_bits
+            .load(std::sync::atomic::Ordering::Acquire);
+        handle.store(cur, std::sync::atomic::Ordering::Release);
+        self.last_gdn_surprise_drift_bits = handle;
+    }
+
+    pub fn gdn_surprise_drift_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicU32> {
+        std::sync::Arc::clone(&self.last_gdn_surprise_drift_bits)
+    }
+
+    /// Lock-free read of the latest bounded GDN `DeltaS` surprise drift scalar in `[0.0, 1.0]`.
+    pub fn last_gdn_surprise_drift(&self) -> f32 {
+        let v = f32::from_bits(
+            self.last_gdn_surprise_drift_bits
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    pub fn is_branch_in_use(&self) -> bool {
+        self.branch_in_use
+    }
+
+    pub fn has_cvec_v2(&self) -> bool {
+        self.arch7.cvec_v2.is_some()
+    }
+
+    fn enqueue_gdn_drift_host_copy(&self, m: usize) -> Result<()> {
+        if self.isolated || self.branching || m == 0 {
+            return Ok(());
+        }
+        let Some(ref gdn) = self.arch7.gdn_deltas else {
+            return Ok(());
+        };
+        if !gdn.config.enabled || gdn.token_drift_accum.is_empty() {
+            return Ok(());
+        }
+        let last_idx = (m - 1).min(gdn.token_drift_accum.len() - 1);
+        check_rt(
+            unsafe {
+                crate::cuda_ffi::cudaMemcpyAsync(
+                    gdn.h_last_drift.host_ptr().cast_mut().cast(),
+                    gdn.token_drift_accum.as_ptr().add(last_idx).cast(),
+                    std::mem::size_of::<f32>(),
+                    crate::cuda_ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
+                    self.stream.raw(),
+                )
+            },
+            "gdn_deltas_last_drift_d2h",
+        )
+    }
+
+    fn publish_last_gdn_drift(&self) {
+        if self.isolated || self.branching {
+            return;
+        }
+        let Some(ref gdn) = self.arch7.gdn_deltas else {
+            return;
+        };
+        if !gdn.config.enabled {
+            return;
+        }
+        let raw = gdn.h_last_drift.as_slice()[0];
+        let denom = self.last_gdn_group_layers.max(1) as f32;
+        let bounded = if raw.is_finite() && raw > 0.0 {
+            ((raw / denom) * gdn.config.inv_scale()).tanh().clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.last_gdn_surprise_drift_bits
+            .store(bounded.to_bits(), std::sync::atomic::Ordering::Release);
+    }
+
     /// Opt-in Arch-7: install or clear a `.w4seka` bundle for one-shot QSA prefill L1 key editing.
     /// Zero decode overhead once `seq_pos >= prefix_tokens`.
     pub fn set_seka_bundle(&mut self, bundle: Option<&crate::arch7_seka::SekaBundle>) -> Result<()> {
         self.check_not_poisoned()?;
+        anyhow::ensure!(
+            !self.branch_in_use,
+            "cannot change SEKA bundle inside an active branch"
+        );
         let next = match bundle {
             Some(b) => {
                 if b.base_model_blake3 != [0u8; 32] && b.base_model_blake3 != self.base_digest {
@@ -4513,6 +4620,9 @@ impl Qwen4GpuRunner {
     /// Opt-in Arch-7: pin the first `tokens` L1 prefix tokens in QSA sparse block selection.
     /// Zero CUDA Graph recaptures (`Qwen4StepParams` carries `qsa_pin_blocks`).
     pub fn set_qsa_pin_prefix_tokens(&mut self, tokens: usize) {
+        if self.branch_in_use {
+            return;
+        }
         self.arch7.qsa_pin_prefix_tokens = tokens;
     }
 
@@ -4565,6 +4675,7 @@ impl Qwen4GpuRunner {
                 let token_drift_accum =
                     DeviceBuffer::from_slice(&vec![0.0f32; PREFILL_TILE_TOKENS.max(4)])?;
                 let init_norms = DeviceBuffer::from_slice(&vec![0.0f32; self.cfg.gdn_nv.max(1)])?;
+                let h_last_drift = PinnedMappedBuffer::alloc(1)?;
                 Some(crate::arch7_seka::GpuGdnDeltaSState {
                     config: c,
                     dasc_head_weights,
@@ -4573,12 +4684,17 @@ impl Qwen4GpuRunner {
                     qsa_snap_drift_tail,
                     token_drift_accum,
                     init_norms,
+                    h_last_drift,
                 })
             }
             _ => None,
         };
         self.stream.sync()?;
         self.arch7.gdn_deltas = next;
+        if self.arch7.gdn_deltas.is_none() {
+            self.last_gdn_surprise_drift_bits
+                .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Release);
+        }
         self.checkpoint_epoch = std::sync::Arc::new(());
         self.invalidate_all_graphs();
         Ok(())
@@ -4590,6 +4706,10 @@ impl Qwen4GpuRunner {
         bank: Option<&crate::arch7_seka::MemoryInceptionBank>,
     ) -> Result<()> {
         self.check_not_poisoned()?;
+        anyhow::ensure!(
+            !self.branch_in_use,
+            "cannot change Memory Inception bank inside an active branch"
+        );
         let next = match bank {
             Some(b) => {
                 if b.base_model_blake3 != [0u8; 32] && b.base_model_blake3 != self.base_digest {
@@ -4628,6 +4748,10 @@ impl Qwen4GpuRunner {
         bundle: Option<&crate::arch7_seka::W4CvV2Bundle>,
     ) -> Result<()> {
         self.check_not_poisoned()?;
+        anyhow::ensure!(
+            !self.branch_in_use,
+            "cannot change .w4cv v2 bundle inside an active branch"
+        );
         let mut next_v2 = None;
         let mut next_v1_f16: Option<Option<DeviceBuffer<u16>>> = None;
         if let Some(b) = bundle {
@@ -4687,6 +4811,10 @@ impl Qwen4GpuRunner {
     /// Update functional `.w4cv v2` axis weights (e.g. `ja_lock`, `anti_assistant_axis`) without recapturing graphs.
     pub fn set_cvec_v2_axis_weights(&mut self, weights: &HashMap<String, f32>) -> Result<()> {
         self.check_not_poisoned()?;
+        anyhow::ensure!(
+            !self.branch_in_use,
+            "cannot update .w4cv v2 axis weights inside an active branch"
+        );
         let Some(ref mut cv2) = self.arch7.cvec_v2 else {
             bail!("no .w4cv v2 bundle installed");
         };
@@ -5483,6 +5611,8 @@ impl Qwen4GpuRunner {
             if let Some(ref gdn) = self.arch7.gdn_deltas {
                 gdn.reset_async(&self.stream)?;
             }
+            self.last_gdn_surprise_drift_bits
+                .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Release);
         }
         self.seq_pos = 0;
         self.last_m = 0;
@@ -9263,7 +9393,9 @@ impl Qwen4GpuRunner {
                 if let Some(t) = t0_lm { let _ = self.stream.sync(); pf_lm_ms += t.elapsed().as_secs_f64() * 1000.0; }
             }
 
+            self.enqueue_gdn_drift_host_copy(m)?;
             self.stream.sync()?;
+            self.publish_last_gdn_drift();
             for &tok in chunk {
                 self.last_two_tokens = [self.last_two_tokens[1], tok as i64];
             }
@@ -9436,12 +9568,14 @@ impl Qwen4GpuRunner {
         if m == 1 && self.has_active_promoe_overlap() {
             let run = self
                 .run_trunk_forward_promoe_m1(project_logits)
+                .and_then(|_| self.enqueue_gdn_drift_host_copy(m))
                 .and_then(|_| after_launch(self));
             let completed = self.stream.sync();
             if let Err(err) = run.and(completed) {
                 self.poisoned = Some(format!("promoe forward stream failed: {err:#}"));
                 return Err(err);
             }
+            self.publish_last_gdn_drift();
         } else {
             // Non-ProMoE path (e.g. M > 1 speculative verification via static CUDA Graph):
             // clear stale staging bank tracking so unconsumed prefetches never saturate `bank_next_slot`.
@@ -9464,6 +9598,7 @@ impl Qwen4GpuRunner {
                 c.feeder.set_active(true);
             }
             let run = self.graph_execs[gi].as_ref().unwrap().launch(&self.stream)
+                .and_then(|_| self.enqueue_gdn_drift_host_copy(m))
                 .and_then(|_| after_launch(self));
             let completed = self.stream.sync();
             let feeder = if let Some(c) = &self.game_cache {
@@ -9474,6 +9609,7 @@ impl Qwen4GpuRunner {
                 self.poisoned = Some(format!("forward stream failed: {err:#}"));
                 return Err(err);
             }
+            self.publish_last_gdn_drift();
             self.graph_launch_count+=1;
         }
 

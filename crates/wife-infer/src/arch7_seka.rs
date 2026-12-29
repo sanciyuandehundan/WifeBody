@@ -1552,6 +1552,8 @@ pub(crate) struct GpuGdnDeltaSState {
     pub token_drift_accum: DeviceBuffer<f32>,
     /// Shared per-head Frobenius norm scratch `[nv]`.
     pub init_norms: DeviceBuffer<f32>,
+    /// 4-byte pinned host scalar holding latest token drift copied asynchronously off-stream.
+    pub h_last_drift: crate::cuda_ffi::PinnedMappedBuffer<f32>,
 }
 
 #[cfg(not(cpu_only))]
@@ -1568,6 +1570,9 @@ impl GpuGdnDeltaSState {
         }
         self.token_drift_accum.zero_async(stream)?;
         self.init_norms.zero_async(stream)?;
+        unsafe {
+            *self.h_last_drift.host_ptr().cast_mut() = 0.0;
+        }
         Ok(())
     }
 }
@@ -2798,6 +2803,7 @@ ref = {
             qsa_snap_drift_tail: vec![DeviceBuffer::from_slice(&vec![0.0f32; ratio])?],
             token_drift_accum: DeviceBuffer::from_slice(&vec![0.0f32; 4])?,
             init_norms: DeviceBuffer::from_slice(&vec![0.0f32; 2])?,
+            h_last_drift: crate::cuda_ffi::PinnedMappedBuffer::alloc(1)?,
         };
         let mut arch7 = Arch7RuntimeState::default();
         arch7.gdn_deltas = Some(gdn);

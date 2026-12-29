@@ -28,6 +28,7 @@ pub struct HazardStepOutput {
     pub survival_prob: f32,
     pub wait_elapsed_secs: f32,
     pub d_cum_hazard: f32,
+    pub inst_hazard_rate: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,7 +46,7 @@ impl Default for HazardState {
     }
 }
 
-/// Immutable FP32 weights matching `.w4cm` v1 tensors:
+/// Immutable FP32 weights matching `.w4cm` v2 tensors:
 /// `haz.w1 [D_haz, H]`, `haz.b1 [D_haz]`, `haz.w2 [16, D_haz]`, `haz.b2 [16]`.
 #[derive(Debug, Clone)]
 pub struct HazardHeadWeights {
@@ -132,8 +133,28 @@ impl HazardHeadWeights {
         if sum.is_finite() { sum } else { MAX_WAIT_ELAPSED_SECS }
     }
 
-    /// Advance elapsed wait timer by `dt` and emit 4D void-drive vector `u_void(t)`:
-    /// `[tanh(Lambda/4), 1 - S(t), tanh(dLambda), ln(1 + wait_now) * 0.1]`.
+    /// Step-size-invariant instantaneous piecewise-constant hazard rate `gamma_inst(t)`.
+    /// Uses half-open bins `[edges[j], edges[j+1])` for `j = 0..14` and bin 15 for `t >= 9600.0`.
+    #[inline]
+    pub fn instantaneous_rate(&self, rates: &[f32; HAZARD_BINS], elapsed_sec: f32) -> f32 {
+        let t = if elapsed_sec.is_finite() && elapsed_sec > 0.0 {
+            elapsed_sec.min(MAX_WAIT_ELAPSED_SECS)
+        } else {
+            0.0
+        };
+        let mut bin = HAZARD_BINS - 1;
+        for j in 0..(HAZARD_BINS - 1) {
+            if t < self.edges[j + 1] {
+                bin = j;
+                break;
+            }
+        }
+        let r = rates[bin];
+        if r.is_finite() && r > 0.0 { r } else { 0.0 }
+    }
+
+    /// Advance elapsed wait timer by `dt` and emit step-size-invariant 4D void-drive vector `u_void(t)`:
+    /// `[tanh(Lambda/4), 1 - S(t), tanh(gamma_inst(wait_now) * 10.0), ln(1 + wait_now) * 0.1]`.
     pub fn compute_void_drive(&self, state: &HazardState, dt: f32) -> HazardStepOutput {
         let dt_c = if dt.is_finite() && dt > 0.0 {
             dt.min(MAX_WAIT_ELAPSED_SECS)
@@ -149,11 +170,12 @@ impl HazardHeadWeights {
         let lam_prev = self.cumulative_hazard(&state.hazard_rates, wait_prev);
         let lam_now = self.cumulative_hazard(&state.hazard_rates, wait_now);
         let d_lam = (lam_now - lam_prev).max(0.0);
+        let gamma_inst = self.instantaneous_rate(&state.hazard_rates, wait_now);
         let surv_now = (-lam_now.min(40.0)).exp();
         let u_void = [
             (lam_now * 0.25).tanh(),
             1.0 - surv_now,
-            d_lam.tanh(),
+            (gamma_inst * 10.0).tanh(),
             wait_now.ln_1p() * 0.1,
         ];
         HazardStepOutput {
@@ -162,6 +184,7 @@ impl HazardHeadWeights {
             survival_prob: surv_now,
             wait_elapsed_secs: wait_now,
             d_cum_hazard: d_lam,
+            inst_hazard_rate: gamma_inst,
         }
     }
 
@@ -245,6 +268,25 @@ mod tests {
         split_state.wait_elapsed_secs = s1.wait_elapsed_secs;
         let s2 = hw.compute_void_drive(&split_state, 6.8);
         assert!((s2.cum_hazard - out_active.cum_hazard).abs() < 1e-5);
+        for d in 0..4 {
+            assert!(
+                (s2.u_void[d] - out_active.u_void[d]).abs() < 1e-6,
+                "u_void[{d}] must be step-size invariant"
+            );
+        }
+
+        // Verify half-open bin boundaries: 600.0 -> bin 11 ([600, 1200)), >= 9600.0 -> bin 15.
+        let mut distinct = [0.0f32; HAZARD_BINS];
+        for (i, slot) in distinct.iter_mut().enumerate() {
+            *slot = (i as f32 + 1.0) * 0.01;
+        }
+        assert!((hw.instantaneous_rate(&distinct, 0.0) - distinct[0]).abs() < 1e-7);
+        assert!((hw.instantaneous_rate(&distinct, 0.5) - distinct[1]).abs() < 1e-7);
+        assert!((hw.instantaneous_rate(&distinct, 599.99) - distinct[10]).abs() < 1e-7);
+        assert!((hw.instantaneous_rate(&distinct, 600.0) - distinct[11]).abs() < 1e-7);
+        assert!((hw.instantaneous_rate(&distinct, 9599.9) - distinct[14]).abs() < 1e-7);
+        assert!((hw.instantaneous_rate(&distinct, 9600.0) - distinct[15]).abs() < 1e-7);
+        assert!((hw.instantaneous_rate(&distinct, 20000.0) - distinct[15]).abs() < 1e-7);
     }
 
     #[test]

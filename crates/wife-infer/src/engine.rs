@@ -278,6 +278,8 @@ pub struct LivingBrain {
     inactive_union_plan: Option<ActiveUnionPlan>,
     nested_game_masks: bool,
     pub emotions: EmotionStateLink,
+    /// Shared lock-free latest bounded GDN `DeltaS` surprise drift scalar in `[0.0, 1.0]`.
+    pub gdn_surprise_drift_bits: Arc<AtomicU32>,
     pub lora_slots: ActiveLoraSlots,
     /// Pending speculative ASR prefill token length (committed on final ASR confirm).
     asr_prefill_base_len: Option<usize>,
@@ -326,6 +328,7 @@ impl LivingBrain {
             inactive_union_plan: None,
             nested_game_masks: false,
             emotions,
+            gdn_surprise_drift_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             lora_slots: ActiveLoraSlots::default(),
             asr_prefill_base_len: None,
             last_vision_span: None,
@@ -338,8 +341,18 @@ impl LivingBrain {
     }
 
     #[cfg(not(cpu_only))]
-    pub fn attach_gpu_runner(&mut self, runner: crate::qwen4_runner::Qwen4GpuRunner) {
+    pub fn attach_gpu_runner(&mut self, mut runner: crate::qwen4_runner::Qwen4GpuRunner) {
+        runner.bind_gdn_surprise_drift_handle(Arc::clone(&self.gdn_surprise_drift_bits));
         self.gpu_runner = Some(runner);
+    }
+
+    pub fn gdn_surprise_drift_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.gdn_surprise_drift_bits)
+    }
+
+    pub fn last_gdn_surprise_drift(&self) -> f32 {
+        let v = f32::from_bits(self.gdn_surprise_drift_bits.load(Ordering::Acquire));
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
     }
 
     #[cfg(not(cpu_only))]
@@ -797,6 +810,7 @@ impl LivingBrain {
         self.last_vision_span=None;
         self.lora_slots=ActiveLoraSlots::default();
         for i in 0..16 {self.emotions.set_emotion(i,0.);}
+        self.gdn_surprise_drift_bits.store(0.0f32.to_bits(), Ordering::Release);
         self.asr_prefill_base_len = None;
     }
 

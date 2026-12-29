@@ -14,8 +14,9 @@
 mod history;
 mod priming;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,7 @@ use anyhow::{bail, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::json;
 use wife_i18n::Lang;
+use wife_infer::arch7_seka::{GdnDeltaSConfig, MemoryInceptionBank, SekaBundle, W4CvV2Bundle};
 use wife_infer::engine::{
     ContextLayer, EmotionStateLink, LivingBrain, LivingBrainConfig, VramMode,
 };
@@ -206,6 +208,9 @@ struct Anchors {
 pub struct WifeBrainKernel {
     brain: Arc<Mutex<LivingBrain>>,
     emotions: EmotionStateLink,
+    gdn_surprise_drift_bits: Arc<AtomicU32>,
+    cvec_v2_installed: AtomicBool,
+    pending_cvec_v2_weights: Mutex<Option<HashMap<String, f32>>>,
     manifest: Option<BrainManifest>,
     manifest_dir: PathBuf,
     w4m_path: Option<PathBuf>,
@@ -332,10 +337,15 @@ impl WifeBrainKernel {
             daily_slot_ctx
         };
         let cvec_table = manifest.control_vectors.clone();
+        let gdn_surprise_drift_bits = living.gdn_surprise_drift_handle();
+        let has_cvec_v2 = living.gpu_runner.as_ref().is_some_and(Qwen4GpuRunner::has_cvec_v2);
 
         Ok(Self {
             brain: Arc::new(Mutex::new(living)),
             emotions,
+            gdn_surprise_drift_bits,
+            cvec_v2_installed: AtomicBool::new(has_cvec_v2),
+            pending_cvec_v2_weights: Mutex::new(None),
             manifest: Some(manifest),
             manifest_dir,
             w4m_path: Some(w4m_path),
@@ -397,9 +407,14 @@ impl WifeBrainKernel {
                     0,
                 )
             });
+        let gdn_surprise_drift_bits = living.gdn_surprise_drift_handle();
+        let has_cvec_v2 = living.gpu_runner.as_ref().is_some_and(Qwen4GpuRunner::has_cvec_v2);
         Self {
             brain: Arc::new(Mutex::new(living)),
             emotions,
+            gdn_surprise_drift_bits,
+            cvec_v2_installed: AtomicBool::new(has_cvec_v2),
+            pending_cvec_v2_weights: Mutex::new(None),
             manifest: None,
             manifest_dir: PathBuf::new(),
             w4m_path: None,
@@ -440,6 +455,188 @@ impl WifeBrainKernel {
     /// Lock-free atomic emotion update taking effect on the VERY NEXT GPU token.
     pub fn set_live_emotion(&self, dim: usize, value: f32) {
         self.emotions.set_emotion(dim, value);
+    }
+
+    /// Lock-free read of the latest bounded GDN `DeltaS` surprise drift scalar in `[0.0, 1.0]`.
+    pub fn last_gdn_surprise_drift(&self) -> f32 {
+        let v = f32::from_bits(self.gdn_surprise_drift_bits.load(Ordering::Acquire));
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    pub fn has_cvec_v2_bundle(&self) -> bool {
+        self.cvec_v2_installed.load(Ordering::Acquire)
+    }
+
+    fn invalidate_prefix_caches_for_arch7(&self) {
+        *self.anchors.lock() = Anchors::default();
+        *self.prompt_cache.lock() = PromptCache::default();
+        *self.aux_prompt_cache.lock() = AuxPromptCache::default();
+        self.delivery.lock().take();
+        *self.last_prefix_key.lock() = None;
+    }
+
+    fn flush_pending_cvec_v2_weights(&self, runner: &mut Qwen4GpuRunner) {
+        if runner.is_branch_in_use() || !runner.has_cvec_v2() {
+            return;
+        }
+        let pending = self.pending_cvec_v2_weights.lock().take();
+        if let Some(weights) = pending {
+            if let Err(err) = runner.set_cvec_v2_axis_weights(&weights) {
+                tracing::warn!(%err, "deferred .w4cv v2 axis weight upload failed");
+            }
+        }
+    }
+
+    /// Opt-in Arch-7 pass-through: install or clear a `.w4seka` bundle on the live GPU runner.
+    pub fn set_seka_bundle(&self, bundle: Option<&SekaBundle>) -> Result<(), String> {
+        if let Some(b) = bundle {
+            b.validate().map_err(|e| e.to_string())?;
+        }
+        let mut living = self.brain.lock();
+        let Some(runner) = living.gpu_runner.as_mut() else {
+            return if bundle.is_none() {
+                Ok(())
+            } else {
+                Err("native GPU runner is not attached".into())
+            };
+        };
+        runner.set_seka_bundle(bundle).map_err(|e| e.to_string())?;
+        drop(living);
+        self.invalidate_prefix_caches_for_arch7();
+        Ok(())
+    }
+
+    /// Opt-in Arch-7 pass-through: pin the first `tokens` L1 prefix tokens in QSA sparse selection.
+    pub fn set_qsa_pin_prefix_tokens(&self, tokens: usize) -> Result<(), String> {
+        let mut living = self.brain.lock();
+        let Some(runner) = living.gpu_runner.as_mut() else {
+            return if tokens == 0 {
+                Ok(())
+            } else {
+                Err("native GPU runner is not attached".into())
+            };
+        };
+        if runner.is_branch_in_use() {
+            return Err("cannot change QSA pin prefix tokens inside an active branch".into());
+        }
+        runner.set_qsa_pin_prefix_tokens(tokens);
+        Ok(())
+    }
+
+    /// Opt-in Arch-7 pass-through: enable or disable 30L GDN 64K DeltaS/DASC surprise prior.
+    pub fn set_gdn_deltas_config(&self, cfg: Option<GdnDeltaSConfig>) -> Result<(), String> {
+        if let Some(ref c) = cfg {
+            if c.enabled {
+                c.validate().map_err(|e| e.to_string())?;
+            }
+        }
+        let mut living = self.brain.lock();
+        let Some(runner) = living.gpu_runner.as_mut() else {
+            let disable = cfg.as_ref().is_none_or(|c| !c.enabled);
+            if disable {
+                self.gdn_surprise_drift_bits
+                    .store(0.0f32.to_bits(), Ordering::Release);
+                return Ok(());
+            }
+            return Err("native GPU runner is not attached".into());
+        };
+        runner
+            .set_gdn_deltas_config(cfg)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Opt-in Arch-7 pass-through: install or clear a `< 2 MiB` `.w4mem` Memory Inception bank.
+    pub fn set_memory_inception_bank(
+        &self,
+        bank: Option<&MemoryInceptionBank>,
+    ) -> Result<(), String> {
+        if let Some(b) = bank {
+            b.validate().map_err(|e| e.to_string())?;
+        }
+        let mut living = self.brain.lock();
+        let Some(runner) = living.gpu_runner.as_mut() else {
+            return if bank.is_none() {
+                Ok(())
+            } else {
+                Err("native GPU runner is not attached".into())
+            };
+        };
+        runner
+            .set_memory_inception_bank(bank)
+            .map_err(|e| e.to_string())?;
+        drop(living);
+        self.invalidate_prefix_caches_for_arch7();
+        Ok(())
+    }
+
+    /// Opt-in Arch-7 pass-through: install or clear a unified `.w4cv` v1/v2 bundle.
+    pub fn set_cvec_v2_bundle(&self, bundle: Option<&W4CvV2Bundle>) -> Result<(), String> {
+        if let Some(b) = bundle {
+            let expected = (b.header.num_layers as usize)
+                .checked_mul(b.header.num_channels as usize)
+                .and_then(|v| v.checked_mul(b.header.hidden_size as usize));
+            if b.axis_names.len() != b.header.num_channels as usize
+                || expected != Some(b.vectors.len())
+                || !b.vectors.iter().all(|v| v.is_finite())
+            {
+                return Err("invalid .w4cv v2 bundle shape or non-finite vectors".into());
+            }
+        }
+        let mut living = self.brain.lock();
+        let Some(runner) = living.gpu_runner.as_mut() else {
+            if bundle.is_none() {
+                self.cvec_v2_installed.store(false, Ordering::Release);
+                self.pending_cvec_v2_weights.lock().take();
+                return Ok(());
+            }
+            return Err("native GPU runner is not attached".into());
+        };
+        runner
+            .set_cvec_v2_bundle(bundle)
+            .map_err(|e| e.to_string())?;
+        self.cvec_v2_installed
+            .store(runner.has_cvec_v2(), Ordering::Release);
+        self.pending_cvec_v2_weights.lock().take();
+        drop(living);
+        self.invalidate_prefix_caches_for_arch7();
+        Ok(())
+    }
+
+    /// Opt-in Arch-7 pass-through: update functional `.w4cv v2` axis weights without blocking
+    /// active foreground decode or recapturing CUDA Graphs.
+    pub fn set_cvec_v2_axis_weights(&self, weights: &HashMap<String, f32>) -> Result<(), String> {
+        for (name, &w) in weights {
+            if !w.is_finite() {
+                return Err(format!("non-finite .w4cv v2 axis weight for '{name}'"));
+            }
+        }
+        if !self.cvec_v2_installed.load(Ordering::Acquire) {
+            return Err("no .w4cv v2 bundle installed".into());
+        }
+        if let Some(mut living) = self.brain.try_lock() {
+            if let Some(runner) = living.gpu_runner.as_mut() {
+                if !runner.is_branch_in_use() {
+                    let mut merged = self
+                        .pending_cvec_v2_weights
+                        .lock()
+                        .take()
+                        .unwrap_or_default();
+                    for (k, &v) in weights {
+                        merged.insert(k.clone(), v);
+                    }
+                    return runner
+                        .set_cvec_v2_axis_weights(&merged)
+                        .map_err(|e| e.to_string());
+                }
+            }
+        }
+        let mut pending = self.pending_cvec_v2_weights.lock();
+        let map = pending.get_or_insert_with(HashMap::new);
+        for (k, &v) in weights {
+            map.insert(k.clone(), v);
+        }
+        Ok(())
     }
 
     pub fn living_brain(&self) -> Arc<Mutex<LivingBrain>> {
@@ -1117,6 +1314,38 @@ impl BrainClient for WifeBrainKernel {
         WifeBrainKernel::set_live_emotion(self, dim, value);
     }
 
+    fn set_seka_bundle(&self, bundle: Option<&SekaBundle>) -> Result<(), String> {
+        WifeBrainKernel::set_seka_bundle(self, bundle)
+    }
+
+    fn set_qsa_pin_prefix_tokens(&self, tokens: usize) -> Result<(), String> {
+        WifeBrainKernel::set_qsa_pin_prefix_tokens(self, tokens)
+    }
+
+    fn set_gdn_deltas_config(&self, cfg: Option<GdnDeltaSConfig>) -> Result<(), String> {
+        WifeBrainKernel::set_gdn_deltas_config(self, cfg)
+    }
+
+    fn set_memory_inception_bank(&self, bank: Option<&MemoryInceptionBank>) -> Result<(), String> {
+        WifeBrainKernel::set_memory_inception_bank(self, bank)
+    }
+
+    fn set_cvec_v2_bundle(&self, bundle: Option<&W4CvV2Bundle>) -> Result<(), String> {
+        WifeBrainKernel::set_cvec_v2_bundle(self, bundle)
+    }
+
+    fn set_cvec_v2_axis_weights(&self, weights: &HashMap<String, f32>) -> Result<(), String> {
+        WifeBrainKernel::set_cvec_v2_axis_weights(self, weights)
+    }
+
+    fn has_cvec_v2_bundle(&self) -> bool {
+        WifeBrainKernel::has_cvec_v2_bundle(self)
+    }
+
+    fn last_gdn_surprise_drift(&self) -> f32 {
+        WifeBrainKernel::last_gdn_surprise_drift(self)
+    }
+
     fn last_turn_logit_telemetry(&self) -> Option<LogitTelemetry> {
         *self.last_logit_telemetry.read()
     }
@@ -1490,6 +1719,7 @@ impl BrainClient for WifeBrainKernel {
                     let mut living = self.lock_foreground();
                     if cancel.load(Ordering::Acquire) || self.delivery.lock().is_none() { return Err("cancelled".into()); }
                     let runner = living.gpu_runner.as_mut().ok_or("missing GPU runner")?;
+                    self.flush_pending_cvec_v2_weights(runner);
                     let cv = self.decode_scales();
                     if runner.seq_pos < runner.context_limit() {
                         runner.prefill_tokens_noread(&[cur_tok], &mask_task, true, &cv, &lora).map_err(|e| e.to_string())?;
@@ -1510,6 +1740,7 @@ impl BrainClient for WifeBrainKernel {
                 let mut living = self.lock_foreground();
                 if cancel.load(Ordering::Acquire) || self.delivery.lock().is_none() { return Err("cancelled".into()); }
                 let runner = living.gpu_runner.as_mut().ok_or("missing GPU runner")?;
+                self.flush_pending_cvec_v2_weights(runner);
                 let cv = self.decode_scales();
                 let ctx_left = runner.context_limit().saturating_sub(runner.seq_pos);
                 if ctx_left == 0 { return Err("context length exceeded".into()); }
@@ -4639,5 +4870,55 @@ with open(r"{}", "wb") as f:
         }
         // Alternating back to subtitle and listen reuses both system + generation blocks.
         assert!(cache.block_hits >= 4, "expected repeated aux block hits, got {}", cache.block_hits);
+    }
+
+    #[test]
+    fn arch7_passthrough_and_lockfree_gdn_surprise_drift_work_without_gpu_contention() {
+        let plan = ActiveUnionPlan::build(&[TaskMaskTable::full_identity("ja", "speech_ja")], None)
+            .expect("union plan");
+        let emotions = EmotionStateLink::new(7.5);
+        let living = LivingBrain::new(LivingBrainConfig::qwen4_35b_daily("ja"), plan, emotions);
+        let drift_handle = living.gdn_surprise_drift_handle();
+        let kernel = WifeBrainKernel::from_living_brain(living, DAILY_SLOT_CTX, None, Vec::new());
+
+        // Lock-free GDN surprise drift reads cleanly even while the brain mutex is held!
+        let _held_brain = kernel.brain.lock();
+        assert_eq!(BrainClient::last_gdn_surprise_drift(&kernel), 0.0);
+        drift_handle.store(0.725f32.to_bits(), Ordering::Release);
+        assert!((BrainClient::last_gdn_surprise_drift(&kernel) - 0.725).abs() < 1e-6);
+        // Non-finite / out-of-range values sanitize cleanly to [0.0, 1.0].
+        drift_handle.store(f32::NAN.to_bits(), Ordering::Release);
+        assert_eq!(BrainClient::last_gdn_surprise_drift(&kernel), 0.0);
+        drift_handle.store(4.2f32.to_bits(), Ordering::Release);
+        assert_eq!(BrainClient::last_gdn_surprise_drift(&kernel), 1.0);
+        drop(_held_brain);
+
+        // Clear calls succeed cleanly without an attached GPU runner; install calls fail explicitly.
+        assert!(BrainClient::set_seka_bundle(&kernel, None).is_ok());
+        assert!(BrainClient::set_qsa_pin_prefix_tokens(&kernel, 0).is_ok());
+        assert!(BrainClient::set_qsa_pin_prefix_tokens(&kernel, 512).is_err());
+        assert!(BrainClient::set_gdn_deltas_config(&kernel, None).is_ok());
+        assert_eq!(BrainClient::last_gdn_surprise_drift(&kernel), 0.0);
+        let mut enabled_gdn = GdnDeltaSConfig::default();
+        enabled_gdn.enabled = true;
+        assert!(BrainClient::set_gdn_deltas_config(&kernel, Some(enabled_gdn)).is_err());
+        assert!(BrainClient::set_memory_inception_bank(&kernel, None).is_ok());
+        assert!(BrainClient::set_cvec_v2_bundle(&kernel, None).is_ok());
+        assert!(!BrainClient::has_cvec_v2_bundle(&kernel));
+
+        // Non-finite axis weights and missing bundle are strictly rejected.
+        let mut bad = HashMap::new();
+        bad.insert("ja_lock".to_string(), f32::NAN);
+        assert!(BrainClient::set_cvec_v2_axis_weights(&kernel, &bad).is_err());
+        let mut good = HashMap::new();
+        good.insert("ja_lock".to_string(), 0.5);
+        assert!(BrainClient::set_cvec_v2_axis_weights(&kernel, &good).is_err());
+
+        // When cvec_v2 is active and brain mutex is contended, axis weight updates buffer non-blockingly.
+        kernel.cvec_v2_installed.store(true, Ordering::Release);
+        let _contended = kernel.brain.lock();
+        assert!(BrainClient::set_cvec_v2_axis_weights(&kernel, &good).is_ok());
+        let buffered = kernel.pending_cvec_v2_weights.lock().clone().expect("buffered weights");
+        assert_eq!(buffered.get("ja_lock"), Some(&0.5));
     }
 }

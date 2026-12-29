@@ -1,9 +1,9 @@
-//! Strict `.w4cm` v1 binary weight container reader and writer.
+//! Strict `.w4cm` v2 binary weight container reader and writer.
 //!
 //! Binary layout (all little-endian):
 //! - 64B header:
 //!   - `magic: [u8; 4]` = `b"W4CM"`
-//!   - `version: u32` = `1`
+//!   - `version: u32` = `2`
 //!   - `flags: u32` = `0`
 //!   - `num_channels: u32` = `16`
 //!   - `hidden_dim: u32`
@@ -34,7 +34,7 @@ use crate::manifest::{
 };
 
 pub const W4CM_MAGIC: [u8; 4] = *b"W4CM";
-pub const W4CM_VERSION: u32 = 1;
+pub const W4CM_VERSION: u32 = 2;
 pub const W4CM_HEADER_BYTES: usize = 64;
 pub const W4CM_DIR_ENTRY_BYTES: usize = 64;
 pub const W4CM_NAME_BYTES: usize = 40;
@@ -519,5 +519,18 @@ mod tests {
 
         // Wrong manifest hash -> must fail strictly.
         assert!(W4cmArchive::parse_bytes(&bytes, Some(manifest.fnv64 ^ 1)).is_err());
+
+        // Legacy v1 header (even with valid recomputed checksum) -> must be strictly rejected.
+        let mut v1_bytes = bytes.clone();
+        v1_bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let body_len = v1_bytes.len() - W4CM_FOOTER_BYTES;
+        let v1_checksum = fnv1a64(&v1_bytes[..body_len]);
+        v1_bytes[body_len..].copy_from_slice(&v1_checksum.to_le_bytes());
+        let err = W4cmArchive::parse_bytes(&v1_bytes, Some(manifest.fnv64))
+            .expect_err("w4cm version 1 must be strictly rejected");
+        assert!(
+            err.to_string().contains("unsupported w4cm version 1"),
+            "unexpected error: {err}"
+        );
     }
 }

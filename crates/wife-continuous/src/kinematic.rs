@@ -100,13 +100,17 @@ impl KinematicConfig {
                 && self.tau_stale_sec > 0.0
                 && self.tau_obs_sec.is_finite()
                 && self.tau_obs_sec > 0.0
+                && self.gain_v.is_finite()
+                && self.gain_v >= 0.0
+                && self.gain_a.is_finite()
+                && self.gain_a >= 0.0
                 && self.dt_min_sec.is_finite()
                 && self.dt_min_sec > 0.0
                 && self.v_clip.is_finite()
                 && self.v_clip > 0.0
                 && self.a_clip.is_finite()
                 && self.a_clip > 0.0,
-            "kinematic time constants and clips must be finite positive"
+            "kinematic time constants, gains, and clips must be finite valid numbers"
         );
         Ok(())
     }
@@ -523,5 +527,13 @@ mod tests {
         let mut bad_cfg = KinematicConfig::default();
         bad_cfg.tau_a_sec = bad_cfg.tau_v_sec;
         assert!(KinematicFilterBank::try_new(bad_cfg).is_err());
+
+        // Non-finite gains must be rejected by KinematicConfig::validate.
+        let mut nan_gain = KinematicConfig::default();
+        nan_gain.gain_v = f32::NAN;
+        assert!(nan_gain.validate().is_err());
+        let mut inf_gain = KinematicConfig::default();
+        inf_gain.gain_a = f32::INFINITY;
+        assert!(inf_gain.validate().is_err());
     }
 }
