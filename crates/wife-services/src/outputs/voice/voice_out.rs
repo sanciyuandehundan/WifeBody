@@ -30,6 +30,271 @@ const FIRST_STRONG_MIN_CHARS: usize = 3;
 const FOLLOW_STRONG_MIN_CHARS: usize = 28;
 const FOLLOW_SOFT_MIN_CHARS: usize = 42;
 
+/// Declarative duplex voice & short-first-packet TTS parameters loaded from
+/// `resources/runtime_spec.toml` `[duplex_voice]`.
+#[derive(Debug, Clone, Copy)]
+pub struct VoiceDuplexSpec {
+    pub backchannel_duck_db: f32,
+    pub backchannel_duck_attack_ms: f32,
+    pub backchannel_duck_release_ms: f32,
+    pub first_clause_strong_min_chars: usize,
+    pub first_clause_soft_min_chars: usize,
+    pub first_clause_window_min_chars: usize,
+    pub first_clause_window_max_chars: usize,
+    pub first_clause_unpunct_flush_chars: usize,
+    pub follow_clause_strong_min_chars: usize,
+    pub follow_clause_soft_min_chars: usize,
+    pub cross_clause_crossfade_ms: f64,
+}
+
+impl Default for VoiceDuplexSpec {
+    fn default() -> Self {
+        Self {
+            backchannel_duck_db: -10.0,
+            backchannel_duck_attack_ms: 12.0,
+            backchannel_duck_release_ms: 180.0,
+            first_clause_strong_min_chars: FIRST_STRONG_MIN_CHARS,
+            first_clause_soft_min_chars: FIRST_SOFT_MIN_CHARS,
+            first_clause_window_min_chars: 10,
+            first_clause_window_max_chars: 16,
+            first_clause_unpunct_flush_chars: 24,
+            follow_clause_strong_min_chars: FOLLOW_STRONG_MIN_CHARS,
+            follow_clause_soft_min_chars: FOLLOW_SOFT_MIN_CHARS,
+            cross_clause_crossfade_ms: 14.0,
+        }
+    }
+}
+
+impl VoiceDuplexSpec {
+    pub fn global() -> &'static Self {
+        static SPEC: std::sync::OnceLock<VoiceDuplexSpec> = std::sync::OnceLock::new();
+        SPEC.get_or_init(|| Self::parse_toml(crate::engines::traits::SERVICES_SPEC_TOML))
+    }
+
+    pub fn parse_toml(raw: &str) -> Self {
+        let mut out = Self::default();
+        let mut in_section = false;
+        for line in raw.lines() {
+            let clean = line.split('#').next().unwrap_or("").trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if clean.starts_with('[') && clean.ends_with(']') {
+                in_section = clean[1..clean.len() - 1].trim() == "duplex_voice";
+                continue;
+            }
+            if !in_section {
+                continue;
+            }
+            let Some((k, v)) = clean.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "backchannel_duck_db" => {
+                    if let Ok(x) = val.parse::<f32>() {
+                        out.backchannel_duck_db = x.clamp(-24.0, -1.0);
+                    }
+                }
+                "backchannel_duck_attack_ms" => {
+                    if let Ok(x) = val.parse::<f32>() {
+                        out.backchannel_duck_attack_ms = x.clamp(2.0, 200.0);
+                    }
+                }
+                "backchannel_duck_release_ms" => {
+                    if let Ok(x) = val.parse::<f32>() {
+                        out.backchannel_duck_release_ms = x.clamp(20.0, 1500.0);
+                    }
+                }
+                "first_clause_strong_min_chars" => {
+                    if let Ok(x) = val.parse::<usize>() {
+                        out.first_clause_strong_min_chars = x.max(1);
+                    }
+                }
+                "first_clause_soft_min_chars" => {
+                    if let Ok(x) = val.parse::<usize>() {
+                        out.first_clause_soft_min_chars = x.max(2);
+                    }
+                }
+                "first_clause_window_min_chars" => {
+                    if let Ok(x) = val.parse::<usize>() {
+                        out.first_clause_window_min_chars = x.clamp(6, 20);
+                    }
+                }
+                "first_clause_window_max_chars" => {
+                    if let Ok(x) = val.parse::<usize>() {
+                        out.first_clause_window_max_chars = x.clamp(10, 24);
+                    }
+                }
+                "first_clause_unpunct_flush_chars" => {
+                    if let Ok(x) = val.parse::<usize>() {
+                        out.first_clause_unpunct_flush_chars = x.clamp(16, 48);
+                    }
+                }
+                "follow_clause_strong_min_chars" => {
+                    if let Ok(x) = val.parse::<usize>() {
+                        out.follow_clause_strong_min_chars = x.max(8);
+                    }
+                }
+                "follow_clause_soft_min_chars" => {
+                    if let Ok(x) = val.parse::<usize>() {
+                        out.follow_clause_soft_min_chars = x.max(12);
+                    }
+                }
+                "cross_clause_crossfade_ms" => {
+                    if let Ok(x) = val.parse::<f64>() {
+                        out.cross_clause_crossfade_ms = x.clamp(4.0, 40.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Sample-accurate smooth -10 dB soft-ducking gain envelope applied during user backchannels
+/// ("mm/uh-huh") and smoothly released back to 0 dB without cutting off ongoing TTS playback.
+#[derive(Debug, Clone)]
+pub struct BackchannelDuckEnvelope {
+    gain: f32,
+    duck_gain: f32,
+    attack_alpha: f32,
+    release_alpha: f32,
+}
+
+impl BackchannelDuckEnvelope {
+    pub fn new(sample_rate: u32, spec: &VoiceDuplexSpec) -> Self {
+        let sr = sample_rate.max(8_000) as f32;
+        let duck_gain = 10.0_f32.powf(spec.backchannel_duck_db / 20.0).clamp(0.05, 0.95);
+        let attack_samples = (sr * spec.backchannel_duck_attack_ms * 0.001).max(1.0);
+        let release_samples = (sr * spec.backchannel_duck_release_ms * 0.001).max(1.0);
+        Self {
+            gain: 1.0,
+            duck_gain,
+            attack_alpha: 1.0 - (-1.0 / attack_samples).exp(),
+            release_alpha: 1.0 - (-1.0 / release_samples).exp(),
+        }
+    }
+
+    pub fn current_gain(&self) -> f32 {
+        self.gain
+    }
+
+    pub fn target_duck_gain(&self) -> f32 {
+        self.duck_gain
+    }
+
+    #[inline]
+    fn step(&mut self, duck_active: bool) -> f32 {
+        let target = if duck_active { self.duck_gain } else { 1.0 };
+        let alpha = if target < self.gain {
+            self.attack_alpha
+        } else {
+            self.release_alpha
+        };
+        self.gain += (target - self.gain) * alpha;
+        self.gain
+    }
+
+    pub fn apply_stereo(&mut self, frames: &mut [[f32; 2]], duck_active: bool) {
+        if !duck_active && (1.0 - self.gain).abs() < 1e-5 {
+            self.gain = 1.0;
+            return;
+        }
+        for f in frames {
+            let g = self.step(duck_active);
+            f[0] *= g;
+            f[1] *= g;
+        }
+    }
+
+    pub fn apply_mono(&mut self, samples: &mut [f64], duck_active: bool) {
+        if !duck_active && (1.0 - self.gain).abs() < 1e-5 {
+            self.gain = 1.0;
+            return;
+        }
+        for s in samples {
+            let g = self.step(duck_active) as f64;
+            *s *= g;
+        }
+    }
+}
+
+#[inline]
+fn is_pua_breath_marker(c: char) -> bool {
+    matches!(c as u32, 0xE000..=0xE002)
+}
+
+fn first_clause_unpunct_cut(chars: &[char], min_chars: usize, max_chars: usize) -> usize {
+    let hi = max_chars.min(chars.len());
+    let lo = min_chars.min(hi);
+    // Prefer whitespace/breath boundary inside [min_chars, max_chars] when available.
+    for end in (lo..=hi).rev() {
+        let prev = chars[end - 1];
+        if prev.is_whitespace() || is_pua_breath_marker(prev) {
+            return end;
+        }
+    }
+    // Otherwise cut cleanly at max_chars while avoiding closing/chained punctuation or joiners.
+    let mut end = hi;
+    while end > lo {
+        let next = chars.get(end).copied();
+        if next.is_some_and(|c| {
+            wife_core::text::is_closing_punct(c)
+                || wife_core::text::is_chainable_punct(c)
+                || c == wife_core::text::JOINER
+        }) {
+            end -= 1;
+            continue;
+        }
+        break;
+    }
+    end
+}
+
+fn split_first_clause_on_boundary(
+    text: &str,
+    min_chars: usize,
+    max_chars: usize,
+) -> Option<(String, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return None;
+    }
+    let search_hi = max_chars.min(chars.len());
+    let mut i = 0usize;
+    while i < search_hi {
+        let c = chars[i];
+        let is_boundary = wife_core::text::is_hard_sentence_end(c)
+            || wife_core::text::is_clause_punct(c)
+            || is_pua_breath_marker(c);
+        if !is_boundary {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < chars.len() && wife_core::text::is_splitter_punct(chars[end]) {
+            end += 1;
+        }
+        if end > max_chars + 2 || end >= chars.len() {
+            i = end;
+            continue;
+        }
+        let head: String = chars[..end].iter().collect();
+        let tail: String = chars[end..].iter().collect();
+        if meaningful_spoken_chars(&head) >= min_chars
+            && meaningful_spoken_chars(&tail) >= FIRST_STRONG_MIN_CHARS
+            && !has_unclosed_quote(&chars[..end])
+        {
+            return Some((head.trim().to_string(), tail.trim().to_string()));
+        }
+        i = end;
+    }
+    None
+}
+
 static ONESHOT_UTTERANCE: AtomicI64 = AtomicI64::new(900_000);
 
 #[inline]
@@ -135,6 +400,7 @@ impl StreamingSplitter {
     }
 
     pub fn feed(&mut self, piece: &str) -> Vec<String> {
+        let spec = VoiceDuplexSpec::global();
         self.buf.push_str(piece);
         let mut out = Vec::new();
         loop {
@@ -144,7 +410,7 @@ impl StreamingSplitter {
             while i < chars.len() {
                 let c = chars[i];
                 let mut is_strong = wife_core::text::is_hard_sentence_end(c);
-                let is_soft = wife_core::text::is_clause_punct(c);
+                let is_soft = wife_core::text::is_clause_punct(c) || is_pua_breath_marker(c);
                 if !is_strong && !is_soft {
                     i += 1;
                     continue;
@@ -172,9 +438,11 @@ impl StreamingSplitter {
                     let meaningful = meaningful_spoken_chars(&preview);
                     let ellipsis_end = ends_with_ellipsis_only(&chars[..end]);
                     if is_strong && !ellipsis_end {
-                        meaningful >= FIRST_STRONG_MIN_CHARS
+                        meaningful >= spec.first_clause_strong_min_chars
+                    } else if is_pua_breath_marker(c) {
+                        meaningful >= spec.first_clause_window_min_chars
                     } else {
-                        meaningful >= FIRST_SOFT_MIN_CHARS
+                        meaningful >= spec.first_clause_soft_min_chars
                     }
                 } else {
                     let seg_len = chars[..end]
@@ -182,9 +450,9 @@ impl StreamingSplitter {
                         .skip_while(|c| c.is_whitespace())
                         .count();
                     if is_strong {
-                        seg_len >= FOLLOW_STRONG_MIN_CHARS
+                        seg_len >= spec.follow_clause_strong_min_chars
                     } else {
-                        seg_len >= FOLLOW_SOFT_MIN_CHARS && !has_unclosed_quote(&chars[..end])
+                        seg_len >= spec.follow_clause_soft_min_chars && !has_unclosed_quote(&chars[..end])
                     }
                 };
                 if ok {
@@ -203,6 +471,30 @@ impl StreamingSplitter {
                     out.push(trimmed.to_string());
                 }
                 continue;
+            }
+            // Tight first-packet startup window (10-16 chars): if the opening clause stays
+            // unpunctuated past `first_clause_unpunct_flush_chars`, emit a crisp 10-16 char
+            // startup window immediately rather than waiting for `limits.max` (72 chars).
+            if !self.first_flushed
+                && chars.len() >= spec.first_clause_unpunct_flush_chars
+                && !has_unclosed_quote(&chars[..spec.first_clause_window_max_chars.min(chars.len())])
+            {
+                let end_char = first_clause_unpunct_cut(
+                    &chars,
+                    spec.first_clause_window_min_chars,
+                    spec.first_clause_window_max_chars,
+                );
+                if end_char > 0 && end_char < chars.len() {
+                    let seg: String = chars[..end_char].iter().collect();
+                    let rest: String = chars[end_char..].iter().collect();
+                    self.buf = rest;
+                    let trimmed = seg.trim();
+                    if !trimmed.is_empty() {
+                        self.first_flushed = true;
+                        out.push(trimmed.to_string());
+                        continue;
+                    }
+                }
             }
             if chars.len() > self.limits.max {
                 let mut segs = split_tts_text_with_limits(&self.buf, self.limits);
@@ -223,9 +515,25 @@ impl StreamingSplitter {
     }
 
     pub fn flush(&mut self) -> Vec<String> {
+        let spec = VoiceDuplexSpec::global();
+        let was_first_flushed = self.first_flushed;
         let rest = std::mem::take(&mut self.buf);
         self.first_flushed = true;
-        let raw = split_tts_text_with_limits(&rest, self.limits);
+        let raw = if !was_first_flushed {
+            if let Some((head, tail)) = split_first_clause_on_boundary(
+                &rest,
+                spec.first_clause_window_min_chars,
+                spec.first_clause_window_max_chars,
+            ) {
+                let mut segs = vec![head];
+                segs.extend(split_tts_text_with_limits(&tail, self.limits));
+                segs
+            } else {
+                split_tts_text_with_limits(&rest, self.limits)
+            }
+        } else {
+            split_tts_text_with_limits(&rest, self.limits)
+        };
         let mut merged: Vec<String> = Vec::new();
         let mut carry = String::new();
         for seg in raw {
@@ -235,7 +543,7 @@ impl StreamingSplitter {
                 format!("{carry}{seg}")
             };
             carry.clear();
-            if meaningful_spoken_chars(&cand) < FIRST_STRONG_MIN_CHARS {
+            if meaningful_spoken_chars(&cand) < spec.first_clause_strong_min_chars {
                 if let Some(prev) = merged.last_mut() {
                     prev.push_str(&cand);
                 } else {
@@ -1185,6 +1493,7 @@ pub struct VoiceOutPipeline {
     turn_audio_cache: Arc<TurnAudioCache>,
     head_pose: Mutex<Option<Arc<wife_core::config::SharedListenerHeadPose>>>,
     emit_bus_replies: Arc<AtomicBool>,
+    backchannel_duck: Arc<AtomicBool>,
 }
 
 /// Typed configuration for constructing `VoiceOutPipeline` (<= 5 params).
@@ -1265,7 +1574,22 @@ impl VoiceOutPipeline {
             turn_audio_cache: Arc::new(TurnAudioCache::default()),
             head_pose: Mutex::new(None),
             emit_bus_replies: Arc::new(AtomicBool::new(true)),
+            backchannel_duck: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Shared atomic flag driving smooth -10 dB backchannel soft-ducking during ongoing TTS.
+    pub fn backchannel_duck_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.backchannel_duck)
+    }
+
+    /// Toggle smooth -10 dB backchannel soft-ducking (smooth attack / smooth release, zero hard cut).
+    pub fn set_backchannel_duck(&self, active: bool) {
+        self.backchannel_duck.store(active, Ordering::Release);
+    }
+
+    pub fn is_backchannel_ducked(&self) -> bool {
+        self.backchannel_duck.load(Ordering::Acquire)
     }
 
     pub fn set_head_pose(&self, head_pose: Option<Arc<wife_core::config::SharedListenerHeadPose>>) {
@@ -1297,9 +1621,17 @@ impl VoiceOutPipeline {
     }
 
     pub(crate) fn clear_turn_audio(&self) {
-        // Stop and character switch also clear motion, side, and foley state inherited by standalone synthesis.
+        // Stop and character switch also clear motion, side, foley, ducking, and ZONOS3 bridge state.
+        self.backchannel_duck.store(false, Ordering::Release);
+        self.clear_tts_bridge_tail();
         *self.last_tts_options.lock() = TtsOptions::default();
         self.turn_audio_cache.entries.lock().clear();
+    }
+
+    fn clear_tts_bridge_tail(&self) {
+        if let Some(rt) = self.tts.as_ref().and_then(|t| t.runtime()) {
+            rt.clear_bridge_tail();
+        }
     }
 
     pub fn may_synthesize(&self, turn: Option<i64>) -> bool {
@@ -1732,26 +2064,62 @@ impl VoiceOutPipeline {
         let reference = self.effective_ref_audio_path();
         let cancel = AtomicBool::new(false);
         let mut pcm = Vec::new();
-        let mut format = None;
+        let mut format: Option<(u32, u16)> = None;
+        let mut stitcher: Option<(u32, ContinuousStreamStitcher)> = None;
+        let mut stitch_frames: Vec<[f32; 2]> = Vec::new();
+        let crossfade_ms = VoiceDuplexSpec::global().cross_clause_crossfade_ms;
         for clause in clauses {
             let root = self.project_root.lock().clone();
             let synth_input = apply_ja_tts_pronunciation_from_root(&clause, &target_lang, root.as_deref());
             // Synthesize only the unfinished clause; never re-run already synthesized prefixes.
-            let offset = pcm.len();
+            let mut clause_chunks: Vec<AudioChunk> = Vec::new();
             for attempt in 0..3 {
+                clause_chunks.clear();
                 let result = tts.synthesize_stream(&synth_input, &reference, &opts, &cancel, |chunk| {
                     let current = (chunk.sample_rate, chunk.channels);
                     anyhow::ensure!(format.get_or_insert(current) == &current, "{}", wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcVoiceFmtChanged));
-                    pcm.extend(chunk.pcm);
+                    clause_chunks.push(chunk);
                     Ok(())
                 }).await;
-                if result.is_ok() && pcm.len() > offset { break; }
-                pcm.truncate(offset);
+                let total_bytes: usize = clause_chunks.iter().map(|c| c.pcm.len()).sum();
+                if result.is_ok() && total_bytes > 0 { break; }
                 if attempt == 2 {
                     result?;
                     anyhow::bail!("{}", wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcVoiceEmptyChunk));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            for (idx, chunk) in clause_chunks.into_iter().enumerate() {
+                if chunk.channels == 2 && chunk.pcm.len() >= 4 {
+                    let sr = chunk.sample_rate.max(8000);
+                    let st = match stitcher {
+                        Some((prev_sr, ref mut s)) if prev_sr == sr => s,
+                        _ => {
+                            stitcher = Some((
+                                sr,
+                                ContinuousStreamStitcher::new(
+                                    sr,
+                                    crossfade_ms,
+                                    HeadsetSplLock { limit_spl_db: 0.0, ..HeadsetSplLock::default() },
+                                ),
+                            ));
+                            &mut stitcher.as_mut().unwrap().1
+                        }
+                    };
+                    pcm16le_to_stereo_f32(&chunk.pcm, &mut stitch_frames);
+                    let stitched = st.push_chunk(&stitch_frames, idx == 0);
+                    if !stitched.is_empty() {
+                        pcm.extend_from_slice(&stereo_f32_to_pcm16(&stitched));
+                    }
+                } else {
+                    pcm.extend(chunk.pcm);
+                }
+            }
+        }
+        if let Some((_, mut st)) = stitcher.take() {
+            let tail = st.flush();
+            if !tail.is_empty() {
+                pcm.extend_from_slice(&stereo_f32_to_pcm16(&tail));
             }
         }
         let Some((rate, channels)) = format else {
@@ -2784,6 +3152,10 @@ impl VoiceOutPipeline {
             None
         };
 
+        // Always clear soft-ducking and ZONOS3 cross-clause bridge tail on interrupt/switch,
+        // even when no active utterance handle was present.
+        self.backchannel_duck.store(false, Ordering::Release);
+        self.clear_tts_bridge_tail();
         if let Some(id) = interrupted_id {
             self.voice_sidechain.clear();
             self.bus.post(Topic::AiSpeaking, json!({"turn_id": id, "speaking": false}));
@@ -2993,12 +3365,16 @@ impl VoiceOutPipeline {
         let turn_cache = Arc::clone(&self.turn_audio_cache);
         let bilingual_sync_play = Arc::clone(&bilingual_sync);
         let emit_bus_replies_play = Arc::clone(&self.emit_bus_replies);
+        let backchannel_duck_play = Arc::clone(&self.backchannel_duck);
+        let tts_rt_play = self.tts.as_ref().and_then(|t| t.runtime().cloned());
         let play_spawned = std::thread::Builder::new().name("tts-play".into()).spawn(move || {
             let _lease = play_lease;
             let done_guard = AudioDoneGuard(audio_done_play);
             let mut speech_guard = None;
+            let duplex_spec = VoiceDuplexSpec::global();
             let spl_lock = HeadsetSplLock { limit_spl_db: 0.0, ..HeadsetSplLock::default() };
             let mut stitcher: Option<(u32, ContinuousStreamStitcher)> = None;
+            let mut duck_env: Option<(u32, BackchannelDuckEnvelope)> = None;
             let mut frames = Vec::new();
             let mut clause_ok = true;
             let mut any_clause_failed = false;
@@ -3140,7 +3516,7 @@ impl VoiceOutPipeline {
                                     sr,
                                     ContinuousStreamStitcher::new(
                                         sr,
-                                        14.0,
+                                        duplex_spec.cross_clause_crossfade_ms,
                                         HeadsetSplLock { limit_spl_db: 0.0, ..HeadsetSplLock::default() },
                                     ),
                                 ));
@@ -3388,7 +3764,7 @@ impl VoiceOutPipeline {
                                 sr,
                                 ContinuousStreamStitcher::new(
                                     sr,
-                                    14.0,
+                                    duplex_spec.cross_clause_crossfade_ms,
                                     HeadsetSplLock { limit_spl_db: 0.0, ..HeadsetSplLock::default() },
                                 ),
                             ));
@@ -3403,6 +3779,15 @@ impl VoiceOutPipeline {
                             f[1] *= g;
                         }
                     }
+                    let duck_active = backchannel_duck_play.load(Ordering::Acquire);
+                    let env = match duck_env {
+                        Some((prev_sr, ref mut e)) if prev_sr == sr => e,
+                        _ => {
+                            duck_env = Some((sr, BackchannelDuckEnvelope::new(sr, duplex_spec)));
+                            &mut duck_env.as_mut().unwrap().1
+                        }
+                    };
+                    env.apply_stereo(&mut frames, duck_active);
                     let stitched = st.push_chunk(&frames, is_new_clause);
                     if stitched.is_empty() {
                         continue;
@@ -3413,14 +3798,21 @@ impl VoiceOutPipeline {
                     chunk
                 } else if chunk.channels == 1 && chunk.pcm.len() >= 2 {
                     let sr = chunk.sample_rate.max(8000);
-                    let stereo_f64: Vec<[f64; 2]> = chunk
+                    let duck_active = backchannel_duck_play.load(Ordering::Acquire);
+                    let env = match duck_env {
+                        Some((prev_sr, ref mut e)) if prev_sr == sr => e,
+                        _ => {
+                            duck_env = Some((sr, BackchannelDuckEnvelope::new(sr, duplex_spec)));
+                            &mut duck_env.as_mut().unwrap().1
+                        }
+                    };
+                    let mut mono_f64: Vec<f64> = chunk
                         .pcm
                         .chunks_exact(2)
-                        .map(|b| {
-                            let v = (i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0) * voice_share;
-                            [v, v]
-                        })
+                        .map(|b| (i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0) * voice_share)
                         .collect();
+                    env.apply_mono(&mut mono_f64, duck_active);
+                    let stereo_f64: Vec<[f64; 2]> = mono_f64.into_iter().map(|v| [v, v]).collect();
                     let locked = spl_lock.apply(&stereo_f64, sr);
                     let mono_bytes: Vec<u8> = locked
                         .iter()
@@ -3567,6 +3959,10 @@ impl VoiceOutPipeline {
             };
             notify.dispatch();
             crate::engines::timing::mark(meta.turn_id, "output_end", result);
+            backchannel_duck_play.store(false, Ordering::Release);
+            if let Some(ref rt) = tts_rt_play {
+                rt.clear_bridge_tail();
+            }
             sidechain_play.clear();
             drop(speech_guard);
             drop(done_guard);
@@ -6600,6 +6996,241 @@ mod tests {
         let status = ring.read_aligned(&mut ref_buf, aec_monotonic_us());
         assert!(status.has_reference);
         assert!(status.ref_rms > 0.05);
+        bus.stop();
+    }
+
+    #[test]
+    fn backchannel_soft_duck_envelope_attenuates_10db_and_recovers_smoothly() {
+        let spec = VoiceDuplexSpec::global();
+        let mut env = BackchannelDuckEnvelope::new(16_000, spec);
+        assert!((env.current_gain() - 1.0).abs() < 1e-5);
+
+        // Engage -10 dB ducking for 100 ms (1600 samples) -> settles near 0.3162 (-10 dB).
+        let mut frames = vec![[1.0f32, 1.0f32]; 1_600];
+        env.apply_stereo(&mut frames, true);
+        let target = env.target_duck_gain();
+        assert!(
+            (target - 0.31622777).abs() < 0.01,
+            "expected -10 dB target (~0.316), got {target}"
+        );
+        assert!(
+            (env.current_gain() - target).abs() < 0.02,
+            "gain must reach -10 dB smoothly, got {}",
+            env.current_gain()
+        );
+        // No abrupt jump between consecutive samples during attack.
+        let max_attack_step = frames
+            .windows(2)
+            .map(|w| (w[1][0] - w[0][0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_attack_step < 0.02, "attack must be click-free, got {max_attack_step}");
+
+        // Release ducking for 900 ms (14_400 samples) -> recovers smoothly back toward 1.0.
+        let mut release_frames = vec![[1.0f32, 1.0f32]; 14_400];
+        env.apply_stereo(&mut release_frames, false);
+        assert!(
+            env.current_gain() > 0.98,
+            "gain must recover smoothly toward 1.0, got {}",
+            env.current_gain()
+        );
+    }
+
+    #[test]
+    fn voice_out_live_playback_soft_ducks_during_backchannel_without_interrupting() {
+        struct DuckCaptureSink {
+            peaks: Mutex<Vec<f32>>,
+            duck_flag: Arc<AtomicBool>,
+            idx: std::sync::atomic::AtomicUsize,
+        }
+        impl AudioSink for DuckCaptureSink {
+            fn play_chunk(&self, chunk: &AudioChunk, cancel: &AtomicBool) -> anyhow::Result<bool> {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let n = self.idx.fetch_add(1, Ordering::AcqRel);
+                let peak = chunk
+                    .pcm
+                    .chunks_exact(2)
+                    .map(|b| (i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).abs())
+                    .fold(0.0f32, f32::max);
+                self.peaks.lock().push(peak);
+                if n == 0 {
+                    self.duck_flag.store(true, Ordering::Release);
+                } else if n == 2 {
+                    self.duck_flag.store(false, Ordering::Release);
+                }
+                Ok(true)
+            }
+            fn drain(&self, _turn_id: i64, _cancel: &AtomicBool) -> Delivery {
+                Delivery::Played
+            }
+            fn stop(&self) {}
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bus = Bus::new();
+        let pcm_chunk: Vec<u8> = (0..3_200)
+            .flat_map(|_| {
+                let s = (0.5f32 * 32767.0) as i16;
+                let b = s.to_le_bytes();
+                [b[0], b[1], b[0], b[1]]
+            })
+            .collect();
+        let tts = TTSClient::with_mock(Arc::new(move |_payload, _cancel, emit| {
+            for _ in 0..5 {
+                emit(AudioChunk {
+                    pcm: pcm_chunk.clone(),
+                    sample_rate: 16_000,
+                    channels: 2,
+                    spatial: None,
+                    scene: None,
+                })?;
+            }
+            Ok(())
+        }));
+        let tmp_duck = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(DuckCaptureSink {
+            peaks: Mutex::new(Vec::new()),
+            duck_flag: Arc::clone(&tmp_duck),
+            idx: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: Some(tts),
+            sink: sink.clone(),
+            ref_audio_path: String::new(),
+            speak_enabled: Arc::new(AtomicBool::new(true)),
+            rt_handle: rt.handle().clone(),
+        });
+        let pipe_duck = pipe.backchannel_duck_flag();
+        let src_duck = Arc::clone(&tmp_duck);
+        let stop_watch = Arc::new(AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop_watch);
+        let watcher = std::thread::spawn(move || {
+            while !stop_w.load(Ordering::Acquire) {
+                pipe_duck.store(src_duck.load(Ordering::Acquire), Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+
+        let mut turn = Turn::new("user", "keep talking");
+        turn.input_is_text = false;
+        turn.voice = true;
+        assert!(pipe.begin(&turn, &Control::default()));
+        pipe.text(&turn, "Here is a story with smooth backchannel ducking.");
+        pipe.end(&turn);
+
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while pipe.is_speaking() && std::time::Instant::now() < dl {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        stop_watch.store(true, Ordering::Release);
+        let _ = watcher.join();
+
+        let peaks = sink.peaks.lock().clone();
+        assert!(peaks.len() >= 3, "expected stitched chunks, got {peaks:?}");
+        let min_peak = peaks.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_peak = peaks.iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            min_peak < max_peak * 0.65,
+            "live playback must soft-duck smoothly without aborting (peaks={peaks:?})"
+        );
+        bus.stop();
+    }
+
+    #[test]
+    fn streaming_splitter_first_clause_short_window_flushes_10_to_16_chars_fast() {
+        // 1. Unpunctuated long first clause flushes a crisp 10-16 char startup packet well before 72 chars.
+        let mut sp = StreamingSplitter::for_lang("ja");
+        let long_opening = "abcdefghijklmnopqrstuvwxyz012345";
+        let emitted = sp.feed(long_opening);
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            (10..=16).contains(&emitted[0].chars().count()),
+            "first unpunctuated packet should be 10..=16 chars, got {:?}",
+            emitted[0]
+        );
+        let mut all = emitted;
+        all.extend(sp.flush());
+        assert_eq!(all.concat(), long_opening);
+
+        // 2. Batch flush on a multi-clause opening with a comma at char 13 splits the 13-char
+        //    first packet immediately while keeping the remaining clause intact.
+        let mut sp_batch = StreamingSplitter::for_lang("ja");
+        let batch_text = "good morning, let us take our time and enjoy the whole afternoon together.";
+        let first_split = sp_batch.feed("good morning,");
+        assert_eq!(first_split, vec!["good morning,".to_string()]);
+        let rest_split = sp_batch.feed(" let us take our time and enjoy the whole afternoon together.");
+        let mut full = first_split;
+        full.extend(rest_split);
+        full.extend(sp_batch.flush());
+        assert_eq!(full.join(" "), batch_text);
+    }
+
+    #[test]
+    fn voice_out_interrupt_and_clear_turn_audio_always_reset_duck_flag_and_stitch_sine_seam() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bus = Bus::new();
+        let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: String::new(),
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt.handle().clone(),
+        });
+        // Even with no active utterance handle, interrupt() and clear_turn_audio() clear stale ducking.
+        pipe.set_backchannel_duck(true);
+        assert!(pipe.is_backchannel_ducked());
+        pipe.interrupt();
+        assert!(!pipe.is_backchannel_ducked());
+
+        pipe.set_backchannel_duck(true);
+        pipe.clear_turn_audio();
+        assert!(!pipe.is_backchannel_ducked());
+
+        // Non-constant oscillating sine wave across two adjacent clauses stitched through
+        // ContinuousStreamStitcher (14 ms held-back equal-power crossfade): verify zero replay
+        // jump and smooth sample-to-sample continuity across the seam.
+        let sr = 16_000u32;
+        let freq = 440.0f32;
+        let make_sine = |start: usize, len: usize| -> Vec<[f32; 2]> {
+            (0..len)
+                .map(|i| {
+                    let t = (start + i) as f32 / sr as f32;
+                    let s = 0.45 * (2.0 * std::f32::consts::PI * freq * t).sin();
+                    [s, s]
+                })
+                .collect()
+        };
+        let mut st = ContinuousStreamStitcher::new(
+            sr,
+            VoiceDuplexSpec::global().cross_clause_crossfade_ms,
+            HeadsetSplLock {
+                limit_spl_db: 0.0,
+                ..HeadsetSplLock::default()
+            },
+        );
+        let c1 = make_sine(0, 1_600);
+        let c2 = make_sine(1_600, 1_600);
+        let mut out = st.push_chunk(&c1, true);
+        out.extend(st.push_chunk(&c2, true));
+        out.extend(st.flush());
+        // True held-back overlap-add reduces total length by 1 crossfade window (~224 samples),
+        // proving the 14 ms tail is crossfaded rather than replayed twice.
+        assert!(
+            out.len() < c1.len() + c2.len(),
+            "held-back overlap-add must shorten total length instead of replaying tail (len={})",
+            out.len()
+        );
+        let max_step = out
+            .windows(2)
+            .map(|w| (w[1][0] - w[0][0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step < 0.12,
+            "non-constant sine clause seam must be click-free (max_step={max_step})"
+        );
         bus.stop();
     }
 }

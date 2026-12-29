@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+use parking_lot::RwLock;
 use serde::Deserialize;
 use wife_core::home::AppHome;
 use wife_infer::Qwen4Tokenizer;
@@ -20,6 +21,69 @@ use crate::engines::traits::SemanticTurnEngine;
 pub const LIVEKIT_TURN_CATALOG_SLOT: &str = "asr_turn_semantic";
 pub const LIVEKIT_DEFAULT_THRESHOLD: f32 = 0.011;
 const LIVEKIT_MAX_TOKENS: usize = 512;
+
+/// Adaptive End-of-Utterance (EoU) silence window bounds (ms) modulated by joint acoustic
+/// and semantic turn-completion confidence.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdaptiveEouWindow {
+    pub min_ms: u32,
+    pub nominal_ms: u32,
+    pub max_ms: u32,
+}
+
+impl Default for AdaptiveEouWindow {
+    fn default() -> Self {
+        Self {
+            min_ms: 160,
+            nominal_ms: 192,
+            max_ms: 420,
+        }
+    }
+}
+
+/// Computes an adaptive EoU confirmation silence duration in milliseconds from acoustic and
+/// optional semantic completion probabilities. High joint confidence tightens the window toward
+/// `min_ms` (160 ms); hesitant low-confidence pauses widen smoothly toward `max_ms`.
+pub fn adaptive_eou_silence_ms(
+    acoustic_prob: f32,
+    semantic_prob: Option<f32>,
+    window: AdaptiveEouWindow,
+) -> u32 {
+    let min_ms = window.min_ms.max(64);
+    let max_ms = window.max_ms.max(min_ms);
+    let nominal = window.nominal_ms.clamp(min_ms, max_ms);
+    if !acoustic_prob.is_finite() {
+        return nominal;
+    }
+    let a = acoustic_prob.clamp(0.0, 1.0);
+    let joint = match semantic_prob {
+        Some(s) if s.is_finite() => 0.45 * a + 0.55 * s.clamp(0.0, 1.0),
+        _ => a,
+    };
+    // High confidence (>= 0.82) contracts smoothly from nominal down to min_ms;
+    // low confidence (< 0.55) relaxes smoothly from nominal up to max_ms.
+    let target = if joint >= 0.82 {
+        let t = ((joint - 0.82) / 0.18).clamp(0.0, 1.0);
+        nominal as f32 - t * (nominal - min_ms) as f32
+    } else if joint < 0.55 {
+        let t = ((0.55 - joint) / 0.55).clamp(0.0, 1.0);
+        nominal as f32 + t * (max_ms - nominal) as f32
+    } else {
+        nominal as f32
+    };
+    target.round().clamp(min_ms as f32, max_ms as f32) as u32
+}
+
+/// Builds the LiveKit Turn v1.1-compatible ChatML prompt with optional previous assistant turn
+/// context (`<|im_start|>assistant\n...<|im_end|>\n<|im_start|>user\n...`) so short replies
+/// ("yes", "seven") resolve cleanly in context without false cutoffs or long waits.
+pub fn format_turn_prompt(assistant_last_utterance: Option<&str>, user_text: &str) -> String {
+    let trimmed_user = user_text.trim();
+    match assistant_last_utterance.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prev) => format!("<|im_start|>assistant\n{prev}<|im_end|>\n<|im_start|>user\n{trimmed_user}"),
+        None => format!("<|im_start|>user\n{trimmed_user}"),
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct LanguageThresholdEntry {
@@ -90,11 +154,13 @@ pub fn normalize_turn_lang(lang: &str) -> String {
     .to_string()
 }
 
-/// Pure-Rust CPU ONNX `LiveKit Turn Detector v0.4.1-intl` engine (0 VRAM).
+/// Pure-Rust CPU ONNX `LiveKit Turn Detector v0.4.1-intl` engine (0 VRAM) with v1.1
+/// assistant-to-user context conditioning.
 pub struct LiveKitTurnOrt {
     sess: OrtSession,
     tokenizer: Qwen4Tokenizer,
     thresholds: HashMap<String, f32>,
+    last_assistant_utterance: RwLock<Option<String>>,
 }
 
 impl LiveKitTurnOrt {
@@ -118,7 +184,22 @@ impl LiveKitTurnOrt {
             sess,
             tokenizer,
             thresholds,
+            last_assistant_utterance: RwLock::new(None),
         })
+    }
+
+    /// Update her last delivered utterance so subsequent `predict` / `SemanticTurnEngine`
+    /// calls condition user end-of-turn probability on assistant context (LiveKit Turn v1.1).
+    pub fn set_last_assistant_utterance(&self, utterance: Option<&str>) {
+        let clean = utterance
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(240).collect::<String>());
+        *self.last_assistant_utterance.write() = clean;
+    }
+
+    pub fn last_assistant_utterance(&self) -> Option<String> {
+        self.last_assistant_utterance.read().clone()
     }
 
     pub fn load_from_home(home: &AppHome, threads: usize) -> Result<Self> {
@@ -139,8 +220,13 @@ impl LiveKitTurnOrt {
             .unwrap_or(LIVEKIT_DEFAULT_THRESHOLD)
     }
 
-    /// Evaluates end-of-turn probability for `text` under `<|im_start|>user\n{trimmed_text}`.
-    pub fn predict(&self, text: &str, lang: &str) -> Result<LiveKitTurnPrediction> {
+    /// Evaluates end-of-turn probability for `text` conditioned on optional prior assistant turn.
+    pub fn predict_with_context(
+        &self,
+        assistant_last_utterance: Option<&str>,
+        text: &str,
+        lang: &str,
+    ) -> Result<LiveKitTurnPrediction> {
         let trimmed = text.trim();
         let threshold = self.threshold_for_lang(lang);
         if trimmed.is_empty() {
@@ -150,7 +236,7 @@ impl LiveKitTurnOrt {
                 complete: false,
             });
         }
-        let prompt = format!("<|im_start|>user\n{trimmed}");
+        let prompt = format_turn_prompt(assistant_last_utterance, trimmed);
         let mut ids: Vec<i64> = self
             .tokenizer
             .encode(&prompt)
@@ -189,6 +275,12 @@ impl LiveKitTurnOrt {
             threshold,
             complete: prob >= threshold,
         })
+    }
+
+    /// Evaluates end-of-turn probability for `text` using stored assistant context if present.
+    pub fn predict(&self, text: &str, lang: &str) -> Result<LiveKitTurnPrediction> {
+        let prev = self.last_assistant_utterance.read().clone();
+        self.predict_with_context(prev.as_deref(), text, lang)
     }
 
     pub fn is_complete(&self, text: &str, lang: &str) -> Result<bool> {
@@ -230,6 +322,34 @@ mod tests {
             .to_string_lossy()
             .replace('\\', "/")
             .ends_with("asr/livekit-turn/languages.json"));
+    }
+
+    #[test]
+    fn livekit_v11_context_prompt_and_adaptive_eou_window() {
+        assert_eq!(
+            format_turn_prompt(None, "  seven  "),
+            "<|im_start|>user\nseven"
+        );
+        assert_eq!(
+            format_turn_prompt(Some("  How many people?  "), "seven"),
+            "<|im_start|>assistant\nHow many people?<|im_end|>\n<|im_start|>user\nseven"
+        );
+        assert_eq!(
+            format_turn_prompt(Some("   "), "hello"),
+            "<|im_start|>user\nhello"
+        );
+
+        let win = AdaptiveEouWindow {
+            min_ms: 160,
+            nominal_ms: 192,
+            max_ms: 420,
+        };
+        assert_eq!(adaptive_eou_silence_ms(1.0, Some(1.0), win), 160);
+        assert!(adaptive_eou_silence_ms(0.95, Some(0.95), win) <= 170);
+        assert_eq!(adaptive_eou_silence_ms(0.70, Some(0.70), win), 192);
+        let hesitant = adaptive_eou_silence_ms(0.20, Some(0.15), win);
+        assert!(hesitant > 300 && hesitant <= 420, "hesitant={hesitant}");
+        assert_eq!(adaptive_eou_silence_ms(f32::NAN, None, win), 192);
     }
 
     #[test]

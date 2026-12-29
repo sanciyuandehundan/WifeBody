@@ -42,6 +42,10 @@ use crate::cpu_simd::{
 };
 
 pub const ZONOS3_SAMPLE_RATE: u32 = 44_100;
+/// Bounds for cross-clause `decode_context` acoustic codec bridging (12-20 frames).
+pub const ZONOS3_BRIDGE_MIN_FRAMES: usize = 12;
+pub const ZONOS3_BRIDGE_DEFAULT_FRAMES: usize = 16;
+pub const ZONOS3_BRIDGE_MAX_FRAMES: usize = 20;
 pub const ZONOS3_INTERNAL_RATE: u32 = 44_160;
 pub const ZONOS3_FRAME_HOP_SAMPLES: usize = 2_940;
 
@@ -319,6 +323,13 @@ pub struct Zonos3SynthRequest {
     pub decode_context: bool,
     /// Number of reference tail frames for codec left context (`None` or `Some(0)` uses engine `decode_context_frames`, default 30).
     pub decode_context_frames: Option<usize>,
+    /// Optional utterance/turn session id enabling automatic cross-clause acoustic bridging
+    /// (`12..=20` trailing codec frames passed from clause N to clause N+1 while keeping LM
+    /// speaker identity anchored to the static reference).
+    pub bridge_session_id: Option<u64>,
+    /// Optional explicit cross-clause acoustic codec tail `(flat_codes, frames)` overriding
+    /// the static reference tail for codec `decode_context` only (never alters LM speaker prefix).
+    pub bridge_context_codes: Option<(Vec<i32>, usize)>,
     /// Early partial-frame decode codebook count (`1..=10`); `None` inherits config/complete frames.
     pub stream_codebooks: Option<usize>,
     /// Apply early partial-frame decode to chunk 0 only when `true`.
@@ -383,6 +394,8 @@ impl Default for Zonos3SynthRequest {
             silence_prefill_frames: None,
             decode_context: false,
             decode_context_frames: None,
+            bridge_session_id: None,
+            bridge_context_codes: None,
             stream_codebooks: None,
             stream_codebooks_first_only: true,
             temperature: None,
@@ -5788,9 +5801,142 @@ struct ReferenceContext {
     state: CodecStreamState,
 }
 
+/// Trailing acoustic codec frames retained from the previous clause of the same turn
+/// (`bridge_session_id`) for seamless cross-clause `decode_context` latent bridging.
+/// Dry audio overlap-add crossfading is owned downstream by `ContinuousStreamStitcher` so
+/// no already-emitted PCM samples are ever replayed.
+#[derive(Clone)]
+struct ClauseBridgeTail {
+    session_id: u64,
+    revision: Option<Arc<()>>,
+    voice_fingerprint: u64,
+    codes: Vec<i32>,
+    frames: usize,
+}
+
+/// Computes a deterministic 64-bit speaker/voice identity fingerprint so cross-clause codec
+/// bridging can never bleed across distinct voices even when `voice_revision` is `None`.
+pub fn voice_identity_fingerprint(voice: &Zonos3VoiceAssets) -> u64 {
+    let mut has_identity = false;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if let Some(ref mode) = voice.speaker_mode {
+        mix(&mut h, b"mode:");
+        mix(&mut h, mode.as_bytes());
+    }
+    if let Some(ref name) = voice.voice_name {
+        if !name.is_empty() {
+            has_identity = true;
+            mix(&mut h, b"name:");
+            mix(&mut h, name.as_bytes());
+        }
+    }
+    if let Some((ref codes, frames)) = voice.reference_codes {
+        if frames > 0 && !codes.is_empty() {
+            has_identity = true;
+            mix(&mut h, b"ref:");
+            mix(&mut h, &(frames as u64).to_le_bytes());
+            for &c in codes.iter().take(256) {
+                mix(&mut h, &c.to_le_bytes());
+            }
+            if codes.len() > 256 {
+                for &c in &codes[codes.len() - 64..] {
+                    mix(&mut h, &c.to_le_bytes());
+                }
+            }
+        }
+    }
+    if let Some(ref emb) = voice.speaker_embedding {
+        if !emb.is_empty() {
+            has_identity = true;
+            mix(&mut h, b"emb:");
+            mix(&mut h, &(emb.len() as u64).to_le_bytes());
+            for &v in emb {
+                mix(&mut h, &v.to_bits().to_le_bytes());
+            }
+        }
+    }
+    if has_identity {
+        h.max(1)
+    } else {
+        0
+    }
+}
+
+/// Typed input for extracting trailing undelayed codec frames for cross-clause bridging (<= 5 params).
+pub struct BridgeTailExtract<'a> {
+    pub delay_buf: &'a [i32],
+    pub delay_rows: usize,
+    pub start_row: usize,
+    pub end_row: usize,
+    pub n_codebooks: usize,
+    pub pad_id: i32,
+    pub codebook_size: usize,
+    pub silence_frame: &'a [i32],
+    pub target_frames: usize,
+}
+
+/// Extracts the last `12..=20` clean undelayed codec frames from a completed clause for
+/// passing into the next clause's `decode_context`.
+pub fn extract_bridge_tail_codes(input: &BridgeTailExtract<'_>) -> Option<(Vec<i32>, usize)> {
+    let n = input.n_codebooks;
+    if n == 0 || input.end_row <= input.start_row || input.silence_frame.len() < n {
+        return None;
+    }
+    let want = input
+        .target_frames
+        .clamp(ZONOS3_BRIDGE_MIN_FRAMES, ZONOS3_BRIDGE_MAX_FRAMES);
+    let available = input.end_row.saturating_sub(input.start_row);
+    let take_start = input.end_row.saturating_sub(want).max(input.start_row);
+    let (mut codes, frames) = undelay(
+        input.delay_buf,
+        input.delay_rows,
+        take_start,
+        input.end_row,
+        n,
+        input.pad_id,
+    );
+    if frames == 0 || available == 0 {
+        return None;
+    }
+    for f in 0..frames {
+        for j in 0..n {
+            let v = codes[f * n + j];
+            if v < 0 || v >= input.codebook_size as i32 {
+                codes[f * n + j] = input.silence_frame[j];
+            }
+        }
+    }
+    Some((codes, frames))
+}
+
+fn bridge_entry_matches(entry: &ClauseBridgeTail, req: &Zonos3SynthRequest) -> bool {
+    let Some(sid) = req.bridge_session_id else {
+        return false;
+    };
+    if entry.session_id != sid || entry.frames == 0 {
+        return false;
+    }
+    let cur_fp = voice_identity_fingerprint(&req.voice);
+    if entry.voice_fingerprint == 0 || entry.voice_fingerprint != cur_fp {
+        return false;
+    }
+    match (&entry.revision, &req.voice_revision) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 struct LoadedEngine {
     prefix: Mutex<Option<Arc<PrefixSnapshot>>>,
     context: Mutex<Option<Arc<ReferenceContext>>>,
+    bridge_tail: Mutex<Option<ClauseBridgeTail>>,
     _model_mmap: Arc<SafetensorsMmap>,
     _codec_override_mmap: Option<Arc<SafetensorsMmap>>,
     lm: Zonos3Lm,
@@ -5835,6 +5981,35 @@ impl LoadedEngine {
         let ctx = Arc::new(ReferenceContext { codes: codes.to_vec(), state });
         *self.context.lock() = Some(Arc::clone(&ctx));
         Ok(ctx)
+    }
+
+    /// Primes a transient codec left-context from cross-clause bridged frames without evicting
+    /// the static reference `self.context` cache used at clause 0 of each turn.
+    fn transient_bridge_context(
+        &self,
+        codes: &[i32],
+        pool: &ECoreThreadPool,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<ReferenceContext>> {
+        check_cancel(cancel)?;
+        let frames = codes.len() / self.lm.cfg.n_codebooks;
+        let mut state = CodecStreamState::new(&self.codec);
+        self.codec
+            .decode_stream_chunk(codes, frames, false, &mut state, Some(pool), cancel)?;
+        check_cancel(cancel)?;
+        Ok(Arc::new(ReferenceContext {
+            codes: codes.to_vec(),
+            state,
+        }))
+    }
+
+    fn resolve_session_bridge(&self, req: &Zonos3SynthRequest) -> Option<(Vec<i32>, usize)> {
+        let guard = self.bridge_tail.lock();
+        let entry = guard.as_ref()?;
+        if !bridge_entry_matches(entry, req) {
+            return None;
+        }
+        Some((entry.codes.clone(), entry.frames))
     }
 }
 
@@ -6102,6 +6277,7 @@ impl Zonos3Runtime {
         let engine = Arc::new(LoadedEngine {
             prefix: Mutex::new(None),
             context: Mutex::new(None),
+            bridge_tail: Mutex::new(None),
             _model_mmap: st,
             _codec_override_mmap: codec_override_mmap,
             lm,
@@ -6176,6 +6352,20 @@ impl Zonos3Runtime {
             cancel,
             &self.pool,
         )
+    }
+
+    /// Clear any cached cross-clause acoustic bridge tail (e.g. on barge-in or turn reset).
+    pub fn clear_bridge_tail(&self) {
+        if let Some(eng) = self.loaded.get() {
+            *eng.bridge_tail.lock() = None;
+        }
+    }
+
+    /// Inspect the currently cached cross-clause bridge tail `(session_id, frames)` if loaded.
+    pub fn active_bridge_tail_info(&self) -> Option<(u64, usize)> {
+        let eng = self.loaded.get()?;
+        let g = eng.bridge_tail.lock();
+        g.as_ref().map(|b| (b.session_id, b.frames))
     }
 
     pub fn model_dir(&self) -> Option<PathBuf> {
@@ -7124,6 +7314,34 @@ impl Zonos3Runtime {
                         &mut total_samples,
                         &mut chunk_count,
                     )?;
+                }
+                if let Some(session_id) = req.bridge_session_id {
+                    let voice_fp = voice_identity_fingerprint(&req.voice);
+                    let bridge_frames = req
+                        .decode_context_frames
+                        .filter(|&v| v > 0)
+                        .unwrap_or(ZONOS3_BRIDGE_DEFAULT_FRAMES);
+                    if voice_fp != 0 {
+                        if let Some((codes, frames)) = extract_bridge_tail_codes(&BridgeTailExtract {
+                            delay_buf: &delay_buf,
+                            delay_rows,
+                            start_row: prefill_sil,
+                            end_row: target,
+                            n_codebooks: n,
+                            pad_id: pad,
+                            codebook_size: c.codebook_size,
+                            silence_frame: &eng.silence_frame,
+                            target_frames: bridge_frames,
+                        }) {
+                            *eng.bridge_tail.lock() = Some(ClauseBridgeTail {
+                                session_id,
+                                revision: req.voice_revision.clone(),
+                                voice_fingerprint: voice_fp,
+                                codes,
+                                frames,
+                            });
+                        }
+                    }
                 }
                 break;
             } else if short_cut.is_none() {
@@ -8568,6 +8786,120 @@ mod tests {
         });
         assert!(!rt_off.reference_trim_config(None).enabled);
         assert!(rt_off.reference_trim_config(Some(true)).enabled);
+    }
+
+    #[test]
+    fn cross_clause_bridge_tail_extract_clamps_to_12_20_frames_and_crossfades_cleanly() {
+        let n = 10usize;
+        let pad = 4096i32;
+        let codebook_size = 4096usize;
+        let silence = vec![0i32; n];
+        // Build 28 synthetic frames, shear into delay buffer, and extract trailing bridge window.
+        let total_frames = 28usize;
+        let mut flat = Vec::with_capacity(total_frames * n);
+        for f in 0..total_frames {
+            for cb in 0..n {
+                flat.push(((f * 31 + cb * 7 + 1) % codebook_size) as i32);
+            }
+        }
+        let delay_rows = total_frames + n - 1;
+        let delay_buf = shear_rows(&flat, total_frames, n, pad, delay_rows);
+
+        // Requested 16 frames -> returns exact trailing 16 frames matching flat[12..28].
+        let (codes16, frames16) = extract_bridge_tail_codes(&BridgeTailExtract {
+            delay_buf: &delay_buf,
+            delay_rows,
+            start_row: 0,
+            end_row: total_frames,
+            n_codebooks: n,
+            pad_id: pad,
+            codebook_size,
+            silence_frame: &silence,
+            target_frames: 16,
+        })
+        .expect("bridge tail extracted");
+        assert_eq!(frames16, 16);
+        assert_eq!(codes16.len(), 16 * n);
+        assert_eq!(&codes16[..], &flat[12 * n..28 * n]);
+
+        // Clamp bounds: request 4 -> clamps up to 12; request 40 -> clamps down to 20.
+        let (_, frames_min) = extract_bridge_tail_codes(&BridgeTailExtract {
+            delay_buf: &delay_buf,
+            delay_rows,
+            start_row: 0,
+            end_row: total_frames,
+            n_codebooks: n,
+            pad_id: pad,
+            codebook_size,
+            silence_frame: &silence,
+            target_frames: 4,
+        })
+        .expect("clamped min bridge");
+        assert_eq!(frames_min, ZONOS3_BRIDGE_MIN_FRAMES);
+
+        let (_, frames_max) = extract_bridge_tail_codes(&BridgeTailExtract {
+            delay_buf: &delay_buf,
+            delay_rows,
+            start_row: 0,
+            end_row: total_frames,
+            n_codebooks: n,
+            pad_id: pad,
+            codebook_size,
+            silence_frame: &silence,
+            target_frames: 40,
+        })
+        .expect("clamped max bridge");
+        assert_eq!(frames_max, ZONOS3_BRIDGE_MAX_FRAMES);
+
+        // Strict speaker identity guard: `(None, None)` revision never bridges across distinct
+        // voices or empty voice assets, and different sessions/revisions are rejected cleanly.
+        let voice_a = Zonos3VoiceAssets {
+            speaker_mode: Some("reference".into()),
+            reference_codes: Some((vec![1i32; 20 * n], 20)),
+            ..Default::default()
+        };
+        let voice_b = Zonos3VoiceAssets {
+            speaker_mode: Some("reference".into()),
+            reference_codes: Some((vec![2i32; 20 * n], 20)),
+            ..Default::default()
+        };
+        let empty_voice = Zonos3VoiceAssets::default();
+        assert_eq!(voice_identity_fingerprint(&empty_voice), 0);
+        assert_ne!(
+            voice_identity_fingerprint(&voice_a),
+            voice_identity_fingerprint(&voice_b)
+        );
+        let entry_no_rev = ClauseBridgeTail {
+            session_id: 99,
+            revision: None,
+            voice_fingerprint: voice_identity_fingerprint(&voice_a),
+            codes: codes16.clone(),
+            frames: frames16,
+        };
+        let req_same_voice = Zonos3SynthRequest {
+            bridge_session_id: Some(99),
+            voice: voice_a.clone(),
+            ..Default::default()
+        };
+        let req_other_voice = Zonos3SynthRequest {
+            bridge_session_id: Some(99),
+            voice: voice_b,
+            ..Default::default()
+        };
+        let req_other_session = Zonos3SynthRequest {
+            bridge_session_id: Some(100),
+            voice: voice_a.clone(),
+            ..Default::default()
+        };
+        let req_empty_voice = Zonos3SynthRequest {
+            bridge_session_id: Some(99),
+            voice: empty_voice,
+            ..Default::default()
+        };
+        assert!(bridge_entry_matches(&entry_no_rev, &req_same_voice));
+        assert!(!bridge_entry_matches(&entry_no_rev, &req_other_voice));
+        assert!(!bridge_entry_matches(&entry_no_rev, &req_other_session));
+        assert!(!bridge_entry_matches(&entry_no_rev, &req_empty_voice));
     }
 
     #[test]

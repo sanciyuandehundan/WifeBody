@@ -283,14 +283,19 @@ fn handle_pulse_nonblocking(
         SensoryPulse::PartialAsr {
             utterance_id, text, ..
         } => {
-            if !text.trim().is_empty() && owned.owner.is_current() {
+            if !owned.owner.is_current() {
+                return;
+            }
+            if text.trim().is_empty() {
+                cm.cancel_speculative_prefill(Some(*utterance_id));
+            } else {
                 let _ = cm.voice_out().publish_voice_subtitle(
                     text,
                     Some(*utterance_id as i64),
                     false,
                     &owned.owner.character_id,
                 );
-                cm.speculative_prefill_asr(text);
+                cm.speculative_prefill_asr_for(Some(*utterance_id), text);
             }
             return;
         }

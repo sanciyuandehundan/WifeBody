@@ -1070,6 +1070,7 @@ struct SpeechEngineBundle {
     endpoint: Option<Arc<dyn TurnEndpointEngine>>,
     turn_sense: Option<Arc<TurnSenseOrt>>,
     semantic_turn: Option<Arc<dyn SemanticTurnEngine>>,
+    livekit_turn: Option<Arc<crate::engines::livekit_turn::LiveKitTurnOrt>>,
     asr: Option<Arc<dyn AsrEngine>>,
     sensevoice: Option<Arc<SenseVoiceOrt>>,
     qwen3_asr: Option<Arc<Qwen3AsrOnnx>>,
@@ -1093,6 +1094,7 @@ fn load_layer0_speech_engines(
         endpoint: None,
         turn_sense: None,
         semantic_turn: None,
+        livekit_turn: None,
         asr: None,
         sensevoice: None,
         qwen3_asr: None,
@@ -1132,6 +1134,7 @@ fn load_layer0_speech_engines(
 
     match models.livekit_turn(asr_paths) {
         Ok(lk) => {
+            bundle.livekit_turn = Some(Arc::clone(&lk));
             bundle.semantic_turn = Some(lk as Arc<dyn SemanticTurnEngine>);
             world.set_health("engine.livekit_turn", CapabilityHealth::Active);
         }
@@ -1736,6 +1739,9 @@ impl WifeRuntime {
         let voice_in_gate = Arc::new(RwLock::new(VoiceInputGate::from_policy(&policy.read())));
         let asr_paths = NativeAsrPaths::from_env_or_base(home.root());
         let speech_engines = load_layer0_speech_engines(&home, &wife_cfg, &asr_paths, &world);
+        if let Some(ref lk) = speech_engines.livekit_turn {
+            coordinator.attach_livekit_turn(Arc::clone(lk));
+        }
 
         let ocr_dir = NativeOcrEngine::default_model_dir_in(&home);
         let ocr_engine = Arc::new(NativeOcrEngine::new(&ocr_dir, 2));
@@ -1887,7 +1893,8 @@ impl WifeRuntime {
                 })),
                 source_factory: None,
             },
-        ));
+        )
+        .with_tts_duck_flag(voice_out.backchannel_duck_flag()));
         let pc_audio_sense = Arc::new(PcAudioSense::with_config(
             Arc::clone(&world),
             text_condenser.clone(),

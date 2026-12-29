@@ -246,7 +246,7 @@ impl RelayTurnState {
                     all_finalized: true,
                 };
             }
-            if all_final {
+            if self.host_finished && all_final {
                 let any_failed = self
                     .streams
                     .values()
@@ -3204,5 +3204,27 @@ mod tests {
         assert_eq!(ev["body"]["ui_lang"], target.code());
 
         server.stop();
+    }
+
+    #[test]
+    fn relay_turn_state_waits_for_host_finished_before_settling_failed_stream() {
+        let playback = RelayPlayback::default();
+        playback.mark_forwarded(77, 1, 9);
+
+        let before_host_done = playback.record_result(RemoteRelayResult {
+            turn_id: 77,
+            stream_id: Some(1),
+            played: false,
+            samples: 0,
+            is_final: true,
+        });
+        assert_eq!(before_host_done.delivery, Delivery::Forwarded);
+        assert!(!before_host_done.all_finalized);
+
+        let after_host_done = playback
+            .mark_host_finished(77)
+            .expect("host finish settles failed stream");
+        assert_eq!(after_host_done.delivery, Delivery::Failed);
+        assert!(after_host_done.all_finalized);
     }
 }

@@ -1582,6 +1582,9 @@ pub fn build_synth_request_with_meta(input: ZonosRequestPlanInput<'_>) -> Zonos3
     let condition_values = cond_values.iter().any(Option::is_some).then_some(cond_values);
     let condition_buckets = cond_buckets.iter().any(Option::is_some).then_some(cond_buckets);
 
+    let decode_context_frames = decode_context.then(cross_clause_context_frames_from_spec);
+    let bridge_session_id = opts.utterance.and_then(|id| u64::try_from(id).ok());
+
     Zonos3SynthRequest {
         text: normalized_text,
         language: resolved_lang,
@@ -1591,8 +1594,11 @@ pub fn build_synth_request_with_meta(input: ZonosRequestPlanInput<'_>) -> Zonos3
         condition_values,
         condition_buckets,
         decode_context,
+        decode_context_frames,
+        bridge_session_id,
         stream_codebooks: Some(1),
         stream_codebooks_first_only: true,
+        first_chunk_frames: Some(1),
         seed: seed.filter(|&s| s >= 0).map(|s| s as u64),
         whisper_ja_dose,
         controls,
@@ -1607,6 +1613,36 @@ pub fn build_synth_request_with_meta(input: ZonosRequestPlanInput<'_>) -> Zonos3
 }
 
 
+
+fn cross_clause_context_frames_from_spec() -> usize {
+    static FRAMES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        let mut in_section = false;
+        for raw_line in crate::engines::traits::SERVICES_SPEC_TOML.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_section = &line[1..line.len() - 1].trim() == &"duplex_voice";
+                continue;
+            }
+            if in_section {
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim() == "cross_clause_context_frames" {
+                        if let Ok(parsed) = v.trim().parse::<usize>() {
+                            return parsed.clamp(
+                                wife_infer::zonos3_tts::ZONOS3_BRIDGE_MIN_FRAMES,
+                                wife_infer::zonos3_tts::ZONOS3_BRIDGE_MAX_FRAMES,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        wife_infer::zonos3_tts::ZONOS3_BRIDGE_DEFAULT_FRAMES
+    })
+}
 
 /// Layer-2b implementation of `TtsRequestPlanner` wired into `TTSClient::with_voice_hooks`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -1922,5 +1958,35 @@ mod v59_tier2_vocal_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn preset_planner_configures_short_first_chunk_and_cross_clause_bridge() {
+        let mut opts = TtsOptions::for_lang("ja", "general");
+        opts.utterance = Some(42);
+        let voice = Zonos3VoiceAssets {
+            speaker_mode: Some("reference".to_string()),
+            reference_codes: Some((vec![1i32; 20 * 10], 20)),
+            ..Default::default()
+        };
+        let req = ZonosPresetPlanner.build_request(ZonosRequestPlanInput {
+            text: "test clause",
+            opts: &opts,
+            seed: Some(7),
+            voice,
+            voice_revision: Some(std::sync::Arc::new(())),
+            meta: &VoiceAssetMeta::default(),
+        });
+        assert!(req.decode_context);
+        let ctx_frames = req
+            .decode_context_frames
+            .expect("decode_context_frames populated");
+        assert!(
+            (12..=20).contains(&ctx_frames),
+            "expected 12..=20 bridge frames, got {ctx_frames}"
+        );
+        assert_eq!(req.bridge_session_id, Some(42));
+        assert_eq!(req.first_chunk_frames, Some(1));
+        assert_eq!(req.stream_codebooks, Some(1));
     }
 }

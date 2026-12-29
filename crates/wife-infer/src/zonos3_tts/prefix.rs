@@ -73,23 +73,54 @@ impl Zonos3Runtime {
         let text_pad = c.text_vocab;
         let cond_ids = Self::resolve_condition_ids(eng, req);
 
-        // Extract reference tail left-context for codec stream call 0 when decode_context is enabled.
-        let ctx_frames = if req.decode_context {
-            let req_ctx = req
-                .decode_context_frames
-                .filter(|&v| v > 0)
-                .unwrap_or(eng.decode_context_frames);
-            ref_codes.as_ref().map(|(_, f)| (*f).min(req_ctx)).unwrap_or(0)
+        // Extract left-context for codec stream call 0 when decode_context is enabled.
+        // Adjacent clauses in the same turn prefer the trailing 12..=20 frames from the previous
+        // clause (explicit `bridge_context_codes` or session-matched `eng.bridge_tail`) while
+        // keeping the LM prefix anchored to the static speaker reference.
+        let mut used_clause_bridge = false;
+        let (ctx_frames, ctx_codes_tail): (usize, Option<Vec<i32>>) = if req.decode_context {
+            if let Some((ref b_codes, b_frames)) = req.bridge_context_codes {
+                if b_frames > 0 && b_codes.len() == b_frames * n {
+                    let cap = req
+                        .decode_context_frames
+                        .filter(|&v| v > 0)
+                        .unwrap_or(ZONOS3_BRIDGE_DEFAULT_FRAMES)
+                        .clamp(ZONOS3_BRIDGE_MIN_FRAMES, ZONOS3_BRIDGE_MAX_FRAMES);
+                    let take_f = b_frames.min(cap);
+                    let start_f = b_frames - take_f;
+                    used_clause_bridge = true;
+                    (take_f, Some(b_codes[start_f * n..b_frames * n].to_vec()))
+                } else {
+                    (0, None)
+                }
+            } else if let Some((b_codes, b_frames)) = eng.resolve_session_bridge(req) {
+                let cap = req
+                    .decode_context_frames
+                    .filter(|&v| v > 0)
+                    .unwrap_or(ZONOS3_BRIDGE_DEFAULT_FRAMES)
+                    .clamp(ZONOS3_BRIDGE_MIN_FRAMES, ZONOS3_BRIDGE_MAX_FRAMES);
+                let take_f = b_frames.min(cap);
+                let start_f = b_frames - take_f;
+                used_clause_bridge = true;
+                (take_f, Some(b_codes[start_f * n..b_frames * n].to_vec()))
+            } else {
+                let req_ctx = req
+                    .decode_context_frames
+                    .filter(|&v| v > 0)
+                    .unwrap_or(eng.decode_context_frames);
+                let f_cnt = ref_codes.as_ref().map(|(_, f)| (*f).min(req_ctx)).unwrap_or(0);
+                let tail = if f_cnt > 0 {
+                    ref_codes.as_ref().map(|(codes, f)| {
+                        let start_f = f - f_cnt;
+                        codes[start_f * n..(*f) * n].to_vec()
+                    })
+                } else {
+                    None
+                };
+                (f_cnt, tail)
+            }
         } else {
-            0
-        };
-        let ctx_codes_tail: Option<Vec<i32>> = if ctx_frames > 0 {
-            ref_codes.as_ref().map(|(codes, f)| {
-                let start_f = f - ctx_frames;
-                codes[start_f * n..(*f) * n].to_vec()
-            })
-        } else {
-            None
+            (0, None)
         };
 
         // Text and generated silence rows always remain in the suffix.
@@ -131,8 +162,14 @@ impl Zonos3Runtime {
         // A multiple of four preserves the shared GEMM kernel's row grouping
         // for every suffix. Leave partial groups with the text-dependent rows.
         let aligned = (lead_rows + cond_ids.len()) / 4 * 4;
-        let primed_codec = if req.voice_revision.is_some() && aligned > 0 {
-            ctx_codes_tail.as_deref()
+        let primed_codec = if used_clause_bridge {
+            ctx_codes_tail
+                .as_deref()
+                .map(|codes| eng.transient_bridge_context(codes, &self.pool, cancel))
+                .transpose()?
+        } else if req.voice_revision.is_some() && aligned > 0 {
+            ctx_codes_tail
+                .as_deref()
                 .map(|codes| eng.reference_context(codes, &self.pool, cancel))
                 .transpose()?
         } else {
