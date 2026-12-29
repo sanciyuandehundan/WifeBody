@@ -1251,23 +1251,6 @@ extern "C" {
         stream: CudaStreamRaw,
     ) -> i32;
 
-    pub fn qwen4_marlin_w4_w5_moe_fused(
-        x: *const f32,
-        top_experts: *const i32,
-        top_weights: *const f32,
-        slab_ptrs: *const *const u8,
-        sh_gate_w: *const f32,
-        sh_up_w: *const f32,
-        sh_down_w: *const f32,
-        sh_gate_inp: *const f32,
-        y_out: *mut f32,
-        t: i32,
-        hidden: i32,
-        inter: i32,
-        top_k: i32,
-        stream: CudaStreamRaw,
-    ) -> i32;
-
     pub fn qwen4_huff_q4_q5magsign_moe_fused(
         x: *const f32,
         top_experts: *const i32,

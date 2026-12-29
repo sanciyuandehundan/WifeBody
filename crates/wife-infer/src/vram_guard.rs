@@ -37,7 +37,7 @@ pub fn fixed_expert_slab_bytes(codec: crate::w4m::WeightCodec, hidden: usize, in
             dn_rows * (inter / 32) * 12,
             0usize,
         ),
-        WeightCodec::MarlinW5 | WeightCodec::HuffQ5MagSign | WeightCodec::FixedQ5 => (
+        WeightCodec::HuffQ5MagSign | WeightCodec::FixedQ5 => (
             gu_rows * (hidden / 32) * 16,
             gu_rows * (hidden / 32) * 4,
             dn_rows * (inter / 32) * 16,

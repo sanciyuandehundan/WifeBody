@@ -1,7 +1,6 @@
 //! Pure Rust codecs & verifiers matching `w4m_format.py` bit-for-bit:
 //!   - IEEE-754 f16 <-> f32 helpers (zero extra dependency)
 //!   - GGML `Q6_K` (256 elems -> 210B) & `Q8_0` (32 elems -> 34B)
-//!   - `MarlinW4` (nibble-packed symmetric 4-bit) & `MarlinW5` (5-bit packed)
 //!   - Bounded 7-bit canonical Huffman `HuffQ3`, `HuffQ4`, & `HuffQ5MagSign` (128B LUT + 16B sentinel)
 
 use anyhow::{bail, Result};
@@ -165,39 +164,6 @@ pub(crate) fn decode_q6_k_blocks(raw: &[u8], out: &mut [f32]) {
             }
         }
     }
-}
-
-pub fn dequantize_marlin_w4_i8(packed: &[u8], rows: usize, cols: usize) -> Result<Vec<i8>> {
-    if cols % 2 != 0 || packed.len() != rows * (cols / 2) {
-        bail!("MarlinW4 packed shape mismatch for ({rows}, {cols}): {} bytes", packed.len());
-    }
-    let mut out = vec![0i8; rows * cols];
-    for i in 0..packed.len() {
-        let b = packed[i];
-        out[2 * i] = (b & 0x0F) as i8 - 8;
-        out[2 * i + 1] = (b >> 4) as i8 - 8;
-    }
-    Ok(out)
-}
-
-pub fn dequantize_marlin_w5_i8(packed: &[u8], rows: usize, cols: usize) -> Result<Vec<i8>> {
-    if cols % 8 != 0 || packed.len() != rows * (cols / 8) * 5 {
-        bail!("MarlinW5 packed shape mismatch for ({rows}, {cols}): {} bytes", packed.len());
-    }
-    let chunks = rows * (cols / 8);
-    let mut out = vec![0i8; rows * cols];
-    for c in 0..chunks {
-        let p = &packed[c * 5..(c + 1) * 5];
-        let word = (p[0] as u64)
-            | ((p[1] as u64) << 8)
-            | ((p[2] as u64) << 16)
-            | ((p[3] as u64) << 24)
-            | ((p[4] as u64) << 32);
-        for k in 0..8 {
-            out[c * 8 + k] = ((word >> (5 * k)) & 0x1F) as i8 - 16;
-        }
-    }
-    Ok(out)
 }
 
 pub fn dequantize_with_group_scales(q: &[i8], scales_f16: &[u16], rows: usize, cols: usize) -> Result<Vec<f32>> {
@@ -447,13 +413,243 @@ pub fn pack_huff_q3_expert_slab(
     Ok(slab)
 }
 
-/// Typed geometry & header metadata for `pack_huff_q3_expert_slab` (keeps parameter count <= 5).
+/// Typed geometry & header metadata for uniform Huffman slab packers (keeps parameter count <= 5).
 #[derive(Clone, Copy, Debug)]
 pub struct HuffQ3SlabMeta {
     pub hidden: usize,
     pub inter: usize,
     pub codebook_id: u16,
     pub residence_tier: u8,
+}
+
+/// Fixed 4-bit uniform canonical Huffman LUT (128B) mapping 4-bit codes `0000..1111` to symbols `0..15`.
+/// Used for deterministic synthetic `HuffQ4` and `HuffQ5MagSign` slabs in tests.
+pub fn fixed_uniform_huff_4bit_lut() -> [u8; HUFF_LUT_SIZE] {
+    let mut lut = [0u8; HUFF_LUT_SIZE];
+    for (peek, slot) in lut.iter_mut().enumerate() {
+        let sym = (peek >> 3) as u8;
+        *slot = (4u8 << 4) | (sym & 0x0F);
+    }
+    lut
+}
+
+fn encode_huff_q4_uniform(q_i8: &[i8], rows: usize, cols: usize) -> Result<(Vec<u8>, Vec<u32>)> {
+    if rows == 0 || cols == 0 || cols % 2 != 0 || q_i8.len() != rows * cols {
+        bail!("encode_huff_q4_uniform shape mismatch: len={}, rows={rows}, cols={cols}", q_i8.len());
+    }
+    let mut row_offsets = Vec::with_capacity(rows);
+    let mut out = Vec::with_capacity(rows * (cols / 2) + 2 * QUANT_GUARD_BYTES);
+    let mut total_bits = 0u32;
+    for r in 0..rows {
+        row_offsets.push(total_bits);
+        for c in (0..cols).step_by(2) {
+            let q0 = q_i8[r * cols + c];
+            let q1 = q_i8[r * cols + c + 1];
+            if !(-8..=7).contains(&q0) || !(-8..=7).contains(&q1) {
+                bail!("HuffQ4 value ({q0}, {q1}) outside [-8..=7]");
+            }
+            let s0 = (q0 + 8) as u8;
+            let s1 = (q1 + 8) as u8;
+            out.push((s0 << 4) | (s1 & 0x0F));
+            total_bits += 8;
+        }
+    }
+    let padded = align_up_usize(out.len(), QUANT_GUARD_BYTES);
+    out.resize(padded + QUANT_GUARD_BYTES, 0);
+    Ok((out, row_offsets))
+}
+
+fn encode_huff_q5_magsign_uniform(
+    q_i8: &[i8],
+    rows: usize,
+    cols: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u32>, Vec<u32>)> {
+    if rows == 0 || cols == 0 || cols % 2 != 0 || q_i8.len() != rows * cols {
+        bail!("encode_huff_q5_magsign_uniform shape mismatch: len={}, rows={rows}, cols={cols}", q_i8.len());
+    }
+    let mut huff_offs = Vec::with_capacity(rows);
+    let mut sign_offs = Vec::with_capacity(rows);
+    let mut huff = Vec::with_capacity(rows * (cols / 2) + 2 * QUANT_GUARD_BYTES);
+    let mut sign = Vec::new();
+    let mut huff_bits = 0u32;
+    let mut sign_bits = 0u32;
+    let mut cur_sign = 0u8;
+    let mut sign_used = 0u8;
+
+    for r in 0..rows {
+        huff_offs.push(huff_bits);
+        sign_offs.push(sign_bits);
+        for c in (0..cols).step_by(2) {
+            let pair = [q_i8[r * cols + c], q_i8[r * cols + c + 1]];
+            for &q in &pair {
+                if !(-15..=15).contains(&q) {
+                    bail!("HuffQ5MagSign value {q} outside [-15..=15]");
+                }
+                if q != 0 {
+                    cur_sign = (cur_sign << 1) | u8::from(q < 0);
+                    sign_used += 1;
+                    sign_bits += 1;
+                    if sign_used == 8 {
+                        sign.push(cur_sign);
+                        cur_sign = 0;
+                        sign_used = 0;
+                    }
+                }
+            }
+            let m0 = pair[0].unsigned_abs();
+            let m1 = pair[1].unsigned_abs();
+            huff.push((m0 << 4) | (m1 & 0x0F));
+            huff_bits += 8;
+        }
+    }
+    if sign_used > 0 {
+        sign.push(cur_sign << (8 - sign_used));
+    }
+    let h_padded = align_up_usize(huff.len(), QUANT_GUARD_BYTES);
+    huff.resize(h_padded + QUANT_GUARD_BYTES, 0);
+    let s_padded = align_up_usize(sign.len(), QUANT_GUARD_BYTES);
+    sign.resize(s_padded + QUANT_GUARD_BYTES, 0);
+    Ok((huff, sign, huff_offs, sign_offs))
+}
+
+/// Pack a complete `HuffQ4` (codec=30) `ExpertSlab` using the 4-bit uniform canonical LUT.
+pub fn pack_huff_q4_uniform_expert_slab(
+    gu_q: &[i8],
+    gu_scales_f16: &[u16],
+    dn_q: &[i8],
+    dn_scales_f16: &[u16],
+    meta: HuffQ3SlabMeta,
+) -> Result<Vec<u8>> {
+    let gu_rows = 2 * meta.inter;
+    let gu_cols = meta.hidden;
+    let dn_rows = meta.hidden;
+    let dn_cols = meta.inter;
+    if gu_cols % GROUP_SIZE != 0 || dn_cols % GROUP_SIZE != 0 {
+        bail!("HuffQ4 dimensions must be divisible by {GROUP_SIZE}");
+    }
+    if gu_scales_f16.len() != gu_rows * (gu_cols / GROUP_SIZE)
+        || dn_scales_f16.len() != dn_rows * (dn_cols / GROUP_SIZE)
+    {
+        bail!("HuffQ4 scale count mismatch");
+    }
+    let (gu_huff, gu_offs) = encode_huff_q4_uniform(gu_q, gu_rows, gu_cols)?;
+    let (dn_huff, dn_offs) = encode_huff_q4_uniform(dn_q, dn_rows, dn_cols)?;
+
+    let mut slab = vec![0u8; 64];
+    let push_aligned_16 = |buf: &mut Vec<u8>, bytes: &[u8]| -> u32 {
+        let off = buf.len() as u32;
+        buf.extend_from_slice(bytes);
+        let next = align_up_usize(buf.len(), 16);
+        buf.resize(next, 0);
+        off
+    };
+
+    let gu_sc_bytes: Vec<u8> = gu_scales_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let gu_off_bytes: Vec<u8> = gu_offs.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let dn_sc_bytes: Vec<u8> = dn_scales_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let dn_off_bytes: Vec<u8> = dn_offs.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let gate_up_scales_off = push_aligned_16(&mut slab, &gu_sc_bytes);
+    let gate_up_tile_offs_off = push_aligned_16(&mut slab, &gu_off_bytes);
+    let gate_up_huff_off = push_aligned_16(&mut slab, &gu_huff);
+    let down_scales_off = push_aligned_16(&mut slab, &dn_sc_bytes);
+    let down_tile_offs_off = push_aligned_16(&mut slab, &dn_off_bytes);
+    let down_huff_off = push_aligned_16(&mut slab, &dn_huff);
+    slab.extend_from_slice(&[0u8; QUANT_GUARD_BYTES]);
+
+    let hdr = ExpertSlabHeader {
+        gate_up_scales_off,
+        gate_up_tile_offs_off,
+        gate_up_huff_off,
+        gate_up_sign_off: 0,
+        down_scales_off,
+        down_tile_offs_off,
+        down_huff_off,
+        down_sign_off: 0,
+        gate_up_words: (gu_huff.len() / 4) as u32,
+        down_words: (dn_huff.len() / 4) as u32,
+        codebook_id: meta.codebook_id,
+        codec: WeightCodec::HuffQ4 as u16,
+        _reserved: [meta.residence_tier as u32, 0, 0, 0, 0],
+    };
+    slab[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+    Ok(slab)
+}
+
+/// Pack a complete `HuffQ5MagSign` (codec=31) `ExpertSlab` using the 4-bit uniform canonical LUT.
+pub fn pack_huff_q5_magsign_uniform_expert_slab(
+    gu_q: &[i8],
+    gu_scales_f16: &[u16],
+    dn_q: &[i8],
+    dn_scales_f16: &[u16],
+    meta: HuffQ3SlabMeta,
+) -> Result<Vec<u8>> {
+    let gu_rows = 2 * meta.inter;
+    let gu_cols = meta.hidden;
+    let dn_rows = meta.hidden;
+    let dn_cols = meta.inter;
+    if gu_cols % GROUP_SIZE != 0 || dn_cols % GROUP_SIZE != 0 {
+        bail!("HuffQ5MagSign dimensions must be divisible by {GROUP_SIZE}");
+    }
+    if gu_scales_f16.len() != gu_rows * (gu_cols / GROUP_SIZE)
+        || dn_scales_f16.len() != dn_rows * (dn_cols / GROUP_SIZE)
+    {
+        bail!("HuffQ5MagSign scale count mismatch");
+    }
+    let (gu_huff, gu_sign, gu_h_offs, gu_s_offs) =
+        encode_huff_q5_magsign_uniform(gu_q, gu_rows, gu_cols)?;
+    let (dn_huff, dn_sign, dn_h_offs, dn_s_offs) =
+        encode_huff_q5_magsign_uniform(dn_q, dn_rows, dn_cols)?;
+
+    let mut slab = vec![0u8; 64];
+    let push_aligned_16 = |buf: &mut Vec<u8>, bytes: &[u8]| -> u32 {
+        let off = buf.len() as u32;
+        buf.extend_from_slice(bytes);
+        let next = align_up_usize(buf.len(), 16);
+        buf.resize(next, 0);
+        off
+    };
+
+    let gu_sc_bytes: Vec<u8> = gu_scales_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let gu_off_bytes: Vec<u8> = gu_h_offs
+        .iter()
+        .chain(gu_s_offs.iter())
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let dn_sc_bytes: Vec<u8> = dn_scales_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let dn_off_bytes: Vec<u8> = dn_h_offs
+        .iter()
+        .chain(dn_s_offs.iter())
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+
+    let gate_up_scales_off = push_aligned_16(&mut slab, &gu_sc_bytes);
+    let gate_up_tile_offs_off = push_aligned_16(&mut slab, &gu_off_bytes);
+    let gate_up_huff_off = push_aligned_16(&mut slab, &gu_huff);
+    let gate_up_sign_off = push_aligned_16(&mut slab, &gu_sign);
+    let down_scales_off = push_aligned_16(&mut slab, &dn_sc_bytes);
+    let down_tile_offs_off = push_aligned_16(&mut slab, &dn_off_bytes);
+    let down_huff_off = push_aligned_16(&mut slab, &dn_huff);
+    let down_sign_off = push_aligned_16(&mut slab, &dn_sign);
+    slab.extend_from_slice(&[0u8; QUANT_GUARD_BYTES]);
+
+    let hdr = ExpertSlabHeader {
+        gate_up_scales_off,
+        gate_up_tile_offs_off,
+        gate_up_huff_off,
+        gate_up_sign_off,
+        down_scales_off,
+        down_tile_offs_off,
+        down_huff_off,
+        down_sign_off,
+        gate_up_words: (gu_huff.len() / 4) as u32,
+        down_words: (dn_huff.len() / 4) as u32,
+        codebook_id: meta.codebook_id,
+        codec: WeightCodec::HuffQ5MagSign as u16,
+        _reserved: [meta.residence_tier as u32, 0, 0, 0, 0],
+    };
+    slab[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+    Ok(slab)
 }
 
 pub fn decode_huff_q5_magsign_i8(
@@ -525,10 +721,7 @@ pub(crate) fn slab_layout(slab: &[u8], hidden: usize, inter: usize, lut_bytes: u
                     || (!signed && (signs != 0 || stop != end)) { bail!("invalid Huffman slab sections"); }
             }
             WeightCodec::MarlinW4 | WeightCodec::MarlinW5 => {
-                let bits = if codec == WeightCodec::MarlinW4 {4} else {5};
-                if data as usize != after_sc || stop != end || offsets != 0 || signs != 0 || words as usize * 32 != rows*cols*bits {
-                    bail!("invalid Marlin slab sections");
-                }
+                bail!("unsupported retired expert codec {:?}", codec);
             }
             _ => bail!("invalid expert codec"),
         }
@@ -536,7 +729,7 @@ pub(crate) fn slab_layout(slab: &[u8], hidden: usize, inter: usize, lut_bytes: u
     Ok(h)
 }
 
-/// Unpack a complete `ExpertSlab` (either `MarlinW4`/`MarlinW5` or `HuffQ4`/`HuffQ5MagSign`)
+/// Unpack a complete `ExpertSlab` (`HuffQ3`, `HuffQ4`, or `HuffQ5MagSign`)
 /// into exact `(gate_up_i8, gate_up_scales_f16, down_i8, down_scales_f16)`.
 pub fn unpack_expert_slab_exact(
     slab: &[u8],
@@ -579,21 +772,8 @@ pub fn unpack_expert_slab_exact(
     let dn_sc = read_scales(hdr.down_scales_off as usize, dn_sc_n)?;
 
     let (gu_q, dn_q) = match codec {
-        WeightCodec::MarlinW4 => {
-            let gu_b = &slab[hdr.gate_up_huff_off as usize..hdr.gate_up_huff_off as usize + (hdr.gate_up_words as usize) * 4];
-            let dn_b = &slab[hdr.down_huff_off as usize..hdr.down_huff_off as usize + (hdr.down_words as usize) * 4];
-            (
-                dequantize_marlin_w4_i8(gu_b, gu_rows, gu_cols)?,
-                dequantize_marlin_w4_i8(dn_b, dn_rows, dn_cols)?,
-            )
-        }
-        WeightCodec::MarlinW5 => {
-            let gu_b = &slab[hdr.gate_up_huff_off as usize..hdr.gate_up_huff_off as usize + (hdr.gate_up_words as usize) * 4];
-            let dn_b = &slab[hdr.down_huff_off as usize..hdr.down_huff_off as usize + (hdr.down_words as usize) * 4];
-            (
-                dequantize_marlin_w5_i8(gu_b, gu_rows, gu_cols)?,
-                dequantize_marlin_w5_i8(dn_b, dn_rows, dn_cols)?,
-            )
+        WeightCodec::MarlinW4 | WeightCodec::MarlinW5 => {
+            bail!("unsupported retired expert codec {:?}", codec);
         }
         WeightCodec::HuffQ3 => {
             let cb_off = (hdr.codebook_id as usize) * HUFF_LUT_SIZE;
@@ -667,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_verify_q6k_q80_marlin_huff_against_python() {
+    fn cross_verify_q6k_q80_huff_against_python() {
         let tools_dir = match std::env::var("WIFE_BRAIN_TOOLS_DIR")
             .ok()
             .filter(|s| !s.is_empty() && std::path::Path::new(s).is_dir())
@@ -692,20 +872,17 @@ q8_dec = wf.dequantize_q8_0(q8, w256.shape)
 # Expert slab sizes: hidden=128, inter=128
 gu = rng.normal(0, 0.3, (256, 128)).astype(np.float32)
 dn = rng.normal(0, 0.3, (128, 128)).astype(np.float32)
-m4_gu_p, m4_gu_s, m4_gu_q = wf.quantize_marlin_w4(gu)
-m4_dn_p, m4_dn_s, m4_dn_q = wf.quantize_marlin_w4(dn)
-m4_slab, _ = wf.pack_marlin_expert_slab(wf.WeightCodec.MARLIN_W4, m4_gu_p, m4_gu_s, m4_dn_p, m4_dn_s)
 
-m5_gu_p, m5_gu_s, m5_gu_q = wf.quantize_marlin_w5(gu)
-m5_dn_p, m5_dn_s, m5_dn_q = wf.quantize_marlin_w5(dn)
-m5_slab, _ = wf.pack_marlin_expert_slab(wf.WeightCodec.MARLIN_W5, m5_gu_p, m5_gu_s, m5_dn_p, m5_dn_s)
-
-h4_gu = wf.encode_huff_q4_from_quantized(m4_gu_q, m4_gu_s)
-h4_dn = wf.encode_huff_q4_from_quantized(m4_dn_q, m4_dn_s, codebook=h4_gu.codebook)
+h4_gu_q, h4_gu_s = wf._compute_group_scales(gu, 7)
+h4_dn_q, h4_dn_s = wf._compute_group_scales(dn, 7)
+h4_gu = wf.encode_huff_q4_from_quantized(h4_gu_q, h4_gu_s)
+h4_dn = wf.encode_huff_q4_from_quantized(h4_dn_q, h4_dn_s, codebook=h4_gu.codebook)
 h4_slab, _ = wf.pack_expert_slab(h4_gu, h4_dn, codebook_id=0)
 
-h5_gu = wf.encode_huff_q5_magsign_from_quantized(m5_gu_q, m5_gu_s)
-h5_dn = wf.encode_huff_q5_magsign_from_quantized(m5_dn_q, m5_dn_s, codebook=h5_gu.codebook)
+h5_gu_q, h5_gu_s = wf._compute_group_scales(gu, 15)
+h5_dn_q, h5_dn_s = wf._compute_group_scales(dn, 15)
+h5_gu = wf.encode_huff_q5_magsign_from_quantized(h5_gu_q, h5_gu_s)
+h5_dn = wf.encode_huff_q5_magsign_from_quantized(h5_dn_q, h5_dn_s, codebook=h5_gu.codebook)
 h5_slab, _ = wf.pack_expert_slab(h5_gu, h5_dn, codebook_id=1)
 
 payload = {
@@ -713,12 +890,10 @@ payload = {
     "q6_dec": q6_dec.ravel().tolist(),
     "q8": q8.hex(),
     "q8_dec": q8_dec.ravel().tolist(),
-    "m4_slab": m4_slab.hex(),
-    "m4_gu_q": m4_gu_q.ravel().tolist(),
-    "m5_slab": m5_slab.hex(),
-    "m5_gu_q": m5_gu_q.ravel().tolist(),
     "h4_slab": h4_slab.hex(),
+    "h4_gu_q": h4_gu_q.ravel().tolist(),
     "h5_slab": h5_slab.hex(),
+    "h5_gu_q": h5_gu_q.ravel().tolist(),
     "luts": (h4_gu.codebook.lut + h5_gu.codebook.lut).hex(),
 }
 if hasattr(wf, "encode_huff_q3"):
@@ -759,18 +934,30 @@ print(json.dumps(payload))
         assert!(max_q8 < 1e-6, "Q8_0 diff={max_q8}");
 
         let luts = unhex(v["luts"].as_str().unwrap());
-        let m4_q_py: Vec<i8> = serde_json::from_value(v["m4_gu_q"].clone()).unwrap();
-        let m5_q_py: Vec<i8> = serde_json::from_value(v["m5_gu_q"].clone()).unwrap();
+        let h4_q_py: Vec<i8> = serde_json::from_value(v["h4_gu_q"].clone()).unwrap();
+        let h5_q_py: Vec<i8> = serde_json::from_value(v["h5_gu_q"].clone()).unwrap();
 
-        let (_, m4_gu, _, _, _) = unpack_expert_slab_exact(&unhex(v["m4_slab"].as_str().unwrap()), &luts, 128, 128).unwrap();
-        let (_, h4_gu, _, _, _) = unpack_expert_slab_exact(&unhex(v["h4_slab"].as_str().unwrap()), &luts, 128, 128).unwrap();
-        assert_eq!(m4_gu, m4_q_py, "MarlinW4 mismatch");
-        assert_eq!(h4_gu, m4_q_py, "HuffQ4 MUST be 0-bit identical to MarlinW4");
+        let h4_slab = unhex(v["h4_slab"].as_str().unwrap());
+        let (_, h4_gu, _, _, _) = unpack_expert_slab_exact(&h4_slab, &luts, 128, 128).unwrap();
+        assert_eq!(h4_gu, h4_q_py, "HuffQ4 Python <-> Rust MUST be 0-bit identical");
 
-        let (_, m5_gu, _, _, _) = unpack_expert_slab_exact(&unhex(v["m5_slab"].as_str().unwrap()), &luts, 128, 128).unwrap();
-        let (_, h5_gu, _, _, _) = unpack_expert_slab_exact(&unhex(v["h5_slab"].as_str().unwrap()), &luts, 128, 128).unwrap();
-        assert_eq!(m5_gu, m5_q_py, "MarlinW5 mismatch");
-        assert_eq!(h5_gu, m5_q_py, "HuffQ5MagSign MUST be 0-bit identical to MarlinW5");
+        let h5_slab = unhex(v["h5_slab"].as_str().unwrap());
+        let (_, h5_gu, _, _, _) = unpack_expert_slab_exact(&h5_slab, &luts, 128, 128).unwrap();
+        assert_eq!(h5_gu, h5_q_py, "HuffQ5MagSign Python <-> Rust MUST be 0-bit identical");
+
+        // Retired Marlin codecs (20/21) keep reserved enum IDs but must fail with a clear error.
+        for retired_id in [WeightCodec::MarlinW4 as u16, WeightCodec::MarlinW5 as u16] {
+            let mut retired_slab = h4_slab.clone();
+            let mut hdr: ExpertSlabHeader = pod_read_unaligned(&retired_slab[..64]);
+            hdr.codec = retired_id;
+            retired_slab[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+            let err = unpack_expert_slab_exact(&retired_slab, &luts, 128, 128)
+                .expect_err("retired Marlin codec must be rejected");
+            assert!(
+                err.to_string().contains("retired"),
+                "unexpected error for retired codec {retired_id}: {err}"
+            );
+        }
 
         if let Some(h3_hex) = v.get("h3_slab").and_then(|x| x.as_str()) {
             let h3_q_py: Vec<i8> = serde_json::from_value(v["h3_gu_q"].clone()).unwrap();

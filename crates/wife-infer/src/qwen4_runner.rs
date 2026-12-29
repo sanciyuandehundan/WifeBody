@@ -1,7 +1,7 @@
 //! Full 41-layer (40 trunk + `blk.40` MTP) Qwen4 GPU end-to-end model loader & runner.
 //!
 //! Features:
-//!   - Loads `.w4m` v2 (auto-dispatches `MarlinW4`/`MarlinW5`/`HuffQ4`/`HuffQ5MagSign`)
+//!   - Loads `.w4m` v2 (auto-dispatches `HuffQ3`/`HuffQ4`/`HuffQ5MagSign`)
 //!   - Loads companion or inline `.w4ple` into `PleStagingRing` (4-slot Pinned Ring + Copy Stream)
 //!   - Loads `masks/*.mask.json` -> GPU `task_bitmasks` table
 //!   - Loads `.w4lora` files into fixed `ActiveLoraSlots[4]` (FP16 weights, FP32 accumulate)
@@ -1180,8 +1180,8 @@ struct TaskMaskGpuTables {
     d_routed_scale: Option<DeviceBuffer<f32>>,
 }
 
-/// Classify whether a layer's non-pruned experts are predominantly 3/4-bit (`HuffQ3`/`HuffQ4`/`MarlinW4`)
-/// rather than 5-bit (`HuffQ5MagSign`/`MarlinW5`). Ignores Tier-0 `PrunedDead` (`codec == 0`) slots.
+/// Classify whether a layer's non-pruned experts are predominantly 3/4-bit (`HuffQ3`/`HuffQ4`)
+/// rather than 5-bit (`HuffQ5MagSign`). Ignores Tier-0 `PrunedDead` (`codec == 0`) slots.
 #[cfg(any(not(cpu_only), test))]
 pub(crate) fn classify_layer_is_q4_dominant(w4m: &W4mFile, layer_idx: usize) -> bool {
     let n = w4m.header.num_experts as usize;
@@ -1196,8 +1196,8 @@ pub(crate) fn classify_layer_is_q4_dominant(w4m: &W4mFile, layer_idx: usize) -> 
         };
         match entry.codec {
             0 => continue,
-            20 | 30 | 32 => q34 += 1,
-            21 | 31 => q5 += 1,
+            30 | 32 => q34 += 1,
+            31 => q5 += 1,
             _ => {}
         }
     }
@@ -3034,9 +3034,13 @@ impl Qwen4GpuRunner {
                 let entry = file.expert_entry(l, e).context("missing expert")?;
                 let mlen = crate::w4m::align_up_usize(entry.byte_len as usize, 256);
                 let flen = match entry.codec {
-                    20 | 30 => fixed_q4_len,
-                    21 | 31 => fixed_q5_len,
+                    30 => fixed_q4_len,
+                    31 => fixed_q5_len,
                     32 => fixed_q3_len,
+                    20 | 21 => bail!(
+                        "unsupported retired Marlin codec {} at ({l}, {e})",
+                        entry.codec
+                    ),
                     0 => bail!("Tier-0 pruned dead expert ({l}, {e}) cannot be loaded"),
                     other => bail!("unsupported expert codec {other} at ({l}, {e})"),
                 };

@@ -148,7 +148,7 @@ int qwen4_q6k_gemv_from_q8(
     cudaStream_t stream
 );
 
-// Batch GPU unpack: Huffman / Marlin slabs -> Scheme-alpha FixedQ4(40) / BitplaneQ5(41).
+// Batch GPU unpack: Huffman slabs (HuffQ3/HuffQ4/HuffQ5MagSign) -> Scheme-alpha FixedQ3(42) / FixedQ4(40) / BitplaneQ5(41).
 // Each job unpacks src_ptrs[i] -> dst_ptrs[i]. Zero host overhead!
 int qwen4_unpack_huff_to_fixed_batch(
     const uint8_t* const* src_ptrs,
@@ -236,29 +236,9 @@ int qwen4_shared_expert_add_ws(
     cudaStream_t stream
 );
 
-// Uncompressed P2a MarlinW4/MarlinW5 MoE + Gated Shared Expert fused reference kernel.
-// codec = 20 (MarlinW4) or 21 (MarlinW5).
-// Each expert entry is packed as in pack_marlin_expert_slab (64B header + scales + packed + 16B guard).
-int qwen4_marlin_w4_w5_moe_fused(
-    const float* x,                   // [T, hidden]
-    const int32_t* top_experts,       // [T, top_k]
-    const float* top_weights,         // [T, top_k]
-    const uint8_t* const* slab_ptrs,  // [num_experts] pointer to each ExpertSlab
-    const float* sh_gate_w,           // [inter, hidden] (nullable)
-    const float* sh_up_w,             // [inter, hidden] (nullable)
-    const float* sh_down_w,           // [hidden, inter] (nullable)
-    const float* sh_gate_inp,         // [hidden] scalar gate weight (nullable)
-    float* y_out,                     // [T, hidden]
-    int t,
-    int hidden,
-    int inter,
-    int top_k,
-    cudaStream_t stream
-);
-
 // Branchless register-level 128B SMEM LUT HuffQ4 (codec=30) & HuffQ5MagSign (codec=31)
 // MoE fused kernel with 16B uint4 trailing zero sentinel safety.
-// Produces BIT-EXACT identical dequantized integer values as MarlinW4/MarlinW5!
+// Produces BIT-EXACT identical dequantized integer values as CPU exact unpack.
 int qwen4_huff_q4_q5magsign_moe_fused(
     const float* x,                   // [T, hidden]
     const int32_t* top_experts,       // [T, top_k]
@@ -278,7 +258,7 @@ int qwen4_huff_q4_q5magsign_moe_fused(
 );
 
 // Helper: decode single Huffman slab matrix (HuffQ4 or HuffQ5MagSign) into int8 [rows, cols]
-// for direct 0-bit verification against CPU/Marlin integer weights.
+// for direct 0-bit verification against CPU reference integer weights.
 int qwen4_huff_decode_matrix_i8(
     const uint8_t* huff_bytes,
     const uint8_t* sign_bytes,        // nullptr for HuffQ4
@@ -331,7 +311,7 @@ struct alignas(64) Qwen4DmaDoneEntry {
     uint32_t _pad[13];
 };
 
-// Codec-agnostic fused MoE kernel supporting MarlinW4(20), MarlinW5(21), HuffQ4(30), HuffQ5MagSign(31)
+// Codec-agnostic fused MoE kernel supporting HuffQ3(32), HuffQ4(30), HuffQ5MagSign(31)
 // in the same layer/model seamlessly.
 int qwen4_any_codec_moe_fused(
     const float* x,

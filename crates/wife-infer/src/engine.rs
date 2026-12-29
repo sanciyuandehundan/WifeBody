@@ -1538,7 +1538,7 @@ mod gpu_tests {
     }
 
     #[test]
-    fn gpu_huff_q4_and_q5magsign_0bit_match_marlin_and_lora_rank37() {
+    fn gpu_huff_q4_and_q5magsign_match_dequant_ref_and_lora_rank37() {
         let _g = crate::cuda_ffi::GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         init_cuda_device(0).unwrap();
         let stream = CudaStream::new().unwrap();
@@ -1561,25 +1561,19 @@ hidden, inter = 128, 128
 gu = rng.normal(0, 0.25, (2*inter, hidden)).astype(np.float32)
 dn = rng.normal(0, 0.25, (hidden, inter)).astype(np.float32)
 
-m4_gu_p, m4_gu_s, m4_gu_q = wf.quantize_marlin_w4(gu)
-m4_dn_p, m4_dn_s, m4_dn_q = wf.quantize_marlin_w4(dn)
-m4_slab, _ = wf.pack_marlin_expert_slab(wf.WeightCodec.MARLIN_W4, m4_gu_p, m4_gu_s, m4_dn_p, m4_dn_s)
-
-m5_gu_p, m5_gu_s, m5_gu_q = wf.quantize_marlin_w5(gu)
-m5_dn_p, m5_dn_s, m5_dn_q = wf.quantize_marlin_w5(dn)
-m5_slab, _ = wf.pack_marlin_expert_slab(wf.WeightCodec.MARLIN_W5, m5_gu_p, m5_gu_s, m5_dn_p, m5_dn_s)
-
-h4_gu = wf.encode_huff_q4_from_quantized(m4_gu_q, m4_gu_s)
-h4_dn = wf.encode_huff_q4_from_quantized(m4_dn_q, m4_dn_s, codebook=h4_gu.codebook)
+h4_gu_q, h4_gu_s = wf._compute_group_scales(gu, 7)
+h4_dn_q, h4_dn_s = wf._compute_group_scales(dn, 7)
+h4_gu = wf.encode_huff_q4_from_quantized(h4_gu_q, h4_gu_s)
+h4_dn = wf.encode_huff_q4_from_quantized(h4_dn_q, h4_dn_s, codebook=h4_gu.codebook)
 h4_slab, _ = wf.pack_expert_slab(h4_gu, h4_dn, codebook_id=0)
 
-h5_gu = wf.encode_huff_q5_magsign_from_quantized(m5_gu_q, m5_gu_s)
-h5_dn = wf.encode_huff_q5_magsign_from_quantized(m5_dn_q, m5_dn_s, codebook=h5_gu.codebook)
+h5_gu_q, h5_gu_s = wf._compute_group_scales(gu, 15)
+h5_dn_q, h5_dn_s = wf._compute_group_scales(dn, 15)
+h5_gu = wf.encode_huff_q5_magsign_from_quantized(h5_gu_q, h5_gu_s)
+h5_dn = wf.encode_huff_q5_magsign_from_quantized(h5_dn_q, h5_dn_s, codebook=h5_gu.codebook)
 h5_slab, _ = wf.pack_expert_slab(h5_gu, h5_dn, codebook_id=1)
 
 print(json.dumps({
-    "m4_slab": m4_slab.hex(),
-    "m5_slab": m5_slab.hex(),
     "h4_slab": h4_slab.hex(),
     "h5_slab": h5_slab.hex(),
     "luts": (h4_gu.codebook.lut + h5_gu.codebook.lut).hex(),
@@ -1600,20 +1594,18 @@ print(json.dumps({
                 .collect()
         };
         let (hidden, inter) = (128usize, 128usize);
-        let m4_slab = unhex(v["m4_slab"].as_str().unwrap());
-        let m5_slab = unhex(v["m5_slab"].as_str().unwrap());
         let h4_slab = unhex(v["h4_slab"].as_str().unwrap());
         let h5_slab = unhex(v["h5_slab"].as_str().unwrap());
         let luts = unhex(v["luts"].as_str().unwrap());
 
         // 0-bit GPU Huff decode check against Rust exact unpack
-        let (h4_hdr, h4_gu_ref, _, _, _) = unpack_expert_slab_exact(&h4_slab, &luts, hidden, inter).unwrap();
-        let (h5_hdr, h5_gu_ref, _, _, _) = unpack_expert_slab_exact(&h5_slab, &luts, hidden, inter).unwrap();
+        let (h4_hdr, h4_gu_ref, h4_gu_sc, h4_dn_ref, h4_dn_sc) =
+            unpack_expert_slab_exact(&h4_slab, &luts, hidden, inter).unwrap();
+        let (h5_hdr, h5_gu_ref, h5_gu_sc, h5_dn_ref, h5_dn_sc) =
+            unpack_expert_slab_exact(&h5_slab, &luts, hidden, inter).unwrap();
 
         let d_h4 = DeviceBuffer::from_slice(&h4_slab).unwrap();
         let d_h5 = DeviceBuffer::from_slice(&h5_slab).unwrap();
-        let d_m4 = DeviceBuffer::from_slice(&m4_slab).unwrap();
-        let d_m5 = DeviceBuffer::from_slice(&m5_slab).unwrap();
         let d_luts = DeviceBuffer::from_slice(&luts).unwrap();
         let d_i8 = DeviceBuffer::<i8>::alloc(2 * inter * hidden).unwrap();
 
@@ -1660,7 +1652,7 @@ print(json.dumps({
         stream.sync().unwrap();
         assert_eq!(d_i8.to_vec().unwrap(), h5_gu_ref, "GPU HuffQ5MagSign != exact int8");
 
-        // Compare fused MoE outputs: MarlinW4+W5 vs HuffQ4+HuffQ5MagSign (MUST BE 0-DIFF!)
+        // Compare fused HuffQ4+HuffQ5MagSign MoE output against exact dequantized FP32 reference.
         let mut seed = 404u64;
         let x: Vec<f32> = (0..hidden).map(|_| lcg(&mut seed)).collect();
         let top_e = vec![0i32, 1i32];
@@ -1668,33 +1660,38 @@ print(json.dumps({
         let d_x = DeviceBuffer::from_slice(&x).unwrap();
         let d_te = DeviceBuffer::from_slice(&top_e).unwrap();
         let d_tw = DeviceBuffer::from_slice(&top_w).unwrap();
-        let d_m_ptrs = DeviceBuffer::from_slice(&[d_m4.as_ptr() as u64, d_m5.as_ptr() as u64]).unwrap();
         let d_h_ptrs = DeviceBuffer::from_slice(&[d_h4.as_ptr() as u64, d_h5.as_ptr() as u64]).unwrap();
-        let d_ym = DeviceBuffer::<f32>::alloc(hidden).unwrap();
         let d_yh = DeviceBuffer::<f32>::alloc(hidden).unwrap();
 
-        check_rt(
-            unsafe {
-                qwen4_marlin_w4_w5_moe_fused(
-                    d_x.as_ptr(),
-                    d_te.as_ptr(),
-                    d_tw.as_ptr(),
-                    d_m_ptrs.as_ptr() as *const *const u8,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    d_ym.as_ptr() as *mut f32,
-                    1,
-                    hidden as i32,
-                    inter as i32,
-                    2,
-                    stream.raw(),
-                )
-            },
-            "marlin_moe",
-        )
-        .unwrap();
+        let eval_expert_ref = |gu_q: &[i8], gu_sc: &[u16], dn_q: &[i8], dn_sc: &[u16]| -> Vec<f32> {
+            let gu_f = crate::codec::dequantize_with_group_scales(gu_q, gu_sc, 2 * inter, hidden).unwrap();
+            let dn_f = crate::codec::dequantize_with_group_scales(dn_q, dn_sc, hidden, inter).unwrap();
+            let mut h_act = vec![0.0f32; inter];
+            for i in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for c in 0..hidden {
+                    g += gu_f[i * hidden + c] * x[c];
+                    u += gu_f[(inter + i) * hidden + c] * x[c];
+                }
+                h_act[i] = silu(g) * u;
+            }
+            let mut y = vec![0.0f32; hidden];
+            for d in 0..hidden {
+                let mut acc = 0.0f32;
+                for c in 0..inter {
+                    acc += dn_f[d * inter + c] * h_act[c];
+                }
+                y[d] = acc;
+            }
+            y
+        };
+        let y_e0 = eval_expert_ref(&h4_gu_ref, &h4_gu_sc, &h4_dn_ref, &h4_dn_sc);
+        let y_e1 = eval_expert_ref(&h5_gu_ref, &h5_gu_sc, &h5_dn_ref, &h5_dn_sc);
+        let y_ref: Vec<f32> = (0..hidden)
+            .map(|d| top_w[0] * y_e0[d] + top_w[1] * y_e1[d])
+            .collect();
+
         check_rt(
             unsafe {
                 qwen4_huff_q4_q5magsign_moe_fused(
@@ -1719,8 +1716,8 @@ print(json.dumps({
         )
         .unwrap();
         stream.sync().unwrap();
-        let diff_mh = max_abs_diff(&d_ym.to_vec().unwrap(), &d_yh.to_vec().unwrap());
-        assert_eq!(diff_mh, 0.0, "Marlin vs Huff MoE MUST be 0-bit identical, got {diff_mh}");
+        let diff_ref = max_abs_diff(&y_ref, &d_yh.to_vec().unwrap());
+        assert!(diff_ref <= 1e-4, "Huff MoE vs dequantized FP32 reference drift: {diff_ref}");
 
         // Unified ActiveLoraSlots[4] including rank=37 (LPFchan lm_head)
         let (r0, r1, out_d) = (37usize, 8usize, 64usize);

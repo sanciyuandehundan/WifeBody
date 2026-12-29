@@ -1566,10 +1566,10 @@ for e in range(n_exp):
     gu = rng.normal(0, 0.25, (2*inter, hidden)).astype(np.float32)
     dn = rng.normal(0, 0.25, (hidden, inter)).astype(np.float32)
     gu_list.append(gu); dn_list.append(dn)
-_, _, gq0 = wf.quantize_marlin_w4(gu_list[0])
-cb_q4 = wf.encode_huff_q4_from_quantized(gq0, wf._compute_group_scales(gu_list[0], 7)[1]).codebook
-_, _, gq1 = wf.quantize_marlin_w5(gu_list[1])
-cb_q5 = wf.encode_huff_q5_magsign_from_quantized(gq1, wf._compute_group_scales(gu_list[1], 15)[1]).codebook
+gq0, gs0 = wf._compute_group_scales(gu_list[0], 7)
+cb_q4 = wf.encode_huff_q4_from_quantized(gq0, gs0).codebook
+gq1, gs1 = wf._compute_group_scales(gu_list[1], 15)
+cb_q5 = wf.encode_huff_q5_magsign_from_quantized(gq1, gs1).codebook
 for e in range(n_exp):
     if e < 4:
         q, s = wf._compute_group_scales(gu_list[e], 7)
