@@ -21,8 +21,8 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar as StdCondvar, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{FixedOffset, TimeZone, Timelike};
@@ -74,6 +74,7 @@ use crate::mind_loop::external_attention::{
     AttentionSelectRequest, AttentionSelection, ExternalAttention,
 };
 use crate::mind_loop::subconscious::SubconsciousAttention;
+use crate::senses::mic_voice::DuplexVoiceSpec;
 use crate::senses::spatiotemporal::SenseDomain;
 use crate::outputs::tools::tool_dispatcher::{
     ToolContext, ToolDispatcher, ToolExecutorBackend, ToolInvocation,
@@ -370,6 +371,91 @@ impl PostTurnExecutor {
     }
 }
 
+/// Observable counters for Voice-Light speculative prefill reuse & atomic rollback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpeculativePrefillMetrics {
+    pub started: u64,
+    pub reused: u64,
+    pub rolled_back: u64,
+    pub expired: u64,
+}
+
+/// Structured continuation context captured when a genuine barge-in interrupts her mid-utterance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterruptedThoughtContext {
+    pub turn_id: i64,
+    pub spoken_prefix: String,
+    pub unspoken_remainder: String,
+    pub recorded_at: f64,
+    pub remaining_turns: u8,
+}
+
+struct SpeculativeAssembled {
+    assembled: AssembledTurnRequest,
+    epoch_after: ContextEpochState,
+}
+
+enum SpeculativePrefillState {
+    Pending,
+    Ready(Box<SpeculativeAssembled>),
+    Cancelled,
+}
+
+struct SpeculativePrefillHandle {
+    utterance_id: Option<u64>,
+    owner_epoch: u64,
+    character_id: String,
+    normalized_text: String,
+    base_epoch_mutation_seq: u64,
+    beat_mode: BeatMode,
+    route: TurnRoute,
+    created_at: f64,
+    cancel: Arc<AtomicBool>,
+    state: Arc<(StdMutex<SpeculativePrefillState>, StdCondvar)>,
+}
+
+impl SpeculativePrefillHandle {
+    fn mark_cancelled(&self) {
+        self.cancel.store(true, Ordering::Release);
+        let (lock, cv) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = SpeculativePrefillState::Cancelled;
+            cv.notify_all();
+        }
+    }
+}
+
+#[derive(Default)]
+struct SpeculativeMetricsCounters {
+    started: AtomicU64,
+    reused: AtomicU64,
+    rolled_back: AtomicU64,
+    expired: AtomicU64,
+}
+
+impl SpeculativeMetricsCounters {
+    fn snapshot(&self) -> SpeculativePrefillMetrics {
+        SpeculativePrefillMetrics {
+            started: self.started.load(Ordering::Acquire),
+            reused: self.reused.load(Ordering::Acquire),
+            rolled_back: self.rolled_back.load(Ordering::Acquire),
+            expired: self.expired.load(Ordering::Acquire),
+        }
+    }
+}
+
+fn normalize_speculative_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+struct SpeculativeConsumeInput<'a> {
+    owner: &'a Activation,
+    text: &'a str,
+    beat_mode: BeatMode,
+    route: &'a TurnRoute,
+    now: f64,
+}
+
 /// Single-owner serialized inner state for `ContinuousMind` (eliminating the legacy 25-lock god-struct).
 struct MindLoopState {
     owner: Arc<Activation>,
@@ -378,6 +464,7 @@ struct MindLoopState {
     epoch_mutation_seq: u64,
     route: TurnRoute,
     pending_voice: Option<(String, UserInputOptions)>,
+    interrupted_thought: Option<InterruptedThoughtContext>,
     bedtime: BedtimeStateMachine,
     presence: Presence,
     last_turn_at: f64,
@@ -399,6 +486,7 @@ impl MindLoopState {
             epoch_mutation_seq: 0,
             route: TurnRoute::default(),
             pending_voice: None,
+            interrupted_thought: None,
             bedtime: BedtimeStateMachine::new(),
             presence: Presence::new(20261228),
             last_turn_at: 0.0,
@@ -429,6 +517,7 @@ struct AssembleTurnInput<'a> {
     trigger_note: Option<&'a str>,
     visual: &'a VisualInput,
     images: Vec<BrainImageRef>,
+    read_only_speculative: bool,
 }
 
 struct AssembledTurnRequest {
@@ -694,7 +783,17 @@ impl PendingDeliveryCommit {
                 .trim()
                 .to_string();
             if !unspoken.is_empty() {
-                self.world.record_interrupted_unsaid(unspoken, self.now);
+                self.world.record_interrupted_unsaid(unspoken.clone(), self.now);
+                let mut st = self.state.lock();
+                if Arc::ptr_eq(&st.owner, &self.owner) {
+                    st.interrupted_thought = Some(InterruptedThoughtContext {
+                        turn_id: 0,
+                        spoken_prefix: confirmed.to_string(),
+                        unspoken_remainder: unspoken,
+                        recorded_at: self.now,
+                        remaining_turns: DuplexVoiceSpec::global().interrupted_thought_ttl_turns,
+                    });
+                }
             }
         }
 
@@ -863,6 +962,8 @@ pub struct ContinuousMind {
     tool_ctx: RwLock<ToolContext>,
     post_turn: PostTurnExecutor,
     preparing_voice: AtomicBool,
+    speculative_prefill: Mutex<Option<Arc<SpeculativePrefillHandle>>>,
+    speculative_metrics: SpeculativeMetricsCounters,
     epoch_counter: Arc<AtomicU64>,
     busy: Arc<AtomicBool>,
     cvec_table: RwLock<Vec<ControlVectorEntry>>,
@@ -903,6 +1004,8 @@ impl ContinuousMind {
             tool_ctx: RwLock::new(cfg.tool_ctx),
             post_turn: PostTurnExecutor::new(cfg.rt_handle),
             preparing_voice: AtomicBool::new(false),
+            speculative_prefill: Mutex::new(None),
+            speculative_metrics: SpeculativeMetricsCounters::default(),
             epoch_counter: Arc::new(AtomicU64::new(init_epoch)),
             busy: Arc::new(AtomicBool::new(false)),
             cvec_table: RwLock::new(default_control_vector_table()),
@@ -1063,8 +1166,22 @@ impl ContinuousMind {
         self.state.lock().epoch.tier
     }
 
+    pub fn epoch_mutation_seq(&self) -> u64 {
+        self.state.lock().epoch_mutation_seq
+    }
+
+    pub fn speculative_prefill_metrics(&self) -> SpeculativePrefillMetrics {
+        self.speculative_metrics.snapshot()
+    }
+
+    /// Inspect currently preserved interrupted-thought continuation context (if any).
+    pub fn pending_interrupted_thought(&self) -> Option<InterruptedThoughtContext> {
+        self.state.lock().interrupted_thought.clone()
+    }
+
     /// Update `ContextEpochState::tier` cleanly on VRAM mode switches (`VramModeWatcher::on_tier_changed`).
     pub fn set_context_tier(&self, low_vram: bool) {
+        self.cancel_speculative_prefill(None);
         let mut st = self.state.lock();
         let next = if low_vram {
             ContextTier::Game32K
@@ -1383,30 +1500,326 @@ impl ContinuousMind {
     }
 
     pub fn speculative_prefill_asr(self: &Arc<Self>, partial: &str) {
-        let brain = self.brain();
-        brain.speculative_prefill_asr(partial);
-        if partial.trim().is_empty() || self.is_busy()
-            || !brain.speech_prefix_cache().is_some_and(|cache| cache.needs_prefix())
-            || self.preparing_voice.swap(true, Ordering::AcqRel)
-        {
+        self.speculative_prefill_asr_for(None, partial);
+    }
+
+    /// Voice-Light Stage-1 cancellable speculative prefill triggered at 80-100 ms silence:
+    /// pre-fetches read-only memory recall + `ExternalAttention` + 5-layer prompt assembly +
+    /// engine prompt prefix WITHOUT writing DB, mutating `epoch`, bumping `epoch_mutation_seq`,
+    /// or emitting any visible output.
+    pub fn speculative_prefill_asr_for(
+        self: &Arc<Self>,
+        utterance_id: Option<u64>,
+        partial: &str,
+    ) {
+        let normalized = normalize_speculative_text(partial);
+        if normalized.is_empty() {
+            self.cancel_speculative_prefill(utterance_id);
             return;
         }
-        let cm = Arc::clone(self);
-        let owner = self.activation();
-        self.post_turn.rt.spawn_blocking(move || {
-            struct Done<'a>(&'a AtomicBool);
-            impl Drop for Done<'_> {
-                fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+        let brain = self.brain();
+        brain.speculative_prefill_asr(&normalized);
+        if self.is_busy() {
+            return;
+        }
+
+        let Some((owner, base_seq, route)) = ({
+            let st = self.state.try_lock();
+            st.and_then(|g| {
+                if g.active_turn_id.is_some() || g.archiving || !g.owner.is_current() {
+                    None
+                } else {
+                    Some((Arc::clone(&g.owner), g.epoch_mutation_seq, g.route.clone()))
+                }
+            })
+        }) else {
+            return;
+        };
+
+        let beat_mode = BeatMode::Double;
+        let now = unix_now();
+        let handle = {
+            let mut slot = self.speculative_prefill.lock();
+            if let Some(existing) = slot.as_ref() {
+                if !existing.cancel.load(Ordering::Acquire)
+                    && existing.owner_epoch == owner.character_activation_epoch
+                    && existing.character_id == owner.character_id
+                    && existing.normalized_text == normalized
+                    && existing.base_epoch_mutation_seq == base_seq
+                    && existing.beat_mode == beat_mode
+                    && existing.route == route
+                {
+                    return;
+                }
+                existing.mark_cancelled();
+                self.speculative_metrics
+                    .rolled_back
+                    .fetch_add(1, Ordering::AcqRel);
             }
-            let _done = Done(&cm.preparing_voice);
-            if !owner.is_current() || !Arc::ptr_eq(&cm.brain(), &brain) || cm.is_busy() { return; }
-            let Some(cache) = brain.speech_prefix_cache() else { return };
-            let Some(request) = cm.voice_prefix() else { return };
-            if !owner.is_current() { return; }
-            if let Err(err) = cache.prepare(request) {
-                tracing::debug!(%err, "initial speech context not staged");
+            let h = Arc::new(SpeculativePrefillHandle {
+                utterance_id,
+                owner_epoch: owner.character_activation_epoch,
+                character_id: owner.character_id.clone(),
+                normalized_text: normalized.clone(),
+                base_epoch_mutation_seq: base_seq,
+                beat_mode,
+                route: route.clone(),
+                created_at: now,
+                cancel: Arc::new(AtomicBool::new(false)),
+                state: Arc::new((StdMutex::new(SpeculativePrefillState::Pending), StdCondvar::new())),
+            });
+            *slot = Some(Arc::clone(&h));
+            self.speculative_metrics
+                .started
+                .fetch_add(1, Ordering::AcqRel);
+            h
+        };
+
+        // Also stage engine KV speech prefix cache if needed (read-only).
+        if brain.speech_prefix_cache().is_some_and(|cache| cache.needs_prefix())
+            && !self.preparing_voice.swap(true, Ordering::AcqRel)
+        {
+            let cm_prefix = Arc::clone(self);
+            let owner_prefix = Arc::clone(&owner);
+            let brain_prefix = Arc::clone(&brain);
+            self.post_turn.rt.spawn_blocking(move || {
+                struct Done<'a>(&'a AtomicBool);
+                impl Drop for Done<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _done = Done(&cm_prefix.preparing_voice);
+                if !owner_prefix.is_current()
+                    || !Arc::ptr_eq(&cm_prefix.brain(), &brain_prefix)
+                    || cm_prefix.is_busy()
+                {
+                    return;
+                }
+                let Some(cache) = brain_prefix.speech_prefix_cache() else {
+                    return;
+                };
+                let Some(request) = cm_prefix.voice_prefix() else {
+                    return;
+                };
+                if !owner_prefix.is_current() {
+                    return;
+                }
+                if let Err(err) = cache.prepare(request) {
+                    tracing::debug!(%err, "initial speech context not staged");
+                }
+            });
+        }
+
+        let cm = Arc::clone(self);
+        let owner_bg = Arc::clone(&owner);
+        self.post_turn.rt.spawn_blocking(move || {
+            let abort_handle = || {
+                handle.mark_cancelled();
+            };
+            if handle.cancel.load(Ordering::Acquire) || !owner_bg.is_current() || cm.is_busy() {
+                abort_handle();
+                return;
+            }
+            let Ok(mut snap) = cm.take_turn_snapshot(&owner_bg) else {
+                abort_handle();
+                return;
+            };
+            if snap.base_epoch_mutation_seq != handle.base_epoch_mutation_seq
+                || handle.cancel.load(Ordering::Acquire)
+            {
+                abort_handle();
+                return;
+            }
+            let mut turn = Turn::new("user", &handle.normalized_text);
+            turn.input_is_text = false;
+            turn.voice = true;
+            turn.set_route(&handle.route);
+            let visual = VisualInput {
+                photos: Vec::new(),
+                camera: false,
+                screen: false,
+                requested: false,
+                seen: Vec::new(),
+            };
+            let assembled = cm.assemble_turn_request(
+                &mut snap,
+                AssembleTurnInput {
+                    turn: &turn,
+                    beat_mode: handle.beat_mode,
+                    trigger_note: None,
+                    visual: &visual,
+                    images: Vec::new(),
+                    read_only_speculative: true,
+                },
+            );
+            if handle.cancel.load(Ordering::Acquire)
+                || !owner_bg.is_current()
+                || cm.epoch_mutation_seq() != handle.base_epoch_mutation_seq
+            {
+                abort_handle();
+                return;
+            }
+            let (lock, cv) = &*handle.state;
+            if let Ok(mut guard) = lock.lock() {
+                if !handle.cancel.load(Ordering::Acquire) {
+                    *guard = SpeculativePrefillState::Ready(Box::new(SpeculativeAssembled {
+                        assembled,
+                        epoch_after: snap.epoch,
+                    }));
+                } else {
+                    *guard = SpeculativePrefillState::Cancelled;
+                }
+                cv.notify_all();
             }
         });
+    }
+
+    /// Atomically cancel and discard any pending/ready speculative prefill handle without
+    /// mutating DB, epoch state, or `epoch_mutation_seq`.
+    pub fn cancel_speculative_prefill(&self, utterance_id: Option<u64>) -> bool {
+        let taken = {
+            let mut slot = self.speculative_prefill.lock();
+            match slot.as_ref() {
+                Some(h) if utterance_id.is_none() || h.utterance_id == utterance_id => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some(handle) = taken {
+            handle.mark_cancelled();
+            self.speculative_metrics
+                .rolled_back
+                .fetch_add(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn try_consume_speculative_prefill(
+        &self,
+        input: SpeculativeConsumeInput<'_>,
+        base_epoch_mutation_seq: u64,
+    ) -> Option<SpeculativeAssembled> {
+        let handle = self.speculative_prefill.lock().take()?;
+        let normalized = normalize_speculative_text(input.text);
+        let ttl_secs = DuplexVoiceSpec::global().speculative_ttl_ms as f64 * 0.001;
+        if input.now - handle.created_at > ttl_secs {
+            handle.mark_cancelled();
+            self.speculative_metrics
+                .expired
+                .fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
+        let matches = !handle.cancel.load(Ordering::Acquire)
+            && handle.owner_epoch == input.owner.character_activation_epoch
+            && handle.character_id == input.owner.character_id
+            && handle.normalized_text == normalized
+            && handle.beat_mode == input.beat_mode
+            && handle.route == *input.route
+            && handle.base_epoch_mutation_seq == base_epoch_mutation_seq;
+        if !matches {
+            handle.mark_cancelled();
+            self.speculative_metrics
+                .rolled_back
+                .fetch_add(1, Ordering::AcqRel);
+            return None;
+        }
+
+        let (lock, cv) = &*handle.state;
+        let Ok(mut guard) = lock.lock() else {
+            handle.mark_cancelled();
+            self.speculative_metrics
+                .rolled_back
+                .fetch_add(1, Ordering::AcqRel);
+            return None;
+        };
+        if matches!(*guard, SpeculativePrefillState::Pending) {
+            let wait_res = cv.wait_timeout_while(
+                guard,
+                Duration::from_millis(120),
+                |st| matches!(*st, SpeculativePrefillState::Pending) && !handle.cancel.load(Ordering::Acquire),
+            );
+            guard = match wait_res {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        let state = std::mem::replace(&mut *guard, SpeculativePrefillState::Cancelled);
+        drop(guard);
+        match state {
+            SpeculativePrefillState::Ready(payload)
+                if !handle.cancel.load(Ordering::Acquire)
+                    && self.epoch_mutation_seq() == base_epoch_mutation_seq =>
+            {
+                self.speculative_metrics
+                    .reused
+                    .fetch_add(1, Ordering::AcqRel);
+                Some(*payload)
+            }
+            _ => {
+                handle.mark_cancelled();
+                self.speculative_metrics
+                    .rolled_back
+                    .fetch_add(1, Ordering::AcqRel);
+                None
+            }
+        }
+    }
+
+    fn record_interrupted_thought(
+        &self,
+        owner: &Arc<Activation>,
+        turn_id: i64,
+        spoken: String,
+        unspoken: String,
+        now: f64,
+    ) {
+        let trimmed = unspoken.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.world.record_interrupted_unsaid(trimmed.clone(), now);
+        let mut st = self.state.lock();
+        if Arc::ptr_eq(&st.owner, owner) {
+            st.interrupted_thought = Some(InterruptedThoughtContext {
+                turn_id,
+                spoken_prefix: spoken.trim().to_string(),
+                unspoken_remainder: trimmed,
+                recorded_at: now,
+                remaining_turns: DuplexVoiceSpec::global().interrupted_thought_ttl_turns,
+            });
+        }
+    }
+
+    /// Continue an interrupted utterance cleanly via `BeatMode::Continue` (`user_text == ""`,
+    /// preserving the unsaid remainder as continuable context without forced verbatim repetition).
+    pub fn continue_interrupted_thought(
+        &self,
+        route: Option<TurnRoute>,
+    ) -> Result<Option<TurnOutcome>> {
+        let pending = self.state.lock().interrupted_thought.clone();
+        let Some(ctx) = pending else {
+            return Ok(None);
+        };
+        let now = unix_now();
+        self.world
+            .record_interrupted_unsaid(ctx.unspoken_remainder.clone(), now);
+        let outcome = self.run_proactive_turn(ProactiveTurnRequest {
+            beat_mode: BeatMode::Continue,
+            trigger_note: String::new(),
+            reason: "continue_interrupted".into(),
+            attach_camera: false,
+            attach_screen: false,
+            route,
+            voice: true,
+            ..Default::default()
+        })?;
+        if !outcome.interrupted {
+            self.state.lock().interrupted_thought = None;
+            self.world.clear_slot(SlotId::InterruptedUnsaid);
+        }
+        Ok(Some(outcome))
     }
 
     fn voice_prefix(&self) -> Option<wife_mind::brain::SpeechPrefix> {
@@ -1474,29 +1887,40 @@ impl ContinuousMind {
     }
 
     /// Genuine physical barge-in cancellation: cancels active generation, stops active TTS with
-    /// 12ms anti-click fade-out, and notifies output sinks.
+    /// 12ms anti-click fade-out, preserves any unspoken tail for clean continuation, and notifies sinks.
     pub fn interrupt_active_turn(&self, turn_id: Option<i64>) -> bool {
-        let mut st = self.state.lock();
-        if let Some(target) = turn_id {
-            if st.active_turn_id != Some(target) {
-                return false;
+        self.cancel_speculative_prefill(None);
+        let (owner, cancelled, active_id) = {
+            let mut st = self.state.lock();
+            if let Some(target) = turn_id {
+                if st.active_turn_id != Some(target) {
+                    return false;
+                }
             }
-        }
-        let cancelled = if let Some(cancel) = st.active_cancel.take() {
-            cancel.store(true, Ordering::Release);
-            true
-        } else {
-            false
+            let cancelled = if let Some(cancel) = st.active_cancel.take() {
+                cancel.store(true, Ordering::Release);
+                true
+            } else {
+                false
+            };
+            let active_id = st.active_turn_id.take();
+            (Arc::clone(&st.owner), cancelled, active_id)
         };
-        let active_id = st.active_turn_id.take();
-        drop(st);
         if let Some(tid) = active_id {
             self.outputs.abort_all(tid);
         }
         if let Some(cb) = self.clinging_breath.read().as_ref() {
             cb.cancel_body_sfx();
         }
-        self.voice_out.interrupt();
+        if let Some(held) = self.voice_out.interrupt_with_held_back() {
+            self.record_interrupted_thought(
+                &owner,
+                held.turn_id,
+                held.spoken,
+                held.unspoken,
+                unix_now(),
+            );
+        }
         cancelled
     }
 
@@ -1617,6 +2041,7 @@ impl ContinuousMind {
     /// Execute a dedicated proactive/silent conscious turn WITHOUT inserting any bogus empty `"user"` row
     /// into SQLite `events` or `daily_slices`.
     pub fn run_proactive_turn(&self, mut req: ProactiveTurnRequest) -> Result<TurnOutcome> {
+        self.cancel_speculative_prefill(None);
         let _serial_guard = self.turn_lock.lock();
         let _busy_guard = BusyFlagGuard::enter(&self.busy);
         let (active_owner, active) = self.active_snapshot();
@@ -1774,6 +2199,7 @@ impl ContinuousMind {
             trigger_note,
             visual,
             images,
+            read_only_speculative,
         } = input;
         let now = unix_now();
         let mind = Arc::clone(&snap.mind);
@@ -1836,7 +2262,7 @@ impl ContinuousMind {
 
         // Check if session/capability/L3/day changed and needs an epoch bump before assembling.
         let day_key = local_day_key_for(now, mind.tz);
-        if !turn.route().session.is_empty() {
+        if !read_only_speculative && !turn.route().session.is_empty() {
             let n_ctx = self.brain.read().slot_context().unwrap_or(131_072);
             snap.epoch
                 .handoff_session_with_db(&mind.db, &turn.route().session, n_ctx);
@@ -1898,8 +2324,10 @@ impl ContinuousMind {
             )
             .is_some()
         {
-            self.epoch_counter
-                .store(snap.epoch.epoch_id.max(1), Ordering::Release);
+            if !read_only_speculative {
+                self.epoch_counter
+                    .store(snap.epoch.epoch_id.max(1), Ordering::Release);
+            }
             // Re-evaluate external attention against the bumped epoch (`needs_full_snapshot = true`).
             attention = select_attention(&snap.epoch);
             let bumped_focus = attention.focused_slot_ids();
@@ -1935,7 +2363,9 @@ impl ContinuousMind {
 
         let control_vectors = self.compute_control_vectors(&mind, stage, now);
         let epoch_id = snap.epoch.epoch_id.max(1);
-        self.epoch_counter.store(epoch_id, Ordering::Release);
+        if !read_only_speculative {
+            self.epoch_counter.store(epoch_id, Ordering::Release);
+        }
         let task_id = visual.route(her_lang, &images);
         let turn_req = TurnRequest {
             cloud_scope: None,
@@ -2058,21 +2488,71 @@ impl ContinuousMind {
             seen: opts.seen,
         };
         let images = visual.images(&self.world, now);
+        // Refresh or expire any preserved interrupted-thought slot before assembling context.
+        {
+            let mut st = self.state.lock();
+            if let Some(ref mut thought) = st.interrupted_thought {
+                if thought.remaining_turns > 0 {
+                    self.world
+                        .record_interrupted_unsaid(thought.unspoken_remainder.clone(), now);
+                    thought.remaining_turns -= 1;
+                }
+            }
+            if st
+                .interrupted_thought
+                .as_ref()
+                .is_some_and(|t| t.remaining_turns == 0)
+            {
+                // Keep SlotId::InterruptedUnsaid visible for this turn; it will clear after expiry.
+                st.interrupted_thought = None;
+            }
+        }
+
+        // Zero-wait speculative prefill reuse when voice input matches an in-flight/ready
+        // Stage-1 speculative handle with matching `(owner, text, beat_mode, route, epoch_mutation_seq)`.
+        let can_reuse_speculative = opts.input_kind == InputKind::Voice
+            && images.is_empty()
+            && visual.seen.is_empty()
+            && !visual.requested;
+        let speculative_hit = if can_reuse_speculative {
+            self.try_consume_speculative_prefill(
+                SpeculativeConsumeInput {
+                    owner,
+                    text,
+                    beat_mode,
+                    route: &opts.route,
+                    now,
+                },
+                initial_snap.base_epoch_mutation_seq,
+            )
+        } else {
+            let _ = self.cancel_speculative_prefill(None);
+            None
+        };
 
         // Lock-free slow assembly with optimistic epoch_mutation_seq validation so concurrent
         // async delivery commits (PendingDeliveryCommit::apply) are NEVER silently overwritten.
         let mut snap = initial_snap;
+        let mut pending_spec = speculative_hit;
         let assembled = loop {
-            let candidate = self.assemble_turn_request(
-                &mut snap,
-                AssembleTurnInput {
-                    turn: &turn,
-                    beat_mode,
-                    trigger_note: None,
-                    visual: &visual,
-                    images: images.clone(),
-                },
-            );
+            let candidate = if let Some(spec_payload) = pending_spec.take() {
+                snap.epoch = spec_payload.epoch_after;
+                let epoch_id = snap.epoch.epoch_id.max(1);
+                self.epoch_counter.store(epoch_id, Ordering::Release);
+                spec_payload.assembled
+            } else {
+                self.assemble_turn_request(
+                    &mut snap,
+                    AssembleTurnInput {
+                        turn: &turn,
+                        beat_mode,
+                        trigger_note: None,
+                        visual: &visual,
+                        images: images.clone(),
+                        read_only_speculative: false,
+                    },
+                )
+            };
             let mut st = self.state.lock();
             owner.check()?;
             if !Arc::ptr_eq(&st.owner, owner) {
@@ -2167,6 +2647,7 @@ impl ContinuousMind {
                     trigger_note,
                     visual: &visual,
                     images: images.clone(),
+                    read_only_speculative: false,
                 },
             );
             let mut st = self.state.lock();
@@ -2392,8 +2873,13 @@ impl ContinuousMind {
             input
                 .brain
                 .commit_delivered_text(input.planned_spoken, &actually_heard);
-            self.world
-                .record_interrupted_unsaid(unspoken_remainder, now);
+            self.record_interrupted_thought(
+                input.owner,
+                input.turn.id,
+                actually_heard.clone(),
+                unspoken_remainder,
+                now,
+            );
             let already_linked = self
                 .voice_out
                 .playback(input.turn.id)

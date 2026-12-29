@@ -4983,3 +4983,296 @@ async fn p0_3_mobile_relay_audio_result_releases_stream_and_never_regresses() {
 
     rt.stop();
 }
+
+#[test]
+fn arch8a_speculative_prefill_reuses_on_eou_and_rolls_back_atomically_on_change() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mind, dir) = make_test_mind("arch8a_spec");
+    let bus = Bus::new();
+    let world = Arc::new(LiveWorld::new());
+    let brain = Arc::new(RecordingBrain::new(
+        r#"{"voice":"Yes, dinner is ready!","follow_beat":{"pause_ms":900,"voice":"Come sit down."},"inner_thought":"glad to hear him"}"#,
+    ));
+    let sub = Arc::new(SubconsciousAttention::new(
+        Arc::clone(&world),
+        brain.clone(),
+        None,
+        None,
+    ));
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
+    let tool_ctx = ToolContext::default();
+    let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
+
+    let cm = Arc::new(ContinuousMind::new(ContinuousMindConfig {
+        mind: Arc::clone(&mind),
+        brain: brain.clone(),
+        world: Arc::clone(&world),
+        subconscious: sub,
+        outputs,
+        voice_out,
+        bus: bus.clone(),
+        tools,
+        tool_ctx,
+        rt_handle: rt.handle().clone(),
+    }));
+    cm.set_sync_post_turn(true);
+
+    // 1. Stage-1 speculative prefill at 96 ms silence: ZERO DB rows, ZERO epoch_mutation_seq bump.
+    let seq0 = cm.epoch_mutation_seq();
+    cm.speculative_prefill_asr_for(Some(101), "did you eat dinner");
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert_eq!(cm.epoch_mutation_seq(), seq0, "speculative prefill must never mutate epoch_mutation_seq");
+    assert!(
+        mind.db.events(Some(&["user"]), 0, 0.0, 10, None).is_empty(),
+        "speculative prefill must never write user rows to DB"
+    );
+    assert_eq!(cm.speculative_prefill_metrics().started, 1);
+
+    // 2. Matching EoU finalization reuses speculative prefill with zero duplicate replies.
+    let outcome = cm
+        .handle_user_input(
+            "did you eat dinner",
+            UserInputOptions {
+                input_kind: wife_services::mind_loop::continuous_mind::InputKind::Voice,
+                voice: false,
+                ..Default::default()
+            },
+        )
+        .expect("matching speculative voice turn succeeds");
+    assert_eq!(outcome.reply, "Yes, dinner is ready!\nCome sit down.");
+    assert_eq!(cm.speculative_prefill_metrics().reused, 1);
+    assert!(cm.epoch_mutation_seq() > seq0);
+    assert_eq!(mind.db.events(Some(&["user"]), 0, 0.0, 10, None).len(), 1);
+
+    // 3. Rollback on speech resumption / changed transcript: zero dirty state or seq corruption.
+    let seq_before_rollback = cm.epoch_mutation_seq();
+    cm.speculative_prefill_asr_for(Some(102), "I was thinking");
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    assert!(cm.cancel_speculative_prefill(Some(102)));
+    assert_eq!(cm.epoch_mutation_seq(), seq_before_rollback);
+    assert_eq!(mind.db.events(Some(&["user"]), 0, 0.0, 10, None).len(), 1);
+
+    // Text change without explicit cancel also rolls back cleanly instead of reusing stale context.
+    cm.speculative_prefill_asr_for(Some(103), "maybe we should");
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let outcome2 = cm
+        .handle_user_input(
+            "maybe we should watch a movie tonight",
+            UserInputOptions {
+                input_kind: wife_services::mind_loop::continuous_mind::InputKind::Voice,
+                voice: false,
+                ..Default::default()
+            },
+        )
+        .expect("changed text turn succeeds after rollback");
+    assert_eq!(outcome2.reply, "Yes, dinner is ready!\nCome sit down.");
+    let metrics = cm.speculative_prefill_metrics();
+    assert_eq!(metrics.reused, 1, "mismatched text must never reuse stale prefill");
+    assert!(metrics.rolled_back >= 2, "expected rollback count >= 2, got {metrics:?}");
+    assert_eq!(mind.db.events(Some(&["user"]), 0, 0.0, 10, None).len(), 2);
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
+    use wife_mind::brain::ReplySink;
+    use wife_services::outputs::voice::voice_out::{BackchannelDuckEnvelope, VoiceDuplexSpec};
+    use wife_services::senses::mic_voice::{
+        BackchannelDecision, BackchannelDuckConfig, BackchannelDuckGate, BackchannelFrameInput,
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mind, dir) = make_test_mind("arch8b_duck");
+    let bus = Bus::new();
+    let world = Arc::new(LiveWorld::new());
+    let brain = Arc::new(RecordingBrain::new(
+        r#"{"inner_thought":"continuing gently","voice":"Here is the rest of what I wanted to share."}"#,
+    ));
+    let sub = Arc::new(SubconsciousAttention::new(
+        Arc::clone(&world),
+        brain.clone(),
+        None,
+        None,
+    ));
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        speak_enabled: Arc::new(AtomicBool::new(true)),
+        rt_handle: rt.handle().clone(),
+    }));
+
+    // 1. Short low-energy backchannel (< 350 ms) engages -10 dB soft ducking and smoothly recovers
+    //    without triggering a hard barge-in interrupt.
+    let bc_cfg = BackchannelDuckConfig::default();
+    let mut gate = BackchannelDuckGate::default();
+    let mut env = BackchannelDuckEnvelope::new(16_000, VoiceDuplexSpec::global());
+    for _ in 0..6 {
+        let dec = gate.on_frame(
+            BackchannelFrameInput {
+                tts_active: true,
+                is_speaking: true,
+                speech_ended: false,
+                frame_ms: 32.0,
+                vad_prob: 0.80,
+                rms: 0.024,
+            },
+            &bc_cfg,
+        );
+        assert_eq!(dec, BackchannelDecision::SoftDuck);
+        voice_out.set_backchannel_duck(true);
+        let mut blk = vec![[1.0f32, 1.0f32]; 512];
+        env.apply_stereo(&mut blk, voice_out.is_backchannel_ducked());
+    }
+    assert!(
+        env.current_gain() < 0.36,
+        "backchannel soft ducking must reach ~-10 dB (~0.316), got {}",
+        env.current_gain()
+    );
+    let end_dec = gate.on_frame(
+        BackchannelFrameInput {
+            tts_active: true,
+            is_speaking: false,
+            speech_ended: true,
+            frame_ms: 32.0,
+            vad_prob: 0.04,
+            rms: 0.002,
+        },
+        &bc_cfg,
+    );
+    assert_eq!(end_dec, BackchannelDecision::FinishBackchannelReleaseDuck);
+    voice_out.set_backchannel_duck(false);
+    let mut recover = vec![[1.0f32, 1.0f32]; 16_000];
+    env.apply_stereo(&mut recover, voice_out.is_backchannel_ducked());
+    assert!(env.current_gain() > 0.98, "duck envelope must smoothly recover");
+
+    // 2. Genuine barge-in records interrupted thought cleanly and supports BeatMode::Continue.
+    let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
+    let tool_ctx = ToolContext::default();
+    let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
+    let cm = Arc::new(ContinuousMind::new(ContinuousMindConfig {
+        mind: Arc::clone(&mind),
+        brain: brain.clone(),
+        world: Arc::clone(&world),
+        subconscious: sub,
+        outputs,
+        voice_out: Arc::clone(&voice_out),
+        bus: bus.clone(),
+        tools,
+        tool_ctx,
+        rt_handle: rt.handle().clone(),
+    }));
+    cm.set_sync_post_turn(true);
+
+    let mut turn2 = wife_mind::brain::Turn::new("user", "what next");
+    turn2.input_is_text = false;
+    turn2.voice = true;
+    assert!(voice_out.begin(&turn2, &wife_mind::protocol::Control::default()));
+    voice_out.text(&turn2, "First clause heard.");
+    voice_out.set_follow_beat(turn2.id, 900, "Second clause held back!", None);
+    voice_out.set_backchannel_duck(true);
+    let _ = cm.interrupt_active_turn(None);
+    assert!(!voice_out.is_backchannel_ducked(), "true barge-in clears duck flag");
+
+    let pending = cm
+        .pending_interrupted_thought()
+        .expect("true barge-in must preserve unspoken continuation thought");
+    assert!(pending.unspoken_remainder.contains("Second clause held back"));
+    assert!(matches!(
+        world.get_slot(SlotId::InterruptedUnsaid, pending.recorded_at + 1.0),
+        Some(SlotValue::InterruptedUnsaid { words }) if words.contains("Second clause held back")
+    ));
+
+    let cont = cm
+        .continue_interrupted_thought(None)
+        .expect("continue_interrupted_thought succeeds")
+        .expect("continuation outcome returned");
+    assert_eq!(cont.reply, "Here is the rest of what I wanted to share.");
+    assert!(
+        cm.pending_interrupted_thought().is_none(),
+        "completed continuation clears pending interrupted thought"
+    );
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arch8c_short_first_packet_window_and_zonos3_cross_clause_bridge() {
+    use wife_infer::zonos3_tts::{
+        equal_power_crossfade_tail, Zonos3VoiceAssets, ZONOS3_BRIDGE_MAX_FRAMES,
+        ZONOS3_BRIDGE_MIN_FRAMES,
+    };
+    use wife_services::engines::tts_zonos::{TtsRequestPlanner, VoiceAssetMeta, ZonosRequestPlanInput};
+    use wife_services::outputs::voice::vocal_presets::ZonosPresetPlanner;
+    use wife_services::outputs::voice::voice_out::StreamingSplitter;
+
+    // 1. Short 10-16 char first-packet window on long unpunctuated opening; subsequent clauses stay long.
+    let mut sp = StreamingSplitter::for_lang("ja");
+    let text = "0123456789abcdefghijklmno_next_clause_continues_naturally_here.";
+    let first = sp.feed(text);
+    assert!(!first.is_empty());
+    let first_len = first[0].chars().count();
+    assert!(
+        (10..=16).contains(&first_len),
+        "first packet must tighten to 10..=16 chars, got {first_len} ({:?})",
+        first[0]
+    );
+    let mut all = first;
+    all.extend(sp.flush());
+    assert_eq!(all.concat(), text);
+
+    // 2. ZonosPresetPlanner configures cross-clause decode_context (12..=20 frames) & bridge session id.
+    let mut opts = TtsOptions::for_lang("ja", "general");
+    opts.utterance = Some(888);
+    let voice = Zonos3VoiceAssets {
+        speaker_mode: Some("reference".into()),
+        reference_codes: Some((vec![1i32; 24 * 10], 24)),
+        ..Default::default()
+    };
+    let req = ZonosPresetPlanner.build_request(ZonosRequestPlanInput {
+        text: "clause one",
+        opts: &opts,
+        seed: Some(11),
+        voice,
+        voice_revision: Some(Arc::new(())),
+        meta: &VoiceAssetMeta::default(),
+    });
+    assert!(req.decode_context);
+    let ctx_f = req.decode_context_frames.expect("decode_context_frames set");
+    assert!(
+        (ZONOS3_BRIDGE_MIN_FRAMES..=ZONOS3_BRIDGE_MAX_FRAMES).contains(&ctx_f),
+        "decode_context_frames must be in 12..=20, got {ctx_f}"
+    );
+    assert_eq!(req.bridge_session_id, Some(888));
+    assert_eq!(req.first_chunk_frames, Some(1));
+
+    // 3. Overlap crossfade removes cross-clause seam click.
+    let prev_tail = vec![0.4f32; 48];
+    let mut next_head = vec![-0.4f32; 96];
+    assert_eq!(equal_power_crossfade_tail(&prev_tail, &mut next_head), 48);
+    let max_jump = next_head[..49]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_jump < 0.05, "crossfade seam jump must be smooth, got {max_jump}");
+}
