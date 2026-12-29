@@ -7,6 +7,7 @@ pub fn generation_budget(requested: usize, occupied: usize, context: usize) -> u
     requested.min(RUNAWAY_MAX_TOKENS).min(context.saturating_sub(occupied))
 }
 
+pub mod arch7_seka;
 pub mod audio_llm_cpu;
 pub mod cloud;
 pub mod codec;
@@ -28,6 +29,24 @@ pub mod vram_guard;
 pub mod w4m;
 pub mod zonos3_tts;
 
+pub use arch7_seka::{
+    angular_norm_preserving_rotate_cpu, apply_cvec_v2_layer_steering_cpu, apply_seka_key_edit_cpu,
+    compute_bounded_surprise_prior_cpu, compute_dasc_layer_horizon,
+    compute_gcad_adaptive_angle_cpu, default_axis_gcad_config, load_memory_inception_binary,
+    load_seka_binary, load_w4cv_v2, memory_inception_positions, parse_memory_inception_bytes,
+    parse_seka_bytes, parse_w4cv_v2_bytes, rotate_memory_inception_keys_cpu,
+    serialize_memory_inception_bytes, serialize_seka_bytes, serialize_w4cv_v2_bytes,
+    GcadAxisConfig, GdnDeltaSConfig, GdnHorizonLayer, MemRopeCpuParams, MemoryAnchorMode,
+    MemoryInceptionBank, MemoryInceptionLayer, SekaBundle, SekaEditRange, SekaLayerSpec,
+    W4CvV2Bundle, W4CvV2Header, ANTI_ASSISTANT_AXIS, DEFAULT_GCAD_CROP_COS_MAX,
+    DEFAULT_GCAD_CROP_COS_MIN, DEFAULT_GCAD_MAX_ANGLE_RAD, DEFAULT_GCAD_MAX_DELTA_RATIO,
+    GATE_MODE_ABOVE_COS, GATE_MODE_ALWAYS, GATE_MODE_BELOW_COS, JA_LOCK_AXIS,
+    MEM_INCEPTION_FLAG_NEAR_QUERY, MEM_INCEPTION_FORMAT_VERSION, MEM_INCEPTION_MAGIC,
+    MEM_INCEPTION_MAX_BYTES, SEKA_FORMAT_VERSION, SEKA_MAGIC, STEERING_MODE_ANGULAR_GCAD,
+    STEERING_MODE_LINEAR, W4CV_FLAG_ANGULAR_ROTATION, W4CV_FLAG_GCAD_CROPPING,
+    W4CV_FLAG_HAS_ANTI_ASSISTANT, W4CV_FLAG_HAS_AXIS_META, W4CV_FLAG_HAS_JA_LOCK,
+    W4CV_V1_CONTAINER_VERSION, W4CV_V2_CONTAINER_VERSION, W4CV_V2_SCHEMA_VERSION,
+};
 pub use audio_llm_cpu::{
     AudioLlmArch, AudioMelExtractor, AudioPcmRing, GgufLoraAdapter, NativeCpuAudioLlm,
 };

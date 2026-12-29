@@ -967,7 +967,11 @@ __global__ void qsa_fa2_prefill_causal_f16_kernel(
     int m,
     int nh,
     int nk,
-    int d
+    int d,
+    const float* __restrict__ mem_k_rot,
+    const float* __restrict__ mem_v,
+    int mem_num_slots,
+    float mem_log2_scale
 ) {
     const int h = blockIdx.x;
     const int q_base = blockIdx.y * BM;
@@ -1070,6 +1074,32 @@ __global__ void qsa_fa2_prefill_causal_f16_kernel(
         __syncthreads();
     }
 
+    if (q_valid && mem_num_slots > 0 && mem_k_rot != nullptr && mem_v != nullptr) {
+        for (int ms = 0; ms < mem_num_slots; ++ms) {
+            const size_t moff = (static_cast<size_t>(kvh) * mem_num_slots + ms) * d;
+            const float2* km2 = reinterpret_cast<const float2*>(mem_k_rot + moff);
+            float dot = 0.0f;
+            for (int j2 = lane; j2 < d2; j2 += 32) {
+                float2 kv = __ldg(&km2[j2]);
+                float2 qv = q_reg2[j2 >> 5];
+                dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, dot));
+            }
+            const float sc = warp_reduce_sum(dot) * scale_log2 + mem_log2_scale;
+            const float next = fmaxf(peak, sc);
+            const float alpha = (peak == -FLT_MAX) ? 0.0f : exp2f(peak - next);
+            const float beta = exp2f(sc - next);
+            sum = sum * alpha + beta;
+            const float2* vm2 = reinterpret_cast<const float2*>(mem_v + moff);
+            for (int j2 = lane; j2 < d2; j2 += 32) {
+                float2 vv = __ldg(&vm2[j2]);
+                float2& a = acc2[j2 >> 5];
+                a.x = fmaf(a.x, alpha, beta * vv.x);
+                a.y = fmaf(a.y, alpha, beta * vv.y);
+            }
+            peak = next;
+        }
+    }
+
     if (q_valid) {
         const float2* gr2 = reinterpret_cast<const float2*>(q_all + (static_cast<size_t>(ti) * nh + h) * 2 * d + d);
         float2* dst2 = reinterpret_cast<float2*>(ctx_all + (static_cast<size_t>(ti) * nh + h) * d);
@@ -1085,13 +1115,15 @@ __global__ void qsa_fa2_prefill_causal_f16_kernel(
 // Sparse fallback index_scores/select_blocks/sparse_context for ultra-long prefill (> budget).
 __global__ void qsa_index_scores_tc_kernel(
     const float* iq, const __half* pool, float* scores,
-    int pos, int ni, int di, int ratio, int keep, int stride
+    int pos, int ni, int di, int ratio, int keep, int stride,
+    const float* gdn_block_drift, float deltas_weight_cap, float deltas_inv_scale
 ) {
     const int row = blockIdx.y;
     iq += static_cast<size_t>(row) * (ni + 1) * di;
     scores += static_cast<size_t>(row) * stride;
     int n = (pos + row + 1) / ratio;
     if (n <= keep) return;
+    const bool use_prior = (gdn_block_drift != nullptr) && (deltas_weight_cap > 0.0f);
     int lane = threadIdx.x & 31;
     for (int b = blockIdx.x * 8 + (threadIdx.x >> 5); b < n; b += gridDim.x * 8) {
         float score = 0.0f;
@@ -1102,16 +1134,24 @@ __global__ void qsa_index_scores_tc_kernel(
             }
             score += fmaxf(0.0f, warp_reduce_sum(dot));
         }
-        if (lane == 0) scores[b] = score * rsqrtf(static_cast<float>(di));
+        if (lane == 0) {
+            float sc = score * rsqrtf(static_cast<float>(di));
+            if (use_prior) {
+                sc += deltas_weight_cap * tanhf(fmaxf(__ldg(&gdn_block_drift[b]), 0.0f) * deltas_inv_scale);
+            }
+            scores[b] = sc;
+        }
     }
 }
 
-__global__ void qsa_select_blocks_tc_kernel(const float* scores, int* ids, int pos, int ratio, int keep, int stride) {
+__global__ void qsa_select_blocks_tc_kernel(
+    const float* scores, int* ids, int pos, int ratio, int keep, int stride, int pin_blocks
+) {
     const int row = blockIdx.x;
     scores += static_cast<size_t>(row) * stride;
     ids += static_cast<size_t>(row) * keep;
     int n = (pos + row + 1) / ratio;
-    select_qsa_blocks_256(scores, ids, n, keep);
+    select_qsa_blocks_256_pinned(scores, ids, n, keep, pin_blocks);
 }
 
 // Cache the query in registers and load two independent K rows together.
@@ -1120,7 +1160,8 @@ __global__ void qsa_select_blocks_tc_kernel(const float* scores, int* ids, int p
 template<int HeadDim>
 __global__ void qsa_sparse_context_tc_kernel(
     const float* q, __half* const* rows, int layer, const int* ids,
-    float* ctx, int pos, int nh, int nk, int dim, int ratio, int keep
+    float* ctx, int pos, int nh, int nk, int dim, int ratio, int keep,
+    const float* mem_k_rot, const float* mem_v, int mem_num_slots, float mem_log_scale
 ) {
     // The runtime scale retains the original rsqrtf rounding. Only
     // specialize the number of lanes, never the floating-point scale.
@@ -1179,6 +1220,30 @@ __global__ void qsa_sparse_context_tc_kernel(
             for (int j = 0; j < Groups; ++j) {
                 if (HeadDim != 0 || j * 32 + lane < dim) {
                     acc[j] = fmaf(beta, __half2float(__ldg(values + j * 32 + lane)), acc[j] * alpha);
+                }
+            }
+            peak = next;
+        }
+    }
+    if (mem_num_slots > 0 && mem_k_rot != nullptr && mem_v != nullptr) {
+        for (int ms = 0; ms < mem_num_slots; ++ms) {
+            const size_t moff = (static_cast<size_t>(kvh) * mem_num_slots + ms) * width;
+            float dot = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Groups; ++j) {
+                if (HeadDim != 0 || j * 32 + lane < dim) {
+                    dot = fmaf(query[j], __ldg(mem_k_rot + moff + j * 32 + lane), dot);
+                }
+            }
+            const float score = warp_reduce_sum(dot) * scale + mem_log_scale;
+            const float next = fmaxf(peak, score);
+            const float alpha = (peak == -FLT_MAX) ? 0.0f : expf(peak - next);
+            const float beta = expf(score - next);
+            sum = sum * alpha + beta;
+#pragma unroll
+            for (int j = 0; j < Groups; ++j) {
+                if (HeadDim != 0 || j * 32 + lane < dim) {
+                    acc[j] = fmaf(beta, __ldg(mem_v + moff + j * 32 + lane), acc[j] * alpha);
                 }
             }
             peak = next;
@@ -1814,6 +1879,78 @@ int qwen4_tc_gdn_prefill(
     return rc ? rc : check_cuda_tc(cudaGetLastError());
 }
 
+int qwen4_batch_sparse_qsa_arch7(
+    float* q_all, float* k_all, float* v_all, float* iq_all, float* ctx_all,
+    const float* q_norm, const float* k_norm, const float* idx_q_norm, const float* idx_k_norm,
+    __half* const* kv_rows, int layer, float* raw_idx_k_tail, __half* pooled_k_cache,
+    float* raw_keys, float* scores, int* ids,
+    int m, int seq_pos_base, int rope_pos_base,
+    int n_heads, int n_kv_heads, int head_dim, int idx_heads, int idx_dim,
+    int compress_ratio, int keep, int rotary_dim, float theta, int sec_h, int sec_w,
+    float eps, const Qwen4Arch7QsaOpts* arch7, cudaStream_t stream
+) {
+    if (!scores || !ids || !raw_keys) return static_cast<int>(cudaErrorInvalidValue);
+    const int stride = (seq_pos_base + m) / compress_ratio;
+    qsa_prepare_heads_batch_kernel<<<dim3(n_heads + n_kv_heads + idx_heads + 1, m), 128, 0, stream>>>(
+        q_all, k_all, v_all, iq_all, raw_keys, q_norm, k_norm, idx_q_norm, kv_rows, layer,
+        seq_pos_base, rope_pos_base, n_heads, n_kv_heads, head_dim, idx_heads, idx_dim,
+        rotary_dim, theta, sec_h, sec_w, eps
+    );
+    if (arch7 != nullptr && arch7->seka_prefix_tokens > seq_pos_base) {
+        Qwen4SekaEditParams sep{};
+        sep.layer = layer;
+        sep.seq_pos_base = seq_pos_base;
+        sep.m_tokens = m;
+        sep.prefix_tokens = arch7->seka_prefix_tokens;
+        sep.n_kv_heads = n_kv_heads;
+        sep.head_dim = head_dim;
+        sep.rank_pos = arch7->seka_rank_pos;
+        sep.rank_neg = arch7->seka_rank_neg;
+        int src = qwen4_seka_edit_kv_rows_f16(
+            kv_rows, arch7->seka_u_pos, arch7->seka_u_neg,
+            arch7->seka_gain_pos, arch7->seka_gain_neg, sep, stream
+        );
+        if (src) return src;
+    }
+    qsa_pool_k_batch_kernel<<<dim3(1, (m + compress_ratio - 1) / compress_ratio), 128, 0, stream>>>(
+        raw_keys, idx_k_norm, raw_idx_k_tail, pooled_k_cache,
+        m, seq_pos_base, rope_pos_base, idx_dim, compress_ratio, rotary_dim, theta, sec_h, sec_w, eps
+    );
+    const float* gdn_drift = arch7 ? arch7->gdn_block_drift : nullptr;
+    const float deltas_wcap = arch7 ? arch7->deltas_weight_cap : 0.0f;
+    const float deltas_invs = arch7 ? arch7->deltas_inv_scale : 1.0f;
+    const int pin_blocks = arch7 ? arch7->pin_prefix_blocks : 0;
+    const int mem_slots = (arch7 && arch7->mem_num_slots > 0 && arch7->mem_k_virt_rot && arch7->mem_v_slots)
+        ? arch7->mem_num_slots : 0;
+    const float* mem_k = mem_slots > 0 ? arch7->mem_k_virt_rot : nullptr;
+    const float* mem_v = mem_slots > 0 ? arch7->mem_v_slots : nullptr;
+    const float mem_log_scale = (mem_slots > 0 && arch7->mem_attn_scale > 0.0f) ? logf(arch7->mem_attn_scale) : 0.0f;
+
+    const int grid_x = min(64, (stride + 7) / 8);
+    qsa_index_scores_tc_kernel<<<dim3(grid_x, m), 256, 0, stream>>>(
+        iq_all, pooled_k_cache, scores, seq_pos_base, idx_heads, idx_dim, compress_ratio, keep, stride,
+        gdn_drift, deltas_wcap, deltas_invs
+    );
+    qsa_select_blocks_tc_kernel<<<m, 256, 0, stream>>>(
+        scores, ids, seq_pos_base, compress_ratio, keep, stride, pin_blocks
+    );
+    const dim3 queries((n_heads + 3) / 4, m);
+    if (head_dim == 256) {
+        qsa_sparse_context_tc_kernel<256><<<queries, 128, 0, stream>>>(
+            q_all, kv_rows, layer, ids, ctx_all, seq_pos_base, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+            mem_k, mem_v, mem_slots, mem_log_scale);
+    } else if (head_dim == 128) {
+        qsa_sparse_context_tc_kernel<128><<<queries, 128, 0, stream>>>(
+            q_all, kv_rows, layer, ids, ctx_all, seq_pos_base, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+            mem_k, mem_v, mem_slots, mem_log_scale);
+    } else {
+        qsa_sparse_context_tc_kernel<0><<<queries, 128, 0, stream>>>(
+            q_all, kv_rows, layer, ids, ctx_all, seq_pos_base, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+            mem_k, mem_v, mem_slots, mem_log_scale);
+    }
+    return check_cuda_tc(cudaGetLastError());
+}
+
 int qwen4_batch_sparse_qsa(
     float* q_all, float* k_all, float* v_all, float* iq_all, float* ctx_all,
     const float* q_norm, const float* k_norm, const float* idx_q_norm, const float* idx_k_norm,
@@ -1824,38 +1961,138 @@ int qwen4_batch_sparse_qsa(
     int compress_ratio, int keep, int rotary_dim, float theta, int sec_h, int sec_w,
     float eps, cudaStream_t stream
 ) {
-    if (!scores || !ids || !raw_keys) return static_cast<int>(cudaErrorInvalidValue);
-    const int stride = (seq_pos_base + m) / compress_ratio;
-    qsa_prepare_heads_batch_kernel<<<dim3(n_heads + n_kv_heads + idx_heads + 1, m), 128, 0, stream>>>(
-        q_all, k_all, v_all, iq_all, raw_keys, q_norm, k_norm, idx_q_norm, kv_rows, layer,
-        seq_pos_base, rope_pos_base, n_heads, n_kv_heads, head_dim, idx_heads, idx_dim,
-        rotary_dim, theta, sec_h, sec_w, eps
+    return qwen4_batch_sparse_qsa_arch7(
+        q_all, k_all, v_all, iq_all, ctx_all, q_norm, k_norm, idx_q_norm, idx_k_norm,
+        kv_rows, layer, raw_idx_k_tail, pooled_k_cache, raw_keys, scores, ids,
+        m, seq_pos_base, rope_pos_base, n_heads, n_kv_heads, head_dim, idx_heads, idx_dim,
+        compress_ratio, keep, rotary_dim, theta, sec_h, sec_w, eps, nullptr, stream
     );
-    qsa_pool_k_batch_kernel<<<dim3(1, (m + compress_ratio - 1) / compress_ratio), 128, 0, stream>>>(
-        raw_keys, idx_k_norm, raw_idx_k_tail, pooled_k_cache,
-        m, seq_pos_base, rope_pos_base, idx_dim, compress_ratio, rotary_dim, theta, sec_h, sec_w, eps
-    );
-    // Each query owns a score and top-block slice. The causal prefix ends
-    // at its own position, even in a chunk straddling the sparse threshold.
-    const int grid_x = min(64, (stride + 7) / 8);
-    qsa_index_scores_tc_kernel<<<dim3(grid_x, m), 256, 0, stream>>>(
-        iq_all, pooled_k_cache, scores, seq_pos_base, idx_heads, idx_dim, compress_ratio, keep, stride
-    );
-    qsa_select_blocks_tc_kernel<<<m, 256, 0, stream>>>(
-        scores, ids, seq_pos_base, compress_ratio, keep, stride
-    );
-    const dim3 queries((n_heads + 3) / 4, m);
-    if (head_dim == 256) {
-        qsa_sparse_context_tc_kernel<256><<<queries, 128, 0, stream>>>(
-            q_all, kv_rows, layer, ids, ctx_all, seq_pos_base, n_heads, n_kv_heads, head_dim, compress_ratio, keep);
-    } else if (head_dim == 128) {
-        qsa_sparse_context_tc_kernel<128><<<queries, 128, 0, stream>>>(
-            q_all, kv_rows, layer, ids, ctx_all, seq_pos_base, n_heads, n_kv_heads, head_dim, compress_ratio, keep);
-    } else {
-        qsa_sparse_context_tc_kernel<0><<<queries, 128, 0, stream>>>(
-            q_all, kv_rows, layer, ids, ctx_all, seq_pos_base, n_heads, n_kv_heads, head_dim, compress_ratio, keep);
+}
+
+int qwen4_tc_qsa_prefill_fa2_arch7(
+    Qwen4TcWorkspace tc,
+    const float* x,
+    int seq_pos_base,
+    int rope_pos_base,
+    const void* w_q, int q_q6,
+    const void* w_k, int k_q6,
+    const void* w_v, int v_q6,
+    const void* w_o, int o_q6,
+    const float* q_norm,
+    const float* k_norm,
+    const __half* idx_qk_proj_f16,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    __half* const* kv_rows,
+    int layer,
+    float* raw_idx_k_tail,
+    __half* pooled_k_cache,
+    float* y_out,
+    float* workspace,
+    int m,
+    int max_seq,
+    int hidden,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int budget,
+    int rotary_dim,
+    float theta,
+    int sec_h,
+    int sec_w,
+    float eps,
+    const Qwen4Arch7QsaOpts* arch7,
+    cudaStream_t stream
+) {
+    if (m <= 0) return 0;
+    if (idx_dim <= 0 || idx_dim > 256 || head_dim <= 0 || head_dim > 256 ||
+        rotary_dim > idx_dim || rotary_dim > head_dim || compress_ratio <= 0 ||
+        budget < compress_ratio || n_kv_heads <= 0 || n_heads % n_kv_heads) {
+        return static_cast<int>(cudaErrorInvalidValue);
     }
-    return check_cuda_tc(cudaGetLastError());
+    const int qd = n_heads * head_dim;
+    const int kd = n_kv_heads * head_dim;
+    const int id = (idx_heads + 1) * idx_dim;
+    const int keep = budget / compress_ratio;
+    float* q_all = workspace;
+    float* k_all = q_all + static_cast<size_t>(m) * 2 * qd;
+    float* v_all = k_all + static_cast<size_t>(m) * kd;
+    float* iq_all = v_all + static_cast<size_t>(m) * kd;
+    float* ctx_all = iq_all + static_cast<size_t>(m) * id;
+
+    int rc = qwen4_tc_f32_to_f16(x, tc.x_f16_scratch, static_cast<size_t>(m) * hidden, stream);
+    if (rc) return rc;
+    auto proj_x = [&](const void* w, int is_q6, float* dst, int rows) -> int {
+        if (is_q6) return qwen4_tc_q6k_gemm_from_f16x(tc, static_cast<const uint8_t*>(w), tc.x_f16_scratch, dst, m, hidden, rows, 1.0f, 0.0f, rows, stream);
+        return qwen4_linear_f32(x, static_cast<const float*>(w), dst, m, hidden, rows, stream);
+    };
+    rc = proj_x(w_q, q_q6, q_all, 2 * qd);
+    if (!rc) rc = proj_x(w_k, k_q6, k_all, kd);
+    if (!rc) rc = proj_x(w_v, v_q6, v_all, kd);
+    if (!rc) rc = qwen4_tc_f16_gemm(tc.cublas_handle, tc.x_f16_scratch, idx_qk_proj_f16, iq_all, m, hidden, id, 1.0f, 0.0f, id, stream);
+    if (rc) return rc;
+
+    const int end_pos = seq_pos_base + m;
+    if (end_pos / compress_ratio > keep) {
+        rc = qwen4_batch_sparse_qsa_arch7(
+            q_all, k_all, v_all, iq_all, ctx_all, q_norm, k_norm, idx_q_norm, idx_k_norm,
+            kv_rows, layer, raw_idx_k_tail, pooled_k_cache, tc.qsa_ik_raw, tc.qsa_scores, tc.qsa_ids,
+            m, seq_pos_base, rope_pos_base, n_heads, n_kv_heads, head_dim, idx_heads, idx_dim,
+            compress_ratio, keep, rotary_dim, theta, sec_h, sec_w, eps, arch7, stream
+        );
+        if (rc) return rc;
+    } else {
+        qsa_prepare_heads_batch_kernel<<<dim3(n_heads + n_kv_heads + idx_heads + 1, m), 128, 0, stream>>>(
+            q_all, k_all, v_all, iq_all, tc.qsa_ik_raw,
+            q_norm, k_norm, idx_q_norm, kv_rows, layer,
+            seq_pos_base, rope_pos_base,
+            n_heads, n_kv_heads, head_dim, idx_heads, idx_dim,
+            rotary_dim, theta, sec_h, sec_w, eps
+        );
+        if (arch7 != nullptr && arch7->seka_prefix_tokens > seq_pos_base) {
+            Qwen4SekaEditParams sep{};
+            sep.layer = layer;
+            sep.seq_pos_base = seq_pos_base;
+            sep.m_tokens = m;
+            sep.prefix_tokens = arch7->seka_prefix_tokens;
+            sep.n_kv_heads = n_kv_heads;
+            sep.head_dim = head_dim;
+            sep.rank_pos = arch7->seka_rank_pos;
+            sep.rank_neg = arch7->seka_rank_neg;
+            rc = qwen4_seka_edit_kv_rows_f16(
+                kv_rows, arch7->seka_u_pos, arch7->seka_u_neg,
+                arch7->seka_gain_pos, arch7->seka_gain_neg, sep, stream
+            );
+            if (rc) return rc;
+        }
+        qsa_pool_k_batch_kernel<<<dim3(1, (m + compress_ratio - 1) / compress_ratio), 128, 0, stream>>>(
+            tc.qsa_ik_raw, idx_k_norm, raw_idx_k_tail, pooled_k_cache,
+            m, seq_pos_base, rope_pos_base,
+            idx_dim, compress_ratio, rotary_dim, theta, sec_h, sec_w, eps
+        );
+        const int mem_slots = (arch7 && arch7->mem_num_slots > 0 && arch7->mem_k_virt_rot && arch7->mem_v_slots)
+            ? arch7->mem_num_slots : 0;
+        const float* mem_k = mem_slots > 0 ? arch7->mem_k_virt_rot : nullptr;
+        const float* mem_v = mem_slots > 0 ? arch7->mem_v_slots : nullptr;
+        const float mem_log2_scale = (mem_slots > 0 && arch7->mem_attn_scale > 0.0f) ? log2f(arch7->mem_attn_scale) : 0.0f;
+        constexpr int BM = 8;
+        constexpr int BC = 16;
+        dim3 g_fa(n_heads, (m + BM - 1) / BM);
+        qsa_fa2_prefill_causal_f16_kernel<BM, BC, 256><<<g_fa, BM * 32, 0, stream>>>(
+            q_all, kv_rows, layer, ctx_all, seq_pos_base, m, n_heads, n_kv_heads, head_dim,
+            mem_k, mem_v, mem_slots, mem_log2_scale
+        );
+    }
+
+    if (o_q6) {
+        rc = qwen4_tc_q6k_gemm(tc, static_cast<const uint8_t*>(w_o), ctx_all, y_out, m, qd, hidden, 1.0f, 0.0f, hidden, stream);
+    } else {
+        rc = qwen4_linear_f32(ctx_all, static_cast<const float*>(w_o), y_out, m, qd, hidden, stream);
+    }
+    return rc ? rc : check_cuda_tc(cudaGetLastError());
 }
 
 int qwen4_tc_qsa_prefill_fa2(
@@ -1895,72 +2132,13 @@ int qwen4_tc_qsa_prefill_fa2(
     float eps,
     cudaStream_t stream
 ) {
-    if (m <= 0) return 0;
-    if (idx_dim <= 0 || idx_dim > 256 || head_dim <= 0 || head_dim > 256 ||
-        rotary_dim > idx_dim || rotary_dim > head_dim || compress_ratio <= 0 ||
-        budget < compress_ratio || n_kv_heads <= 0 || n_heads % n_kv_heads) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    const int qd = n_heads * head_dim;
-    const int kd = n_kv_heads * head_dim;
-    const int id = (idx_heads + 1) * idx_dim;
-    const int keep = budget / compress_ratio;
-    float* q_all = workspace;
-    float* k_all = q_all + static_cast<size_t>(m) * 2 * qd;
-    float* v_all = k_all + static_cast<size_t>(m) * kd;
-    float* iq_all = v_all + static_cast<size_t>(m) * kd;
-    float* ctx_all = iq_all + static_cast<size_t>(m) * id;
-
-    // 1. Convert x -> FP16 once, share across Q, K, V, and native FP16 idx_qk_proj!
-    int rc = qwen4_tc_f32_to_f16(x, tc.x_f16_scratch, static_cast<size_t>(m) * hidden, stream);
-    if (rc) return rc;
-    auto proj_x = [&](const void* w, int is_q6, float* dst, int rows) -> int {
-        if (is_q6) return qwen4_tc_q6k_gemm_from_f16x(tc, static_cast<const uint8_t*>(w), tc.x_f16_scratch, dst, m, hidden, rows, 1.0f, 0.0f, rows, stream);
-        return qwen4_linear_f32(x, static_cast<const float*>(w), dst, m, hidden, rows, stream);
-    };
-    rc = proj_x(w_q, q_q6, q_all, 2 * qd);
-    if (!rc) rc = proj_x(w_k, k_q6, k_all, kd);
-    if (!rc) rc = proj_x(w_v, v_q6, v_all, kd);
-    if (!rc) rc = qwen4_tc_f16_gemm(tc.cublas_handle, tc.x_f16_scratch, idx_qk_proj_f16, iq_all, m, hidden, id, 1.0f, 0.0f, id, stream);
-    if (rc) return rc;
-
-    const int end_pos = seq_pos_base + m;
-    if (end_pos / compress_ratio > keep) {
-        rc = qwen4_batch_sparse_qsa(
-            q_all, k_all, v_all, iq_all, ctx_all, q_norm, k_norm, idx_q_norm, idx_k_norm,
-            kv_rows, layer, raw_idx_k_tail, pooled_k_cache, tc.qsa_ik_raw, tc.qsa_scores, tc.qsa_ids,
-            m, seq_pos_base, rope_pos_base, n_heads, n_kv_heads, head_dim, idx_heads, idx_dim,
-            compress_ratio, keep, rotary_dim, theta, sec_h, sec_w, eps, stream
-        );
-        if (rc) return rc;
-    } else {
-        qsa_prepare_heads_batch_kernel<<<dim3(n_heads + n_kv_heads + idx_heads + 1, m), 128, 0, stream>>>(
-            q_all, k_all, v_all, iq_all, tc.qsa_ik_raw,
-            q_norm, k_norm, idx_q_norm, kv_rows, layer,
-            seq_pos_base, rope_pos_base,
-            n_heads, n_kv_heads, head_dim, idx_heads, idx_dim,
-            rotary_dim, theta, sec_h, sec_w, eps
-        );
-        qsa_pool_k_batch_kernel<<<dim3(1, (m + compress_ratio - 1) / compress_ratio), 128, 0, stream>>>(
-            tc.qsa_ik_raw, idx_k_norm, raw_idx_k_tail, pooled_k_cache,
-            m, seq_pos_base, rope_pos_base,
-            idx_dim, compress_ratio, rotary_dim, theta, sec_h, sec_w, eps
-        );
-        constexpr int BM = 8;
-        constexpr int BC = 16;
-        dim3 g_fa(n_heads, (m + BM - 1) / BM);
-        qsa_fa2_prefill_causal_f16_kernel<BM, BC, 256><<<g_fa, BM * 32, 0, stream>>>(
-            q_all, kv_rows, layer, ctx_all, seq_pos_base, m, n_heads, n_kv_heads, head_dim
-        );
-    }
-
-    // 4. Output projection via Tensor Core.
-    if (o_q6) {
-        rc = qwen4_tc_q6k_gemm(tc, static_cast<const uint8_t*>(w_o), ctx_all, y_out, m, qd, hidden, 1.0f, 0.0f, hidden, stream);
-    } else {
-        rc = qwen4_linear_f32(ctx_all, static_cast<const float*>(w_o), y_out, m, qd, hidden, stream);
-    }
-    return rc ? rc : check_cuda_tc(cudaGetLastError());
+    return qwen4_tc_qsa_prefill_fa2_arch7(
+        tc, x, seq_pos_base, rope_pos_base, w_q, q_q6, w_k, k_q6, w_v, v_q6, w_o, o_q6,
+        q_norm, k_norm, idx_qk_proj_f16, idx_q_norm, idx_k_norm, kv_rows, layer, raw_idx_k_tail,
+        pooled_k_cache, y_out, workspace, m, max_seq, hidden, n_heads, n_kv_heads, head_dim,
+        idx_heads, idx_dim, compress_ratio, budget, rotary_dim, theta, sec_h, sec_w, eps,
+        nullptr, stream
+    );
 }
 
 }  // extern "C"

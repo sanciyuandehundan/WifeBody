@@ -504,5 +504,48 @@ mod tests {
         assert!(spec.habituation.decay_k > 0.0);
         assert_eq!(spec.epoch.daily_soft_watermark, 72_000);
         assert_eq!(spec.slots.steps_large_band, 1000);
+        assert!((spec.living_memory.assoc_step - 0.22).abs() < 1e-9);
+        assert_eq!(spec.living_memory.hot_index_max_episodes, 24);
+    }
+
+    #[test]
+    fn runtime_spec_toml_declares_all_living_memory_keys() {
+        let parsed = parse_flat_toml(DEFAULT_SPEC_TOML);
+        let required = [
+            "living_memory.assoc_step",
+            "living_memory.assoc_max_weight",
+            "living_memory.assoc_half_life_secs",
+            "living_memory.assoc_ppr_floor",
+            "living_memory.assoc_hop_boost_max",
+            "living_memory.assoc_prune_min_weight",
+            "living_memory.assoc_max_co_recall_ids",
+            "living_memory.salience_step",
+            "living_memory.salience_max_boost",
+            "living_memory.salience_half_life_secs",
+            "living_memory.surprise_eta",
+            "living_memory.surprise_ema_beta",
+            "living_memory.surprise_momentum_half_life_secs",
+            "living_memory.surprise_high_threshold",
+            "living_memory.surprise_habituation_threshold",
+            "living_memory.surprise_inflection_emotion_floor",
+            "living_memory.surprise_duplicate_cosine_floor",
+            "living_memory.surprise_protected_retention_min",
+            "living_memory.surprise_protected_retention_max",
+            "living_memory.surprise_habituated_retention_min",
+            "living_memory.surprise_dishabituation_gain",
+            "living_memory.hot_index_max_threads",
+            "living_memory.hot_index_max_episodes",
+            "living_memory.hot_index_max_anchors",
+            "living_memory.hot_index_max_attitudes",
+            "living_memory.hot_index_max_profiles",
+            "living_memory.hot_index_default_limit",
+            "living_memory.hot_index_max_anchor_neighbors",
+        ];
+        for key in required {
+            assert!(
+                parsed.contains_key(key),
+                "missing declarative key in resources/runtime_spec.toml: {key}"
+            );
+        }
     }
 }

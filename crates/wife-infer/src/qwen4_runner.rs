@@ -858,20 +858,24 @@ pub(crate) fn read_vision_layers(
 
 #[cfg(not(cpu_only))]
 use crate::cuda_ffi::{
-    check_rt, qwen4_any_codec_moe_fused_ws, qwen4_argmax_rows_f32, qwen4_deltanet_step_f32state_ws,
-    qwen4_embed_broadcast_hc_step_f32, qwen4_embed_lookup_f32, qwen4_fixed_moe_fused_m2_union_ws,
-    qwen4_fixed_slab_bytes, qwen4_fuse_steer_step_f16, qwen4_gdn_core_d128_q8,
-    qwen4_gdn_core_d128_q8_m2_snap, qwen4_gdn_qkvzab_proj_q8,
+    check_rt, qwen4_any_codec_moe_fused_ws, qwen4_argmax_rows_f32, qwen4_cvec_v2_angular_steer_f32,
+    qwen4_deltanet_step_f32state_ws, qwen4_embed_broadcast_hc_step_f32, qwen4_embed_lookup_f32,
+    qwen4_fixed_moe_fused_m2_union_ws, qwen4_fixed_slab_bytes, qwen4_fuse_steer_step_f16,
+    qwen4_gdn_accum_drift_f32, qwen4_gdn_core_d128_q8, qwen4_gdn_core_d128_q8_m2_snap,
+    qwen4_gdn_pool_block_drift_f32, qwen4_gdn_qkvzab_proj_q8, qwen4_gdn_state_frob_norm_f32,
     qwen4_hc_combine_and_pre_mix_q6k_q8_ws, qwen4_hc_combine_steer_step_f32,
     qwen4_hc_pre_mix_q6k_ws, qwen4_mtp_eh_proj_f32, qwen4_ple_dequant_staged_q8_0_f32,
     qwen4_ple_layer1_q6k_ws, qwen4_ple_layer1_q6k_ws_m2_snap, qwen4_project,
-    qwen4_q6k_gemv_from_q8, qwen4_qsa_prefill_kv_f16_fast, qwen4_qsa_step_kv_f16_fast,
-    qwen4_qsa_step_kv_f16_fast_m2_snap, qwen4_router_step_top8_ws, qwen4_shared_expert_proj_add_ws,
-    qwen4_tc_gdn_prefill,
+    qwen4_q6k_gemv_from_q8, qwen4_qsa_prefill_kv_f16_fast, qwen4_qsa_prefill_kv_f16_fast_arch7,
+    qwen4_qsa_step_kv_f16_fast, qwen4_qsa_step_kv_f16_fast_arch7,
+    qwen4_qsa_step_kv_f16_fast_m2_snap, qwen4_qsa_step_kv_f16_fast_m2_snap_arch7,
+    qwen4_router_step_top8_ws, qwen4_shared_expert_proj_add_ws, qwen4_tc_gdn_prefill,
     qwen4_tc_grouped_moe_fixed, qwen4_tc_hc_combine_and_pre_mix, qwen4_tc_qsa_prefill_fa2,
+    qwen4_tc_qsa_prefill_fa2_arch7,
     qwen4_tc_router_top8, qwen4_unpack_huff_to_fixed_batch, CublasHandle, CudaGraphExec,
-    CudaStream, DeviceBuffer, PinnedMappedBuffer, UploadSlot, Qwen4ProjectionSlot, Qwen4MoeWorkspace,
-    Qwen4Projection, Qwen4StepParams, Qwen4TcWorkspace, QWEN4_TC_W_F16_ELEMS,
+    CudaStream, DeviceBuffer, PinnedMappedBuffer, Qwen4CvecV2SteerParams, Qwen4GdnDriftParams,
+    Qwen4MoeWorkspace, Qwen4Projection, Qwen4ProjectionSlot, Qwen4StepParams, Qwen4TcWorkspace,
+    UploadSlot, QWEN4_TC_W_F16_ELEMS,
 };
 #[cfg(not(cpu_only))]
 use crate::dma_pipeline::{DmaFeederStats, PleMmapSource, PleStagingRing, PLE_PREFILL_SLOT_BYTES};
@@ -1821,6 +1825,23 @@ pub use priming::PrimedPrefix;
 mod telemetry;
 
 #[cfg(not(cpu_only))]
+struct GdnDriftBuffers {
+    conv_out: *const f32,
+    o_raw: *const f32,
+    a: *const f32,
+    b: *const f32,
+    m: i32,
+}
+
+#[cfg(not(cpu_only))]
+struct QsaPoolOpts {
+    sp_ptr: *const Qwen4StepParams,
+    seq_pos_base: i32,
+    m: i32,
+    use_m2_snap: bool,
+}
+
+#[cfg(not(cpu_only))]
 pub struct Qwen4GpuRunner {
     telemetry: telemetry::TelemetryBuffer,
     prefill_workspace: PrefillWorkspace,
@@ -1913,6 +1934,8 @@ pub struct Qwen4GpuRunner {
     // Control vectors (.w4cv): [17, 16, hidden] FP16
     d_cvec_f16: Option<DeviceBuffer<u16>>,
     d_cvec_deltas: DeviceBuffer<f32>,
+    // Opt-in Arch-7 runtime state (SEKA, QSA L1 pin, GDN DeltaS, Memory Inception, .w4cv v2)
+    arch7: crate::arch7_seka::Arch7RuntimeState,
     adapters:Vec<HashMap<String,AdapterMatrix>>,
     lora_ranks:Vec<i32>,
     // Persistent recurrent & KV states
@@ -2842,6 +2865,7 @@ impl Qwen4GpuRunner {
             d_routed_scale,
             d_cvec_f16,
             d_cvec_deltas,
+            arch7: crate::arch7_seka::Arch7RuntimeState::default(),
             adapters,
             lora_ranks,
             gdn_states,
@@ -4454,6 +4478,221 @@ impl Qwen4GpuRunner {
         Ok(())
     }
 
+    fn invalidate_all_graphs(&mut self) {
+        self.graph_execs = Default::default();
+        self.graph_execs_iso = Default::default();
+        self.graph_execs_branch = Default::default();
+        self.graph_execs_mtp = [None, None, None];
+        self.graph_exec_mtp_m2 = None;
+    }
+
+    /// Opt-in Arch-7: install or clear a `.w4seka` bundle for one-shot QSA prefill L1 key editing.
+    /// Zero decode overhead once `seq_pos >= prefix_tokens`.
+    pub fn set_seka_bundle(&mut self, bundle: Option<&crate::arch7_seka::SekaBundle>) -> Result<()> {
+        self.check_not_poisoned()?;
+        let next = match bundle {
+            Some(b) => {
+                if b.base_model_blake3 != [0u8; 32] && b.base_model_blake3 != self.base_digest {
+                    bail!("SEKA bundle base_model_blake3 mismatch");
+                }
+                Some(crate::arch7_seka::GpuSekaState::from_bundle(
+                    b,
+                    self.cfg.qsa_kv_heads,
+                    self.cfg.qsa_head_dim,
+                )?)
+            }
+            None => None,
+        };
+        self.stream.sync()?;
+        self.arch7.seka = next;
+        self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
+        self.aux_prefix_cache.clear();
+        Ok(())
+    }
+
+    /// Opt-in Arch-7: pin the first `tokens` L1 prefix tokens in QSA sparse block selection.
+    /// Zero CUDA Graph recaptures (`Qwen4StepParams` carries `qsa_pin_blocks`).
+    pub fn set_qsa_pin_prefix_tokens(&mut self, tokens: usize) {
+        self.arch7.qsa_pin_prefix_tokens = tokens;
+    }
+
+    pub fn qsa_pin_prefix_tokens(&self) -> usize {
+        self.arch7.qsa_pin_prefix_tokens
+    }
+
+    /// Opt-in Arch-7: enable or disable 30L GDN 64K DeltaS/DASC on-device bounded surprise prior.
+    pub fn set_gdn_deltas_config(
+        &mut self,
+        cfg: Option<crate::arch7_seka::GdnDeltaSConfig>,
+    ) -> Result<()> {
+        self.check_not_poisoned()?;
+        anyhow::ensure!(
+            !self.branch_in_use,
+            "cannot change GDN DeltaS config inside an active branch"
+        );
+        let next = match cfg {
+            Some(c) if c.enabled => {
+                c.validate()?;
+                let mut dasc_head_weights = Vec::with_capacity(self.gdn_states.len());
+                for blk in &self.blocks {
+                    if let GpuAttnLayer::Gdn(g) = &blk.attn {
+                        let a_log = g.a_log.to_vec()?;
+                        let dt_bias = g.dt_bias.to_vec()?;
+                        let prof = crate::arch7_seka::compute_dasc_layer_horizon(
+                            &a_log,
+                            &dt_bias,
+                            c.dasc_horizon_power,
+                        )?;
+                        dasc_head_weights.push(DeviceBuffer::from_slice(&prof.head_weights)?);
+                    }
+                }
+                let max_blocks = (self.cfg.max_seq_len / self.cfg.qsa_compress_ratio.max(1)).max(1);
+                let n_qsa = self.qsa_kv_states.len();
+                let mut qsa_block_drift = Vec::with_capacity(n_qsa);
+                let mut qsa_drift_tail = Vec::with_capacity(n_qsa);
+                let mut qsa_snap_drift_tail = Vec::with_capacity(n_qsa);
+                for _ in 0..n_qsa {
+                    qsa_block_drift.push(DeviceBuffer::from_slice(&vec![0.0f32; max_blocks])?);
+                    qsa_drift_tail.push(DeviceBuffer::from_slice(&vec![
+                        0.0f32;
+                        self.cfg.qsa_compress_ratio.max(1)
+                    ])?);
+                    qsa_snap_drift_tail.push(DeviceBuffer::from_slice(&vec![
+                        0.0f32;
+                        self.cfg.qsa_compress_ratio.max(1)
+                    ])?);
+                }
+                let token_drift_accum =
+                    DeviceBuffer::from_slice(&vec![0.0f32; PREFILL_TILE_TOKENS.max(4)])?;
+                let init_norms = DeviceBuffer::from_slice(&vec![0.0f32; self.cfg.gdn_nv.max(1)])?;
+                Some(crate::arch7_seka::GpuGdnDeltaSState {
+                    config: c,
+                    dasc_head_weights,
+                    qsa_block_drift,
+                    qsa_drift_tail,
+                    qsa_snap_drift_tail,
+                    token_drift_accum,
+                    init_norms,
+                })
+            }
+            _ => None,
+        };
+        self.stream.sync()?;
+        self.arch7.gdn_deltas = next;
+        self.checkpoint_epoch = std::sync::Arc::new(());
+        self.invalidate_all_graphs();
+        Ok(())
+    }
+
+    /// Opt-in Arch-7: install or clear a `< 2 MiB` `.w4mem` Memory Inception pre-RoPE rule-slot bank.
+    pub fn set_memory_inception_bank(
+        &mut self,
+        bank: Option<&crate::arch7_seka::MemoryInceptionBank>,
+    ) -> Result<()> {
+        self.check_not_poisoned()?;
+        let next = match bank {
+            Some(b) => {
+                if b.base_model_blake3 != [0u8; 32] && b.base_model_blake3 != self.base_digest {
+                    bail!("MemoryInceptionBank base_model_blake3 mismatch");
+                }
+                let upload_cfg = crate::arch7_seka::MemInceptionGpuUploadConfig {
+                    qsa_kv_heads: self.cfg.qsa_kv_heads,
+                    qsa_head_dim: self.cfg.qsa_head_dim,
+                    rotary_dim: self.cfg.rotary_dim,
+                    rope_theta: self.cfg.rope_theta,
+                    mrope_sec_h: self.cfg.mrope_sec_h,
+                    mrope_sec_w: self.cfg.mrope_sec_w,
+                };
+                Some(crate::arch7_seka::GpuMemInceptionState::from_bank(
+                    b,
+                    &upload_cfg,
+                    &self.stream,
+                )?)
+            }
+            None => None,
+        };
+        self.stream.sync()?;
+        self.arch7.mem_inception = next;
+        self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
+        self.aux_prefix_cache.clear();
+        self.invalidate_all_graphs();
+        Ok(())
+    }
+
+    /// Opt-in Arch-7: install or clear a unified `.w4cv` v1/v2 bundle.
+    /// - In `STEERING_MODE_ANGULAR_GCAD`, uses tangent-space norm-preserving rotation + GCAD cropping
+    ///   supporting 16 emotions + `ja_lock` + `anti_assistant_axis` with zero Graph recaptures on weight updates.
+    /// - In `STEERING_MODE_LINEAR` (including legacy `.w4cv` v1 assets), populates `d_cvec_f16` seamlessly.
+    pub fn set_cvec_v2_bundle(
+        &mut self,
+        bundle: Option<&crate::arch7_seka::W4CvV2Bundle>,
+    ) -> Result<()> {
+        self.check_not_poisoned()?;
+        let mut next_v2 = None;
+        let mut next_v1_f16: Option<Option<DeviceBuffer<u16>>> = None;
+        if let Some(b) = bundle {
+            if b.header.base_model_blake3 != [0u8; 32]
+                && b.header.base_model_blake3 != self.base_digest
+            {
+                bail!(".w4cv v2 base_model_blake3 mismatch");
+            }
+            if b.header.steering_mode == crate::arch7_seka::STEERING_MODE_LINEAR {
+                anyhow::ensure!(
+                    b.header.hidden_size as usize == self.cfg.hidden_size
+                        && b.header.layer_start as usize == self.cfg.cvec_start_layer
+                        && b.header.layer_end_inclusive as usize == self.cfg.cvec_end_inclusive
+                        && b.axis_names.len() == W4CV_ORDER.len(),
+                    "linear .w4cv shape mismatch against model cvec window"
+                );
+                let mut source = [0usize; 16];
+                for (slot, key) in source.iter_mut().zip(W4CV_ORDER) {
+                    *slot = b
+                        .axis_names
+                        .iter()
+                        .position(|n| n == key)
+                        .with_context(|| format!("missing canonical linear .w4cv channel {key}"))?;
+                }
+                let d = self.cfg.hidden_size;
+                let nl = b.header.num_layers as usize;
+                let mut f16_data = Vec::with_capacity(nl * 16 * d);
+                for li in 0..nl {
+                    for &src_c in &source {
+                        let off = (li * 16 + src_c) * d;
+                        for &v in &b.vectors[off..off + d] {
+                            f16_data.push(f32_to_f16(v));
+                        }
+                    }
+                }
+                next_v1_f16 = Some(Some(DeviceBuffer::from_slice(&f16_data)?));
+            } else {
+                next_v2 = Some(crate::arch7_seka::GpuCvecV2State::from_bundle(
+                    b,
+                    self.cfg.hidden_size,
+                )?);
+            }
+        } else {
+            next_v1_f16 = Some(None);
+        }
+        self.stream.sync()?;
+        self.arch7.cvec_v2 = next_v2;
+        if let Some(v1_opt) = next_v1_f16 {
+            self.d_cvec_f16 = v1_opt;
+        }
+        self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
+        self.aux_prefix_cache.clear();
+        self.invalidate_all_graphs();
+        Ok(())
+    }
+
+    /// Update functional `.w4cv v2` axis weights (e.g. `ja_lock`, `anti_assistant_axis`) without recapturing graphs.
+    pub fn set_cvec_v2_axis_weights(&mut self, weights: &HashMap<String, f32>) -> Result<()> {
+        self.check_not_poisoned()?;
+        let Some(ref mut cv2) = self.arch7.cvec_v2 else {
+            bail!("no .w4cv v2 bundle installed");
+        };
+        cv2.set_axis_weights(weights, &self.stream)
+    }
+
     /// Install per-task 82-scalar `(layer_router_temp, layer_routed_scale)` onto the inactive
     /// nested Game task tables so `set_game(true)` activates them atomically.
     pub fn set_game_router_calibration(
@@ -4779,12 +5018,19 @@ impl Qwen4GpuRunner {
 
     fn queue_row0_restore(&self, decision: *const i32) -> Result<()> {
         anyhow::ensure!(self.d_snap_allocated, "missing post-row-0 state");
-        let mut ranges = Vec::with_capacity(self.recurrent_pairs().size_hint().0);
+        let mut ranges = Vec::with_capacity(self.recurrent_pairs().size_hint().0 + self.qsa_kv_states.len());
         for (dst, src) in self.recurrent_pairs() {
             anyhow::ensure!(dst.len() == src.len(), "invalid post-row-0 range");
             ranges.push(crate::cuda_ffi::Qwen4RestoreRange {
                 dst: dst.as_ptr().cast_mut(), src: src.as_ptr(), count: src.len(),
             });
+        }
+        if let Some(ref gdn) = self.arch7.gdn_deltas {
+            for (dst, src) in gdn.qsa_drift_tail.iter().zip(&gdn.qsa_snap_drift_tail) {
+                ranges.push(crate::cuda_ffi::Qwen4RestoreRange {
+                    dst: dst.as_ptr().cast_mut(), src: src.as_ptr(), count: src.len(),
+                });
+            }
         }
         self.queue_ranges(&ranges, decision)
     }
@@ -4802,6 +5048,14 @@ impl Qwen4GpuRunner {
         for (live, backup) in pairs {
             anyhow::ensure!(live.len() == backup.len(), "invalid branch range");
             add(live.as_ptr(), backup.as_ptr(), live.len());
+        }
+        if !self.isolated {
+            if let Some(ref gdn) = self.arch7.gdn_deltas {
+                for (live, backup) in gdn.qsa_drift_tail.iter().zip(&gdn.qsa_snap_drift_tail) {
+                    anyhow::ensure!(live.len() == backup.len(), "invalid drift tail branch range");
+                    add(live.as_ptr(), backup.as_ptr(), live.len());
+                }
+            }
         }
         if logits && rows > 0 {
             let backup = self.d_snap_logits.as_ref().context("missing branch logits")?;
@@ -4854,6 +5108,13 @@ impl Qwen4GpuRunner {
         self.gdn_states.iter().chain(&self.gdn_convs).chain(&self.ple_conv_hist)
             .chain(self.qsa_kv_states.iter().map(|kv| &kv.raw_idx_k_tail))
             .chain(self.mtp_qsa_kv.iter().filter(|_| !self.isolated).map(|kv| &kv.raw_idx_k_tail))
+            .chain(
+                self.arch7
+                    .gdn_deltas
+                    .iter()
+                    .filter(|_| !self.isolated)
+                    .flat_map(|g| g.qsa_drift_tail.iter()),
+            )
             .chain([&self.d_res_hc])
     }
 
@@ -5218,6 +5479,11 @@ impl Qwen4GpuRunner {
             mkv.raw_idx_k_tail.zero_async(&self.stream)?;
             mkv.pooled_k.zero_async(&self.stream)?;
         }
+        if !self.isolated {
+            if let Some(ref gdn) = self.arch7.gdn_deltas {
+                gdn.reset_async(&self.stream)?;
+            }
+        }
         self.seq_pos = 0;
         self.last_m = 0;
         self.rope_pos = 0;
@@ -5332,21 +5598,26 @@ impl Qwen4GpuRunner {
             "embed_broadcast_hc",
         )?;
 
-        // 1. Fuse 16-dim emotion control vectors if table present
-        if let Some(cv) = &self.d_cvec_f16 {
-            check_rt(
-                unsafe {
-                    qwen4_fuse_steer_step_f16(
-                        cv.as_ptr(),
-                        self.d_step_params.as_ptr(),
-                        self.d_cvec_deltas.as_ptr() as *mut f32,
-                        cvec_layers,
-                        d,
-                        self.stream.raw(),
-                    )
-                },
-                "fuse_steer_step",
-            )?;
+        // 1. Fuse 16-dim emotion control vectors if table present (skip when .w4cv v2 angular mode owns steering)
+        let angular_v2_active = self.arch7.cvec_v2.as_ref().is_some_and(|cv| {
+            cv.steering_mode == crate::arch7_seka::STEERING_MODE_ANGULAR_GCAD
+        });
+        if !angular_v2_active {
+            if let Some(cv) = &self.d_cvec_f16 {
+                check_rt(
+                    unsafe {
+                        qwen4_fuse_steer_step_f16(
+                            cv.as_ptr(),
+                            self.d_step_params.as_ptr(),
+                            self.d_cvec_deltas.as_ptr() as *mut f32,
+                            cvec_layers,
+                            d,
+                            self.stream.raw(),
+                        )
+                    },
+                    "fuse_steer_step",
+                )?;
+            }
         }
 
         // 1b. Dequantize staged Q8_0 PLE rows INSIDE the CUDA Graph (zero external event/launch!)
@@ -5515,11 +5786,13 @@ impl Qwen4GpuRunner {
                 let si = self.gdn_layer_to_state_idx[l].unwrap();
                 let gdn_v_dim = (c.gdn_nv * c.gdn_d) as i32;
                 let gdn_c_dim = (2 * c.gdn_nk + c.gdn_nv) as i32 * c.gdn_d as i32;
+                self.enqueue_gdn_deltas_pre(si)?;
                 let no_lora = self.projection(&g.w_qkv).count == 0
                     && self.projection(&g.w_z).count == 0
                     && self.projection(&g.w_a).count == 0
                     && self.projection(&g.w_b).count == 0
                     && self.projection(&g.w_out).count == 0;
+                let mut gdn_used_o_raw = true;
                 if no_lora && (d & 255) == 0 && c.gdn_d == 128 {
                     let (qkv_p, qkv_q6) = g.w_qkv.matrix.raw_ptr_and_q6();
                     let (z_p, z_q6) = g.w_z.matrix.raw_ptr_and_q6();
@@ -5707,6 +5980,7 @@ impl Qwen4GpuRunner {
                             "gdn_core_d128_q8_lora",
                         )?;
                     } else {
+                        gdn_used_o_raw = false;
                         check_rt(
                             unsafe {
                                 qwen4_deltanet_step_f32state_ws(
@@ -5738,10 +6012,49 @@ impl Qwen4GpuRunner {
                     }
                     self.project(&g.w_out,&self.d_ws_gdn_gated,&self.d_block_out,m)?;
                 }
+                let o_raw_ptr = if gdn_used_o_raw {
+                    self.d_gdn_o_raw.as_ptr()
+                } else {
+                    self.d_ws_gdn_gated.as_ptr()
+                };
+                self.enqueue_gdn_deltas_post(
+                    l,
+                    si,
+                    g,
+                    GdnDriftBuffers {
+                        conv_out: self.d_ws_gdn_conv.as_ptr(),
+                        o_raw: o_raw_ptr,
+                        a: self.d_ws_gdn_a.as_ptr(),
+                        b: self.d_ws_gdn_b.as_ptr(),
+                        m,
+                    },
+                )?;
             }
             GpuAttnLayer::Qsa(q) => {
                 let ki = self.qsa_layer_to_kv_idx[l].unwrap();
                 let kv = &self.qsa_kv_states[ki];
+                self.enqueue_qsa_deltas_pool(
+                    l,
+                    ki,
+                    QsaPoolOpts {
+                        sp_ptr: self.d_step_params.as_ptr(),
+                        seq_pos_base: 0,
+                        m,
+                        use_m2_snap,
+                    },
+                )?;
+                let arch7_opts = self.arch7.build_qsa_opts(
+                    crate::arch7_seka::QsaOptsContext {
+                        layer_idx: l,
+                        kv_idx: ki,
+                        compress_ratio: c.qsa_compress_ratio,
+                        mode: crate::arch7_seka::QsaPassMode::Decode,
+                        allow_deltas: !self.isolated,
+                    },
+                );
+                let arch7_ptr = arch7_opts
+                    .as_ref()
+                    .map_or(std::ptr::null(), |o| o as *const _);
                 if m == 2 {
                     let snap_tail = if use_m2_snap {
                         self.d_snap_qsa_tails[ki].as_ptr() as *mut f32
@@ -5750,7 +6063,7 @@ impl Qwen4GpuRunner {
                     };
                     check_rt(
                         unsafe {
-                            qwen4_qsa_step_kv_f16_fast_m2_snap(
+                            qwen4_qsa_step_kv_f16_fast_m2_snap_arch7(
                                 self.d_mixed.as_ptr(),
                                 self.d_x_q8.as_ptr() as *const std::ffi::c_void,
                                 self.d_step_params.as_ptr(),
@@ -5786,6 +6099,7 @@ impl Qwen4GpuRunner {
                                 c.mrope_sec_h as i32,
                                 c.mrope_sec_w as i32,
                                 c.eps,
+                                arch7_ptr,
                                 self.stream.raw(),
                             )
                         },
@@ -5794,7 +6108,7 @@ impl Qwen4GpuRunner {
                 } else {
                     check_rt(
                         unsafe {
-                            qwen4_qsa_step_kv_f16_fast(
+                            qwen4_qsa_step_kv_f16_fast_arch7(
                                 self.d_mixed.as_ptr(),
                                 self.d_x_q8.as_ptr() as *const std::ffi::c_void,
                                 self.d_step_params.as_ptr(),
@@ -5830,6 +6144,7 @@ impl Qwen4GpuRunner {
                                 c.mrope_sec_h as i32,
                                 c.mrope_sec_w as i32,
                                 c.eps,
+                                arch7_ptr,
                                 self.stream.raw(),
                             )
                         },
@@ -5899,7 +6214,169 @@ impl Qwen4GpuRunner {
         Ok(())
     }
 
+    fn gdn_preceding_count(&self, qsa_layer: usize) -> usize {
+        let mut count = 0usize;
+        let mut idx = qsa_layer;
+        while idx > 0 {
+            idx -= 1;
+            if self.cfg.layer_is_qsa.get(idx).copied().unwrap_or(false) {
+                break;
+            }
+            count += 1;
+        }
+        count
+    }
+
+    fn enqueue_gdn_deltas_pre(&self, si: usize) -> Result<()> {
+        if self.isolated {
+            return Ok(());
+        }
+        let Some(ref gdn) = self.arch7.gdn_deltas else {
+            return Ok(());
+        };
+        if !gdn.config.enabled {
+            return Ok(());
+        }
+        check_rt(
+            unsafe {
+                qwen4_gdn_state_frob_norm_f32(
+                    self.gdn_states[si].as_ptr(),
+                    gdn.init_norms.as_ptr() as *mut f32,
+                    self.cfg.gdn_nv as i32,
+                    self.cfg.gdn_d as i32,
+                    self.stream.raw(),
+                )
+            },
+            "gdn_deltas_state_frob",
+        )
+    }
+
+    fn enqueue_gdn_deltas_post(
+        &self,
+        layer: usize,
+        si: usize,
+        g: &GpuGdnWeights,
+        bufs: GdnDriftBuffers,
+    ) -> Result<()> {
+        if self.isolated {
+            return Ok(());
+        }
+        let Some(ref gdn) = self.arch7.gdn_deltas else {
+            return Ok(());
+        };
+        if !gdn.config.enabled {
+            return Ok(());
+        }
+        let reset_accum = i32::from(
+            layer == 0 || self.cfg.layer_is_qsa.get(layer - 1).copied().unwrap_or(false),
+        );
+        check_rt(
+            unsafe {
+                qwen4_gdn_accum_drift_f32(
+                    bufs.conv_out,
+                    bufs.o_raw,
+                    bufs.a,
+                    bufs.b,
+                    g.a_log.as_ptr(),
+                    g.dt_bias.as_ptr(),
+                    gdn.dasc_head_weights[si].as_ptr(),
+                    gdn.init_norms.as_ptr(),
+                    gdn.token_drift_accum.as_ptr() as *mut f32,
+                    Qwen4GdnDriftParams {
+                        m_tokens: bufs.m,
+                        nk: self.cfg.gdn_nk as i32,
+                        nv: self.cfg.gdn_nv as i32,
+                        head_dim: self.cfg.gdn_d as i32,
+                        reset_accum,
+                    },
+                    self.stream.raw(),
+                )
+            },
+            "gdn_deltas_accum",
+        )
+    }
+
+    fn enqueue_qsa_deltas_pool(&self, layer: usize, ki: usize, opts: QsaPoolOpts) -> Result<()> {
+        if self.isolated {
+            return Ok(());
+        }
+        let Some(ref gdn) = self.arch7.gdn_deltas else {
+            return Ok(());
+        };
+        if !gdn.config.enabled || ki >= gdn.qsa_block_drift.len() {
+            return Ok(());
+        }
+        let gdn_cnt = self.gdn_preceding_count(layer);
+        if gdn_cnt == 0 {
+            return Ok(());
+        }
+        let snap_tail = if opts.use_m2_snap {
+            gdn.qsa_snap_drift_tail[ki].as_ptr() as *mut f32
+        } else {
+            std::ptr::null_mut()
+        };
+        check_rt(
+            unsafe {
+                qwen4_gdn_pool_block_drift_f32(
+                    gdn.token_drift_accum.as_ptr(),
+                    gdn.qsa_drift_tail[ki].as_ptr() as *mut f32,
+                    snap_tail,
+                    gdn.qsa_block_drift[ki].as_ptr() as *mut f32,
+                    opts.sp_ptr,
+                    opts.seq_pos_base,
+                    opts.m,
+                    self.cfg.qsa_compress_ratio as i32,
+                    1.0 / (gdn_cnt as f32),
+                    self.stream.raw(),
+                )
+            },
+            "qsa_deltas_pool",
+        )
+    }
+
+    fn enqueue_cvec_v2_angular_steer(
+        &self,
+        layer: usize,
+        block_out: *mut f32,
+        m: i32,
+    ) -> Result<()> {
+        let Some(ref cv2) = self.arch7.cvec_v2 else {
+            return Ok(());
+        };
+        if cv2.steering_mode != crate::arch7_seka::STEERING_MODE_ANGULAR_GCAD {
+            return Ok(());
+        }
+        let Some(vecs_ptr) = cv2.layer_vecs_ptr(layer) else {
+            return Ok(());
+        };
+        check_rt(
+            unsafe {
+                qwen4_cvec_v2_angular_steer_f32(
+                    block_out,
+                    vecs_ptr,
+                    cv2.extra_weights.as_ptr(),
+                    cv2.axis_cfgs.as_ptr(),
+                    self.d_step_params.as_ptr(),
+                    Qwen4CvecV2SteerParams {
+                        m_tokens: m,
+                        num_channels: cv2.num_channels as i32,
+                        hidden: cv2.hidden_size as i32,
+                        global_max_angle_rad: cv2.global_max_angle_rad,
+                        total_l1_cap: cv2.total_l1_cap,
+                    },
+                    self.stream.raw(),
+                )
+            },
+            "cvec_v2_angular_steer",
+        )
+    }
+
     fn layer_steer_ptr(&self, l: usize) -> *const f32 {
+        if self.arch7.cvec_v2.as_ref().is_some_and(|cv| {
+            cv.steering_mode == crate::arch7_seka::STEERING_MODE_ANGULAR_GCAD
+        }) {
+            return std::ptr::null();
+        }
         let c = &self.cfg;
         if l >= c.cvec_start_layer && l <= c.cvec_end_inclusive && self.d_cvec_f16.is_some() {
             unsafe { self.d_cvec_deltas.as_ptr().add((l - c.cvec_start_layer) * c.hidden_size) }
@@ -6162,6 +6639,7 @@ impl Qwen4GpuRunner {
         for l in 0..depth {
             self.enqueue_layer_pre_moe(l, 1, false, &mut pending_combine)?;
             self.run_layer_moe_promoe_overlap(l)?;
+            self.enqueue_cvec_v2_angular_steer(l, self.d_block_out.as_ptr() as *mut f32, 1)?;
             pending_combine = Some(self.layer_steer_ptr(l));
         }
         self.enqueue_trunk_suffix(1, pending_combine, project_logits)
@@ -6262,6 +6740,7 @@ impl Qwen4GpuRunner {
                     "shared_expert_lora",
                 )?;
             }
+            self.enqueue_cvec_v2_angular_steer(l, self.d_block_out.as_ptr() as *mut f32, m)?;
             pending_combine = Some(self.layer_steer_ptr(l));
         }
         self.enqueue_trunk_suffix(m, pending_combine, project_logits)
@@ -6364,20 +6843,25 @@ impl Qwen4GpuRunner {
                 },
                 "embed_broadcast_hc",
             )?;
-            if let Some(cv) = &self.d_cvec_f16 {
-                check_rt(
-                    unsafe {
-                        qwen4_fuse_steer_step_f16(
-                            cv.as_ptr(),
-                            self.d_step_params.as_ptr(),
-                            self.d_cvec_deltas.as_ptr() as *mut f32,
-                            cvec_layers,
-                            d,
-                            self.stream.raw(),
-                        )
-                    },
-                    "fuse_steer_step",
-                )?;
+            let angular_v2_active = self.arch7.cvec_v2.as_ref().is_some_and(|cv| {
+                cv.steering_mode == crate::arch7_seka::STEERING_MODE_ANGULAR_GCAD
+            });
+            if !angular_v2_active {
+                if let Some(cv) = &self.d_cvec_f16 {
+                    check_rt(
+                        unsafe {
+                            qwen4_fuse_steer_step_f16(
+                                cv.as_ptr(),
+                                self.d_step_params.as_ptr(),
+                                self.d_cvec_deltas.as_ptr() as *mut f32,
+                                cvec_layers,
+                                d,
+                                self.stream.raw(),
+                            )
+                        },
+                        "fuse_steer_step",
+                    )?;
+                }
             }
             Ok(())
         })?;
@@ -6470,6 +6954,7 @@ impl Qwen4GpuRunner {
                     let gdn_v_dim = (c.gdn_nv * c.gdn_d) as i32;
                     let gdn_c_dim = (2 * c.gdn_nk + c.gdn_nv) as i32 * c.gdn_d as i32;
                     time_section(&mut prof.gdn_ms, &self.stream, &mut || {
+                        self.enqueue_gdn_deltas_pre(si)?;
                         let (qkv_p, qkv_q6) = g.w_qkv.matrix.raw_ptr_and_q6();
                         let (z_p, z_q6) = g.w_z.matrix.raw_ptr_and_q6();
                         let (a_p, a_q6) = g.w_a.matrix.raw_ptr_and_q6();
@@ -6539,16 +7024,50 @@ impl Qwen4GpuRunner {
                         } else {
                             self.project(&g.w_out, &self.d_ws_gdn_gated, &self.d_block_out, m)?;
                         }
+                        self.enqueue_gdn_deltas_post(
+                            l,
+                            si,
+                            g,
+                            GdnDriftBuffers {
+                                conv_out: self.d_ws_gdn_conv.as_ptr(),
+                                o_raw: self.d_gdn_o_raw.as_ptr(),
+                                a: self.d_ws_gdn_a.as_ptr(),
+                                b: self.d_ws_gdn_b.as_ptr(),
+                                m,
+                            },
+                        )?;
                         Ok(())
                     })?;
                 }
                 GpuAttnLayer::Qsa(q) => {
                     let ki = self.qsa_layer_to_kv_idx[l].unwrap();
                     let kv = &self.qsa_kv_states[ki];
+                    self.enqueue_qsa_deltas_pool(
+                        l,
+                        ki,
+                        QsaPoolOpts {
+                            sp_ptr: self.d_step_params.as_ptr(),
+                            seq_pos_base: 0,
+                            m,
+                            use_m2_snap: false,
+                        },
+                    )?;
+                    let arch7_opts = self.arch7.build_qsa_opts(
+                        crate::arch7_seka::QsaOptsContext {
+                            layer_idx: l,
+                            kv_idx: ki,
+                            compress_ratio: c.qsa_compress_ratio,
+                            mode: crate::arch7_seka::QsaPassMode::Decode,
+                            allow_deltas: !self.isolated,
+                        },
+                    );
+                    let arch7_ptr = arch7_opts
+                        .as_ref()
+                        .map_or(std::ptr::null(), |o| o as *const _);
                     time_section(&mut prof.qsa_ms, &self.stream, &mut || {
                         check_rt(
                             unsafe {
-                                qwen4_qsa_step_kv_f16_fast(
+                                qwen4_qsa_step_kv_f16_fast_arch7(
                                     self.d_mixed.as_ptr(),
                                     self.d_x_q8.as_ptr() as *const std::ffi::c_void,
                                     self.d_step_params.as_ptr(),
@@ -6584,6 +7103,7 @@ impl Qwen4GpuRunner {
                                     c.mrope_sec_h as i32,
                                     c.mrope_sec_w as i32,
                                     c.eps,
+                                    arch7_ptr,
                                     self.stream.raw(),
                                 )
                             },
@@ -6745,18 +7265,8 @@ impl Qwen4GpuRunner {
                 prof.moe_miss_layer_ms += tot_layer_ms;
                 prof.moe_miss_layers += 1;
             }
-            let steer_ptr = if l >= c.cvec_start_layer
-                && l <= c.cvec_end_inclusive
-                && self.d_cvec_f16.is_some()
-            {
-                unsafe {
-                    self.d_cvec_deltas
-                        .as_ptr()
-                        .add((l - c.cvec_start_layer) * c.hidden_size)
-                }
-            } else {
-                std::ptr::null()
-            };
+            self.enqueue_cvec_v2_angular_steer(l, self.d_block_out.as_ptr() as *mut f32, m)?;
+            let steer_ptr = self.layer_steer_ptr(l);
             time_section(&mut prof.hc_ms, &self.stream, &mut || {
                 check_rt(
                     unsafe {
@@ -6818,9 +7328,29 @@ impl Qwen4GpuRunner {
         Ok(prof)
     }
 
+    fn populate_arch7_step_params(&self, sp: &mut Qwen4StepParams) {
+        sp.qsa_pin_blocks = self.arch7.qsa_pin_blocks(self.cfg.qsa_compress_ratio);
+        if !self.isolated {
+            if let Some(ref gdn) = self.arch7.gdn_deltas {
+                sp.deltas_enabled = i32::from(gdn.config.enabled);
+                sp.deltas_weight_cap = gdn.config.weight_cap();
+                sp.deltas_inv_scale = gdn.config.inv_scale();
+            }
+        } else {
+            sp.deltas_enabled = 0;
+        }
+        if let Some(ref cv2) = self.arch7.cvec_v2 {
+            sp.cvec_v2_mode = cv2.steering_mode as i32;
+            sp.cvec_v2_num_channels = cv2.num_channels as i32;
+            sp.cvec_v2_global_max_rad = cv2.global_max_angle_rad;
+            sp.cvec_v2_total_l1_cap = cv2.total_l1_cap;
+        }
+    }
+
     fn upload_step(&mut self, mut sp: Qwen4StepParams) -> Result<()> {
         sp.router_temp_ptr = self.d_router_temp.as_ref().map_or(0, |b| b.as_ptr() as u64);
         sp.routed_scale_ptr = self.d_routed_scale.as_ref().map_or(0, |b| b.as_ptr() as u64);
+        self.populate_arch7_step_params(&mut sp);
         self.h_step_params.rotate_left(1);
         self.h_step_params[0].upload(&[sp], &self.d_step_params, &self.stream)
     }
@@ -7443,7 +7973,12 @@ impl Qwen4GpuRunner {
                 self.mtp_pending_kv = None;
             }
         }
-        if tokens.len() <= 3 && vision_override.is_none() {
+        let seka_needs_prefill = self
+            .arch7
+            .seka
+            .as_ref()
+            .is_some_and(|s| self.seq_pos < s.prefix_tokens);
+        if tokens.len() <= 3 && vision_override.is_none() && !seka_needs_prefill {
             if cancel() { return Ok(Vec::new()); }
             let start = self.seq_pos;
             let rope = self.rope_pos;
@@ -7739,6 +8274,7 @@ impl Qwen4GpuRunner {
                 base_sp.lora_rank[i] = r;
                 base_sp.lora_scale[i] = lora_scales[i];
             }
+            self.populate_arch7_step_params(&mut base_sp);
 
             let n_emb_groups = (m + 3) / 4;
             let h_emb_params_vec = emb_upload.writable()?;
@@ -7815,20 +8351,25 @@ impl Qwen4GpuRunner {
             // Write chunk-level StepParams without any sync stall
             self.upload_step(base_sp)?;
 
-            if let Some(cv) = &self.d_cvec_f16 {
-                check_rt(
-                    unsafe {
-                        qwen4_fuse_steer_step_f16(
-                            cv.as_ptr(),
-                            self.d_step_params.as_ptr(),
-                            self.d_cvec_deltas.as_ptr() as *mut f32,
-                            cvec_layers,
-                            d as i32,
-                            self.stream.raw(),
-                        )
-                    },
-                    "prefill fuse_steer",
-                )?;
+            let angular_v2_active = self.arch7.cvec_v2.as_ref().is_some_and(|cv| {
+                cv.steering_mode == crate::arch7_seka::STEERING_MODE_ANGULAR_GCAD
+            });
+            if !angular_v2_active {
+                if let Some(cv) = &self.d_cvec_f16 {
+                    check_rt(
+                        unsafe {
+                            qwen4_fuse_steer_step_f16(
+                                cv.as_ptr(),
+                                self.d_step_params.as_ptr(),
+                                self.d_cvec_deltas.as_ptr() as *mut f32,
+                                cvec_layers,
+                                d as i32,
+                                self.stream.raw(),
+                            )
+                        },
+                        "prefill fuse_steer",
+                    )?;
+                }
             }
 
             // 2. Run all 40 trunk layers batched across `m` tokens!
@@ -7952,11 +8493,13 @@ impl Qwen4GpuRunner {
                 match &blk.attn {
                     GpuAttnLayer::Gdn(g) => {
                         let si = self.gdn_layer_to_state_idx[l].unwrap();
+                        self.enqueue_gdn_deltas_pre(si)?;
                         let no_lora = self.projection(&g.w_qkv).count == 0
                             && self.projection(&g.w_z).count == 0
                             && self.projection(&g.w_a).count == 0
                             && self.projection(&g.w_b).count == 0
                             && self.projection(&g.w_out).count == 0;
+                        let used_tc_oraw = chunk_tc && no_lora && c.gdn_d == 128 && !tc_ws.gdn_o_raw.is_null();
                         if chunk_tc && no_lora {
                             let (qkv_p, qkv_q6) = g.w_qkv.matrix.raw_ptr_and_q6();
                             let (z_p, z_q6) = g.w_z.matrix.raw_ptr_and_q6();
@@ -8027,10 +8570,49 @@ impl Qwen4GpuRunner {
                             )?;
                             self.prefill_project(&g.w_out, &d_ws_gdn_gated, &d_block_out, m_i32, lora_scales)?;
                         }
+                        let o_raw_ptr = if used_tc_oraw {
+                            tc_ws.gdn_o_raw as *const f32
+                        } else {
+                            d_ws_gdn_gated.as_ptr()
+                        };
+                        self.enqueue_gdn_deltas_post(
+                            l,
+                            si,
+                            g,
+                            GdnDriftBuffers {
+                                conv_out: d_ws_gdn_conv.as_ptr(),
+                                o_raw: o_raw_ptr,
+                                a: d_ws_gdn_a.as_ptr(),
+                                b: d_ws_gdn_b.as_ptr(),
+                                m: m_i32,
+                            },
+                        )?;
                     }
                     GpuAttnLayer::Qsa(q) => {
                         let ki = self.qsa_layer_to_kv_idx[l].unwrap();
                         let kv = &self.qsa_kv_states[ki];
+                        self.enqueue_qsa_deltas_pool(
+                            l,
+                            ki,
+                            QsaPoolOpts {
+                                sp_ptr: std::ptr::null(),
+                                seq_pos_base: self.seq_pos as i32,
+                                m: m_i32,
+                                use_m2_snap: false,
+                            },
+                        )?;
+                        let arch7_opts = self.arch7.build_qsa_opts(
+                            crate::arch7_seka::QsaOptsContext {
+                                layer_idx: l,
+                                kv_idx: ki,
+                                compress_ratio: c.qsa_compress_ratio,
+                                mode: crate::arch7_seka::QsaPassMode::Prefill,
+                                allow_deltas: !self.isolated,
+                            },
+                        );
+                        let arch7_ptr = arch7_opts
+                            .as_ref()
+                            .map_or(std::ptr::null(), |o| o as *const _);
                         let no_lora = self.projection(&q.w_q).count == 0
                             && self.projection(&q.w_k).count == 0
                             && self.projection(&q.w_v).count == 0
@@ -8044,7 +8626,7 @@ impl Qwen4GpuRunner {
                                 let sub_m = (m - sub).min(3) as i32;
                                 check_rt(
                                     unsafe {
-                                        qwen4_qsa_step_kv_f16_fast(
+                                        qwen4_qsa_step_kv_f16_fast_arch7(
                                             d_mixed.as_ptr().add(sub * d),
                                             std::ptr::null(),
                                             d_qsa_mrope_params.as_ptr().add(g),
@@ -8080,6 +8662,7 @@ impl Qwen4GpuRunner {
                                             c.mrope_sec_h as i32,
                                             c.mrope_sec_w as i32,
                                             c.eps,
+                                            arch7_ptr,
                                             self.stream.raw(),
                                         )
                                     },
@@ -8093,7 +8676,7 @@ impl Qwen4GpuRunner {
                             let (wo_p, wo_q6) = q.w_o.matrix.raw_ptr_and_q6();
                             check_rt(
                                 unsafe {
-                                    qwen4_tc_qsa_prefill_fa2(
+                                    qwen4_tc_qsa_prefill_fa2_arch7(
                                         tc_ws,
                                         d_mixed.as_ptr(),
                                         self.seq_pos as i32,
@@ -8128,6 +8711,7 @@ impl Qwen4GpuRunner {
                                         c.mrope_sec_h as i32,
                                         c.mrope_sec_w as i32,
                                         c.eps,
+                                        arch7_ptr,
                                         self.stream.raw(),
                                     )
                                 },
@@ -8136,7 +8720,7 @@ impl Qwen4GpuRunner {
                         } else {
                             check_rt(
                                 unsafe {
-                                    qwen4_qsa_prefill_kv_f16_fast(
+                                    qwen4_qsa_prefill_kv_f16_fast_arch7(
                                         d_mixed.as_ptr(),
                                         self.d_step_params.as_ptr(),
                                         self.seq_pos as i32,
@@ -8171,6 +8755,7 @@ impl Qwen4GpuRunner {
                                         c.mrope_sec_h as i32,
                                         c.mrope_sec_w as i32,
                                         c.eps,
+                                        arch7_ptr,
                                         self.stream.raw(),
                                     )
                                 },
@@ -8370,18 +8955,8 @@ impl Qwen4GpuRunner {
                 }
 
                 if let Some(t) = t0_moe { let _ = self.stream.sync(); pf_moe_ms += t.elapsed().as_secs_f64() * 1000.0; }
-                let steer_ptr = if l >= c.cvec_start_layer
-                    && l <= c.cvec_end_inclusive
-                    && self.d_cvec_f16.is_some()
-                {
-                    unsafe {
-                        self.d_cvec_deltas
-                            .as_ptr()
-                            .add((l - c.cvec_start_layer) * d)
-                    }
-                } else {
-                    std::ptr::null()
-                };
+                self.enqueue_cvec_v2_angular_steer(l, d_block_out.as_ptr() as *mut f32, m_i32)?;
+                let steer_ptr = self.layer_steer_ptr(l);
                 check_rt(
                     unsafe {
                         qwen4_hc_combine_steer_step_f32(

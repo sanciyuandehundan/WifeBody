@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qwen4_moe_kernels.cuh"
+#include "qwen4_arch7_kernels.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -26,7 +27,15 @@ struct alignas(64) Qwen4StepParams {
     int32_t  use_vision_embed;      // 180..184 (bitmask per token 0..M-1)
     uint64_t router_temp_ptr;       // 184..192 (nullable const float* [num_tasks * num_layers], 1/tau_l)
     uint64_t routed_scale_ptr;      // 192..200 (nullable const float* [num_tasks * num_layers], beta_l)
-    int32_t  _pad[14];              // 200..256
+    int32_t  qsa_pin_blocks;        // 200..204 (opt-in L1 prefix pinning blocks; 0 disables)
+    int32_t  deltas_enabled;        // 204..208 (opt-in GDN DeltaS surprise prior; 0 disables)
+    float    deltas_weight_cap;     // 208..212 (surprise_weight * surprise_cap)
+    float    deltas_inv_scale;      // 212..216 (1.0f / drift_scale)
+    int32_t  cvec_v2_mode;          // 216..220 (0 = v1 linear, 1 = v2 angular+GCAD)
+    int32_t  cvec_v2_num_channels;  // 220..224
+    float    cvec_v2_global_max_rad;// 224..228
+    float    cvec_v2_total_l1_cap;  // 228..232
+    int32_t  _pad[6];               // 232..256
 };
 
 // Projection adapters store B transposed at load time, so a warp reads
@@ -302,6 +311,126 @@ int qwen4_qsa_prefill_kv_f16_fast(
     cudaStream_t stream
 );
 
+// Arch-7 opt-in overloads (pass nullptr for zero-overhead default path).
+int qwen4_qsa_step_kv_f16_fast_arch7(
+    const float* x,
+    const void* x_q8,
+    const Qwen4StepParams* sp,
+    Qwen4Projection w_q,
+    Qwen4Projection w_k,
+    Qwen4Projection w_v,
+    Qwen4Projection w_o,
+    const float* q_norm,
+    const float* k_norm,
+    const __half* idx_qk_proj_f16,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    __half* const* kv_rows,
+    int layer,
+    float* raw_idx_k_tail,
+    __half* pooled_k_cache,
+    float* y_out,
+    float* workspace,
+    float* split_ws,
+    void* ctx_q8,
+    int m,
+    int max_seq,
+    int hidden,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int budget,
+    int rotary_dim,
+    float theta,
+    int sec_h,
+    int sec_w,
+    float eps,
+    const Qwen4Arch7QsaOpts* arch7,
+    cudaStream_t stream
+);
+
+int qwen4_qsa_step_kv_f16_fast_m2_snap_arch7(
+    const float* x,
+    const void* x_q8,
+    const Qwen4StepParams* sp,
+    Qwen4Projection w_q,
+    Qwen4Projection w_k,
+    Qwen4Projection w_v,
+    Qwen4Projection w_o,
+    const float* q_norm,
+    const float* k_norm,
+    const __half* idx_qk_proj_f16,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    __half* const* kv_rows,
+    int layer,
+    float* raw_idx_k_tail,
+    float* snap_raw_idx_k_tail,
+    __half* pooled_k_cache,
+    float* y_out,
+    float* workspace,
+    float* split_ws,
+    void* ctx_q8,
+    int max_seq,
+    int hidden,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int budget,
+    int rotary_dim,
+    float theta,
+    int sec_h,
+    int sec_w,
+    float eps,
+    const Qwen4Arch7QsaOpts* arch7,
+    cudaStream_t stream
+);
+
+int qwen4_qsa_prefill_kv_f16_fast_arch7(
+    const float* x,
+    const Qwen4StepParams* sp,
+    int seq_pos_base,
+    int rope_pos_base,
+    Qwen4Projection w_q,
+    Qwen4Projection w_k,
+    Qwen4Projection w_v,
+    Qwen4Projection w_o,
+    const float* q_norm,
+    const float* k_norm,
+    const __half* idx_qk_proj_f16,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    __half* const* kv_rows,
+    int layer,
+    float* raw_idx_k_tail,
+    __half* pooled_k_cache,
+    float* y_out,
+    float* workspace,
+    int m,
+    int max_seq,
+    int hidden,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int budget,
+    int rotary_dim,
+    float theta,
+    int sec_h,
+    int sec_w,
+    float eps,
+    const Qwen4Arch7QsaOpts* arch7,
+    cudaStream_t stream
+);
+
 // Fast FP16 linear projection (uint4 __half22float2 + shared x).
 int qwen4_linear_f16(
     const float* x,
@@ -514,6 +643,17 @@ int qwen4_embed_lookup_f32(
     int m,
     int hidden,
     int vocab_size,
+    cudaStream_t stream
+);
+
+int qwen4_select_blocks_dynamic_sp_test(
+    const float* scores,
+    int* ids,
+    const Qwen4StepParams* sp,
+    int ti,
+    int ratio,
+    int keep,
+    int pin_override,
     cudaStream_t stream
 );
 

@@ -100,6 +100,31 @@ __device__ __forceinline__ void select_qsa_blocks_256(
     }
 }
 
+// Opt-in L1 prefix pinning: guarantees blocks [0..min(pin_blocks, keep)) are retained
+// with zero duplicates, while selecting the remaining (keep - eff_pin) blocks by score.
+__device__ __forceinline__ void select_qsa_blocks_256_pinned(
+    const float* scores, int* ids, int n, int keep, int pin_blocks
+) {
+    if (n <= keep || keep <= 0) return;
+    if (pin_blocks <= 0) {
+        select_qsa_blocks_256(scores, ids, n, keep);
+        return;
+    }
+    const int eff_pin = (pin_blocks < keep) ? pin_blocks : keep;
+    const int tid = threadIdx.x;
+    for (int i = tid; i < eff_pin; i += 256) {
+        ids[i] = i;
+    }
+    __syncthreads();
+    const int rem_keep = keep - eff_pin;
+    if (rem_keep <= 0) return;
+    select_qsa_blocks_256(scores + eff_pin, ids + eff_pin, n - eff_pin, rem_keep);
+    __syncthreads();
+    for (int i = eff_pin + tid; i < keep; i += 256) {
+        ids[i] += eff_pin;
+    }
+}
+
 __device__ __forceinline__ float sigmoidf_safe(float x) {
     return 1.0f / (1.0f + expf(-x));
 }

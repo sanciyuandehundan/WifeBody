@@ -404,9 +404,13 @@ __global__ void prepare_heads(float* q, float* k, float* v, float* iq,
 }
 
 __global__ void index_scores(const float* iq, const __half* pool, float* scores,
-    const Qwen4StepParams* sp, int ti, int ni, int di, int ratio, int keep) {
+    const Qwen4StepParams* sp, int ti, int ni, int di, int ratio, int keep,
+    const float* gdn_block_drift, float deltas_weight_cap, float deltas_inv_scale) {
     int n=(sp->seq_pos+ti+1)/ratio;
     if (n<=keep) return;
+    const float w_cap = (sp != nullptr) ? ((sp->deltas_enabled != 0) ? sp->deltas_weight_cap : 0.0f) : deltas_weight_cap;
+    const float inv_s = (sp != nullptr) ? sp->deltas_inv_scale : deltas_inv_scale;
+    const bool use_prior = (gdn_block_drift != nullptr) && (w_cap > 0.0f);
     int lane=threadIdx.x%32;
     for (int b=blockIdx.x*8+threadIdx.x/32;b<n;b+=gridDim.x*8) {
         float score=0;
@@ -415,16 +419,23 @@ __global__ void index_scores(const float* iq, const __half* pool, float* scores,
             for (int j=lane;j<di;j+=32) dot+=iq[h*di+j]*__half2float(__ldg(&pool[size_t(b)*di+j]));
             score+=fmaxf(0.f,warp_reduce_sum(dot));
         }
-        if (!lane) scores[b]=score*rsqrtf(float(di));
+        if (!lane) {
+            float sc = score*rsqrtf(float(di));
+            if (use_prior) {
+                sc += w_cap * tanhf(fmaxf(__ldg(&gdn_block_drift[b]), 0.0f) * inv_s);
+            }
+            scores[b] = sc;
+        }
     }
 }
 
 // Nonnegative IEEE-754 values have unsigned bit order. Find the kth largest
 // threshold once per token, preserving the lower block index on ties.
 __global__ void select_blocks(const float* scores, int* ids, const Qwen4StepParams* sp,
-    int ti, int ratio, int keep) {
+    int ti, int ratio, int keep, int pin_override) {
     int n=(sp->seq_pos+ti+1)/ratio;
-    select_qsa_blocks_256(scores, ids, n, keep);
+    int pin = (sp != nullptr) ? sp->qsa_pin_blocks : pin_override;
+    select_qsa_blocks_256_pinned(scores, ids, n, keep, pin);
 }
 
 // Fast FlashDecoding Split-KV sparse attention (16 heads x 8 splits = 128 CTAs filling 66 SMs!)
@@ -435,7 +446,8 @@ template<bool Dense>
 __device__ __forceinline__ void context_partial(
     const float* q, __half* const* rows, int layer, const int* ids,
     float* out_p, int pos, int nh, int nk, int d, int ratio, int keep,
-    int split_id, int lane
+    int split_id, int lane,
+    const float* mem_k_rot, const float* mem_v, int mem_num_slots, float mem_log_scale
 ) {
     const int h = blockIdx.x;
     const int n = pos + 1;
@@ -457,6 +469,7 @@ __device__ __forceinline__ void context_partial(
     const int kvh = h / (nh / nk);
     const float* qh = q + static_cast<size_t>(h) * 2 * d;
     const float inv_sqrt_d = rsqrtf(static_cast<float>(d));
+    const bool fold_mem = (split_id == 0) && (mem_num_slots > 0) && (mem_k_rot != nullptr) && (mem_v != nullptr);
 
     if (d == 256) {
         const int d0 = lane * 8;
@@ -501,6 +514,31 @@ __device__ __forceinline__ void context_partial(
             acc[7] = fmaf(acc[7], alpha, beta * v3.y);
             peak = next;
         }
+        if (fold_mem) {
+            for (int ms = 0; ms < mem_num_slots; ++ms) {
+                const size_t moff = (static_cast<size_t>(kvh) * mem_num_slots + ms) * d + d0;
+                const float4 km0 = __ldg(reinterpret_cast<const float4*>(mem_k_rot + moff));
+                const float4 km1 = __ldg(reinterpret_cast<const float4*>(mem_k_rot + moff + 4));
+                float dot = fmaf(q0.x, km0.x, fmaf(q0.y, km0.y, fmaf(q0.z, km0.z, fmaf(q0.w, km0.w,
+                            fmaf(q1.x, km1.x, fmaf(q1.y, km1.y, fmaf(q1.z, km1.z, q1.w * km1.w)))))));
+                float score = warp_reduce_sum(dot) * inv_sqrt_d + mem_log_scale;
+                float next = fmaxf(peak, score);
+                float alpha = (peak == -FLT_MAX) ? 0.0f : expf(peak - next);
+                float beta = expf(score - next);
+                sum = sum * alpha + beta;
+                const float4 vm0 = __ldg(reinterpret_cast<const float4*>(mem_v + moff));
+                const float4 vm1 = __ldg(reinterpret_cast<const float4*>(mem_v + moff + 4));
+                acc[0] = fmaf(acc[0], alpha, beta * vm0.x);
+                acc[1] = fmaf(acc[1], alpha, beta * vm0.y);
+                acc[2] = fmaf(acc[2], alpha, beta * vm0.z);
+                acc[3] = fmaf(acc[3], alpha, beta * vm0.w);
+                acc[4] = fmaf(acc[4], alpha, beta * vm1.x);
+                acc[5] = fmaf(acc[5], alpha, beta * vm1.y);
+                acc[6] = fmaf(acc[6], alpha, beta * vm1.z);
+                acc[7] = fmaf(acc[7], alpha, beta * vm1.w);
+                peak = next;
+            }
+        }
         *reinterpret_cast<float4*>(out_p + d0) = make_float4(acc[0], acc[1], acc[2], acc[3]);
         *reinterpret_cast<float4*>(out_p + d0 + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
         if (lane == 0) {
@@ -525,6 +563,20 @@ __device__ __forceinline__ void context_partial(
             for (int j = lane; j < d; j += 32) acc[j / 32] = fmaf(acc[j / 32], alpha, beta * __half2float(__ldg(&vc[off + j])));
             peak = next;
         }
+        if (fold_mem) {
+            for (int ms = 0; ms < mem_num_slots; ++ms) {
+                const size_t moff = (static_cast<size_t>(kvh) * mem_num_slots + ms) * d;
+                float dot = 0.0f;
+                for (int j = lane; j < d; j += 32) dot += qh[j] * __ldg(&mem_k_rot[moff + j]);
+                float score = warp_reduce_sum(dot) * inv_sqrt_d + mem_log_scale;
+                float next = fmaxf(peak, score);
+                float alpha = (peak == -FLT_MAX) ? 0.0f : expf(peak - next);
+                float beta = expf(score - next);
+                sum = sum * alpha + beta;
+                for (int j = lane; j < d; j += 32) acc[j / 32] = fmaf(acc[j / 32], alpha, beta * __ldg(&mem_v[moff + j]));
+                peak = next;
+            }
+        }
         for (int j = lane; j < d; j += 32) out_p[j] = acc[j / 32];
         if (lane == 0) {
             out_p[d] = peak;
@@ -536,12 +588,14 @@ __device__ __forceinline__ void context_partial(
 __global__ void sparse_context_split_kv_kernel(
     const float* q, __half* const* rows, int layer, const int* ids,
     float* split_ws, const Qwen4StepParams* sp, int direct_pos, int ti,
-    int nh, int nk, int d, int ratio, int keep
+    int nh, int nk, int d, int ratio, int keep,
+    const float* mem_k_rot, const float* mem_v, int mem_num_slots, float mem_log_scale
 ) {
     const int stride = (d + 5) & ~3;
     const int pos = direct_pos >= 0 ? direct_pos : sp->seq_pos + ti;
     float* part = split_ws + (size_t(blockIdx.x) * QSA_KV_SPLITS + blockIdx.y) * stride;
-    context_partial<false>(q, rows, layer, ids, part, pos, nh, nk, d, ratio, keep, blockIdx.y, threadIdx.x);
+    context_partial<false>(q, rows, layer, ids, part, pos, nh, nk, d, ratio, keep, blockIdx.y, threadIdx.x,
+        mem_k_rot, mem_v, mem_num_slots, mem_log_scale);
 }
 
 __device__ __forceinline__ void context_reduce(
@@ -585,7 +639,8 @@ __global__ void sparse_context_reduce_kernel(
 // Shared memory replaces the per-token global partials and launch pair.
 __global__ void dense_prefill_context(
     const float* q, __half* const* rows, int layer, float* ctx,
-    int seq_base, int nh, int nk, int d
+    int seq_base, int nh, int nk, int d,
+    const float* mem_k_rot, const float* mem_v, int mem_num_slots, float mem_log_scale
 ) {
     __shared__ __align__(16) float parts[QSA_KV_SPLITS * 260];
     const int stride = (d + 5) & ~3;
@@ -593,7 +648,8 @@ __global__ void dense_prefill_context(
     const size_t offset = size_t(blockIdx.y) * nh * d;
     const float* query = q + 2 * offset;
     context_partial<true>(query, rows, layer, nullptr, parts + split * stride,
-        seq_base + int(blockIdx.y), nh, nk, d, 1, 0, split, threadIdx.x % 32);
+        seq_base + int(blockIdx.y), nh, nk, d, 1, 0, split, threadIdx.x % 32,
+        mem_k_rot, mem_v, mem_num_slots, mem_log_scale);
     __syncthreads();
     context_reduce(query, parts, ctx + offset, d, stride);
 }
@@ -859,11 +915,13 @@ __global__ void qsa_qkv_proj_q8_kernel(
 
 __global__ void sparse_context(const float* q, __half* const* rows, int layer,
     const int* ids, float* ctx, const Qwen4StepParams* sp, int ti, int nh, int nk,
-    int d, int ratio, int keep) {
+    int d, int ratio, int keep,
+    const float* mem_k_rot, const float* mem_v, int mem_num_slots, float mem_log_scale) {
     int n=sp->seq_pos+ti+1, full=n/ratio, selected=min(full,keep)*ratio;
     int h=blockIdx.x, kvh=h/(nh/nk), lane=threadIdx.x;
     q+=h*2*d;
     float acc[8]={}, sum=0, peak=-FLT_MAX;
+    const float inv_sqrt_d = rsqrtf(float(d));
     for (int i=0;i<selected+n%ratio;++i) {
         int tok=full<=keep ? i : (i<selected ? ids[i/ratio]*ratio+i%ratio : full*ratio+i-selected);
         const __half* kc=rows[tok]+size_t(layer)*2*nk*d;
@@ -871,12 +929,26 @@ __global__ void sparse_context(const float* q, __half* const* rows, int layer,
         size_t off=size_t(kvh)*d;
         float dot=0;
         for (int j=lane;j<d;j+=32) dot+=q[j]*__half2float(kc[off+j]);
-        float score=warp_reduce_sum(dot)*rsqrtf(float(d));
+        float score=warp_reduce_sum(dot)*inv_sqrt_d;
         float next=fmaxf(peak,score);
         float alpha=expf(peak-next), beta=expf(score-next);
         sum=sum*alpha+beta;
         for (int j=lane;j<d;j+=32) acc[j/32]=acc[j/32]*alpha+beta*__half2float(vc[off+j]);
         peak=next;
+    }
+    if (mem_num_slots > 0 && mem_k_rot != nullptr && mem_v != nullptr) {
+        for (int ms = 0; ms < mem_num_slots; ++ms) {
+            const size_t moff = (static_cast<size_t>(kvh) * mem_num_slots + ms) * d;
+            float dot = 0.0f;
+            for (int j = lane; j < d; j += 32) dot += q[j] * __ldg(&mem_k_rot[moff + j]);
+            float score = warp_reduce_sum(dot) * inv_sqrt_d + mem_log_scale;
+            float next = fmaxf(peak, score);
+            float alpha = (peak == -FLT_MAX) ? 0.0f : expf(peak - next);
+            float beta = expf(score - next);
+            sum = sum * alpha + beta;
+            for (int j = lane; j < d; j += 32) acc[j / 32] = acc[j / 32] * alpha + beta * __ldg(&mem_v[moff + j]);
+            peak = next;
+        }
     }
     for (int j=lane;j<d;j+=32) ctx[h*d+j]=acc[j/32]/sum*sigmoidf_safe(q[d+j]);
 }
@@ -2808,10 +2880,11 @@ int qwen4_qsa_step_kv_f16(
         prepare_heads<<<n_heads+n_kv_heads+idx_heads+1,128,0,stream>>>(q,k,v,iq,q_norm,k_norm,
             idx_q_norm,idx_k_norm,kv_rows,layer,raw_idx_k_tail,pooled_k_cache,sp,i,
             n_heads,n_kv_heads,head_dim,idx_heads,idx_dim,compress_ratio,rotary_dim,theta,sec_h,sec_w,eps);
-        index_scores<<<256,256,0,stream>>>(iq,pooled_k_cache,scores,sp,i,idx_heads,idx_dim,compress_ratio,keep);
-        select_blocks<<<1,256,0,stream>>>(scores,ids,sp,i,compress_ratio,keep);
+        index_scores<<<256,256,0,stream>>>(iq,pooled_k_cache,scores,sp,i,idx_heads,idx_dim,compress_ratio,keep,
+            nullptr, 0.0f, 1.0f);
+        select_blocks<<<1,256,0,stream>>>(scores,ids,sp,i,compress_ratio,keep,0);
         sparse_context<<<n_heads,32,0,stream>>>(q,kv_rows,layer,ids,ctx,sp,i,n_heads,
-            n_kv_heads,head_dim,compress_ratio,keep);
+            n_kv_heads,head_dim,compress_ratio,keep, nullptr, nullptr, 0, 0.0f);
         rc=qwen4_project(w_o,ctx,y_out+size_t(i)*hidden,sp,1,qd,hidden,stream);
         if (rc) return rc;
     }
@@ -2833,6 +2906,161 @@ int qwen4_linear_f16(
     linear_f16_warp_kernel<<<grid, warps * 32, static_cast<size_t>(in_dim) * sizeof(float), stream>>>(
         x, w_f16, y, in_dim, out_dim
     );
+    return check_cuda(cudaGetLastError());
+}
+
+int qwen4_qsa_step_kv_f16_fast_arch7(
+    const float* x,
+    const void* x_q8,
+    const Qwen4StepParams* sp,
+    Qwen4Projection w_q,
+    Qwen4Projection w_k,
+    Qwen4Projection w_v,
+    Qwen4Projection w_o,
+    const float* q_norm,
+    const float* k_norm,
+    const __half* idx_qk_proj_f16,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    __half* const* kv_rows,
+    int layer,
+    float* raw_idx_k_tail,
+    __half* pooled_k_cache,
+    float* y_out,
+    float* workspace,
+    float* split_ws,
+    void* ctx_q8,
+    int m,
+    int max_seq,
+    int hidden,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int budget,
+    int rotary_dim,
+    float theta,
+    int sec_h,
+    int sec_w,
+    float eps,
+    const Qwen4Arch7QsaOpts* arch7,
+    cudaStream_t stream
+) {
+    if (m <= 0) return 0;
+    if (idx_dim <= 0 || idx_dim > 256 || head_dim>256 || rotary_dim>idx_dim || rotary_dim>head_dim || compress_ratio<=0 ||
+        budget<compress_ratio || n_kv_heads<=0 || n_heads%n_kv_heads || !workspace) return cudaErrorInvalidValue;
+    int qd=n_heads*head_dim, kd=n_kv_heads*head_dim, id=(idx_heads+1)*idx_dim;
+    int keep=budget/compress_ratio;
+    float *q=workspace, *k=q+2*qd, *v=k+kd, *iq=v+kd, *ctx=iq+id, *scores=ctx+qd;
+    int* ids=reinterpret_cast<int*>(scores+max_seq/compress_ratio);
+    const bool can_fuse_qkv = (x_q8 != nullptr) && ((hidden & 255) == 0);
+    const size_t smem_x_q8 = static_cast<size_t>(hidden >> 5) * sizeof(BlockQ8_1);
+
+    const float* gdn_drift = arch7 ? arch7->gdn_block_drift : nullptr;
+    const float deltas_wcap = arch7 ? arch7->deltas_weight_cap : 0.0f;
+    const float deltas_invs = arch7 ? arch7->deltas_inv_scale : 1.0f;
+    const int pin_override = arch7 ? arch7->pin_prefix_blocks : 0;
+    const int mem_slots = (arch7 && arch7->mem_num_slots > 0 && arch7->mem_v_slots) ? arch7->mem_num_slots : 0;
+    const float mem_log_scale = (mem_slots > 0 && arch7->mem_attn_scale > 0.0f) ? logf(arch7->mem_attn_scale) : 0.0f;
+
+    for (int i=0;i<m;++i) {
+        const float* row=x+size_t(i)*hidden;
+        if (can_fuse_qkv && (w_q.count || w_k.count || w_v.count)
+            && group_shape(1, hidden) && group_matrix(w_q, hidden, 2 * qd)
+            && group_matrix(w_k, hidden, kd) && group_matrix(w_v, hidden, kd))
+        {
+            int rc = decode_group({{w_q, w_k, w_v}, {q, k, v}, {2 * qd, kd, kd}, 3},
+                                  sp, row, 1, hidden, stream);
+            if (rc) return rc;
+        } else if (can_fuse_qkv) {
+            const BlockQ8_1* rq8 = static_cast<const BlockQ8_1*>(x_q8) + size_t(i) * (hidden >> 5);
+            qwen4_quantize_q8_1(row, const_cast<BlockQ8_1*>(rq8), hidden >> 5, 1, stream);
+            int total_rows = 2*qd + 2*kd;
+            qsa_qkv_proj_q8_kernel<<<dim3((total_rows + 31) / 32, 1), 256, smem_x_q8, stream>>>(
+                row, rq8, w_q.weights, w_q.q6, w_k.weights, w_k.q6, w_v.weights, w_v.q6,
+                q, k, v, hidden, 2*qd, kd, kd
+            );
+            int rc = project_adapters(w_q, row, q, sp, 1, hidden, 2 * qd, stream);
+            if (!rc) rc = project_adapters(w_k, row, k, sp, 1, hidden, kd, stream);
+            if (!rc) rc = project_adapters(w_v, row, v, sp, 1, hidden, kd, stream);
+            if (rc) return rc;
+        } else {
+            int rc=qwen4_project(w_q,row,q,sp,1,hidden,2*qd,stream);
+            if (!rc) rc=qwen4_project(w_k,row,k,sp,1,hidden,kd,stream);
+            if (!rc) rc=qwen4_project(w_v,row,v,sp,1,hidden,kd,stream);
+            if (rc) return rc;
+        }
+        qwen4_linear_f16(row, idx_qk_proj_f16, iq, 1, hidden, id, stream);
+        prepare_heads<<<n_heads+n_kv_heads+idx_heads+1,128,0,stream>>>(q,k,v,iq,q_norm,k_norm,
+            idx_q_norm,idx_k_norm,kv_rows,layer,raw_idx_k_tail,pooled_k_cache,sp,i,
+            n_heads,n_kv_heads,head_dim,idx_heads,idx_dim,compress_ratio,rotary_dim,theta,sec_h,sec_w,eps);
+
+        if (arch7 && arch7->seka_prefix_tokens > 0 && (arch7->seka_rank_pos > 0 || arch7->seka_rank_neg > 0)) {
+            Qwen4SekaEditParams sep{};
+            sep.layer = layer;
+            sep.seq_pos_base = 0;
+            sep.m_tokens = 1;
+            sep.prefix_tokens = arch7->seka_prefix_tokens;
+            sep.n_kv_heads = n_kv_heads;
+            sep.head_dim = head_dim;
+            sep.rank_pos = arch7->seka_rank_pos;
+            sep.rank_neg = arch7->seka_rank_neg;
+            int src = qwen4_seka_edit_kv_rows_step_f16(
+                kv_rows, arch7->seka_u_pos, arch7->seka_u_neg,
+                arch7->seka_gain_pos, arch7->seka_gain_neg, sp, i, sep, stream
+            );
+            if (src) return src;
+        }
+
+        const float* mem_k_use = nullptr;
+        const float* mem_v_use = nullptr;
+        if (mem_slots > 0) {
+            mem_v_use = arch7->mem_v_slots;
+            if (arch7->mem_near_query != 0 && arch7->mem_k_pre_rope != nullptr && arch7->mem_k_rot_scratch != nullptr) {
+                Qwen4MemInceptionRopeParams rp{};
+                rp.n_kv_heads = n_kv_heads;
+                rp.num_slots = mem_slots;
+                rp.head_dim = head_dim;
+                rp.rotary_dim = rotary_dim;
+                rp.sec_h = sec_h;
+                rp.sec_w = sec_w;
+                rp.near_query = 1;
+                rp.fixed_anchor = 0;
+                rp.step_ti = i;
+                rp.theta = theta;
+                int rrc = qwen4_mem_inception_rotate_k_f32(arch7->mem_k_pre_rope, arch7->mem_k_rot_scratch, sp, rp, stream);
+                if (rrc) return rrc;
+                mem_k_use = arch7->mem_k_rot_scratch;
+            } else {
+                mem_k_use = arch7->mem_k_virt_rot;
+            }
+        }
+
+        index_scores<<<64,256,0,stream>>>(iq,pooled_k_cache,scores,sp,i,idx_heads,idx_dim,compress_ratio,keep,
+            gdn_drift, deltas_wcap, deltas_invs);
+        select_blocks<<<1,256,0,stream>>>(scores,ids,sp,i,compress_ratio,keep,pin_override);
+        if (split_ws != nullptr) {
+            sparse_context_split_kv_kernel<<<dim3(n_heads, QSA_KV_SPLITS), 32, 0, stream>>>(
+                q, kv_rows, layer, ids, split_ws, sp, -1, i, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+                mem_k_use, mem_v_use, mem_slots, mem_log_scale
+            );
+            sparse_context_reduce_kernel<<<n_heads, head_dim, 0, stream>>>(q, split_ws, ctx, head_dim);
+        } else {
+            sparse_context<<<n_heads,32,0,stream>>>(q,kv_rows,layer,ids,ctx,sp,i,n_heads,
+                n_kv_heads,head_dim,compress_ratio,keep, mem_k_use, mem_v_use, mem_slots, mem_log_scale);
+        }
+        int rc;
+        if (ctx_q8 != nullptr && w_o.q6 && !w_o.count && (qd & 255) == 0) {
+            qwen4_quantize_q8_1(ctx, ctx_q8, qd >> 5, 1, stream);
+            rc = qwen4_q6k_gemv_from_q8(static_cast<const uint8_t*>(w_o.weights), ctx_q8,
+                                        y_out+size_t(i)*hidden, 1, hidden, qd, 1.0f, 0, 0, stream);
+        } else {
+            rc = qwen4_project(w_o,ctx,y_out+size_t(i)*hidden,sp,1,qd,hidden,stream);
+        }
+        if (rc) return rc;
+    }
     return check_cuda(cudaGetLastError());
 }
 
@@ -2874,73 +3102,15 @@ int qwen4_qsa_step_kv_f16_fast(
     float eps,
     cudaStream_t stream
 ) {
-    if (m <= 0) return 0;
-    if (idx_dim <= 0 || idx_dim > 256 || head_dim>256 || rotary_dim>idx_dim || rotary_dim>head_dim || compress_ratio<=0 ||
-        budget<compress_ratio || n_kv_heads<=0 || n_heads%n_kv_heads || !workspace) return cudaErrorInvalidValue;
-    int qd=n_heads*head_dim, kd=n_kv_heads*head_dim, id=(idx_heads+1)*idx_dim;
-    int keep=budget/compress_ratio;
-    float *q=workspace, *k=q+2*qd, *v=k+kd, *iq=v+kd, *ctx=iq+id, *scores=ctx+qd;
-    int* ids=reinterpret_cast<int*>(scores+max_seq/compress_ratio);
-    const bool can_fuse_qkv = (x_q8 != nullptr) && ((hidden & 255) == 0);
-    const size_t smem_x_q8 = static_cast<size_t>(hidden >> 5) * sizeof(BlockQ8_1);
-
-    for (int i=0;i<m;++i) {
-        const float* row=x+size_t(i)*hidden;
-        if (can_fuse_qkv && (w_q.count || w_k.count || w_v.count)
-            && group_shape(1, hidden) && group_matrix(w_q, hidden, 2 * qd)
-            && group_matrix(w_k, hidden, kd) && group_matrix(w_v, hidden, kd))
-        {
-            int rc = decode_group({{w_q, w_k, w_v}, {q, k, v}, {2 * qd, kd, kd}, 3},
-                                  sp, row, 1, hidden, stream);
-            if (rc) return rc;
-        } else if (can_fuse_qkv) {
-            const BlockQ8_1* rq8 = static_cast<const BlockQ8_1*>(x_q8) + size_t(i) * (hidden >> 5);
-            qwen4_quantize_q8_1(row, const_cast<BlockQ8_1*>(rq8), hidden >> 5, 1, stream);
-            int total_rows = 2*qd + 2*kd;
-            qsa_qkv_proj_q8_kernel<<<dim3((total_rows + 31) / 32, 1), 256, smem_x_q8, stream>>>(
-                row, rq8, w_q.weights, w_q.q6, w_k.weights, w_k.q6, w_v.weights, w_v.q6,
-                q, k, v, hidden, 2*qd, kd, kd
-            );
-            int rc = project_adapters(w_q, row, q, sp, 1, hidden, 2 * qd, stream);
-            if (!rc) rc = project_adapters(w_k, row, k, sp, 1, hidden, kd, stream);
-            if (!rc) rc = project_adapters(w_v, row, v, sp, 1, hidden, kd, stream);
-            if (rc) return rc;
-        } else {
-            int rc=qwen4_project(w_q,row,q,sp,1,hidden,2*qd,stream);
-            if (!rc) rc=qwen4_project(w_k,row,k,sp,1,hidden,kd,stream);
-            if (!rc) rc=qwen4_project(w_v,row,v,sp,1,hidden,kd,stream);
-            if (rc) return rc;
-        }
-        qwen4_linear_f16(row, idx_qk_proj_f16, iq, 1, hidden, id, stream);
-        prepare_heads<<<n_heads+n_kv_heads+idx_heads+1,128,0,stream>>>(q,k,v,iq,q_norm,k_norm,
-            idx_q_norm,idx_k_norm,kv_rows,layer,raw_idx_k_tail,pooled_k_cache,sp,i,
-            n_heads,n_kv_heads,head_dim,idx_heads,idx_dim,compress_ratio,rotary_dim,theta,sec_h,sec_w,eps);
-        // Short ctx (<= budget) exits in <1 us; 64 CTAs saturates 66 SMs when ctx > budget!
-        index_scores<<<64,256,0,stream>>>(iq,pooled_k_cache,scores,sp,i,idx_heads,idx_dim,compress_ratio,keep);
-        select_blocks<<<1,256,0,stream>>>(scores,ids,sp,i,compress_ratio,keep);
-        if (split_ws != nullptr) {
-            sparse_context_split_kv_kernel<<<dim3(n_heads, QSA_KV_SPLITS), 32, 0, stream>>>(
-                q, kv_rows, layer, ids, split_ws, sp, -1, i, n_heads, n_kv_heads, head_dim, compress_ratio, keep
-            );
-            sparse_context_reduce_kernel<<<n_heads, head_dim, 0, stream>>>(q, split_ws, ctx, head_dim);
-        } else {
-            sparse_context<<<n_heads,32,0,stream>>>(q,kv_rows,layer,ids,ctx,sp,i,n_heads,
-                n_kv_heads,head_dim,compress_ratio,keep);
-        }
-        int rc;
-        if (ctx_q8 != nullptr && w_o.q6 && !w_o.count && (qd & 255) == 0) {
-            qwen4_quantize_q8_1(ctx, ctx_q8, qd >> 5, 1, stream);
-            rc = qwen4_q6k_gemv_from_q8(static_cast<const uint8_t*>(w_o.weights), ctx_q8,
-                                        y_out+size_t(i)*hidden, 1, hidden, qd, 1.0f, 0, 0, stream);
-        } else {
-            rc = qwen4_project(w_o,ctx,y_out+size_t(i)*hidden,sp,1,qd,hidden,stream);
-        }
-        if (rc) return rc;
-    }
-    return check_cuda(cudaGetLastError());
+    return qwen4_qsa_step_kv_f16_fast_arch7(
+        x, x_q8, sp, w_q, w_k, w_v, w_o, q_norm, k_norm, idx_qk_proj_f16, idx_q_norm, idx_k_norm,
+        kv_rows, layer, raw_idx_k_tail, pooled_k_cache, y_out, workspace, split_ws, ctx_q8,
+        m, max_seq, hidden, n_heads, n_kv_heads, head_dim, idx_heads, idx_dim, compress_ratio,
+        budget, rotary_dim, theta, sec_h, sec_w, eps, nullptr, stream
+    );
 }
 
-int qwen4_qsa_step_kv_f16_fast_m2_snap(
+int qwen4_qsa_step_kv_f16_fast_m2_snap_arch7(
     const float* x,
     const void* x_q8,
     const Qwen4StepParams* sp,
@@ -2976,6 +3146,7 @@ int qwen4_qsa_step_kv_f16_fast_m2_snap(
     int sec_h,
     int sec_w,
     float eps,
+    const Qwen4Arch7QsaOpts* arch7,
     cudaStream_t stream
 ) {
     if (idx_dim <= 0 || idx_dim > 256 || head_dim > 256 || rotary_dim > idx_dim || rotary_dim > head_dim ||
@@ -2991,6 +3162,13 @@ int qwen4_qsa_step_kv_f16_fast_m2_snap(
     float* ctx_all = iq_all + 2 * id;
     float* scores = ctx_all + 2 * qd;
     int* ids = reinterpret_cast<int*>(scores + max_seq / compress_ratio);
+
+    const float* gdn_drift = arch7 ? arch7->gdn_block_drift : nullptr;
+    const float deltas_wcap = arch7 ? arch7->deltas_weight_cap : 0.0f;
+    const float deltas_invs = arch7 ? arch7->deltas_inv_scale : 1.0f;
+    const int pin_override = arch7 ? arch7->pin_prefix_blocks : 0;
+    const int mem_slots = (arch7 && arch7->mem_num_slots > 0 && arch7->mem_v_slots) ? arch7->mem_num_slots : 0;
+    const float mem_log_scale = (mem_slots > 0 && arch7->mem_attn_scale > 0.0f) ? logf(arch7->mem_attn_scale) : 0.0f;
 
     const bool can_fuse_qkv = (x_q8 != nullptr) && ((hidden & 255) == 0);
     const size_t smem_x_q8 = static_cast<size_t>(2 * (hidden >> 5)) * sizeof(BlockQ8_1);
@@ -3041,16 +3219,42 @@ int qwen4_qsa_step_kv_f16_fast_m2_snap(
             cudaError_t err = cudaMemcpyAsync(snap_raw_idx_k_tail, raw_idx_k_tail, tail_bytes, cudaMemcpyDeviceToDevice, stream);
             if (err != cudaSuccess) return check_cuda(err);
         }
-        index_scores<<<64, 256, 0, stream>>>(iq, pooled_k_cache, scores, sp, i, idx_heads, idx_dim, compress_ratio, keep);
-        select_blocks<<<1, 256, 0, stream>>>(scores, ids, sp, i, compress_ratio, keep);
+        const float* mem_k_use = nullptr;
+        const float* mem_v_use = nullptr;
+        if (mem_slots > 0) {
+            mem_v_use = arch7->mem_v_slots;
+            if (arch7->mem_near_query != 0 && arch7->mem_k_pre_rope != nullptr && arch7->mem_k_rot_scratch != nullptr) {
+                Qwen4MemInceptionRopeParams rp{};
+                rp.n_kv_heads = n_kv_heads;
+                rp.num_slots = mem_slots;
+                rp.head_dim = head_dim;
+                rp.rotary_dim = rotary_dim;
+                rp.sec_h = sec_h;
+                rp.sec_w = sec_w;
+                rp.near_query = 1;
+                rp.fixed_anchor = 0;
+                rp.step_ti = i;
+                rp.theta = theta;
+                int rrc = qwen4_mem_inception_rotate_k_f32(arch7->mem_k_pre_rope, arch7->mem_k_rot_scratch, sp, rp, stream);
+                if (rrc) return rrc;
+                mem_k_use = arch7->mem_k_rot_scratch;
+            } else {
+                mem_k_use = arch7->mem_k_virt_rot;
+            }
+        }
+        index_scores<<<64, 256, 0, stream>>>(iq, pooled_k_cache, scores, sp, i, idx_heads, idx_dim, compress_ratio, keep,
+            gdn_drift, deltas_wcap, deltas_invs);
+        select_blocks<<<1, 256, 0, stream>>>(scores, ids, sp, i, compress_ratio, keep, pin_override);
         if (split_ws != nullptr) {
             sparse_context_split_kv_kernel<<<dim3(n_heads, QSA_KV_SPLITS), 32, 0, stream>>>(
-                q, kv_rows, layer, ids, split_ws, sp, -1, i, n_heads, n_kv_heads, head_dim, compress_ratio, keep
+                q, kv_rows, layer, ids, split_ws, sp, -1, i, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+                mem_k_use, mem_v_use, mem_slots, mem_log_scale
             );
             sparse_context_reduce_kernel<<<n_heads, head_dim, 0, stream>>>(q, split_ws, ctx, head_dim);
         } else {
             sparse_context<<<n_heads, 32, 0, stream>>>(
-                q, kv_rows, layer, ids, ctx, sp, i, n_heads, n_kv_heads, head_dim, compress_ratio, keep
+                q, kv_rows, layer, ids, ctx, sp, i, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+                mem_k_use, mem_v_use, mem_slots, mem_log_scale
             );
         }
     }
@@ -3062,6 +3266,155 @@ int qwen4_qsa_step_kv_f16_fast_m2_snap(
     } else {
         rc = qwen4_project(w_o, ctx_all, y_out, sp, 2, qd, hidden, stream);
     }
+    return rc ? rc : check_cuda(cudaGetLastError());
+}
+
+int qwen4_qsa_step_kv_f16_fast_m2_snap(
+    const float* x,
+    const void* x_q8,
+    const Qwen4StepParams* sp,
+    Qwen4Projection w_q,
+    Qwen4Projection w_k,
+    Qwen4Projection w_v,
+    Qwen4Projection w_o,
+    const float* q_norm,
+    const float* k_norm,
+    const __half* idx_qk_proj_f16,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    __half* const* kv_rows,
+    int layer,
+    float* raw_idx_k_tail,
+    float* snap_raw_idx_k_tail,
+    __half* pooled_k_cache,
+    float* y_out,
+    float* workspace,
+    float* split_ws,
+    void* ctx_q8,
+    int max_seq,
+    int hidden,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int budget,
+    int rotary_dim,
+    float theta,
+    int sec_h,
+    int sec_w,
+    float eps,
+    cudaStream_t stream
+) {
+    return qwen4_qsa_step_kv_f16_fast_m2_snap_arch7(
+        x, x_q8, sp, w_q, w_k, w_v, w_o, q_norm, k_norm, idx_qk_proj_f16, idx_q_norm, idx_k_norm,
+        kv_rows, layer, raw_idx_k_tail, snap_raw_idx_k_tail, pooled_k_cache, y_out, workspace,
+        split_ws, ctx_q8, max_seq, hidden, n_heads, n_kv_heads, head_dim, idx_heads, idx_dim,
+        compress_ratio, budget, rotary_dim, theta, sec_h, sec_w, eps, nullptr, stream
+    );
+}
+
+int qwen4_qsa_prefill_kv_f16_fast_arch7(
+    const float* x,
+    const Qwen4StepParams* sp,
+    int seq_pos_base,
+    int rope_pos_base,
+    Qwen4Projection w_q,
+    Qwen4Projection w_k,
+    Qwen4Projection w_v,
+    Qwen4Projection w_o,
+    const float* q_norm,
+    const float* k_norm,
+    const __half* idx_qk_proj_f16,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    __half* const* kv_rows,
+    int layer,
+    float* raw_idx_k_tail,
+    __half* pooled_k_cache,
+    float* y_out,
+    float* workspace,
+    int m,
+    int max_seq,
+    int hidden,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int budget,
+    int rotary_dim,
+    float theta,
+    int sec_h,
+    int sec_w,
+    float eps,
+    const Qwen4Arch7QsaOpts* arch7,
+    cudaStream_t stream
+) {
+    if (m <= 0) return 0;
+    if (idx_dim <= 0 || idx_dim > 256 || head_dim>256 || rotary_dim>idx_dim || rotary_dim>head_dim || compress_ratio<=0 ||
+        budget<compress_ratio || n_kv_heads<=0 || n_heads%n_kv_heads || !workspace) return cudaErrorInvalidValue;
+    int qd=n_heads*head_dim, kd=n_kv_heads*head_dim, id=(idx_heads+1)*idx_dim;
+    int keep=budget/compress_ratio;
+    float *q_all=workspace;
+    float *k_all=q_all+size_t(m)*2*qd;
+    float *v_all=k_all+size_t(m)*kd;
+    float *iq_all=v_all+size_t(m)*kd;
+    float *ctx_all=iq_all+size_t(m)*id;
+    float *scores=ctx_all+size_t(m)*qd;
+    if (seq_pos_base < 0 || m > max_seq - seq_pos_base || m > 65535) return cudaErrorInvalidValue;
+
+    int rc=qwen4_project(w_q,x,q_all,sp,m,hidden,2*qd,stream);
+    if (!rc) rc=qwen4_project(w_k,x,k_all,sp,m,hidden,kd,stream);
+    if (!rc) rc=qwen4_project(w_v,x,v_all,sp,m,hidden,kd,stream);
+    if (!rc) rc=qwen4_linear_f16(x,idx_qk_proj_f16,iq_all,m,hidden,id,stream);
+    if (rc) return rc;
+
+    const int blocks = (seq_pos_base + m) / compress_ratio;
+    if (blocks > keep) {
+        float* raw_keys = scores;
+        float* batched_scores = raw_keys + static_cast<size_t>(m) * idx_dim;
+        int* batched_ids = reinterpret_cast<int*>(batched_scores + static_cast<size_t>(m) * blocks);
+        rc = qwen4_batch_sparse_qsa_arch7(
+            q_all, k_all, v_all, iq_all, ctx_all, q_norm, k_norm, idx_q_norm, idx_k_norm,
+            kv_rows, layer, raw_idx_k_tail, pooled_k_cache, raw_keys, batched_scores, batched_ids,
+            m, seq_pos_base, rope_pos_base, n_heads, n_kv_heads, head_dim, idx_heads, idx_dim,
+            compress_ratio, keep, rotary_dim, theta, sec_h, sec_w, eps, arch7, stream
+        );
+        if (rc) return rc;
+    } else {
+        prepare_heads_pos<<<dim3(n_heads+n_kv_heads+idx_heads+1,m),128,0,stream>>>(
+            q_all,k_all,v_all,iq_all,q_norm,k_norm,idx_q_norm,idx_k_norm,kv_rows,layer,
+            raw_idx_k_tail,pooled_k_cache,seq_pos_base,rope_pos_base,n_heads,n_kv_heads,head_dim,
+            idx_heads,idx_dim,compress_ratio,rotary_dim,theta,sec_h,sec_w,eps,m);
+        if (arch7 != nullptr && arch7->seka_prefix_tokens > seq_pos_base) {
+            Qwen4SekaEditParams sep{};
+            sep.layer = layer;
+            sep.seq_pos_base = seq_pos_base;
+            sep.m_tokens = m;
+            sep.prefix_tokens = arch7->seka_prefix_tokens;
+            sep.n_kv_heads = n_kv_heads;
+            sep.head_dim = head_dim;
+            sep.rank_pos = arch7->seka_rank_pos;
+            sep.rank_neg = arch7->seka_rank_neg;
+            rc = qwen4_seka_edit_kv_rows_f16(
+                kv_rows, arch7->seka_u_pos, arch7->seka_u_neg,
+                arch7->seka_gain_pos, arch7->seka_gain_neg, sep, stream
+            );
+            if (rc) return rc;
+        }
+        const int mem_slots = (arch7 && arch7->mem_num_slots > 0 && arch7->mem_k_virt_rot && arch7->mem_v_slots)
+            ? arch7->mem_num_slots : 0;
+        const float* mem_k = mem_slots > 0 ? arch7->mem_k_virt_rot : nullptr;
+        const float* mem_v = mem_slots > 0 ? arch7->mem_v_slots : nullptr;
+        const float mem_log_scale = (mem_slots > 0 && arch7->mem_attn_scale > 0.0f) ? logf(arch7->mem_attn_scale) : 0.0f;
+        dense_prefill_context<<<dim3(n_heads,m),32*QSA_KV_SPLITS,0,stream>>>(
+            q_all,kv_rows,layer,ctx_all,seq_pos_base,n_heads,n_kv_heads,head_dim,
+            mem_k, mem_v, mem_slots, mem_log_scale);
+    }
+    rc=qwen4_project(w_o,ctx_all,y_out,sp,m,qd,hidden,stream);
     return rc ? rc : check_cuda(cudaGetLastError());
 }
 
@@ -3102,47 +3455,12 @@ int qwen4_qsa_prefill_kv_f16_fast(
     float eps,
     cudaStream_t stream
 ) {
-    if (m <= 0) return 0;
-    if (idx_dim <= 0 || idx_dim > 256 || head_dim>256 || rotary_dim>idx_dim || rotary_dim>head_dim || compress_ratio<=0 ||
-        budget<compress_ratio || n_kv_heads<=0 || n_heads%n_kv_heads || !workspace) return cudaErrorInvalidValue;
-    int qd=n_heads*head_dim, kd=n_kv_heads*head_dim, id=(idx_heads+1)*idx_dim;
-    int keep=budget/compress_ratio;
-    float *q_all=workspace;
-    float *k_all=q_all+size_t(m)*2*qd;
-    float *v_all=k_all+size_t(m)*kd;
-    float *iq_all=v_all+size_t(m)*kd;
-    float *ctx_all=iq_all+size_t(m)*id;
-    float *scores=ctx_all+size_t(m)*qd;
-    if (seq_pos_base < 0 || m > max_seq - seq_pos_base || m > 65535) return cudaErrorInvalidValue;
-
-    int rc=qwen4_project(w_q,x,q_all,sp,m,hidden,2*qd,stream);
-    if (!rc) rc=qwen4_project(w_k,x,k_all,sp,m,hidden,kd,stream);
-    if (!rc) rc=qwen4_project(w_v,x,v_all,sp,m,hidden,kd,stream);
-    if (!rc) rc=qwen4_linear_f16(x,idx_qk_proj_f16,iq_all,m,hidden,id,stream);
-    if (rc) return rc;
-
-    const int blocks = (seq_pos_base + m) / compress_ratio;
-    if (blocks > keep) {
-        float* raw_keys = scores;
-        float* batched_scores = raw_keys + static_cast<size_t>(m) * idx_dim;
-        int* batched_ids = reinterpret_cast<int*>(batched_scores + static_cast<size_t>(m) * blocks);
-        rc = qwen4_batch_sparse_qsa(
-            q_all, k_all, v_all, iq_all, ctx_all, q_norm, k_norm, idx_q_norm, idx_k_norm,
-            kv_rows, layer, raw_idx_k_tail, pooled_k_cache, raw_keys, batched_scores, batched_ids,
-            m, seq_pos_base, rope_pos_base, n_heads, n_kv_heads, head_dim, idx_heads, idx_dim,
-            compress_ratio, keep, rotary_dim, theta, sec_h, sec_w, eps, stream
-        );
-        if (rc) return rc;
-    } else {
-        prepare_heads_pos<<<dim3(n_heads+n_kv_heads+idx_heads+1,m),128,0,stream>>>(
-            q_all,k_all,v_all,iq_all,q_norm,k_norm,idx_q_norm,idx_k_norm,kv_rows,layer,
-            raw_idx_k_tail,pooled_k_cache,seq_pos_base,rope_pos_base,n_heads,n_kv_heads,head_dim,
-            idx_heads,idx_dim,compress_ratio,rotary_dim,theta,sec_h,sec_w,eps,m);
-        dense_prefill_context<<<dim3(n_heads,m),32*QSA_KV_SPLITS,0,stream>>>(
-            q_all,kv_rows,layer,ctx_all,seq_pos_base,n_heads,n_kv_heads,head_dim);
-    }
-    rc=qwen4_project(w_o,ctx_all,y_out,sp,m,qd,hidden,stream);
-    return rc ? rc : check_cuda(cudaGetLastError());
+    return qwen4_qsa_prefill_kv_f16_fast_arch7(
+        x, sp, seq_pos_base, rope_pos_base, w_q, w_k, w_v, w_o, q_norm, k_norm, idx_qk_proj_f16,
+        idx_q_norm, idx_k_norm, kv_rows, layer, raw_idx_k_tail, pooled_k_cache, y_out, workspace,
+        m, max_seq, hidden, n_heads, n_kv_heads, head_dim, idx_heads, idx_dim, compress_ratio,
+        budget, rotary_dim, theta, sec_h, sec_w, eps, nullptr, stream
+    );
 }
 
 int qwen4_qsa_prefill_kv_f16(
@@ -3663,6 +3981,21 @@ int qwen4_shared_expert_proj_add_ws(
     sh_scaled_add_rows_kernel<<<dim3((hidden + 255) / 256, m), 256, 0, stream>>>(
         y_inout, sh_down_buf, sh_scale_buf, hidden
     );
+    return check_cuda(cudaGetLastError());
+}
+
+int qwen4_select_blocks_dynamic_sp_test(
+    const float* scores,
+    int* ids,
+    const Qwen4StepParams* sp,
+    int ti,
+    int ratio,
+    int keep,
+    int pin_override,
+    cudaStream_t stream
+) {
+    if (!scores || !ids || !sp || ratio <= 0 || keep <= 0) return cudaErrorInvalidValue;
+    select_blocks<<<1, 256, 0, stream>>>(scores, ids, sp, ti, ratio, keep, pin_override);
     return check_cuda(cudaGetLastError());
 }
 

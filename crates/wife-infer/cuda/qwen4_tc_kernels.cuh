@@ -1,5 +1,6 @@
 #pragma once
 
+#include "qwen4_arch7_kernels.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -250,6 +251,56 @@ int qwen4_tc_qsa_prefill_fa2(
     int sec_h,
     int sec_w,
     float eps,
+    cudaStream_t stream
+);
+
+int qwen4_batch_sparse_qsa_arch7(
+    float* q_all, float* k_all, float* v_all, float* iq_all, float* ctx_all,
+    const float* q_norm, const float* k_norm, const float* idx_q_norm, const float* idx_k_norm,
+    __half* const* kv_rows, int layer, float* raw_idx_k_tail, __half* pooled_k_cache,
+    float* raw_keys, float* scores, int* ids,
+    int m, int seq_pos_base, int rope_pos_base,
+    int n_heads, int n_kv_heads, int head_dim, int idx_heads, int idx_dim,
+    int compress_ratio, int keep, int rotary_dim, float theta, int sec_h, int sec_w,
+    float eps, const Qwen4Arch7QsaOpts* arch7, cudaStream_t stream
+);
+
+int qwen4_tc_qsa_prefill_fa2_arch7(
+    Qwen4TcWorkspace tc,
+    const float* x,
+    int seq_pos_base,
+    int rope_pos_base,
+    const void* w_q, int q_q6,
+    const void* w_k, int k_q6,
+    const void* w_v, int v_q6,
+    const void* w_o, int o_q6,
+    const float* q_norm,
+    const float* k_norm,
+    const __half* idx_qk_proj_f16,
+    const float* idx_q_norm,
+    const float* idx_k_norm,
+    __half* const* kv_rows,
+    int layer,
+    float* raw_idx_k_tail,
+    __half* pooled_k_cache,
+    float* y_out,
+    float* workspace,
+    int m,
+    int max_seq,
+    int hidden,
+    int n_heads,
+    int n_kv_heads,
+    int head_dim,
+    int idx_heads,
+    int idx_dim,
+    int compress_ratio,
+    int budget,
+    int rotary_dim,
+    float theta,
+    int sec_h,
+    int sec_w,
+    float eps,
+    const Qwen4Arch7QsaOpts* arch7,
     cudaStream_t stream
 );
 

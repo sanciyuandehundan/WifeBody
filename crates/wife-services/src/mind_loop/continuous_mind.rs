@@ -52,7 +52,9 @@ use wife_mind::listening::{self, ListenApplyRequest};
 use wife_mind::lived_attitudes::{
     record_exposure, render_active_attitudes_for_locale, ExposureInput,
 };
-use wife_mind::memory::{MemoryQueryChannels, RecallRequest};
+use wife_mind::memory::{
+    MemoryQueryChannels, RecallRequest, SpeculativeHotRecallRequest, SpeculativeHotRecallResult,
+};
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::protocol::{Control, DecoderEvent};
 use wife_mind::reflection::{
@@ -379,6 +381,7 @@ pub struct SpeculativePrefillMetrics {
     pub reused: u64,
     pub rolled_back: u64,
     pub expired: u64,
+    pub hot_recall_hits: u64,
 }
 
 /// Structured continuation context captured when a genuine barge-in interrupts her mid-utterance.
@@ -432,6 +435,7 @@ struct SpeculativeMetricsCounters {
     reused: AtomicU64,
     rolled_back: AtomicU64,
     expired: AtomicU64,
+    hot_recall_hits: AtomicU64,
 }
 
 impl SpeculativeMetricsCounters {
@@ -441,6 +445,7 @@ impl SpeculativeMetricsCounters {
             reused: self.reused.load(Ordering::Acquire),
             rolled_back: self.rolled_back.load(Ordering::Acquire),
             expired: self.expired.load(Ordering::Acquire),
+            hot_recall_hits: self.hot_recall_hits.load(Ordering::Acquire),
         }
     }
 }
@@ -600,6 +605,7 @@ struct InterruptedTurnInput<'a> {
 
 struct TurnSnapshot {
     mind: Arc<Mind>,
+    owner_epoch: u64,
     epoch: ContextEpochState,
     base_epoch_mutation_seq: u64,
     route: TurnRoute,
@@ -1289,9 +1295,15 @@ impl ContinuousMind {
             ContextTier::Daily131K => wife_infer::vram_guard::DAILY_SLOT_CTX,
         };
         let owner = self.world.activate(&new_mind.character.id);
+        let next_epoch = owner.character_activation_epoch;
         let next = MindLoopState::new(new_mind, n_ctx, owner);
-        let mut st = self.state.lock();
-        *st = next;
+        let prev_mind = {
+            let mut st = self.state.lock();
+            let prev = Arc::clone(&st.mind);
+            *st = next;
+            prev
+        };
+        prev_mind.memory.invalidate_hot_index(next_epoch);
         self.epoch_counter.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -2282,23 +2294,63 @@ impl ContinuousMind {
         } else {
             trigger_note.unwrap_or("")
         };
-        let recalled_raw = if !query_primary.trim().is_empty() || !recent_refs.is_empty() {
-            mind.memory.recall_structured(&RecallRequest {
-                channels: MemoryQueryChannels {
-                    primary: query_primary,
-                    recent_context: &recent_refs,
-                    ambient_cues: &[],
-                },
-                now: Some(now),
+        // Stage-1 96ms speculative prefill uses sub-ms strictly read-only hot recall
+        // (zero DB write locks, zero side effects, character-epoch & DB-revision gated).
+        let (recalled_memories, mut transient_events) = if read_only_speculative {
+            let recall_cap = MindSpec::global().recall.max_recall_items;
+            let hot = mind.memory.speculative_hot_recall(&SpeculativeHotRecallRequest {
+                character_epoch: snap.owner_epoch,
+                query_text: query_primary,
+                max_episodes: recall_cap,
+                max_threads: 6,
+                max_anchors: recall_cap,
                 ..Default::default()
-            })
+            });
+            if hot.epoch_matched {
+                self.speculative_metrics
+                    .hot_recall_hits
+                    .fetch_add(1, Ordering::AcqRel);
+                let mems = format_speculative_hot_memories(&hot, mind.tz, recall_cap);
+                let events = collect_speculative_hot_transient_events(&mind, &hot, now, tz_offset);
+                (mems, events)
+            } else {
+                let recalled_raw = if !query_primary.trim().is_empty() || !recent_refs.is_empty() {
+                    mind.memory.recall_structured(&RecallRequest {
+                        channels: MemoryQueryChannels {
+                            primary: query_primary,
+                            recent_context: &recent_refs,
+                            ambient_cues: &[],
+                        },
+                        now: Some(now),
+                        ..Default::default()
+                    })
+                } else {
+                    Vec::new()
+                };
+                (
+                    format_recalled_memories(&recalled_raw, mind.tz),
+                    collect_transient_events(&mind, now, tz_offset),
+                )
+            }
         } else {
-            Vec::new()
+            let recalled_raw = if !query_primary.trim().is_empty() || !recent_refs.is_empty() {
+                mind.memory.recall_structured(&RecallRequest {
+                    channels: MemoryQueryChannels {
+                        primary: query_primary,
+                        recent_context: &recent_refs,
+                        ambient_cues: &[],
+                    },
+                    now: Some(now),
+                    ..Default::default()
+                })
+            } else {
+                Vec::new()
+            };
+            (
+                format_recalled_memories(&recalled_raw, mind.tz),
+                collect_transient_events(&mind, now, tz_offset),
+            )
         };
-        let recalled_memories = format_recalled_memories(&recalled_raw, mind.tz);
-
-        // L5 transient events: today_slices + open_threads + superseded facts + untrusted visual seen notes.
-        let mut transient_events = collect_transient_events(&mind, now, tz_offset);
         for item in &visual.seen {
             let trimmed = item.trim();
             if !trimmed.is_empty() {
@@ -2457,6 +2509,7 @@ impl ContinuousMind {
         }
         Ok(TurnSnapshot {
             mind: Arc::clone(&st.mind),
+            owner_epoch: st.owner.character_activation_epoch,
             epoch: st.epoch.clone(),
             base_epoch_mutation_seq: st.epoch_mutation_seq,
             route: st.route.clone(),
@@ -2620,6 +2673,7 @@ impl ContinuousMind {
                 mind: Arc::clone(&st.mind),
                 epoch: st.epoch.clone(),
                 base_epoch_mutation_seq: st.epoch_mutation_seq,
+                owner_epoch: owner.character_activation_epoch,
                 route: st.route.clone(),
             };
         };
@@ -2716,6 +2770,7 @@ impl ContinuousMind {
                 mind: Arc::clone(&st.mind),
                 epoch: st.epoch.clone(),
                 base_epoch_mutation_seq: st.epoch_mutation_seq,
+                owner_epoch: owner.character_activation_epoch,
                 route: st.route.clone(),
             };
         };
@@ -3916,14 +3971,20 @@ impl ContinuousMind {
         let Ok(_commit) = owner.commit() else {
             return Ok(None);
         };
-        execute_consolidation_with_brain(&ConsolidationRunInput {
+        let report = execute_consolidation_with_brain(&ConsolidationRunInput {
             mind: &mind,
             brain: &brain,
             tz: mind.tz,
             now,
             force,
             cancel: &owner.cancelled,
-        })
+        })?;
+        if report.is_some() && owner.is_current() {
+            let _ = mind
+                .memory
+                .rebuild_hot_index(owner.character_activation_epoch, Some(now));
+        }
+        Ok(report)
     }
 
     /// Real bedtime readiness evaluation stepping `BedtimeStateMachine`, updating `SlotId::SleepCompanion`,
@@ -4108,6 +4169,68 @@ fn load_self_narrative(db: &wife_mind::db::Database, limit: usize) -> Vec<String
         rows.reverse();
         rows
     })
+}
+
+fn format_speculative_hot_memories(
+    hot: &SpeculativeHotRecallResult,
+    tz: FixedOffset,
+    max_items: usize,
+) -> Vec<(i64, String)> {
+    let mut out = Vec::with_capacity(max_items);
+    let mut seen = std::collections::HashSet::with_capacity(max_items);
+    for ep in &hot.episodes {
+        if out.len() >= max_items {
+            break;
+        }
+        let content = ep.content.trim();
+        if content.is_empty() || !seen.insert(ep.id) {
+            continue;
+        }
+        let date_tag = tz
+            .timestamp_opt(ep.updated_at as i64, 0)
+            .single()
+            .map(|dt| dt.format("%Y-%m-%d").to_string());
+        let line = match date_tag {
+            Some(d) => format!("[{d}] {content}"),
+            None => content.to_string(),
+        };
+        out.push((ep.id, line));
+    }
+    for anc in &hot.anchors {
+        if out.len() >= max_items {
+            break;
+        }
+        let content = anc.content.trim();
+        if content.is_empty() || !seen.insert(anc.memory_id) {
+            continue;
+        }
+        out.push((anc.memory_id, content.to_string()));
+    }
+    out
+}
+
+fn collect_speculative_hot_transient_events(
+    mind: &Mind,
+    hot: &SpeculativeHotRecallResult,
+    now: f64,
+    tz_offset: i32,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in daily_slices::load_today_lines(&mind.db, now, tz_offset)
+        .into_iter()
+        .take(6)
+    {
+        if !line.trim().is_empty() {
+            out.push(line);
+        }
+    }
+    for th in hot.threads.iter().take(6) {
+        let summary = th.summary.trim();
+        if !summary.is_empty() {
+            out.push(format!("[T{}] {summary}", th.id));
+        }
+    }
+    out
 }
 
 fn format_recalled_memories(recalled: &[Value], tz: FixedOffset) -> Vec<(i64, String)> {
@@ -6751,6 +6874,92 @@ mod tests {
         );
 
         pump.stop();
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn arch7_stage1_speculative_prefill_uses_hot_recall_without_db_mutation() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_arch7_hot_recall_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mind = make_test_mind(&tmp.join("a"), "char_hot", "Aoi");
+        let now = unix_now();
+        let mem_id = mind
+            .memory
+            .remember(
+                "He loves drinking matcha latte on rainy evenings.",
+                "user_statement",
+                None,
+                Some(now - 600.0),
+                Some(0.85),
+            )
+            .unwrap();
+        assert!(mem_id > 0);
+
+        let bus = Bus::new();
+        let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: "ref.wav".into(),
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let brain = Arc::new(RecordingFollowBeatBrain {
+            reply_json: r#"{"inner_thought":"ok","voice":"Warm matcha sounds nice."}"#.to_string(),
+            delivered_commits: Mutex::new(Vec::new()),
+        });
+        let cm = Arc::new(ContinuousMind::with_client(
+            mind.clone(),
+            brain,
+            voice,
+            bus.clone(),
+            rt.handle().clone(),
+        ));
+        cm.set_his_lang(Lang::Ja);
+
+        let epoch = cm.activation().character_activation_epoch;
+        mind.memory.rebuild_hot_index(epoch, Some(now)).unwrap();
+        let rev_before = mind.db.hot_index_revision();
+        let events_before = mind.db.events(None, 0, 0.0, 50, None).len();
+
+        cm.speculative_prefill_asr_for(Some(42), "Want some matcha latte tonight?");
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while cm.speculative_prefill_metrics().hot_recall_hits == 0
+            && std::time::Instant::now() < dl
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            cm.speculative_prefill_metrics().hot_recall_hits,
+            1,
+            "Stage-1 speculative prefill must hit read-only speculative_hot_recall"
+        );
+        assert_eq!(
+            mind.db.hot_index_revision(),
+            rev_before,
+            "speculative prefill must perform zero DB mutations"
+        );
+        assert_eq!(
+            mind.db.events(None, 0, 0.0, 50, None).len(),
+            events_before,
+            "speculative prefill must not insert DB events"
+        );
+
+        // Atomic rollback cancels speculative state cleanly with zero side effects.
+        assert!(cm.cancel_speculative_prefill(Some(42)));
+        assert_eq!(cm.speculative_prefill_metrics().rolled_back, 1);
+        assert_eq!(mind.db.hot_index_revision(), rev_before);
+
         bus.stop();
         let _ = std::fs::remove_dir_all(&tmp);
     }
