@@ -73,6 +73,11 @@ final class PhoneAudio {
         }
     }
 
+    var isUsingBuiltInReceiverOnly: Bool {
+        let outputs = session.currentRoute.outputs
+        return !outputs.isEmpty && outputs.allSatisfy { $0.portType == .builtInReceiver }
+    }
+
     func claim(_ mode: Mode) throws {
         if self.mode == .stay { stopStay() }
         guard self.mode == nil else { throw MicEncoder.Problem(errorDescription: L("audio.in_use")) }

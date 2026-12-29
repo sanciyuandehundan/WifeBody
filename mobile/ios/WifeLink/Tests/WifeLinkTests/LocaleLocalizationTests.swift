@@ -59,6 +59,34 @@ final class LocaleLocalizationTests: XCTestCase {
         )
         XCTAssertEqual(
             LocaleResolver.resolveLocalization(
+                preferredLanguages: ["zh-Hans-TW", "en-TW"],
+                availableLocalizations: fullAvailable
+            ),
+            "zh-Hans"
+        )
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                preferredLanguages: ["zh-Hans-HK"],
+                availableLocalizations: fullAvailable
+            ),
+            "zh-Hans"
+        )
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                preferredLanguages: ["zh-Hans-MO"],
+                availableLocalizations: fullAvailable
+            ),
+            "zh-Hans"
+        )
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                preferredLanguages: ["zh-Hant-CN", "en-US"],
+                availableLocalizations: fullAvailable
+            ),
+            "zh-Hant"
+        )
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
                 preferredLanguages: ["zh-CN"],
                 availableLocalizations: fullAvailable
             ),

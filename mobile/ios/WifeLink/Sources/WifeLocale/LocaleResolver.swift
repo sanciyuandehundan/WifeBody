@@ -30,8 +30,14 @@ public enum LocaleResolver {
             guard let primary = subtags.first else { continue }
 
             if primary == "zh" {
-                let isTraditional = subtags.contains("hant")
-                    || subtags.dropFirst().contains(where: { traditionalRegions.contains($0) })
+                let isTraditional: Bool
+                if subtags.contains("hant") {
+                    isTraditional = true
+                } else if subtags.contains("hans") {
+                    isTraditional = false
+                } else {
+                    isTraditional = subtags.dropFirst().contains(where: { traditionalRegions.contains($0) })
+                }
                 if isTraditional {
                     if let hant = canonicalMap["zh-hant"] { return hant }
                     if let hans = canonicalMap["zh-hans"] { return hans }

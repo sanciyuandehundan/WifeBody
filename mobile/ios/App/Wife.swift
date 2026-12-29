@@ -1950,6 +1950,14 @@ final class Wife: ObservableObject {
         }
     }
 
+    private var shouldEnableProximityMonitoring: Bool {
+        inCall
+            && front
+            && outputDevice == .earpiece
+            && !speaker
+            && phoneAudio.isUsingBuiltInReceiverOnly
+    }
+
     private func configureProximityMonitoring() {
         UIDevice.current.isProximityMonitoringEnabled = false
         proximityObserver = NotificationCenter.default.addObserver(
@@ -1958,8 +1966,7 @@ final class Wife: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            guard self.inCall, self.front, !PhoneAudio.shared.stereoHeadphones,
-                  self.outputDevice == .earpiece, !self.speaker else {
+            guard self.shouldEnableProximityMonitoring else {
                 self.syncProximityMonitoring()
                 return
             }
@@ -1970,11 +1977,7 @@ final class Wife: ObservableObject {
     }
 
     private func syncProximityMonitoring() {
-        let shouldEnable = inCall
-            && front
-            && !PhoneAudio.shared.stereoHeadphones
-            && outputDevice == .earpiece
-            && !speaker
+        let shouldEnable = shouldEnableProximityMonitoring
         if UIDevice.current.isProximityMonitoringEnabled != shouldEnable {
             UIDevice.current.isProximityMonitoringEnabled = shouldEnable
         }
