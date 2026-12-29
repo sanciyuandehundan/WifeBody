@@ -378,8 +378,9 @@ pub fn launch_enable_sandbox(st: &mut WifeUiState) {
 }
 
 pub(crate) fn save_policy(st: &mut WifeUiState) {
-    if let Err(e) = st.config.save() {
-        st.status_message = his().fmt_error_config_save(&e.to_string()).into_string();
+    if let Err(err) = st.config.save() {
+        tracing::warn!(context = "save_policy", error = %err, "failed to persist wife config");
+        st.status_message = his().fmt_error_config_save(&err.to_string()).into_string();
         return;
     }
     st.refresh_requirements();

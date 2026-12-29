@@ -249,12 +249,13 @@ final class RelayBLE: NSObject, CBPeripheralManagerDelegate {
               let link = (saved["key"] as? String).flatMap(Crypto.unb64),
               let device = (saved["dev"] as? String).flatMap(Crypto.unb64), device.count == 8 else { return false }
         let (key, phone) = Crypto.x25519()
+        let capabilities: [String: Any] = ["e": Crypto.b64(phone), "messages": true, "media_20ms": true]
         guard let keys = try? RelayRecord.bleKeys(key, peer: Data(packet.suffix(32)), link: link,
-                                                  hello: packet, phone: phone) else { return false }
+                                                  hello: packet, phone: phone),
+              let sealed = try? Crypto.seal(link, capabilities, aad: packet + device) else { return false }
         inbound = SymmetricKey(data: keys.prefix(32))
         outbound = SymmetricKey(data: keys.suffix(32))
-        let capabilities: [String: Any] = ["e": Crypto.b64(phone), "messages": true, "media_20ms": true]
-        outboundBuffer = RelayRecord.frame(device + Crypto.seal(link, capabilities, aad: packet + device))
+        outboundBuffer = RelayRecord.frame(device + sealed)
         flushOutbound()
         return true
     }

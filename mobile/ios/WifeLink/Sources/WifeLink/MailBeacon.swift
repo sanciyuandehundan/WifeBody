@@ -159,10 +159,10 @@ public struct MailConfig: Equatable {
 }
 
 public enum MailBeacon {
-    private static func payload(_ key: Data, _ dev: Data, _ here: [String: Any], _ context: String) -> String {
+    private static func payload(_ key: Data, _ dev: Data, _ here: [String: Any], _ context: String) throws -> String {
         var body = here.filter { ["name", "find", "lan", "away", "t"].contains($0.key) }
         if body["t"] == nil { body["t"] = Crypto.now() }
-        return Crypto.b64(Crypto.seal(key, body, aad: Data(context.utf8) + dev))
+        return try Crypto.b64(Crypto.seal(key, body, aad: Data(context.utf8) + dev))
     }
 
     private static func decode(_ key: Data, _ dev: Data, _ text: String, _ prefix: String, _ context: String) -> [String: Any]? {
@@ -175,16 +175,16 @@ public enum MailBeacon {
         return here
     }
 
-    public static func encodeMailBeacon(key: Data, dev: Data, here: [String: Any]) -> String {
-        "WME1:\(Crypto.b64(dev)):" + payload(key, dev, here, "wife-mail/1")
+    public static func encodeMailBeacon(key: Data, dev: Data, here: [String: Any]) throws -> String {
+        try "WME1:\(Crypto.b64(dev)):" + payload(key, dev, here, "wife-mail/1")
     }
 
     public static func decodeMailBeacon(key: Data, dev: Data, text: String) -> [String: Any]? {
         decode(key, dev, text, "WME1:\(Crypto.b64(dev)):", "wife-mail/1")
     }
 
-    public static func encodeHereURI(key: Data, dev: Data, here: [String: Any]) -> String {
-        "wife://here?v=1&d=\(Crypto.b64(dev))&p=" + payload(key, dev, here, "wife-here/1")
+    public static func encodeHereURI(key: Data, dev: Data, here: [String: Any]) throws -> String {
+        try "wife://here?v=1&d=\(Crypto.b64(dev))&p=" + payload(key, dev, here, "wife-here/1")
     }
 
     public static func decodeHereURI(key: Data, dev: Data, uri: String) -> [String: Any]? {

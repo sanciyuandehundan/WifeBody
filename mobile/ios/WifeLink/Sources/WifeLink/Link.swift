@@ -177,7 +177,7 @@ public final class Link {
         let lan = (items.first(where: { $0.name == "l" })?.value ?? "").split(separator: ",").compactMap { Endpoint(String($0)) }
         let (key, phone) = Crypto.x25519()
         let head = Data("WP1".utf8) + phone
-        guard let sealed = try? Crypto.sealThrowing(Crypto.hk(secret, Data("pair".utf8)), Crypto.stamp(["name": phoneName]), aad: head) else {
+        guard let sealed = try? Crypto.seal(Crypto.hk(secret, Data("pair".utf8)), Crypto.stamp(["name": phoneName]), aad: head) else {
             return .invalidOrExpiredCode
         }
         let request = head + sealed
@@ -218,7 +218,7 @@ public final class Link {
         if socketsDead { reopen() }
         let saved = keep.load()
         guard let key = (saved["key"] as? String).flatMap(Crypto.unb64), let dev = (saved["dev"] as? String).flatMap(Crypto.unb64),
-              let sealed = try? Crypto.sealThrowing(key, Crypto.stamp(["type": "where"]), aad: head(dev))
+              let sealed = try? Crypto.seal(key, Crypto.stamp(["type": "where"]), aad: head(dev))
         else { return }
         let packet = head(dev) + sealed
         let sock = currentSockets()
@@ -235,7 +235,7 @@ public final class Link {
         let (secret, ePhone) = Crypto.x25519()
         let offer = Crypto.stamp(["type": "offer", "sid": Crypto.b64(sid), "e": Crypto.b64(ePhone), "ping": ping])
         guard let offerId = offer["id"] as? String,
-              let sealed = try? Crypto.sealThrowing(key, offer, aad: head(dev)) else { return nil }
+              let sealed = try? Crypto.seal(key, offer, aad: head(dev)) else { return nil }
         let packet = head(dev) + sealed
         let waitingFor = "answer:" + offerId
         wait(waitingFor)

@@ -193,9 +193,13 @@ where
 
     match (rt_handle, Handle::try_current()) {
         (Some(handle), Ok(current))
-            if current.runtime_flavor() == RuntimeFlavor::MultiThread =>
+            if current.runtime_flavor() == RuntimeFlavor::MultiThread
+                && handle.runtime_flavor() == RuntimeFlavor::MultiThread =>
         {
             Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+        }
+        (Some(_), Ok(current)) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            Ok(tokio::task::block_in_place(|| current.block_on(fut)))
         }
         (Some(handle), Ok(_)) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
             let h = handle.clone();
@@ -209,7 +213,13 @@ where
         })
         .join()
         .map_err(|_| anyhow::anyhow!("blocking async worker thread panicked"))?,
-        (Some(handle), Err(_)) => Ok(handle.block_on(fut)),
+        (Some(handle), Err(_)) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            Ok(handle.block_on(fut))
+        }
+        (Some(_), Err(_)) => {
+            let rt = Builder::new_current_thread().enable_all().build()?;
+            Ok(rt.block_on(fut))
+        }
         (None, Ok(current)) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
             Ok(tokio::task::block_in_place(|| current.block_on(fut)))
         }
@@ -357,5 +367,24 @@ mod tests {
         let mt_handle = mt_rt.handle().clone();
         let v_ext = block_on_async_with_handle(Some(&mt_handle), async { 55usize }).unwrap();
         assert_eq!(v_ext, 55);
+
+        // 5. Outside cur_rt with explicit current-thread handle (must drive timers without deadlocking)
+        let cur_handle = cur_rt.handle().clone();
+        let v_cur_ext = block_on_async_with_handle(Some(&cur_handle), async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            66usize
+        })
+        .unwrap();
+        assert_eq!(v_cur_ext, 66);
+
+        // 6. Inside multi-thread runtime with explicit current-thread handle (must drive timers on current MT runtime)
+        mt_rt.block_on(async {
+            let v_mt_with_cur = block_on_async_with_handle(Some(&cur_handle), async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                77usize
+            })
+            .unwrap();
+            assert_eq!(v_mt_with_cur, 77);
+        });
     }
 }

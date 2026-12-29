@@ -183,11 +183,12 @@ final class RelayUSB {
               let link = (saved["key"] as? String).flatMap(Crypto.unb64),
               let device = (saved["dev"] as? String).flatMap(Crypto.unb64), device.count == 8 else { return false }
         let (key, phone) = Crypto.x25519()
-        guard let keys = try? RelayRecord.usbKeys(key, peer: packet.suffix(32), link: link, hello: packet, phone: phone)
+        guard let keys = try? RelayRecord.usbKeys(key, peer: packet.suffix(32), link: link, hello: packet, phone: phone),
+              let sealed = try? Crypto.seal(link, ["e": Crypto.b64(phone), "messages": true], aad: packet + device)
         else { return false }
         inbound = SymmetricKey(data: keys.prefix(32))
         outbound = SymmetricKey(data: keys.suffix(32))
-        sendBytes(device + Crypto.seal(link, ["e": Crypto.b64(phone), "messages": true], aad: packet + device), reliable: true)
+        sendBytes(device + sealed, reliable: true)
         return true
     }
 }

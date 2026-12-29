@@ -891,12 +891,14 @@ fn copy_text_to_clipboard(text: &str) {
             GlobalUnlock(hmem);
 
             let mut opened = false;
-            for _ in 0..5 {
+            for attempt in 0..5 {
                 if OpenClipboard(std::ptr::null_mut()) != 0 {
                     opened = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                if attempt + 1 < 5 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
             if !opened {
                 GlobalFree(hmem);
