@@ -1554,8 +1554,6 @@ impl ContinuousMind {
             self.cancel_speculative_prefill(utterance_id);
             return;
         }
-        let brain = self.brain();
-        brain.speculative_prefill_asr(&normalized);
         if self.is_busy() {
             return;
         }
@@ -1573,6 +1571,7 @@ impl ContinuousMind {
             return;
         };
 
+        let brain = self.brain();
         let beat_mode = BeatMode::Double;
         let now = unix_now();
         let handle = {
@@ -1611,6 +1610,9 @@ impl ContinuousMind {
                 .fetch_add(1, Ordering::AcqRel);
             h
         };
+        // Only warm the underlying engine KV speculative prefix after all busy/lock/active-turn
+        // early-return checks pass and a tracked rollback handle is installed.
+        brain.speculative_prefill_asr(&normalized);
 
         // Also stage engine KV speech prefix cache if needed (read-only).
         if brain.speech_prefix_cache().is_some_and(|cache| cache.needs_prefix())

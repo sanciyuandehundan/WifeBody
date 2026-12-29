@@ -2262,6 +2262,12 @@ impl MicVoiceCore {
                                 .as_ref()
                                 .is_some_and(|f| f.load(Ordering::Acquire));
                             let frame_secs = frame.len() as f32 / ASR_SAMPLE_RATE as f32;
+                            // Reset backchannel state BEFORE accumulating frame 0 of a new utterance
+                            // so frame 0 is never erased by the post-frame `SpeechStarted` arm.
+                            if matches!(ev, TurnTrackerEvent::SpeechStarted { .. }) {
+                                entry.backchannel_gate.reset();
+                                core.set_tts_duck_active(false);
+                            }
                             let bc_decision = entry.backchannel_gate.on_frame(
                                 BackchannelFrameInput {
                                     tts_active,
@@ -2419,8 +2425,6 @@ impl MicVoiceCore {
                                 TurnTrackerEvent::SpeechStarted { utterance_id } => {
                                     entry.vp_barge.reset();
                                     entry.sustained_barge.reset();
-                                    entry.backchannel_gate.reset();
-                                    core.set_tts_duck_active(false);
                                     entry.barge_triggered = false;
                                     entry.early_probe.on_speech_started(utterance_id);
                                 }
@@ -2473,6 +2477,7 @@ impl MicVoiceCore {
             }
         }
         streams.clear();
+        core.set_tts_duck_active(false);
         core.mobile_stream_count.store(0, Ordering::Release);
     }
 }
@@ -3504,6 +3509,12 @@ impl SenseSocket for MicVoiceSense {
                                     .is_some_and(|f| f.load(Ordering::Acquire));
                                 let frame_secs = chunk_sz as f32 / ASR_SAMPLE_RATE as f32;
                                 let rms = chunk_rms(&enhanced_f32);
+                                // Reset backchannel state BEFORE accumulating frame 0 of a new utterance
+                                // so frame 0 is never erased or flickered by `SpeechStarted`.
+                                if matches!(ev, TurnTrackerEvent::SpeechStarted { .. }) {
+                                    backchannel_gate.reset();
+                                    core.set_tts_duck_active(false);
+                                }
                                 let bc_decision = backchannel_gate.on_frame(
                                     BackchannelFrameInput {
                                         tts_active,
@@ -3698,8 +3709,6 @@ impl SenseSocket for MicVoiceSense {
                                             utt_pre_agc.extend_from_slice(raw_chunk);
                                             vp_barge.reset();
                                             sustained_barge.reset();
-                                            backchannel_gate.reset();
-                                            core.set_tts_duck_active(false);
                                             barge_triggered_for_utt = false;
                                             early_probe.on_speech_started(utterance_id);
                                         }
@@ -3711,16 +3720,22 @@ impl SenseSocket for MicVoiceSense {
                                             utterance_id,
                                             audio,
                                         } => {
-                                            let samples = audio.samples();
-                                            let lang = core.current_asr_language();
-                                            if let Ok(Some(partial)) =
-                                                core.run_dual_asr_span(&samples, Some(&audio), &lang, None)
+                                            // Never leak short backchannel audio while TTS is playing
+                                            // into partial ASR, user subtitles, or brain speculative prefill.
+                                            if !backchannel_gate.is_ducking()
+                                                && !(tts_active && !barge_triggered_for_utt)
                                             {
-                                                core.notify_partial_asr_inner(
-                                                    utterance_id,
-                                                    &partial.text,
-                                                    mic_unix_now(),
-                                                );
+                                                let samples = audio.samples();
+                                                let lang = core.current_asr_language();
+                                                if let Ok(Some(partial)) =
+                                                    core.run_dual_asr_span(&samples, Some(&audio), &lang, None)
+                                                {
+                                                    core.notify_partial_asr_inner(
+                                                        utterance_id,
+                                                        &partial.text,
+                                                        mic_unix_now(),
+                                                    );
+                                                }
                                             }
                                         }
                                         TurnTrackerEvent::PauseCheckNeeded { audio, .. } => {
@@ -3794,6 +3809,8 @@ impl SenseSocket for MicVoiceSense {
                         }
                         Err(e) => {
                             tracing::debug!("mic capture read ended: {e}");
+                            backchannel_gate.reset();
+                            core.set_tts_duck_active(false);
                             if let Some(mut old) = capture.take() {
                                 old.stop();
                             }
@@ -3823,6 +3840,7 @@ impl SenseSocket for MicVoiceSense {
                 let _ = t.join();
             }
         }
+        self.core.set_tts_duck_active(false);
         self.core.shutdown_post_turn_worker();
         self.core.world.clear_slot(SlotId::VoiceProsody);
         self.core.world.clear_slot(SlotId::AsrUnsure);
@@ -4539,7 +4557,38 @@ mod tests {
         sense_m.stop();
 
         // 2. Desktop capture path: short low-energy backchannel ending via PauseCheckNeeded -> SpeechEnded
-        //    must release duck flag back to false and suppress UserVoice / BargeIn.
+        //    must genuinely engage duck_flag_d = true, then release back to false, and emit ZERO
+        //    PartialAsr / BargeIn / UserVoice (proving PausePrepare & PauseCheckNeeded both suppress).
+        struct SoftBackchannelVad;
+        impl VadEngine for SoftBackchannelVad {
+            fn speech_probability(&mut self, samples_16k: &[f32]) -> Result<f32> {
+                Ok(if chunk_rms(samples_16k) >= 0.015 { 0.90 } else { 0.02 })
+            }
+            fn reset_state(&mut self) {}
+        }
+        struct ChannelAudioSource {
+            rx: std::sync::mpsc::Receiver<Vec<i16>>,
+        }
+        impl AudioCaptureSource for ChannelAudioSource {
+            fn sample_rate(&self) -> u32 {
+                16_000
+            }
+            fn channels(&self) -> u16 {
+                1
+            }
+            fn device_name(&self) -> &str {
+                "ChannelDesktopBackchannel"
+            }
+            fn read_frame(&mut self) -> Result<Option<Vec<i16>>> {
+                match self.rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(pcm) => Ok(Some(pcm)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+                }
+            }
+            fn stop(&mut self) {}
+        }
+
         let world_d = Arc::new(LiveWorld::new());
         let mut rx_d = world_d.subscribe();
         let tts_speaking_d = Arc::new(AtomicBool::new(true));
@@ -4548,16 +4597,17 @@ mod tests {
         tuning_d.agc.enabled = false;
         tuning_d.turn.turn_check_secs = 0.20;
         tuning_d.turn.silence_secs = 0.50;
+        // 6 voiced frames (192 ms) at amp 1100/32768 -> rms ~0.0237 (triggers SoftBackchannelVad & <= 0.045 max_rms).
         let short_i16: Vec<i16> = (0..3_072)
             .map(|i| (1100.0 * (2.0 * PI * 260.0 * i as f32 / 16_000.0).sin()) as i16)
             .collect();
         let sil_i16 = vec![0i16; 9_600];
-        let sent = Arc::new(AtomicBool::new(false));
-        let sent_c = Arc::clone(&sent);
+        let (frame_tx, frame_rx) = std::sync::mpsc::channel::<Vec<i16>>();
+        let rx_holder = Arc::new(Mutex::new(Some(frame_rx)));
         let sense_d = MicVoiceSense::with_config(
             Arc::clone(&world_d),
             MicVoiceEngines {
-                vad: Some(Arc::new(Mutex::new(FakeVad))),
+                vad: Some(Arc::new(Mutex::new(SoftBackchannelVad))),
                 endpoint: Some(Arc::new(FakeEndpoint)),
                 asr: Some(Arc::new(FakeAsr { text: "mm".into() })),
                 ..Default::default()
@@ -4571,29 +4621,56 @@ mod tests {
                     enrollment: None,
                 },
                 source_factory: Some(Arc::new(move |_| {
-                    let mut mock = MockAudioSource::new(16_000, 1, "MockBackchannelDesktop");
-                    if !sent_c.swap(true, Ordering::AcqRel) {
-                        mock.push_frame(short_i16.clone());
-                        mock.push_frame(sil_i16.clone());
-                    }
-                    Ok(Box::new(mock))
+                    let rx = rx_holder
+                        .lock()
+                        .take()
+                        .unwrap_or_else(|| std::sync::mpsc::channel().1);
+                    Ok(Box::new(ChannelAudioSource { rx }))
                 })),
                 ..Default::default()
             },
         )
         .with_tts_duck_flag(Arc::clone(&duck_flag_d));
         sense_d.start().expect("desktop backchannel worker starts");
-        std::thread::sleep(Duration::from_millis(250));
+
+        frame_tx.send(short_i16).expect("send short low-energy cue");
+        let dl_on = std::time::Instant::now() + Duration::from_secs(2);
+        while !duck_flag_d.load(Ordering::Acquire) && std::time::Instant::now() < dl_on {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            duck_flag_d.load(Ordering::Acquire),
+            "desktop short low-energy backchannel MUST engage soft duck"
+        );
+
+        frame_tx.send(sil_i16).expect("send trailing silence for PauseCheckNeeded");
+        let dl_off = std::time::Instant::now() + Duration::from_secs(2);
+        while duck_flag_d.load(Ordering::Acquire) && std::time::Instant::now() < dl_off {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(
             !duck_flag_d.load(Ordering::Acquire),
             "desktop PauseCheckNeeded backchannel end must release duck back to 0 dB"
         );
+        std::thread::sleep(Duration::from_millis(60));
         while let Ok(p) = rx_d.try_recv() {
             assert!(
-                !matches!(p, SensoryPulse::BargeIn { .. } | SensoryPulse::UserVoice { .. }),
-                "desktop backchannel must not trigger BargeIn or UserVoice, got {p:?}"
+                !matches!(
+                    p,
+                    SensoryPulse::PartialAsr { .. }
+                        | SensoryPulse::BargeIn { .. }
+                        | SensoryPulse::UserVoice { .. }
+                ),
+                "desktop backchannel must not emit PartialAsr, BargeIn, or UserVoice, got {p:?}"
             );
         }
+
+        // MicVoiceSense::stop() must unconditionally clear duck_flag even if stuck true.
+        duck_flag_d.store(true, Ordering::Release);
         sense_d.stop();
+        assert!(
+            !duck_flag_d.load(Ordering::Acquire),
+            "MicVoiceSense::stop() must unconditionally clear backchannel duck flag"
+        );
     }
 }

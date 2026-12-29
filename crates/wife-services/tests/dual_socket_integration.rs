@@ -5095,6 +5095,16 @@ fn arch8a_speculative_prefill_reuses_on_eou_and_rolls_back_atomically_on_change(
     assert!(metrics.rolled_back >= 2, "expected rollback count >= 2, got {metrics:?}");
     assert_eq!(mind.db.events(Some(&["user"]), 0, 0.0, 10, None).len(), 2);
 
+    // 4. Busy early-return guard: must NOT touch underlying brain speculative KV prefix when busy.
+    brain.speculative_prefill_calls.lock().clear();
+    cm.busy_flag().store(true, Ordering::Release);
+    cm.speculative_prefill_asr_for(Some(199), "busy draft should not warm kv");
+    assert!(
+        brain.speculative_prefill_calls.lock().is_empty(),
+        "busy speculative_prefill_asr_for must return before touching brain KV prefix"
+    );
+    cm.busy_flag().store(false, Ordering::Release);
+
     bus.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
