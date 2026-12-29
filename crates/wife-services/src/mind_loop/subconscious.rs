@@ -142,6 +142,19 @@ impl SubconsciousAttention {
         now: f64,
     ) -> SubconsciousSnapshot {
         let spec = &ServicesSpec::global().subconscious;
+        let is_third_person_pulse = matches!(
+            pulse,
+            SensoryPulse::ThirdPersonVisual { .. }
+                | SensoryPulse::ThirdPersonAudio { .. }
+                | SensoryPulse::CameraFrame {
+                    third_person_detected: true,
+                    ..
+                }
+                | SensoryPulse::CameraGlance {
+                    third_person_detected: true,
+                    ..
+                }
+        );
 
         match pulse {
             SensoryPulse::CameraFrame {
@@ -277,10 +290,15 @@ impl SubconsciousAttention {
                 }
                 self.evaluate_cue_text(observation, None, db, memory, *at);
             }
-            _ => {
-                if !self.world.third_person_present(now) {
-                    self.state.write().privacy_guarded = false;
-                }
+            _ => {}
+        }
+
+        if !is_third_person_pulse {
+            let third_person_now = self.world.third_person_present(now);
+            let mut st = self.state.write();
+            st.privacy_guarded = third_person_now;
+            if !third_person_now {
+                st.third_person_reason.clear();
             }
         }
 
@@ -414,5 +432,121 @@ fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
         0.0
     } else {
         (dot / denom).clamp(-1.0, 1.0) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use wife_mind::brain::{TurnRequest, TurnRoute};
+
+    struct DummyBrain;
+    impl BrainClient for DummyBrain {
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn adapter_call(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+        fn base_call(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    #[test]
+    fn privacy_guarded_syncs_and_clears_on_non_third_person_pulses_after_hold_expires() {
+        let world = Arc::new(LiveWorld::new());
+        let brain: Arc<dyn BrainClient> = Arc::new(DummyBrain);
+        let sub = SubconsciousAttention::new(Arc::clone(&world), brain, None, None);
+        let hold_secs = ServicesSpec::global().subconscious.third_person_privacy_hold_secs;
+        let t0 = 1_750_000_000.0;
+
+        // 1. Third-person CameraGlance enables privacy guard.
+        let s1 = sub.absorb_pulse(
+            &SensoryPulse::CameraGlance {
+                description: "someone entered room".into(),
+                third_person_detected: true,
+                at: t0,
+            },
+            None,
+            None,
+            t0,
+        );
+        assert!(s1.privacy_guarded);
+        assert_eq!(s1.third_person_reason, "someone entered room");
+
+        // 2. While within hold window, non-third-person pulses keep privacy_guarded true.
+        let t_mid = t0 + (hold_secs * 0.5).max(0.5);
+        let s2 = sub.absorb_pulse(
+            &SensoryPulse::ScreenChanged {
+                process: "code.exe".into(),
+                title: "editor".into(),
+                switched: true,
+                at: t_mid,
+            },
+            None,
+            None,
+            t_mid,
+        );
+        assert!(s2.privacy_guarded);
+
+        // 3. After hold expires, a normal non-third-person pulse (not only `_ =>`) clears privacy_guarded.
+        let t_after = t0 + hold_secs + 1.0;
+        let s3 = sub.absorb_pulse(
+            &SensoryPulse::CameraGlance {
+                description: "room clear".into(),
+                third_person_detected: false,
+                at: t_after,
+            },
+            None,
+            None,
+            t_after,
+        );
+        assert!(!s3.privacy_guarded);
+        assert!(s3.third_person_reason.is_empty());
+
+        // 4. Repeat with ThirdPersonAudio followed by UserVoice after expiry.
+        let t1 = t_after + 10.0;
+        let s4 = sub.absorb_pulse(
+            &SensoryPulse::ThirdPersonAudio {
+                speaker_cluster: "guest_1".into(),
+                at: t1,
+            },
+            None,
+            None,
+            t1,
+        );
+        assert!(s4.privacy_guarded);
+
+        let t1_after = t1 + hold_secs + 1.0;
+        let s5 = sub.absorb_pulse(
+            &SensoryPulse::UserVoice {
+                timing: None,
+                text: "they left now".into(),
+                alt_hint: String::new(),
+                prosody: String::new(),
+                route: TurnRoute::default(),
+                at: t1_after,
+            },
+            None,
+            None,
+            t1_after,
+        );
+        assert!(!s5.privacy_guarded);
+        assert!(s5.third_person_reason.is_empty());
     }
 }

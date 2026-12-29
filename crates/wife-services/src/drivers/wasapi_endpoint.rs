@@ -30,7 +30,7 @@ pub enum EndpointDirection {
 pub struct AudioEndpointInfo {
     /// Stable Windows Core Audio endpoint ID (or fallback WinMM id like `"waveout:0"`).
     pub id: String,
-    /// User-visible device friendly name (e.g. `"Headphones (AirPods Pro 3 - Find My)"`).
+    /// User-visible device friendly name (e.g. `"Headphones (BT Headset Stereo)"`).
     pub name: String,
     pub direction: EndpointDirection,
     pub is_default: bool,
@@ -1284,8 +1284,8 @@ mod tests {
                 wave_device_id: Some(0),
             },
             AudioEndpointInfo {
-                id: "{0.0.0.00000000}.{airpods-hfp}".into(),
-                name: "Headset (2- AirPods Pro 3 Hands-Free - Find My)".into(),
+                id: "{0.0.0.00000000}.{bt-headset-hfp}".into(),
+                name: "Headset (2- BT Headset Hands-Free - Find My)".into(),
                 direction: EndpointDirection::Output,
                 is_default: false,
                 form_factor: Some(3),
@@ -1296,7 +1296,7 @@ mod tests {
         // 1. Exact ID match
         let r1 = resolve_endpoint_with_fallback(
             &endpoints,
-            Some("{0.0.0.00000000}.{airpods-hfp}"),
+            Some("{0.0.0.00000000}.{bt-headset-hfp}"),
             None,
             false,
         )
@@ -1308,23 +1308,23 @@ mod tests {
         let r2 = resolve_endpoint_with_fallback(
             &endpoints,
             Some("{old-id}"),
-            Some("Headset (AirPods Pro 3 Hands-Free)"),
+            Some("Headset (BT Headset Hands-Free)"),
             false,
         )
         .unwrap();
         assert_eq!(r2.match_kind, EndpointMatchKind::NormalizedName);
-        assert_eq!(r2.endpoint.id, "{0.0.0.00000000}.{airpods-hfp}");
+        assert_eq!(r2.endpoint.id, "{0.0.0.00000000}.{bt-headset-hfp}");
 
         // 3. Bluetooth A2DP <-> HFP profile switch matches same headset family
         let r3 = resolve_endpoint_with_fallback(
             &endpoints,
             Some("{old-a2dp-id}"),
-            Some("Headphones (AirPods Pro 3 Stereo)"),
+            Some("Headphones (BT Headset Stereo)"),
             false,
         )
         .unwrap();
         assert_eq!(r3.match_kind, EndpointMatchKind::DeviceFamilyProfileSwitch);
-        assert_eq!(r3.endpoint.id, "{0.0.0.00000000}.{airpods-hfp}");
+        assert_eq!(r3.endpoint.id, "{0.0.0.00000000}.{bt-headset-hfp}");
 
         // 4. Missing private headset stays None when allow_default_fallback is false
         assert!(resolve_endpoint_with_fallback(
@@ -1356,12 +1356,12 @@ mod tests {
         let r7 = resolve_endpoint_with_fallback(
             &endpoints,
             Some("{0.0.0.00000000}.{old-a2dp-guid}"),
-            Some("Headphones (AirPods Pro 3 Stereo)"),
+            Some("Headphones (BT Headset Stereo)"),
             false,
         )
         .unwrap();
         assert_eq!(r7.match_kind, EndpointMatchKind::DeviceFamilyProfileSwitch);
-        assert_eq!(r7.endpoint.id, "{0.0.0.00000000}.{airpods-hfp}");
+        assert_eq!(r7.endpoint.id, "{0.0.0.00000000}.{bt-headset-hfp}");
 
         // 8. Nested `(R)` parentheses never collide across unrelated vendors under family match
         let nested_endpoints = vec![AudioEndpointInfo {

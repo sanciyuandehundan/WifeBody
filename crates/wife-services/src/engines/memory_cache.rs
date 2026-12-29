@@ -233,7 +233,7 @@ impl Drop for BatchOwner<'_> {
 }
 
 impl EmbeddingCache {
-    /// Test-only LRU placeholder (strictly forbidden in production — production callers MUST use
+    /// Test-only LRU placeholder (strictly forbidden in production -- production callers MUST use
     /// `from_native`, `from_gguf`, or `from_gemma_manifest` and surface explicit `Result` errors).
     #[cfg(test)]
     pub fn new(model: impl Into<String>, capacity: usize) -> Self {
