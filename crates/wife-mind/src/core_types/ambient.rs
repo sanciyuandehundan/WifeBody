@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 pub const AMBIENT_TTL: f64 = 600.0;
 
@@ -23,11 +23,11 @@ impl Ambient {
     }
 
     pub fn clear(&self) {
-        self.sources.lock().unwrap().clear();
+        self.sources.lock().clear();
     }
 
     pub fn clear_source(&self, source: &str) {
-        self.sources.lock().unwrap().remove(source);
+        self.sources.lock().remove(source);
     }
 
     fn expire(sources: &mut HashMap<String, Sound>, now: f64) {
@@ -36,7 +36,7 @@ impl Ambient {
 
     /// Returns `(is_new_key, needs_first_desktop_wake)`.
     pub fn hear(&self, key: &str, text: &str, now: f64, source: &str, desktop: bool) -> (bool, bool) {
-        let mut sources = self.sources.lock().unwrap();
+        let mut sources = self.sources.lock();
         Self::expire(&mut sources, now);
         if sources.get(source).is_some_and(|s| s.updated_at > now) {
             return (false, false);
@@ -66,7 +66,7 @@ impl Ambient {
     }
 
     pub fn text(&self, now: f64) -> String {
-        let mut sources = self.sources.lock().unwrap();
+        let mut sources = self.sources.lock();
         Self::expire(&mut sources, now);
         let mut list: Vec<&Sound> = sources.values().filter(|s| s.updated_at <= now).collect();
         list.sort_by(|a, b| a.updated_at.total_cmp(&b.updated_at));

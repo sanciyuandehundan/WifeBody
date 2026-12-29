@@ -7,11 +7,9 @@ pub mod config;
 pub mod cpu_topology;
 pub mod embedded_assets;
 pub mod home;
-pub mod ipc;
 pub mod performance;
 pub mod privacy;
 pub mod proc;
-pub mod queue;
 pub mod text;
 
 /// Created before DB, UI, and runtime and dropped last; for isolated local tests only.
@@ -64,7 +62,7 @@ impl Drop for TestWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Map};
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -79,49 +77,6 @@ mod tests {
         assert!(!max.contains("13812345678"));
         assert!(!max.contains("192.168.1.10"));
         assert!(!max.contains("6222021234567890123"));
-    }
-
-    #[test]
-    fn test_queue_preemption() {
-        let q = queue::InferenceQueue::new();
-        let p_bg = q.take(4, None, false).expect("bg permit");
-        let q2 = q.clone();
-        let fg_thread = std::thread::spawn(move || {
-            let _fg = q2.foreground();
-            let _p_fg = q2.take(0, None, false).expect("fg permit");
-        });
-        // Wait briefly for bg cancel to be signalled by foreground()
-        for _ in 0..50 {
-            if p_bg.cancel.is_set() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(p_bg.cancel.is_set());
-        drop(p_bg);
-        fg_thread.join().unwrap();
-    }
-
-    #[test]
-    fn test_ipc_roundtrip() {
-        let tmp = std::env::temp_dir().join(format!("wife_ipc_test_{}.json", std::process::id()));
-        let mut handlers: std::collections::HashMap<String, ipc::IpcHandler> =
-            std::collections::HashMap::new();
-        handlers.insert(
-            "ping".to_string(),
-            Arc::new(|req| {
-                let msg = req.get("msg").and_then(|v| v.as_str()).unwrap_or("");
-                json!({"pong": msg})
-            }),
-        );
-        let mut srv = ipc::IPCServer::start(handlers, tmp.clone()).unwrap();
-        let mut payload = Map::new();
-        payload.insert("msg".to_string(), json!("hello"));
-        let resp = ipc::ipc_request("ping", &tmp, payload, Duration::from_secs(2));
-        assert_eq!(resp.get("ok"), Some(&json!(true)));
-        assert_eq!(resp.get("pong"), Some(&json!("hello")));
-        srv.stop();
-        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

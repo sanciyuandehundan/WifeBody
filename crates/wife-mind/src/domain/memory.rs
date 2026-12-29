@@ -1817,20 +1817,25 @@ impl Memory {
     /// Deletes the given memory; if no other memory references its media file, removes the file from disk as well,
     /// and strips dangling `M<id>` evidence citations from `user_understanding`.
     pub fn delete(&self, memory_id: i64) -> bool {
-        let row: Option<String> = self.db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT media_path FROM memories WHERE id=?",
-                [memory_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
+        let deleted_media: Option<String> = self.db.with_conn(|conn| {
+            let media_path: String = conn
+                .query_row(
+                    "SELECT media_path FROM memories WHERE id=?",
+                    [memory_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()?;
+            match conn.execute("DELETE FROM memories WHERE id=?", [memory_id]) {
+                Ok(n) if n > 0 => Some(media_path),
+                _ => None,
+            }
         });
-        let Some(media_path) = row else {
+        let Some(media_path) = deleted_media else {
             return false;
         };
-        let _ = self.db.execute("DELETE FROM memories WHERE id=?", &[&memory_id]);
+        self.db.notify_changed();
         self.db
             .prune_evidence_id_from_user_understanding(&format!("M{memory_id}"));
         if !media_path.is_empty() {
@@ -4941,5 +4946,84 @@ mod tests {
         // Verify counterfactual correction: valid corrected fact recalled, expired old fact filtered out.
         assert!(ids.contains(&corrected_id), "expected counterfactual corrected_id={corrected_id} in recall");
         assert!(!ids.contains(&old_fact_id), "superseded old_fact_id={old_fact_id} must not be recalled");
+    }
+
+    #[test]
+    fn test_delete_zero_rows_returns_false_and_preserves_citations() {
+        let dir = std::env::temp_dir().join(format!(
+            "wife_mind_del_guard_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("delete_guard.sqlite");
+        let db = Arc::new(Database::open(db_path.to_str().unwrap()).unwrap());
+        let mem = Memory::new(Arc::clone(&db), None, true);
+
+        let now = 1_750_000_000.0;
+        let mid = mem
+            .remember("kept memory fact", "user_statement", None, None, None)
+            .unwrap();
+        let kept_eid = format!("M{mid}");
+        let missing_id = mid + 9999;
+        let missing_eid = format!("M{missing_id}");
+        let evidence_json = serde_json::to_string(&vec![&kept_eid, &missing_eid]).unwrap();
+        db.execute(
+            "INSERT INTO user_understanding(facet, content, status, evidence_ids, seen_count, locked, created_stage, created_at, updated_at) \
+             VALUES('preference', 'likes late night tea', 'active', ?, 2, 0, 1, ?, ?)",
+            &[&evidence_json, &now, &now],
+        )
+        .unwrap();
+
+        let read_eids = |database: &Database| -> Vec<String> {
+            let raw: String = database.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT evidence_ids FROM user_understanding LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            });
+            serde_json::from_str(&raw).unwrap()
+        };
+
+        // 1. Deleting a nonexistent row returns false and leaves citations untouched.
+        assert!(!mem.delete(missing_id));
+        assert_eq!(read_eids(&db), vec![kept_eid.clone(), missing_eid.clone()]);
+
+        // 2. If DELETE fails after SELECT finds the row, delete() returns false and preserves citations.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER block_mem_delete BEFORE DELETE ON memories \
+                 BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
+            )
+            .unwrap();
+        });
+        assert!(!mem.delete(mid));
+        assert_eq!(read_eids(&db), vec![kept_eid.clone(), missing_eid.clone()]);
+        let still_exists: i64 = db.with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM memories WHERE id=?", [mid], |r| r.get(0))
+                .unwrap()
+        });
+        assert_eq!(still_exists, 1);
+
+        // 3. After unblocking DELETE on a fresh connection (last_insert_rowid == 0), delete() succeeds
+        //    and prunes only the deleted memory citation.
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER block_mem_delete;").unwrap();
+        });
+        drop(mem);
+        drop(db);
+
+        let reopened = Arc::new(Database::open(db_path.to_str().unwrap()).unwrap());
+        let mem2 = Memory::new(Arc::clone(&reopened), None, true);
+        assert!(mem2.delete(mid));
+        assert_eq!(read_eids(&reopened), vec![missing_eid]);
+        // Second delete of the same ID returns false.
+        assert!(!mem2.delete(mid));
+
+        drop(mem2);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

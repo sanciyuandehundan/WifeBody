@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar, Mutex};
 use serde_json::json;
@@ -351,6 +351,10 @@ fn handle_pulse_nonblocking(
         | SensoryPulse::CameraFrame {
             third_person_detected: true,
             ..
+        }
+        | SensoryPulse::CameraGlance {
+            third_person_detected: true,
+            ..
         } => {
             if let SensoryPulse::CameraFrame { frame, at, .. } = &owned.pulse {
                 if !cm
@@ -569,221 +573,308 @@ fn pulse_reason(pulse: &SensoryPulse) -> String {
     }
 }
 
-/// Real bounded proactive/thinking scheduler responding to `wake(kind, reason, urgent)`,
-/// bedtime checks, and periodic inner life.
-pub struct ThinkingScheduler {
+struct WakeWorkerConfig {
+    name: &'static str,
+    initial_enabled: bool,
+    tick: Duration,
+    max_queue: usize,
+}
+
+struct WakeQueueState {
+    items: VecDeque<WakeItem>,
+    enabled: bool,
+    stopped: bool,
+}
+
+/// Unified bounded background wake worker shared by `ThinkingScheduler` and `BoundedLoopScheduler`.
+/// Preserves queued `WakeItem`s while disabled instead of dropping them before checking `enabled`.
+struct WakeWorker {
     mind_loop: Arc<ContinuousMind>,
-    enabled: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    queue: Arc<(Mutex<VecDeque<WakeItem>>, Condvar)>,
+    max_queue: usize,
+    state: Arc<(Mutex<WakeQueueState>, Condvar)>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl ThinkingScheduler {
-    pub fn start(mind_loop: Arc<ContinuousMind>, initial_enabled: bool) -> Self {
-        let enabled = Arc::new(AtomicBool::new(initial_enabled));
-        let stop = Arc::new(AtomicBool::new(false));
-        let queue = Arc::new((Mutex::new(VecDeque::<WakeItem>::new()), Condvar::new()));
-
-        let mind_w = Arc::clone(&mind_loop);
-        let enabled_c = Arc::clone(&enabled);
-        let stop_c = Arc::clone(&stop);
-        let queue_c = Arc::clone(&queue);
+impl WakeWorker {
+    fn start<F>(mind_loop: Arc<ContinuousMind>, cfg: WakeWorkerConfig, mut handler: F) -> Self
+    where
+        F: FnMut(Option<WakeItem>) + Send + 'static,
+    {
+        let max_queue = cfg.max_queue.max(1);
+        let state = Arc::new((
+            Mutex::new(WakeQueueState {
+                items: VecDeque::new(),
+                enabled: cfg.initial_enabled,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let state_c = Arc::clone(&state);
+        let tick = cfg.tick;
         let worker = std::thread::Builder::new()
-            .name("wife-thinking-scheduler".into())
+            .name(cfg.name.into())
             .spawn(move || {
-                let tick = Duration::from_secs(15);
-                let mut last_bedtime = 0.0f64;
-                while !stop_c.load(Ordering::Acquire) {
-                    let item = {
-                        let (lock, cv) = &*queue_c;
-                        let mut q = lock.lock();
-                        if q.is_empty() {
-                            let _ = cv.wait_for(&mut q, tick);
-                        }
-                        q.pop_front()
-                    };
-                    if stop_c.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if !enabled_c.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let now = unix_now();
-                    if now - last_bedtime >= 30.0 {
-                        last_bedtime = now;
-                        let _ = mind_w.bedtime_tick(now);
-                    }
-                    if let Some(wake) = item {
-                        if wake.owner.as_ref().is_some_and(|o| !o.is_current()) {
-                            continue;
-                        }
-                        if wake.urgent || !mind_w.is_busy() {
-                            let trigger = format!("[{}] {}", wake.kind, wake.reason);
-                            let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
-                                beat_mode: BeatMode::Proactive,
-                                trigger_note: trigger,
-                                reason: wake.kind,
-                                attach_camera: false,
-                                attach_screen: false,
-                                route: None,
-                                voice: true,
-                                expected_owner: wake.owner,
-                                ..Default::default()
-                            });
-                        }
-                    } else {
-                        // Check due threads / pinned care / own-life offers organically when idle.
-                        let (owner, active) = mind_w.active_snapshot();
-                        let policy = PreferencePolicy::from_db(&active.db);
-                        let local_hour = mind_w.local_hour_at(now);
-                        let user_state = mind_w.world().active_user_state();
-                        if !mind_w.is_busy() && now - mind_w.last_turn_at() >= 60.0 {
-                            let due = active.threads.due(Some(now), true);
-                            if let Some(th) = due.first() {
-                                let note = life::due_trigger(th);
-                                let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
-                                    beat_mode: BeatMode::Proactive,
-                                    trigger_note: note,
-                                    reason: "due_thread".into(),
-                                    attach_camera: false,
-                                    attach_screen: false,
-                                    route: None,
-                                    voice: true,
-                                    pending_care: None,
-                                    due_thread_id: Some(th.id),
-                                    expected_owner: Some(Arc::clone(&owner)),
-                                });
-                            } else if policy.allows_proactive(&user_state, local_hour) {
-                                let tz_offset = active.tz.local_minus_utc();
-                                if let Some(care) = daily_slices::peek_pending_care_followup(
-                                    &active.db,
-                                    now,
-                                    tz_offset,
-                                    2700,
-                                ) {
-                                    let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
-                                        beat_mode: BeatMode::Proactive,
-                                        trigger_note: care.text.clone(),
-                                        reason: "pinned_care".into(),
-                                        attach_camera: false,
-                                        attach_screen: false,
-                                        route: None,
-                                        voice: true,
-                                        pending_care: Some(care),
-                                        expected_owner: Some(Arc::clone(&owner)),
-                                        ..Default::default()
-                                    });
-                                } else if let Some(offer) =
-                                    life::PersonalActivity::pending(&active.db, now, policy.her_life_enabled)
-                                {
-                                    if offer.available(now) {
-                                        if let Ok(_commit) = owner.commit() {
-                                            offer.considered(&active.db, now);
-                                        }
-                                        let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
-                                            beat_mode: BeatMode::Proactive,
-                                            trigger_note: offer.describe(),
-                                            reason: "her_life".into(),
-                                            attach_camera: false,
-                                            attach_screen: false,
-                                            route: None,
-                                            voice: true,
-                                            expected_owner: Some(Arc::clone(&owner)),
-                                            ..Default::default()
-                                        });
-                                    }
-                                } else {
-                                    let selection = mind_w.evaluate_proactive_attention(now);
-                                    if selection.proactive_wake.should_wake {
-                                        let wake = selection.proactive_wake;
-                                        let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
-                                            beat_mode: wake.beat_mode,
-                                            trigger_note: wake.trigger_note,
-                                            reason: wake.reason,
-                                            attach_camera: wake.attach_camera,
-                                            attach_screen: wake.attach_screen,
-                                            route: None,
-                                            voice: wake.beat_mode != BeatMode::Silent,
-                                            expected_owner: Some(owner),
-                                            ..Default::default()
-                                        });
-                                    }
+                let (lock, cv) = &*state_c;
+                loop {
+                    let next_item = {
+                        let mut st = lock.lock();
+                        let mut deadline = Instant::now() + tick;
+                        loop {
+                            if st.stopped {
+                                return;
+                            }
+                            if !st.enabled {
+                                cv.wait(&mut st);
+                                deadline = Instant::now() + tick;
+                                continue;
+                            }
+                            if let Some(item) = st.items.pop_front() {
+                                break Some(item);
+                            }
+                            if Instant::now() >= deadline {
+                                break None;
+                            }
+                            if cv.wait_until(&mut st, deadline).timed_out() {
+                                if st.stopped {
+                                    return;
                                 }
+                                if !st.enabled {
+                                    deadline = Instant::now() + tick;
+                                    continue;
+                                }
+                                break st.items.pop_front();
                             }
                         }
-                    }
+                    };
+                    handler(next_item);
                 }
             })
             .ok();
 
         Self {
             mind_loop,
-            enabled,
-            stop,
-            queue,
+            max_queue,
+            state,
             worker: Mutex::new(worker),
         }
     }
 
-    pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
-        self.queue.1.notify_all();
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
-    }
-
-    pub fn wake(&self, kind: &str, reason: &str, urgent: bool) {
-        let owner = self.mind_loop.activation();
-        let mut q = self.queue.0.lock();
-        if q.len() >= 16 {
-            q.pop_front();
+    fn set_enabled(&self, enabled: bool) {
+        let mut st = self.state.0.lock();
+        if st.stopped || st.enabled == enabled {
+            return;
         }
-        q.push_back(WakeItem {
+        st.enabled = enabled;
+        drop(st);
+        self.state.1.notify_all();
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.state.0.lock().enabled
+    }
+
+    fn wake(&self, kind: &str, reason: &str, urgent: bool) {
+        let owner = self.mind_loop.activation();
+        let mut st = self.state.0.lock();
+        if st.stopped {
+            return;
+        }
+        if st.items.len() >= self.max_queue {
+            st.items.pop_front();
+        }
+        st.items.push_back(WakeItem {
             owner: Some(owner),
             kind: kind.to_string(),
             reason: reason.to_string(),
             urgent,
         });
-        drop(q);
-        self.queue.1.notify_one();
+        let notify = st.enabled;
+        drop(st);
+        if notify {
+            self.state.1.notify_one();
+        }
     }
 
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.enabled.store(false, Ordering::Release);
-        self.queue.1.notify_all();
+    fn stop(&self) {
+        {
+            let mut st = self.state.0.lock();
+            st.stopped = true;
+            st.enabled = false;
+        }
+        self.state.1.notify_all();
         if let Some(h) = self.worker.lock().take() {
             let _ = h.join();
         }
     }
 }
 
-impl Drop for ThinkingScheduler {
+impl Drop for WakeWorker {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+/// Real bounded proactive/thinking scheduler responding to `wake(kind, reason, urgent)`,
+/// bedtime checks, and periodic inner life.
+pub struct ThinkingScheduler {
+    worker: WakeWorker,
+}
+
+impl ThinkingScheduler {
+    pub fn start(mind_loop: Arc<ContinuousMind>, initial_enabled: bool) -> Self {
+        let mind_w = Arc::clone(&mind_loop);
+        let mut last_bedtime = 0.0f64;
+        let worker = WakeWorker::start(
+            mind_loop,
+            WakeWorkerConfig {
+                name: "wife-thinking-scheduler",
+                initial_enabled,
+                tick: Duration::from_secs(15),
+                max_queue: 16,
+            },
+            move |item| {
+                let now = unix_now();
+                if now - last_bedtime >= 30.0 {
+                    last_bedtime = now;
+                    let _ = mind_w.bedtime_tick(now);
+                }
+                if let Some(wake) = item {
+                    if wake.owner.as_ref().is_some_and(|o| !o.is_current()) {
+                        return;
+                    }
+                    if wake.urgent || !mind_w.is_busy() {
+                        let trigger = format!("[{}] {}", wake.kind, wake.reason);
+                        let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
+                            beat_mode: BeatMode::Proactive,
+                            trigger_note: trigger,
+                            reason: wake.kind,
+                            attach_camera: false,
+                            attach_screen: false,
+                            route: None,
+                            voice: true,
+                            expected_owner: wake.owner,
+                            ..Default::default()
+                        });
+                    }
+                } else {
+                    // Check due threads / pinned care / own-life offers organically when idle.
+                    let (owner, active) = mind_w.active_snapshot();
+                    let policy = PreferencePolicy::from_db(&active.db);
+                    let local_hour = mind_w.local_hour_at(now);
+                    let user_state = mind_w.world().active_user_state();
+                    if !mind_w.is_busy() && now - mind_w.last_turn_at() >= 60.0 {
+                        let due = active.threads.due(Some(now), true);
+                        if let Some(th) = due.first() {
+                            let note = life::due_trigger(th);
+                            let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
+                                beat_mode: BeatMode::Proactive,
+                                trigger_note: note,
+                                reason: "due_thread".into(),
+                                attach_camera: false,
+                                attach_screen: false,
+                                route: None,
+                                voice: true,
+                                pending_care: None,
+                                due_thread_id: Some(th.id),
+                                expected_owner: Some(Arc::clone(&owner)),
+                            });
+                        } else if policy.allows_proactive(&user_state, local_hour) {
+                            let tz_offset = active.tz.local_minus_utc();
+                            if let Some(care) = daily_slices::peek_pending_care_followup(
+                                &active.db,
+                                now,
+                                tz_offset,
+                                2700,
+                            ) {
+                                let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
+                                    beat_mode: BeatMode::Proactive,
+                                    trigger_note: care.text.clone(),
+                                    reason: "pinned_care".into(),
+                                    attach_camera: false,
+                                    attach_screen: false,
+                                    route: None,
+                                    voice: true,
+                                    pending_care: Some(care),
+                                    expected_owner: Some(Arc::clone(&owner)),
+                                    ..Default::default()
+                                });
+                            } else if let Some(offer) =
+                                life::PersonalActivity::pending(&active.db, now, policy.her_life_enabled)
+                            {
+                                if offer.available(now) {
+                                    if let Ok(_commit) = owner.commit() {
+                                        offer.considered(&active.db, now);
+                                    }
+                                    let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
+                                        beat_mode: BeatMode::Proactive,
+                                        trigger_note: offer.describe(),
+                                        reason: "her_life".into(),
+                                        attach_camera: false,
+                                        attach_screen: false,
+                                        route: None,
+                                        voice: true,
+                                        expected_owner: Some(Arc::clone(&owner)),
+                                        ..Default::default()
+                                    });
+                                }
+                            } else {
+                                let selection = mind_w.evaluate_proactive_attention(now);
+                                if selection.proactive_wake.should_wake {
+                                    let wake = selection.proactive_wake;
+                                    let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
+                                        beat_mode: wake.beat_mode,
+                                        trigger_note: wake.trigger_note,
+                                        reason: wake.reason,
+                                        attach_camera: wake.attach_camera,
+                                        attach_screen: wake.attach_screen,
+                                        route: None,
+                                        voice: wake.beat_mode != BeatMode::Silent,
+                                        expected_owner: Some(owner),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        Self { worker }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.worker.set_enabled(enabled);
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.worker.is_enabled()
+    }
+
+    pub fn wake(&self, kind: &str, reason: &str, urgent: bool) {
+        self.worker.wake(kind, reason, urgent);
+    }
+
+    pub fn stop(&self) {
+        self.worker.stop();
+    }
+}
+
 /// Real bounded background scheduler for `going_on` continuations and `early` speculative checks.
 pub struct BoundedLoopScheduler {
-    mind_loop: Arc<ContinuousMind>,
-    enabled: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    queue: Arc<(Mutex<VecDeque<WakeItem>>, Condvar)>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: WakeWorker,
 }
 
 impl BoundedLoopScheduler {
     pub fn start_going_on(mind_loop: Arc<ContinuousMind>, initial_enabled: bool) -> Self {
         let cm = Arc::clone(&mind_loop);
-        Self::spawn_worker(
+        let worker = WakeWorker::start(
             mind_loop,
-            "wife-going-on-scheduler",
-            initial_enabled,
-            Duration::from_secs(20),
+            WakeWorkerConfig {
+                name: "wife-going-on-scheduler",
+                initial_enabled,
+                tick: Duration::from_secs(20),
+                max_queue: 8,
+            },
             move |wake| {
                 let Some(item) = wake else {
                     return;
@@ -803,16 +894,20 @@ impl BoundedLoopScheduler {
                     ..Default::default()
                 });
             },
-        )
+        );
+        Self { worker }
     }
 
     pub fn start_early(mind_loop: Arc<ContinuousMind>, initial_enabled: bool) -> Self {
         let cm = Arc::clone(&mind_loop);
-        Self::spawn_worker(
+        let worker = WakeWorker::start(
             mind_loop,
-            "wife-early-scheduler",
-            initial_enabled,
-            Duration::from_secs(30),
+            WakeWorkerConfig {
+                name: "wife-early-scheduler",
+                initial_enabled,
+                tick: Duration::from_secs(30),
+                max_queue: 8,
+            },
             move |wake| {
                 if let Some(item) = wake {
                     if item.owner.as_ref().is_some_and(|o| !o.is_current()) {
@@ -823,96 +918,24 @@ impl BoundedLoopScheduler {
                     }
                 }
             },
-        )
-    }
-
-    fn spawn_worker<F>(
-        mind_loop: Arc<ContinuousMind>,
-        name: &str,
-        initial_enabled: bool,
-        tick: Duration,
-        mut handler: F,
-    ) -> Self
-    where
-        F: FnMut(Option<WakeItem>) + Send + 'static,
-    {
-        let enabled = Arc::new(AtomicBool::new(initial_enabled));
-        let stop = Arc::new(AtomicBool::new(false));
-        let queue = Arc::new((Mutex::new(VecDeque::<WakeItem>::new()), Condvar::new()));
-
-        let enabled_c = Arc::clone(&enabled);
-        let stop_c = Arc::clone(&stop);
-        let queue_c = Arc::clone(&queue);
-        let worker = std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                while !stop_c.load(Ordering::Acquire) {
-                    let item = {
-                        let (lock, cv) = &*queue_c;
-                        let mut q = lock.lock();
-                        if q.is_empty() {
-                            let _ = cv.wait_for(&mut q, tick);
-                        }
-                        q.pop_front()
-                    };
-                    if stop_c.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if !enabled_c.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    handler(item);
-                }
-            })
-            .ok();
-
-        Self {
-            mind_loop,
-            enabled,
-            stop,
-            queue,
-            worker: Mutex::new(worker),
-        }
+        );
+        Self { worker }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
-        self.queue.1.notify_all();
+        self.worker.set_enabled(enabled);
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        self.worker.is_enabled()
     }
 
     pub fn wake(&self, kind: &str, reason: &str, urgent: bool) {
-        let owner = self.mind_loop.activation();
-        let mut q = self.queue.0.lock();
-        if q.len() >= 8 {
-            q.pop_front();
-        }
-        q.push_back(WakeItem {
-            owner: Some(owner),
-            kind: kind.to_string(),
-            reason: reason.to_string(),
-            urgent,
-        });
-        drop(q);
-        self.queue.1.notify_one();
+        self.worker.wake(kind, reason, urgent);
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.enabled.store(false, Ordering::Release);
-        self.queue.1.notify_all();
-        if let Some(h) = self.worker.lock().take() {
-            let _ = h.join();
-        }
-    }
-}
-
-impl Drop for BoundedLoopScheduler {
-    fn drop(&mut self) {
-        self.stop();
+        self.worker.stop();
     }
 }
 
@@ -1130,6 +1153,233 @@ mod tests {
         );
         assert!(!sub.snapshot().privacy_guarded);
 
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct BlockingTurnBrain {
+        started: Arc<(Mutex<bool>, Condvar)>,
+        saw_cancel: Arc<AtomicBool>,
+    }
+
+    impl BrainClient for BlockingTurnBrain {
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            cancel: &AtomicBool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            {
+                let mut started = self.started.0.lock();
+                *started = true;
+            }
+            self.started.1.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if cancel.load(Ordering::Acquire) {
+                    self.saw_cancel.store(true, Ordering::Release);
+                    return Err("cancelled".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+        fn adapter_call(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+        fn base_call(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    fn make_test_cm(
+        label: &str,
+        brain: Arc<dyn BrainClient>,
+        rt_handle: tokio::runtime::Handle,
+    ) -> (Arc<ContinuousMind>, Bus, std::path::PathBuf) {
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_sched_{label}_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Arc::new(Database::open(&tmp.join("wife.db")).unwrap());
+        let tz = FixedOffset::east_opt(0).unwrap();
+        let mind = Arc::new(Mind {
+            character: Character {
+                id: "char_a".into(),
+                name: "Aoi".into(),
+                address: "you".into(),
+                initial_address: "you".into(),
+                intimate_address: "you".into(),
+                profile: serde_json::json!({}),
+                profile_path: tmp.join("character_profile.json"),
+                state_dir: tmp.clone(),
+                voice_dir: tmp.join("voice"),
+                primary_language: "ja".into(),
+            },
+            db: Arc::clone(&db),
+            memory: Arc::new(Memory::new(Arc::clone(&db), None, true)),
+            emotions: Arc::new(Emotions::new(
+                Arc::clone(&db),
+                Arc::new(|| false),
+                Arc::new(Leanings::default),
+            )),
+            threads: Arc::new(Threads::new(db, 0)),
+            tz,
+        });
+        let bus = Bus::new();
+        let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: String::new(),
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt_handle.clone(),
+        }));
+        let cm = Arc::new(ContinuousMind::with_client(
+            mind,
+            brain,
+            voice_out,
+            bus.clone(),
+            rt_handle,
+        ));
+        (cm, bus, tmp)
+    }
+
+    #[test]
+    fn camera_glance_third_person_fast_path_interrupts_active_turn_immediately() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let brain: Arc<dyn BrainClient> = Arc::new(BlockingTurnBrain {
+            started: Arc::clone(&started),
+            saw_cancel: Arc::clone(&saw_cancel),
+        });
+        let (cm, bus, tmp) = make_test_cm("glance_tp", brain, rt.handle().clone());
+
+        let cm_turn = Arc::clone(&cm);
+        let turn_handle = std::thread::spawn(move || {
+            let _ = cm_turn.handle_user_input("hello", UserInputOptions::default());
+        });
+        {
+            let mut s = started.0.lock();
+            if !*s {
+                let _ = started.1.wait_for(&mut s, Duration::from_secs(2));
+            }
+            assert!(*s, "active turn never started streaming");
+        }
+
+        let owner = cm.activation();
+        let sub = cm.subconscious();
+        let proactive_slot = CoalescedProactiveSlot::default();
+        let (absorb_tx, mut absorb_rx) = mpsc::channel::<OwnedPulse>(8);
+        let now = unix_now();
+        let owned = OwnedPulse {
+            owner: Arc::clone(&owner),
+            pulse: SensoryPulse::CameraGlance {
+                description: "second person walked behind desk".into(),
+                third_person_detected: true,
+                at: now,
+            },
+        };
+        handle_pulse_nonblocking(sub, &cm, owned, &proactive_slot, &absorb_tx);
+
+        turn_handle.join().unwrap();
+        assert!(
+            saw_cancel.load(Ordering::Acquire),
+            "CameraGlance third-person fast path must interrupt active turn immediately"
+        );
+        assert!(
+            absorb_rx.try_recv().is_err(),
+            "CameraGlance third-person must stay on fast path and not fall through to absorb_tx"
+        );
+        assert!(sub.snapshot().privacy_guarded);
+        assert!(cm.world().third_person_present(now));
+        let replan = proactive_slot
+            .take()
+            .expect("CameraGlance third-person must enqueue silent replan");
+        assert_eq!(replan.req.beat_mode, BeatMode::Silent);
+        assert!(!replan.req.voice);
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wake_worker_preserves_queued_items_while_disabled_until_enabled() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let brain: Arc<dyn BrainClient> = Arc::new(DummyBrain);
+        let (cm, bus, tmp) = make_test_cm("wake_worker", brain, rt.handle().clone());
+
+        let delivered = Arc::new((Mutex::new(Vec::<(String, String)>::new()), Condvar::new()));
+        let delivered_c = Arc::clone(&delivered);
+        let worker = WakeWorker::start(
+            Arc::clone(&cm),
+            WakeWorkerConfig {
+                name: "wife-test-wake-worker",
+                initial_enabled: false,
+                tick: Duration::from_secs(60),
+                max_queue: 2,
+            },
+            move |item| {
+                if let Some(w) = item {
+                    let mut list = delivered_c.0.lock();
+                    list.push((w.kind, w.reason));
+                    delivered_c.1.notify_all();
+                }
+            },
+        );
+
+        assert!(!worker.is_enabled());
+        // Queue three items while disabled (max_queue=2 evicts oldest, preserves newest two).
+        worker.wake("evicted", "old", false);
+        worker.wake("first_meet", "greeting", true);
+        worker.wake("followup", "check", false);
+
+        // Give worker thread time to prove it neither runs nor drops items while disabled.
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(delivered.0.lock().is_empty());
+
+        // Enable worker and verify preserved FIFO delivery.
+        worker.set_enabled(true);
+        assert!(worker.is_enabled());
+        {
+            let mut list = delivered.0.lock();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while list.len() < 2 {
+                if delivered.1.wait_until(&mut list, deadline).timed_out() {
+                    break;
+                }
+            }
+            assert_eq!(
+                *list,
+                vec![
+                    ("first_meet".to_string(), "greeting".to_string()),
+                    ("followup".to_string(), "check".to_string()),
+                ]
+            );
+        }
+
+        worker.stop();
+        assert!(!worker.is_enabled());
         bus.stop();
         let _ = std::fs::remove_dir_all(&tmp);
     }
