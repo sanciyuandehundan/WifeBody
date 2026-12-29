@@ -94,6 +94,15 @@ struct Delivery {
     prompt_len: usize,
 }
 
+#[derive(Clone, Copy)]
+struct PrefixKeyInput<'a> {
+    task: &'a str,
+    mask: &'a str,
+    adapter: &'a str,
+    lora: &'a [f32; 4],
+    cv: &'a [f32; 16],
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PrefixCacheKey {
     logical_task: String,
@@ -173,6 +182,7 @@ pub struct WifeBrainKernel {
 }
 
 impl WifeBrainKernel {
+    /// Load native `.w4m` + optional `.w4ple` + `mask_dir` + `.w4cv` + `.w4lora` directly in-process.
     pub fn from_manifest(
         manifest_path: &Path,
         manifest: BrainManifest,
@@ -484,19 +494,16 @@ impl WifeBrainKernel {
         }
     }
 
-    fn prefix_key(
-        &self, living: &LivingBrain, task: &str, mask: &str, adapter: &str,
-        lora: &[f32; 4], cv: &[f32; 16],
-    ) -> PrefixCacheKey {
+    fn prefix_key(&self, living: &LivingBrain, input: PrefixKeyInput<'_>) -> PrefixCacheKey {
         PrefixCacheKey {
-            logical_task: task.to_owned(),
-            mask_key: mask.to_owned(),
+            logical_task: input.task.to_owned(),
+            mask_key: input.mask.to_owned(),
             tier: living.cfg.vram_mode,
-            mask_hash: hash_task_mask(&living.union_plan, mask),
+            mask_hash: hash_task_mask(&living.union_plan, input.mask),
             weight_digest: self.weight_digest,
-            adapter: adapter.to_owned(),
-            lora_bits: lora.map(f32::to_bits),
-            cvec_bits: cv.map(f32::to_bits),
+            adapter: input.adapter.to_owned(),
+            lora_bits: input.lora.map(f32::to_bits),
+            cvec_bits: input.cv.map(f32::to_bits),
         }
     }
 

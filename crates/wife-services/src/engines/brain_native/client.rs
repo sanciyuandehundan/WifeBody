@@ -24,7 +24,7 @@ use super::history;
 use super::prompt_cache::{
     delivered_body, effective_assistant_prefill, image_prompt, Part, ASSISTANT_START,
 };
-use super::{now_seed, Anchors, Delivery, WifeBrainKernel};
+use super::{now_seed, Anchors, Delivery, PrefixKeyInput, WifeBrainKernel};
 
 #[derive(Debug, Default)]
 pub(super) struct DecodePath {
@@ -410,7 +410,16 @@ impl BrainClient for WifeBrainKernel {
         self.sync_control_vectors(&req.control_vectors);
         let mask_task = resolve_mask_key(&living.union_plan, &logical_task, self.current_language().code(), self.his_language().code());
         let cv = self.emotions.snapshot_capped_scales();
-        let cur_prefix_key = self.prefix_key(&living, &logical_task, &mask_task, &req.adapter, &lora, &cv);
+        let cur_prefix_key = self.prefix_key(
+            &living,
+            PrefixKeyInput {
+                task: &logical_task,
+                mask: &mask_task,
+                adapter: &req.adapter,
+                lora: &lora,
+                cv: &cv,
+            },
+        );
         let tokenizer=Arc::clone(&living.tokenizer);
         let mut decoder=tokenizer.new_stream_decoder();
         let (prompt, image_position) = if req.images.is_empty() {
