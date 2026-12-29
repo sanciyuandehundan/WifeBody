@@ -1,5 +1,4 @@
 import AVFoundation
-import PhotosUI
 import SwiftUI
 
 /// Primary companion canvas (1:1 v5 blueprint):
@@ -16,9 +15,11 @@ struct ChatView: View {
     @State private var typed = ""
     @State private var draftOwner: String?
     @State private var typingOpen = false
+    @State private var composerHadFocus = false
     @FocusState private var typingFocused: Bool
 
     @State private var voicePopoverOpen = false
+    @State private var voiceButtonPressed = false
     @State private var isHoldingVoice = false
     @State private var holdCancelling = false
     @State private var holdTimer: DispatchWorkItem?
@@ -26,16 +27,14 @@ struct ChatView: View {
     @State private var holdStartedFor: String?
 
     @State private var cameraSheetOpen = false
-    @State private var systemCameraOpen = false
-    @State private var galleryOpen = false
     @State private var photoOwner: String?
-    @State private var picked: PhotosPickerItem?
-    @State private var pendingPreviewImage: UIImage?
 
     @State private var settingsOpen = false
     @State private var looking: Item?
     @State private var showJumpLatest = false
     @State private var scrollToLatestTrigger = 0
+
+    private static let holdHapticGenerator = UIImpactFeedbackGenerator(style: .medium)
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -93,7 +92,7 @@ struct ChatView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .padding(.bottom, typingOpen ? 10 : 18)
+            .padding(.bottom, typingOpen ? 8 : 18)
             .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.84), value: typingOpen)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: showJumpLatest)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: isHoldingVoice)
@@ -104,48 +103,27 @@ struct ChatView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $cameraSheetOpen) {
-            cameraPhotoSheet
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        .fullScreenCover(isPresented: $systemCameraOpen) {
-            Camera { image in
-                pendingPreviewImage = image
-                cameraSheetOpen = true
-            }
-            .ignoresSafeArea()
+            cameraSheetPresentation
         }
         .fullScreenCover(item: $looking) { item in
             PhotoView(image: wife.chat.picture(item.id))
         }
-        .photosPicker(isPresented: $galleryOpen, selection: $picked, matching: .images)
         .onChange(of: recorder.recording) { wife.recordingBedtime($0) }
+        .onChange(of: typingFocused) { focused in
+            if focused {
+                composerHadFocus = true
+            } else if composerHadFocus && typingOpen && typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                composerHadFocus = false
+                typingOpen = false
+            }
+        }
         .onChange(of: wife.chat.key) { _ in
             typed = ""
             draftOwner = nil
             photoOwner = nil
-            picked = nil
-            pendingPreviewImage = nil
-            galleryOpen = false
             cameraSheetOpen = false
-            systemCameraOpen = false
             looking = nil
             if recorder.recording { _ = recorder.stop() }
-        }
-        .onChange(of: picked) { item in
-            guard let item else { return }
-            Task {
-                if let data = try? await item.loadTransferable(type: Data.self),
-                   let image = UIImage(data: data) {
-                    await MainActor.run {
-                        pendingPreviewImage = image
-                        cameraSheetOpen = true
-                    }
-                }
-                await MainActor.run {
-                    if picked == item { picked = nil }
-                }
-            }
         }
         .onChange(of: wife.pendingQuickAction) { action in
             guard let action else { return }
@@ -156,6 +134,16 @@ struct ChatView: View {
             if let action = wife.pendingQuickAction {
                 wife.pendingQuickAction = nil
                 handleQuickAction(action)
+            }
+        }
+        .onDisappear {
+            holdTimer?.cancel()
+            holdTimer = nil
+            voiceButtonPressed = false
+            holdPointerDownAt = nil
+            if isHoldingVoice || recorder.recording {
+                holdCancelling = true
+                finishHoldVoice()
             }
         }
     }
@@ -589,7 +577,8 @@ struct ChatView: View {
                     Capsule().fill(T.glassSubtle)
                 }
             }
-            .scaleEffect(isHolding ? 0.96 : 1.0)
+            .scaleEffect((isHolding || voiceButtonPressed) ? 0.94 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: voiceButtonPressed)
             .shadow(color: (wife.voiceMode == .always || isHolding) ? T.accent.opacity(0.38) : .clear, radius: 12, y: 4)
         }
         .contentShape(Capsule())
@@ -599,27 +588,32 @@ struct ChatView: View {
                 .onChanged { value in
                     if holdPointerDownAt == nil {
                         holdPointerDownAt = Date()
+                        voiceButtonPressed = true
                         if wife.voiceMode == .hold {
+                            Self.holdHapticGenerator.prepare()
                             let work = DispatchWorkItem {
                                 beginHoldVoice()
                             }
                             holdTimer = work
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.11, execute: work)
                         }
                     }
                     if isHoldingVoice || recorder.recording {
-                        holdCancelling = value.translation.height < -60
+                        holdCancelling = value.translation.height < -56
                     }
                 }
-                .onEnded { _ in
+                .onEnded { value in
                     holdTimer?.cancel()
                     holdTimer = nil
+                    voiceButtonPressed = false
                     let downAt = holdPointerDownAt
                     holdPointerDownAt = nil
 
                     if isHoldingVoice || recorder.recording {
                         finishHoldVoice()
-                    } else if let downAt, Date().timeIntervalSince(downAt) < 0.45 {
+                    } else if downAt != nil,
+                              abs(value.translation.height) < 42,
+                              abs(value.translation.width) < 42 {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                             voicePopoverOpen.toggle()
                         }
@@ -647,7 +641,9 @@ struct ChatView: View {
                 isHoldingVoice = true
                 holdCancelling = false
                 wife.triggerSeaBurst(0.98)
-                wife.playHaptic(.medium)
+                if wife.hapticsEnabled {
+                    Self.holdHapticGenerator.impactOccurred()
+                }
             } catch {
                 wife.note = L("chat.record.mic_failed")
             }
@@ -666,7 +662,7 @@ struct ChatView: View {
         let (recording, ms) = recorder.stop()
         guard holdStartedFor == wife.chat.key else { return }
         if !cancel {
-            if ms >= 600 {
+            if ms >= 320 {
                 wife.triggerSeaBurst(0.74)
                 wife.sendVoice(recording, ms: ms)
             } else {
@@ -707,80 +703,89 @@ struct ChatView: View {
         .accessibilityLabel(L("chat.take_photo"))
     }
 
-    // MARK: - Hidden-by-Default Floating Liquid-Glass Typing Bar
+    // MARK: - Unified Liquid-Glass Keyboard Composer Bar
 
     private func openTypingBar() {
         voicePopoverOpen = false
+        composerHadFocus = false
         typingOpen = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             typingFocused = true
         }
     }
 
     private func closeTypingBar() {
+        composerHadFocus = false
         typingFocused = false
         typingOpen = false
     }
 
     private var typingSheetBar: some View {
-        VStack(spacing: 6) {
-            Capsule()
-                .fill(T.textTertiary)
-                .frame(width: 36, height: 4)
-                .padding(.top, 2)
-
-            HStack(spacing: 6) {
-                Button {
-                    closeTypingBar()
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(T.textSecondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L("chat.dismiss_keyboard"))
-
-                TextField(
-                    L("chat.input_placeholder"),
-                    text: Binding(
-                        get: { typed },
-                        set: { value in
-                            if typed.isEmpty { draftOwner = wife.chat.key }
-                            typed = value
-                        }
-                    )
-                )
-                .focused($typingFocused)
-                .font(.system(size: 17))
-                .foregroundStyle(T.textPrimary)
-                .padding(.horizontal, 16)
-                .frame(height: 44)
-                .background(T.glassSubtle, in: Capsule())
-                .overlay(Capsule().strokeBorder(T.rimGlass, lineWidth: 0.8))
-                .submitLabel(.send)
-                .onSubmit(sendTyped)
-
-                Button(action: sendTyped) {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundStyle(T.onAccent)
-                        .frame(width: 44, height: 44)
-                        .background(T.accentGradient(colorScheme), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L("chat.send"))
+        let hasText = !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(spacing: 8) {
+            Button {
+                closeTypingBar()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(T.textSecondary)
+                    .frame(width: 38, height: 38)
+                    .background(T.controlWell, in: Circle())
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("chat.dismiss_keyboard"))
+
+            TextField(
+                L("chat.input_placeholder"),
+                text: Binding(
+                    get: { typed },
+                    set: { value in
+                        if typed.isEmpty { draftOwner = wife.chat.key }
+                        typed = value
+                    }
+                )
+            )
+            .focused($typingFocused)
+            .font(.system(size: 16, weight: .regular))
+            .foregroundStyle(T.textPrimary)
+            .tint(T.accent)
+            .padding(.horizontal, 4)
+            .frame(height: 38)
+            .submitLabel(.send)
+            .onSubmit(sendTyped)
+
+            Button(action: sendTyped) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(hasText ? T.onAccent : T.textTertiary)
+                    .frame(width: 38, height: 38)
+                    .background {
+                        if hasText {
+                            Circle().fill(T.accentGradient(colorScheme))
+                        } else {
+                            Circle().fill(T.controlWell)
+                        }
+                    }
+                    .shadow(color: hasText ? T.accent.opacity(0.32) : .clear, radius: 10, y: 3)
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasText)
+            .accessibilityLabel(L("chat.send"))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .liquidGlass(RoundedRectangle(cornerRadius: 28, style: .continuous), strong: true, opaque: reduceTransparency)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
+        .liquidGlass(Capsule(), strong: true, opaque: reduceTransparency)
+        .shadow(
+            color: colorScheme == .dark ? Color.black.opacity(0.24) : Color(red: 164 / 255, green: 102 / 255, blue: 124 / 255).opacity(0.14),
+            radius: 16,
+            y: 6
+        )
+        .padding(.horizontal, 12)
         .gesture(
             DragGesture(minimumDistance: 20)
                 .onEnded { value in
-                    if value.translation.height > 28 {
+                    if value.translation.height > 26 {
                         closeTypingBar()
                     }
                 }
@@ -798,127 +803,34 @@ struct ChatView: View {
         }
     }
 
-    // MARK: - Minimal Translucent Camera / Photo Sheet
+    // MARK: - Native In-App Live Camera Sheet
 
-    private var cameraPhotoSheet: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button(L("common.cancel")) {
-                    pendingPreviewImage = nil
-                    cameraSheetOpen = false
+    @ViewBuilder
+    private var cameraSheetPresentation: some View {
+        let sheet = InAppCameraSheet(
+            onSend: { image in
+                let owner = photoOwner ?? wife.chat.key
+                cameraSheetOpen = false
+                if owner == wife.chat.key {
+                    wife.triggerSeaBurst(0.72)
+                    wife.sendPhoto(image)
                 }
-                .font(.system(size: 16))
-                .foregroundStyle(T.accent)
-                .lineLimit(1)
-                .frame(minWidth: 44, minHeight: 44)
-
-                Spacer()
-                Text(L("camera.sheet_title"))
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(T.textPrimary)
-                Spacer()
-                Color.clear.frame(width: 44, height: 44)
+            },
+            onDismiss: {
+                cameraSheetOpen = false
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
+        )
+        .environmentObject(wife)
+        .presentationDetents([.fraction(0.84), .large])
+        .presentationDragIndicator(.hidden)
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(
-                        RadialGradient(
-                            colors: [T.accentPeach.opacity(0.24), T.seaBase.opacity(0.84)],
-                            center: .init(x: 0.42, y: 0.34),
-                            startRadius: 10,
-                            endRadius: 220
-                        )
-                    )
-                    .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(T.rimSubtle, lineWidth: 1))
-
-                if let preview = pendingPreviewImage {
-                    Image(uiImage: preview)
-                        .resizable()
-                        .scaledToFill()
-                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-                } else {
-                    VStack(spacing: 10) {
-                        Image(systemName: "camera")
-                            .font(.system(size: 34, weight: .light))
-                            .foregroundStyle(T.textSecondary)
-                        Text(L("camera.sheet_hint"))
-                            .font(.system(size: 14))
-                            .foregroundStyle(T.textSecondary)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-
-            HStack {
-                Button {
-                    cameraSheetOpen = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        galleryOpen = true
-                    }
-                } label: {
-                    Text(L("camera.pick_album"))
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(T.textPrimary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 16)
-                        .frame(minWidth: 98, minHeight: 44)
-                        .liquidGlass(Capsule(), strong: false)
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Button {
-                    if let preview = pendingPreviewImage {
-                        let owner = photoOwner ?? wife.chat.key
-                        pendingPreviewImage = nil
-                        cameraSheetOpen = false
-                        if owner == wife.chat.key {
-                            wife.triggerSeaBurst(0.72)
-                            wife.sendPhoto(preview)
-                        }
-                    } else if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                        cameraSheetOpen = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            systemCameraOpen = true
-                        }
-                    } else {
-                        cameraSheetOpen = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            galleryOpen = true
-                        }
-                    }
-                } label: {
-                    ZStack {
-                        Circle()
-                            .strokeBorder(T.accent, lineWidth: 3)
-                            .frame(width: 66, height: 66)
-                        Circle()
-                            .fill(T.accentGradient(colorScheme))
-                            .frame(width: 54, height: 54)
-                        if pendingPreviewImage != nil {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(T.onAccent)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(pendingPreviewImage != nil ? L("chat.send") : L("camera.sheet_title"))
-
-                Spacer()
-                Color.clear.frame(width: 98, height: 44)
-            }
-            .padding(.horizontal, 22)
-            .padding(.bottom, 26)
+        if #available(iOS 16.4, *) {
+            sheet
+                .presentationCornerRadius(32)
+                .presentationBackground(.clear)
+        } else {
+            sheet
         }
-        .background(T.sheet.ignoresSafeArea())
     }
 }
 
@@ -1025,38 +937,5 @@ struct PhotoView: View {
                 dismiss()
             }
         }
-    }
-}
-
-/// System camera sheet for capturing a photo to share with her.
-struct Camera: UIViewControllerRepresentable {
-    let taken: (UIImage) -> Void
-    @Environment(\.dismiss) var dismiss
-
-    func makeUIViewController(context: Context) -> UIImagePickerController {
-        let picker = UIImagePickerController()
-        picker.sourceType = .camera
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ picker: UIImagePickerController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-        let parent: Camera
-
-        init(_ parent: Camera) { self.parent = parent }
-
-        func imagePickerController(
-            _ picker: UIImagePickerController,
-            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
-        ) {
-            if let image = info[.originalImage] as? UIImage { parent.taken(image) }
-            parent.dismiss()
-        }
-
-        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { parent.dismiss() }
     }
 }

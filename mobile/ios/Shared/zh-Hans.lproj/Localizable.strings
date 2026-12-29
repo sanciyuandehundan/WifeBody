@@ -96,6 +96,13 @@
 "camera.sheet_title" = "拍给她看";
 "camera.sheet_hint" = "拍一张眼前的画面，或从相册选一张";
 "camera.pick_album" = "从相册选";
+"camera.flip" = "切换镜头";
+"camera.flash" = "闪光灯";
+"camera.shutter" = "拍照";
+"camera.retake" = "重拍";
+"camera.open_settings" = "打开设置";
+"camera.permission_denied" = "请在 iPhone 设置里开启相机权限，或直接从相册选一张。";
+"camera.unavailable" = "当前设备没有可用相机，可以从相册选一张。";
 
 /* 耳机中转与空间声效 */
 "relay.toggle_usb" = "把电脑声音转到耳机（USB）";

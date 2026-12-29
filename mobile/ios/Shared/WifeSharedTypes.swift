@@ -2,6 +2,9 @@ import Foundation
 #if canImport(ActivityKit)
 import ActivityKit
 #endif
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Voice capture and playback state for the 3-state bottom dock button.
 enum WifeVoiceMode: String, CaseIterable, Codable, Sendable {
@@ -67,12 +70,17 @@ enum WifeQuickActionKind: String, CaseIterable, Codable, Sendable {
 @available(iOS 16.1, *)
 struct WifeActivityAttributes: ActivityAttributes {
     public struct ContentState: Codable, Hashable {
+        var herName: String
         var whisper: String
+        var statusText: String
         var voiceMode: String
         var isSpeaking: Bool
+        var isConnected: Bool
+        var isBedtime: Bool
+        var avatarKey: String
     }
 
-    var herName: String
+    var companionId: String
 }
 #endif
 
@@ -106,3 +114,132 @@ struct WifeStandBySharedState: Codable, Equatable, Sendable {
         defaults.removeObject(forKey: storageKey)
     }
 }
+
+#if canImport(UIKit)
+/// Shared App Group avatar thumbnail store for Lock Screen Live Activity, Dynamic Island, and StandBy.
+/// Keeps a single downscaled 160x160 JPEG thumbnail strictly within WidgetKit/ActivityKit memory limits.
+enum WifeSharedAvatarStore {
+    static let appGroupId = WifeStandBySharedState.appGroupId
+    private static let directoryName = "SharedAvatars"
+    private static let fallbackKeyPref = "wife.shared.avatar.key.v1"
+    private static let fallbackDataPref = "wife.shared.avatar.jpeg.v1"
+
+    static func sanitizedKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var out = ""
+        out.reserveCapacity(min(trimmed.count, 64))
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            let isDigit = (v >= 48 && v <= 57)
+            let isUpper = (v >= 65 && v <= 90)
+            let isLower = (v >= 97 && v <= 122)
+            if isDigit || isUpper || isLower || v == 45 || v == 95 {
+                out.unicodeScalars.append(scalar)
+            } else {
+                out.append("_")
+            }
+            if out.count >= 64 { break }
+        }
+        return out.trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+    }
+
+    static func thumbnailJPEG(from image: UIImage, maxDimension: CGFloat = 160, quality: CGFloat = 0.80) -> Data? {
+        let w = image.size.width
+        let h = image.size.height
+        guard w > 0, h > 0 else { return nil }
+        let targetSide = min(maxDimension, max(64, min(w, h)))
+        let side = targetSide.rounded()
+        let scale = max(side / w, side / h)
+        let drawW = w * scale
+        let drawH = h * scale
+        let drawRect = CGRect(
+            x: (side - drawW) * 0.5,
+            y: (side - drawH) * 0.5,
+            width: drawW,
+            height: drawH
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let rendered = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
+            image.draw(in: drawRect)
+        }
+        return rendered.jpegData(compressionQuality: quality)
+    }
+
+    @discardableResult
+    static func save(image: UIImage?, key rawKey: String) -> (avatarKey: String, jpeg: Data?) {
+        let cleanKey = sanitizedKey(rawKey)
+        guard let image, !cleanKey.isEmpty, let jpeg = thumbnailJPEG(from: image) else {
+            clear()
+            return ("", nil)
+        }
+
+        if let dir = sharedDirectoryURL() {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let targetName = "avatar_\(cleanKey).jpg"
+            let targetURL = dir.appendingPathComponent(targetName)
+            try? jpeg.write(to: targetURL, options: .atomic)
+            if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for file in existing where file.lastPathComponent != targetName {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
+
+        if let defaults = UserDefaults(suiteName: appGroupId) {
+            defaults.set(cleanKey, forKey: fallbackKeyPref)
+            defaults.set(jpeg, forKey: fallbackDataPref)
+        }
+        return (cleanKey, jpeg)
+    }
+
+    static func loadImage(forKey rawKey: String) -> UIImage? {
+        let cleanKey = sanitizedKey(rawKey)
+        guard !cleanKey.isEmpty else { return nil }
+
+        if let dir = sharedDirectoryURL() {
+            let fileURL = dir.appendingPathComponent("avatar_\(cleanKey).jpg")
+            if let image = UIImage(contentsOfFile: fileURL.path) {
+                return image
+            }
+        }
+
+        if let defaults = UserDefaults(suiteName: appGroupId),
+           defaults.string(forKey: fallbackKeyPref) == cleanKey,
+           let data = defaults.data(forKey: fallbackDataPref),
+           let image = UIImage(data: data) {
+            return image
+        }
+
+        if let standByData = WifeStandBySharedState.load()?.avatarJPEG,
+           let image = UIImage(data: standByData) {
+            return image
+        }
+        return nil
+    }
+
+    static func clear() {
+        if let dir = sharedDirectoryURL() {
+            let fm = FileManager.default
+            if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for file in existing {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
+        if let defaults = UserDefaults(suiteName: appGroupId) {
+            defaults.removeObject(forKey: fallbackKeyPref)
+            defaults.removeObject(forKey: fallbackDataPref)
+        }
+    }
+
+    private static func sharedDirectoryURL() -> URL? {
+        FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: appGroupId)?
+            .appendingPathComponent(directoryName, isDirectory: true)
+    }
+}
+#endif

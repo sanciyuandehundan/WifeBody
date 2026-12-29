@@ -76,7 +76,10 @@ final class Wife: ObservableObject {
         }
     }
     @Published var standbyEnabled = Wife.defaultTrueBool(forKey: "standbyEnabled") {
-        didSet { UserDefaults.standard.set(standbyEnabled, forKey: "standbyEnabled") }
+        didSet {
+            UserDefaults.standard.set(standbyEnabled, forKey: "standbyEnabled")
+            syncLiveActivity()
+        }
     }
     @Published var seaBurstToken = 0
     @Published var seaBurstAmount: Double = 0
@@ -112,6 +115,16 @@ final class Wife: ObservableObject {
         if !typing.isEmpty { return typing }
         if !caption.isEmpty { return caption }
         return items.last(where: { !$0.his && !$0.text.isEmpty })?.text ?? ""
+    }
+    var liveActivityStatusText: String {
+        if !connected { return L("presence.waiting") }
+        if isStreamingReply { return L("presence.speaking") }
+        if sleeping || computerAudio.settling { return L("presence.sleeping") }
+        switch voiceMode {
+        case .always: return L("voice.status.always")
+        case .hold: return L("voice.status.hold")
+        case .off: return L("voice.status.off")
+        }
     }
     var enabledSensorCount: Int {
         var n = 0
@@ -348,6 +361,8 @@ final class Wife: ObservableObject {
     private var character = ""
     private var rawHerName = ""
     private var avatarID = ""
+    private var sharedAvatarKey = ""
+    private var sharedAvatarJPEG: Data?
     private var avatarFile: URL {
         let key = ChatCharacter.key(character: avatarID, name: "") ?? "none"
         return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -406,14 +421,19 @@ final class Wife: ObservableObject {
         self.character = character
         self.rawHerName = name
         let title = name.isEmpty ? L("her.default_name") : name
-        if her != title { her = title }
+        let nameChanged = (her != title)
+        if nameChanged { her = title }
         let key = ChatCharacter.key(character: character, name: name) ?? "unassigned"
-        guard key != chat.key else { return }
-        clearCaption()
-        chat.switchCharacter(key: key)
-        resetChatPlayback()
-        typing = ""
-        items = chat.items
+        if key != chat.key {
+            clearCaption()
+            chat.switchCharacter(key: key)
+            resetChatPlayback()
+            typing = ""
+            items = chat.items
+            syncLiveActivity()
+        } else if nameChanged {
+            syncLiveActivity()
+        }
     }
 
     private func resetChatPlayback() {
@@ -895,11 +915,13 @@ final class Wife: ObservableObject {
                 }
             }
         case "avatar":
-            guard let id = message["id"] as? String, !id.isEmpty, id == avatarID, avatar == nil,
+            guard let id = message["id"] as? String, !id.isEmpty, id == avatarID,
                   let jpeg = (message["jpeg"] as? String).flatMap(Crypto.unb64),
                   let image = UIImage(data: jpeg) else { return }
             avatar = image
             try? jpeg.write(to: avatarFile, options: .atomic)
+            refreshSharedAvatar()
+            syncLiveActivity()
         case "sleep":
             if message["on"] as? Bool == true {
                 startBedtime()
@@ -1045,9 +1067,31 @@ final class Wife: ObservableObject {
     }
 
     private func selectAvatar(_ id: String) {
-        guard id != avatarID else { return }
+        let changed = (id != avatarID)
         avatarID = id
-        avatar = id.isEmpty ? nil : UIImage(contentsOfFile: avatarFile.path)
+        let loaded = id.isEmpty ? nil : UIImage(contentsOfFile: avatarFile.path)
+        if changed || (avatar == nil && loaded != nil) || (id.isEmpty && avatar != nil) {
+            avatar = loaded
+        }
+        let expectedKey = avatar == nil ? "" : WifeSharedAvatarStore.sanitizedKey(avatarID)
+        if changed || sharedAvatarKey != expectedKey {
+            refreshSharedAvatar()
+            syncLiveActivity()
+        }
+    }
+
+    private func refreshSharedAvatar() {
+        let saved = WifeSharedAvatarStore.save(image: avatar, key: avatarID)
+        sharedAvatarKey = saved.avatarKey
+        sharedAvatarJPEG = saved.jpeg
+    }
+
+    func pauseBackgroundCamera(completion: (() -> Void)? = nil) {
+        cameraSampler.pauseForForegroundCamera(completion: completion)
+    }
+
+    func resumeBackgroundCamera() {
+        cameraSampler.resumeAfterForegroundCamera()
     }
 
     private var failedVoiceTurns = Set<Int64>()
@@ -1733,11 +1777,12 @@ final class Wife: ObservableObject {
         note = ""
         updateNetworkWatch()
         updateSensors()
+        syncLiveActivity()
     }
 
     private func stopBedtime() {
         sleeping = false
-        guard let audio = bedtime else { updateNetworkWatch(); updateSensors(); return }
+        guard let audio = bedtime else { updateNetworkWatch(); updateSensors(); syncLiveActivity(); return }
         bedtime = nil
         audio.stop()
         if !front && paired {
@@ -1745,6 +1790,7 @@ final class Wife: ObservableObject {
         }
         updateNetworkWatch()
         updateSensors()
+        syncLiveActivity()
     }
 
     func recordingBedtime(_ on: Bool) {
@@ -1800,7 +1846,9 @@ final class Wife: ObservableObject {
         captionExpiry?.cancel()
         captionExpiry = nil
         if previous != captionTurn { caption = "" }
+        let wasSpeaking = speaking
         speaking = captionTiming.speaking
+        if speaking != wasSpeaking { syncLiveActivity() }
         guard let seconds = captionTiming.hideAfter else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -1837,6 +1885,7 @@ final class Wife: ObservableObject {
         syncProximityMonitoring()
         updateNetworkWatch()
         updateSensors()
+        syncLiveActivity()
         if !front, let session {
             if stayConnected {
                 phoneAudio.stay(true)
@@ -2094,20 +2143,25 @@ final class Wife: ObservableObject {
 
     func syncLiveActivity() {
         let shouldShow = paired && (dynamicIslandEnabled || lockLiveActivityEnabled)
-        WifeActivityManager.shared.sync(
+        let snapshot = WifeActivitySnapshot(
             enabled: shouldShow,
+            companionId: chat.key,
             herName: her,
             whisper: latestHerWhisper,
+            statusText: liveActivityStatusText,
             voiceMode: voiceMode,
-            isSpeaking: isStreamingReply
+            isSpeaking: isStreamingReply,
+            isConnected: connected,
+            isBedtime: sleeping || computerAudio.settling,
+            avatarKey: sharedAvatarKey
         )
-        let avatarData = avatar?.jpegData(compressionQuality: 0.72)
+        WifeActivityManager.shared.sync(snapshot)
         let standByState = WifeStandBySharedState(
             herName: her,
             whisper: latestHerWhisper,
             isBedtime: sleeping || computerAudio.settling,
             isConnected: connected,
-            avatarJPEG: avatarData,
+            avatarJPEG: sharedAvatarJPEG,
             updatedAt: Date().timeIntervalSince1970
         )
         standByState.save()
@@ -2129,6 +2183,8 @@ final class Wife: ObservableObject {
         }
         applyHostUiLang("")
         selectAvatar("")
+        WifeSharedAvatarStore.clear()
+        WifeStandBySharedState.clear()
         WifeActivityManager.shared.endAll()
         refresh()
         updateConnection()
@@ -2233,6 +2289,7 @@ final class Wife: ObservableObject {
                     self.selectAvatar("")
                     self.session?.hangUp()
                     self.connect()
+                    self.syncLiveActivity()
                 }
                 self.updateDedicatedLinks()
                 self.updateNetworkWatch()

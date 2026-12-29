@@ -96,6 +96,13 @@
 "camera.sheet_title" = "Show Her";
 "camera.sheet_hint" = "Take a photo of what you see, or choose from your album";
 "camera.pick_album" = "From Album";
+"camera.flip" = "Flip camera";
+"camera.flash" = "Flash";
+"camera.shutter" = "Take photo";
+"camera.retake" = "Retake";
+"camera.open_settings" = "Open Settings";
+"camera.permission_denied" = "Allow Camera in iPhone Settings to show her what you see, or choose from your album.";
+"camera.unavailable" = "Camera is unavailable on this device. Choose a photo from your album.";
 
 /* Relay & Spatial Audio */
 "relay.toggle_usb" = "Route PC audio to headphones over USB";
