@@ -313,6 +313,7 @@ fn main() -> Result<()> {
                 task_id: task_id.clone(),
                 images: Vec::new(),
                 epoch_checkpoint_id: None,
+                assistant_prefill: None,
             };
             kernel.subtitle_call(&req, &cancel).map(|s| {
                 raw_output = s;
@@ -335,6 +336,7 @@ fn main() -> Result<()> {
                 task_id: task_id.clone(),
                 images: Vec::new(),
                 epoch_checkpoint_id: None,
+                assistant_prefill: None,
             };
             kernel.stream_turn(&req, &cancel, &mut |piece| raw_output.push_str(piece))
         } else {
@@ -355,6 +357,7 @@ fn main() -> Result<()> {
                 task_id: task_id.clone(),
                 images: Vec::new(),
                 epoch_checkpoint_id: None,
+                assistant_prefill: None,
             };
             kernel.adapter_call(&req, &cancel).map(|s| {
                 raw_output = s;

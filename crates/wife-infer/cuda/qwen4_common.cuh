@@ -125,6 +125,29 @@ __device__ __forceinline__ void select_qsa_blocks_256_pinned(
     }
 }
 
+// Additive-union L1 prefix pinning for QSA sparse selection:
+// Blocks [0..pin_blocks) are unconditionally attended directly by the context kernel,
+// so this helper selects `keep` non-pinned blocks strictly from [pin_blocks..n) when
+// n > pin_blocks + keep. Handles arbitrary L1 lengths (including pin_blocks > keep,
+// solving the 512-token QSA cliff) with zero history starvation and zero duplicates.
+__device__ __forceinline__ void select_qsa_blocks_256_after_pin(
+    const float* scores, int* ids, int n, int keep, int pin_blocks
+) {
+    if (keep <= 0) return;
+    const int p = (pin_blocks > 0) ? pin_blocks : 0;
+    if (p <= 0) {
+        select_qsa_blocks_256(scores, ids, n, keep);
+        return;
+    }
+    if (n <= p + keep) return;
+    const int tid = threadIdx.x;
+    select_qsa_blocks_256(scores + p, ids, n - p, keep);
+    __syncthreads();
+    for (int i = tid; i < keep; i += 256) {
+        ids[i] += p;
+    }
+}
+
 __device__ __forceinline__ float sigmoidf_safe(float x) {
     return 1.0f / (1.0f + expf(-x));
 }

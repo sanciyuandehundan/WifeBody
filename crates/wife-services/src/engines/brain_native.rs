@@ -249,6 +249,7 @@ pub struct WifeBrainKernel {
     anchors: Mutex<Anchors>,
     owner: AtomicUsize,
     queued: AtomicUsize,
+    qsa_pin_override: AtomicUsize,
     on_spill: Mutex<Option<wife_infer::vram_guard::EpisodicSpillCallback>>,
 }
 
@@ -380,6 +381,7 @@ impl WifeBrainKernel {
             last_logit_telemetry: RwLock::new(None),
             speech:Mutex::new(()),delivery:Mutex::new(None),last_prefix_key:Mutex::new(None),prompt_cache: Mutex::default(), aux_prompt_cache: Mutex::default(), anchors: Mutex::default(),
             owner: AtomicUsize::new(0), queued: AtomicUsize::new(0),
+            qsa_pin_override: AtomicUsize::new(0),
             on_spill: Mutex::new(None),
             #[cfg(test)]
             reused_prompt_tokens: std::sync::atomic::AtomicUsize::new(0),
@@ -453,6 +455,7 @@ impl WifeBrainKernel {
             last_logit_telemetry: RwLock::new(None),
             speech:Mutex::new(()),delivery:Mutex::new(None),last_prefix_key:Mutex::new(None),prompt_cache: Mutex::default(), aux_prompt_cache: Mutex::default(), anchors: Mutex::default(),
             owner: AtomicUsize::new(0), queued: AtomicUsize::new(0),
+            qsa_pin_override: AtomicUsize::new(0),
             on_spill: Mutex::new(None),
             #[cfg(test)]
             reused_prompt_tokens: std::sync::atomic::AtomicUsize::new(0),
@@ -537,10 +540,13 @@ impl WifeBrainKernel {
     }
 
     /// Opt-in Arch-7 pass-through: pin the first `tokens` L1 prefix tokens in QSA sparse selection.
+    /// `tokens > 0` sets an explicit dialogue pin override (with PASTA `+0.5`); `tokens == 0`
+    /// clears the explicit override back to automatic exact system-prompt L1 boundary detection.
     pub fn set_qsa_pin_prefix_tokens(&self, tokens: usize) -> Result<(), String> {
         let mut living = self.brain.lock();
         let Some(runner) = living.gpu_runner.as_mut() else {
             if tokens == 0 {
+                self.qsa_pin_override.store(0, Ordering::Release);
                 self.invalidate_prefix_caches_for_arch7();
                 return Ok(());
             }
@@ -549,9 +555,19 @@ impl WifeBrainKernel {
         if runner.is_branch_in_use() {
             return Err("cannot change QSA pin prefix tokens inside an active branch".into());
         }
+        self.qsa_pin_override.store(tokens, Ordering::Release);
         runner.set_qsa_pin_prefix_tokens(tokens);
         self.invalidate_prefix_caches_for_arch7();
         Ok(())
+    }
+
+    pub(super) fn resolve_dialogue_l1_pin_tokens(&self, system_end: usize, limit: usize) -> usize {
+        let explicit = self.qsa_pin_override.load(Ordering::Acquire);
+        if explicit > 0 {
+            explicit.min(limit)
+        } else {
+            system_end.min(limit)
+        }
     }
 
     /// Opt-in Arch-7 pass-through: enable or disable 30L GDN 64K DeltaS/DASC surprise prior.
@@ -746,6 +762,7 @@ impl WifeBrainKernel {
                 .as_ref()
                 .is_some_and(Qwen4GpuRunner::has_cvec_v2);
             self.reset_cvec_v2_epoch_and_clear_pending(has_v2);
+            self.qsa_pin_override.store(0, Ordering::Release);
             *self.anchors.lock() = Anchors::default();
             *self.prompt_cache.lock() = PromptCache::default();
             *self.aux_prompt_cache.lock() = AuxPromptCache::default();
@@ -795,6 +812,7 @@ impl WifeBrainKernel {
             .as_ref()
             .is_some_and(Qwen4GpuRunner::has_cvec_v2);
         self.reset_cvec_v2_epoch_and_clear_pending(has_v2);
+        self.qsa_pin_override.store(0, Ordering::Release);
         *self.anchors.lock() = Anchors::default();
         *self.prompt_cache.lock() = PromptCache::default();
         *self.aux_prompt_cache.lock() = AuxPromptCache::default();
@@ -1653,8 +1671,13 @@ impl BrainClient for WifeBrainKernel {
         }
         let runner=living.gpu_runner.as_mut().ok_or("missing GPU runner")?;
         self.flush_pending_cvec_v2_weights(runner);
+        let assistant_prefill = effective_assistant_prefill(req, &logical_task);
+        let prefill_ids: Vec<u32> = assistant_prefill
+            .map(|prefix| tokenizer.encode(prefix))
+            .unwrap_or_default();
         let vision_len:usize=spans.iter().map(|s|s.num_tokens()+2).sum();
         let prompt_len = history.len().saturating_add(vision_len);
+        let total_prefill_len = prompt_len.saturating_add(prefill_ids.len());
         let cancelled = || cancel.load(Ordering::Acquire);
         if cancelled() { return Err("cancelled".into()); }
         let mut anchors = self.anchors.lock();
@@ -1676,8 +1699,20 @@ impl BrainClient for WifeBrainKernel {
         }).flatten();
         let reuse_live = anchors.live_uniform && checkpoint.is_some_and(|p| p.position() == old_len);
         let can_reuse = checkpoint.is_some() || prepared.is_some();
-        let budget = runner.prepare_prompt(prompt_len, req.max_tokens, can_reuse)
+        let budget = runner.prepare_prompt(total_prefill_len, req.max_tokens, can_reuse)
             .map_err(|e| e.to_string())?;
+        let system_end_planned = if prompt.system > image_position {
+            prompt.system + vision_len
+        } else {
+            prompt.system
+        };
+        let pin_tokens = self.resolve_dialogue_l1_pin_tokens(system_end_planned, prompt_len);
+        let l1_pin = if wife_infer::w4m::TaskFamily::is_dialogue(&logical_task) && pin_tokens > 0 {
+            wife_infer::L1PrefixPinConfig::new(pin_tokens)
+        } else {
+            wife_infer::L1PrefixPinConfig::disabled()
+        };
+        runner.set_l1_prefix_pin(l1_pin);
         if !reuse_live && runner.seq_pos != 0 {
             if let Some(saved) = checkpoint {
                 runner.rewind_checkpoint(saved).map_err(|e| e.to_string())?;
@@ -1734,6 +1769,15 @@ impl BrainClient for WifeBrainKernel {
         advance(runner, prompt_len)?;
         if cancelled() { return Err("cancelled".into()); }
         runner.save_checkpoint(&mut anchors.prompt).map_err(|e| e.to_string())?;
+        if !prefill_ids.is_empty() {
+            if !runner
+                .prefill_interruptible(&prefill_ids, &mask_task, true, &cv, &lora, &cancelled)
+                .map_err(|e| e.to_string())?
+            {
+                return Err("cancelled".into());
+            }
+            history.extend_from_slice(&prefill_ids);
+        }
         crate::engines::timing::model_stage("native_ready");
         anchors.epoch = req.epoch_checkpoint_id;
         anchors.live_uniform = false;
@@ -1762,9 +1806,15 @@ impl BrainClient for WifeBrainKernel {
         living.stream.append_segment(ContextLayer::L5Sensory, &history[history_end..]);
         let first = if use_mtp {
             let r = living.gpu_runner.as_mut().ok_or("missing GPU runner")?;
-            Some(r.sample_last_logits_gpu(&sampling, &mut rng, &[], None).map_err(|e| e.to_string())?)
+            Some(r.sample_last_logits_gpu(&sampling, &mut rng, &history[prompt_len..], None).map_err(|e| e.to_string())?)
         } else { None };
         drop(living);
+        if let Some(prefix) = assistant_prefill {
+            if cancel.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            on_piece(prefix);
+        }
         if let Some(mut cur_tok) = first {
             let mut emitted = 0usize;
             let mut costs = DecodeCosts::default();
@@ -2141,6 +2191,7 @@ impl TextCondenser for WifeBrainKernel {
             task_id: "reflect".into(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
         let raw = self.base_call(&req, cancel).map_err(|e| anyhow::anyhow!(e))?;
         Ok(raw.trim().to_string())
@@ -2165,6 +2216,7 @@ impl TextCondenser for WifeBrainKernel {
             task_id: "reflect".into(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
         let raw = self.base_call(&req, cancel).map_err(|e| anyhow::anyhow!(e))?;
         Ok(raw.trim().to_string())
@@ -2189,6 +2241,15 @@ impl ImageSemantic for WifeBrainKernel {
 }
 
 const ASSISTANT_START: &str = "<|im_start|>assistant\n<think></think>";
+
+/// Resolve optional `I1_prefill4` assistant prefix strictly for unconstrained dialogue channels.
+/// Never applies to JSON Schema FSM auxiliary tasks or `subtitle`.
+fn effective_assistant_prefill<'a>(req: &'a TurnRequest, logical_task: &str) -> Option<&'a str> {
+    if req.schema.is_some() || !wife_infer::w4m::TaskFamily::is_dialogue(logical_task) {
+        return None;
+    }
+    req.assistant_prefill.as_deref().filter(|s| !s.is_empty())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part<'a> {
@@ -2287,7 +2348,23 @@ impl PromptCache {
 
     fn encode_blocks(&mut self, tokenizer: &wife_infer::Qwen4Tokenizer, messages: &[(String, String)]) -> PromptTokens {
         if self.cross_message {
-            return PromptTokens { ids: tokenizer.encode(&flatten_messages(messages)), ..Default::default() };
+            let ids = tokenizer.encode(&flatten_messages(messages));
+            let sys_parts: String = prompt_parts(messages)
+                .take_while(|p| matches!(p, Part::Message("system", _)))
+                .map(Part::render)
+                .collect();
+            let sys_ids = if sys_parts.is_empty() {
+                Vec::new()
+            } else {
+                tokenizer.encode(&sys_parts)
+            };
+            let system = if ids.starts_with(&sys_ids) { sys_ids.len() } else { 0 };
+            return PromptTokens {
+                ids,
+                system,
+                history: system,
+                ..Default::default()
+            };
         }
         let mut out = PromptTokens::default();
         let mut blocks = Vec::with_capacity(messages.len() + 2);
@@ -3052,6 +3129,7 @@ mod template_tests {
             task_id: task.into(),
             images: vec![],
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
 
         // Slot order in active_ja_zh: [0]=SpeechPersona, [1]=ThinkStructured, [2]=ListenHis, [3]=Subtitle
@@ -3740,6 +3818,7 @@ with open(r"{}", "wb") as f:
             task_id: "speech_ja".into(),
             images: Vec::new(),
             epoch_checkpoint_id: Some(1),
+            assistant_prefill: None,
         };
         let cancel = AtomicBool::new(false);
         let mut pieces = 0usize;
@@ -3824,6 +3903,118 @@ with open(r"{}", "wb") as f:
         assert!(kernel.subtitle_call(&sub_req, &sub_cancel).is_err());
         let sub_val: Value = serde_json::from_str(&sub_out).unwrap();
         assert!(wife_infer::grammar::validate_against_schema(&sub_val, &sub_schema));
+
+        // 5b. I1 prefill4 + I2b L1 prefix pin + PASTA +0.5 live GPU verification,
+        // plus Blocker #1 (disabled -> set_qsa_pin_prefix_tokens restores +0.5, negative alpha sanitized,
+        // branch_in_use guard) and Blocker #2 (retire_owner clears stale pin while prime_system keeps it armed).
+        let pf_prefix = wife_mind::protocol::BeatMode::Single.assistant_prefill();
+        let pf_req = TurnRequest {
+            messages: vec![
+                ("system".into(), "system rules for dialogue".into()),
+                ("user".into(), "ok".into()),
+            ],
+            assistant_prefill: Some(pf_prefix.to_string()),
+            ..req.clone()
+        };
+        let mut pf_out = String::new();
+        kernel
+            .stream_turn(&pf_req, &cancel, &mut |p| pf_out.push_str(p))
+            .expect("prefill4 stream_turn failed");
+        assert!(
+            pf_out.starts_with(pf_prefix),
+            "prefill4 must prepend exact prefix to streamed output: {pf_out:?}"
+        );
+        let auto_l1_pin = kernel
+            .living_brain()
+            .lock()
+            .gpu_runner
+            .as_ref()
+            .unwrap()
+            .l1_prefix_pin();
+        assert!(auto_l1_pin.l1_token_end > 0, "dialogue turn must pin exact system prompt boundary");
+        assert!(
+            (auto_l1_pin.pasta_alpha - wife_infer::DEFAULT_PASTA_ALPHA).abs() < 1e-6,
+            "dialogue turn must enable PASTA +0.5"
+        );
+
+        // Coexistence: explicit BrainClient::set_qsa_pin_prefix_tokens override survives stream_turn,
+        // and resetting with 0 restores automatic exact system_end_planned pinning.
+        BrainClient::set_qsa_pin_prefix_tokens(&kernel, 6).expect("explicit override 6");
+        let mut pf_override_out = String::new();
+        kernel
+            .stream_turn(&pf_req, &cancel, &mut |p| pf_override_out.push_str(p))
+            .expect("stream_turn with explicit pin override failed");
+        assert_eq!(
+            kernel.living_brain().lock().gpu_runner.as_ref().unwrap().l1_prefix_pin(),
+            wife_infer::L1PrefixPinConfig::new(6)
+        );
+        BrainClient::set_qsa_pin_prefix_tokens(&kernel, 0).expect("clear explicit override");
+        let mut pf_auto_out = String::new();
+        kernel
+            .stream_turn(&pf_req, &cancel, &mut |p| pf_auto_out.push_str(p))
+            .expect("stream_turn after clearing override failed");
+        assert_eq!(
+            kernel.living_brain().lock().gpu_runner.as_ref().unwrap().l1_prefix_pin(),
+            auto_l1_pin
+        );
+
+        // Blocker #1 & #2 runner-level regressions on live GPU runner.
+        {
+            let mut living = kernel.brain.lock();
+            let runner = living.gpu_runner.as_mut().unwrap();
+            // Blocker #1a: disabled -> set_qsa_pin_prefix_tokens(964) restores PASTA +0.5.
+            runner.set_l1_prefix_pin(wife_infer::L1PrefixPinConfig::disabled());
+            assert_eq!(runner.l1_prefix_pin(), wife_infer::L1PrefixPinConfig::disabled());
+            runner.set_qsa_pin_prefix_tokens(964);
+            assert_eq!(
+                runner.l1_prefix_pin(),
+                wife_infer::L1PrefixPinConfig::new(964),
+                "set_qsa_pin_prefix_tokens(964) after disabled must restore pasta_alpha=0.5"
+            );
+            // Blocker #1b: negative / NaN pasta_alpha is sanitized to 0.0.
+            runner.set_l1_prefix_pin(wife_infer::L1PrefixPinConfig::with_alpha(964, -0.75));
+            assert_eq!(runner.l1_prefix_pin().pasta_alpha, 0.0);
+            assert_eq!(runner.l1_prefix_pin().effective_pasta_alpha(), 0.0);
+            runner.set_l1_prefix_pin(wife_infer::L1PrefixPinConfig::with_alpha(964, f32::NAN));
+            assert_eq!(runner.l1_prefix_pin().pasta_alpha, 0.0);
+            // Blocker #1c: branch_in_use guard blocks both setters inside active branch.
+            runner.set_l1_prefix_pin(wife_infer::L1PrefixPinConfig::new(48));
+            let expected_guarded = runner.l1_prefix_pin();
+            runner
+                .with_branch(false, |r| {
+                    r.set_l1_prefix_pin(wife_infer::L1PrefixPinConfig::new(999));
+                    r.set_qsa_pin_prefix_tokens(123);
+                    Ok(())
+                })
+                .expect("branch_in_use guard check");
+            assert_eq!(
+                runner.l1_prefix_pin(),
+                expected_guarded,
+                "set_l1_prefix_pin / set_qsa_pin_prefix_tokens must be ignored while branch_in_use"
+            );
+            // Blocker #2a: retire_owner clears stale l1_prefix_pin.
+            runner.retire_owner();
+            assert_eq!(
+                runner.l1_prefix_pin(),
+                wife_infer::L1PrefixPinConfig::disabled(),
+                "retire_owner must clear stale l1_prefix_pin"
+            );
+            // Blocker #2b: prime_system (calls begin_replay(0) -> reset_state_async) MUST keep l1_prefix_pin armed.
+            runner.reset_state().expect("reset_state before prime_system");
+            let armed = wife_infer::L1PrefixPinConfig::new(8);
+            runner.set_l1_prefix_pin(armed);
+            let prime_toks = [1u32, 2, 3, 4, 5, 6, 7, 8];
+            let primed = runner
+                .prime_system(&prime_toks, "speech_ja", &[0.0; 16], &[0.0; 4], &|| false)
+                .expect("prime_system failed");
+            assert!(primed.is_some(), "prime_system should succeed on idle runner");
+            assert_eq!(
+                runner.l1_prefix_pin(),
+                armed,
+                "prime_system -> reset_state_async must NOT wipe armed l1_prefix_pin"
+            );
+            runner.retire_owner();
+        }
 
         // 6. Hot his_lang switch (ja, zh) -> (ja, en) -> (ja, zh) keeps subtitle in union plan
         kernel.switch_language_pair(Lang::Ja, Lang::En).unwrap();
@@ -4026,7 +4217,7 @@ with open(r"{}", "wb") as f:
             schema: None, max_tokens: 8, think: true, think_budget: None,
             sampling: SamplingParams::greedy(), adapter: "speech".into(),
             control_vectors: vec![ControlVectorScale { id: 0, scale: 0.75 }],
-            task_id: "speech_ja".into(), images: vec![], epoch_checkpoint_id: Some(7),
+            task_id: "speech_ja".into(), images: vec![], epoch_checkpoint_id: Some(7), assistant_prefill: None,
         };
         let render = || {
             let mut reply = String::new();
@@ -4247,6 +4438,7 @@ with open(r"{}", "wb") as f:
             task_id: "speech_ja".into(),
             images: Vec::new(),
             epoch_checkpoint_id: Some(1),
+            assistant_prefill: None,
         };
         let run = |req: &TurnRequest| {
             let mut output = String::new();
@@ -4372,7 +4564,7 @@ with open(r"{}", "wb") as f:
             sampling: SamplingParams::for_task(task),
             adapter: if task == "subtitle" { "subtitle" } else { "speech" }.into(),
             control_vectors: vec![],
-            task_id: task.into(), images: vec![], epoch_checkpoint_id: None,
+            task_id: task.into(), images: vec![], epoch_checkpoint_id: None, assistant_prefill: None,
         };
         let mut speech = request("speech_ja", "ja_daily", None);
         speech.control_vectors.push(ControlVectorScale { id: 0, scale: 0.5 });
@@ -4532,6 +4724,7 @@ with open(r"{}", "wb") as f:
             task_id: task_id.into(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
 
         let cancel = AtomicBool::new(false);
@@ -4676,6 +4869,7 @@ with open(r"{}", "wb") as f:
         let epoch = ContextEpochState::new(ContextTier::Game32K, Lang::Ja, "2026-12-23".into());
         let game = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &locale.her(),
+            his_lang: Lang::Zh,
             caps: &caps,
             slots: &Default::default(),
             epoch: &epoch,
@@ -4768,6 +4962,7 @@ with open(r"{}", "wb") as f:
             task_id: "subtitle".into(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
         let t_sub = Instant::now();
         let sub_out = kernel.subtitle_call(&sub_req, &cancel).expect("subtitle_call failed");
@@ -4810,6 +5005,7 @@ with open(r"{}", "wb") as f:
             task_id: "listen".into(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
         let t_lis = Instant::now();
         let listen_out = kernel.adapter_call(&listen_req, &cancel).expect("listen adapter_call failed");
@@ -5068,5 +5264,57 @@ with open(r"{}", "wb") as f:
         seed_caches();
         BrainClient::set_cvec_v2_bundle(&kernel, None).unwrap();
         assert_cleared("set_cvec_v2_bundle");
+    }
+
+    #[test]
+    fn i1_prefill4_dialogue_guard_and_speech_contract_roundtrip() {
+        use wife_mind::protocol::{BeatMode, BodyLimits, SpeechContract, SpeechContractOptions};
+
+        let mut base = TurnRequest {
+            cloud_scope: None,
+            messages: vec![],
+            schema: None,
+            max_tokens: 64,
+            think: false,
+            think_budget: None,
+            sampling: SamplingParams::default(),
+            adapter: "speech".into(),
+            control_vectors: vec![],
+            task_id: "speech_ja".into(),
+            images: vec![],
+            epoch_checkpoint_id: None,
+            assistant_prefill: Some(BeatMode::Single.assistant_prefill().to_string()),
+        };
+
+        for task in ["speech", "speech_ja", "vision", "vision_ja", "blind", "blind_ja"] {
+            assert_eq!(
+                effective_assistant_prefill(&base, task),
+                Some("{\"inner_thought\":\"")
+            );
+        }
+        for aux_task in ["listen", "act", "calculator", "subtitle", "reflect", "profile", "episodic_bridge"] {
+            assert_eq!(effective_assistant_prefill(&base, aux_task), None);
+        }
+        base.schema = Some(json!({"type": "object"}));
+        assert_eq!(effective_assistant_prefill(&base, "speech_ja"), None);
+
+        let opts = SpeechContractOptions {
+            mobile: false,
+            allow_body: true,
+            body_limits: BodyLimits::default(),
+        };
+        let cases = [
+            (BeatMode::Single, "thinking now\",\"voice\":\"hello\"}"),
+            (BeatMode::Continue, "continuing\",\"voice\":\"still here\"}"),
+            (BeatMode::Proactive, "he looks tired\",\"inner_thought\":\"say hi\",\"voice\":\"rest up\"}"),
+            (BeatMode::Silent, "he is focused\",\"inner_thought\":\"stay quiet\"}"),
+            (BeatMode::Double, "wait!\",\"follow_beat\":{\"pause_ms\":1000,\"voice\":\"coming!\"},\"inner_thought\":\"go now\"}"),
+        ];
+        for (mode, suffix) in cases {
+            let full = format!("{}{}", mode.assistant_prefill(), suffix);
+            let contract = SpeechContract::from_beat_mode(mode, opts);
+            let decoded = contract.decode(&full);
+            assert!(decoded.is_ok(), "prefill4 round-trip failed for {mode:?}: {full:?} -> {decoded:?}");
+        }
     }
 }

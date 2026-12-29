@@ -1072,6 +1072,7 @@ pub fn build_card_compile_request(profile: &Value) -> TurnRequest {
         task_id: "onboarding".to_string(),
         images: Vec::new(),
         epoch_checkpoint_id: None,
+        assistant_prefill: None,
     }
 }
 

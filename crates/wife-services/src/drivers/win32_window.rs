@@ -220,6 +220,7 @@ impl NativeProcessClassifier {
             task_id: "act".to_string(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         }
     }
 }

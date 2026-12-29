@@ -245,6 +245,16 @@ fn production_contract() -> Result<Value> {
         "max_tokens": wife_mind::brain::RUNAWAY_MAX_TOKENS,
         "max_chars": protocol::RUNAWAY_MAX_CHARS,
     });
+    doc["beat_mode_prefill_prefix"] = json!({
+        "single": BeatMode::Single.assistant_prefill(),
+        "continue": BeatMode::Continue.assistant_prefill(),
+        "proactive": BeatMode::Proactive.assistant_prefill(),
+        "silent": BeatMode::Silent.assistant_prefill(),
+        "double": BeatMode::Double.assistant_prefill(),
+    });
+    doc["qsa_l1_prefix_pin"] = json!({
+        "default_pasta_alpha": wife_infer::DEFAULT_PASTA_ALPHA,
+    });
     doc["body_enum_tables"] = json!({
         "heads_all": protocol::HEADS,
         "daily_safe_heads": protocol::DAILY_SAFE_HEADS,
@@ -733,6 +743,7 @@ fn render_with_ctx(
         "Continue requires an empty current user turn");
     let assembled = assemble_5layer_messages(&Assemble5LayerRequest {
         her: &her_view,
+        his_lang,
         caps: &caps,
         slots: &store,
         epoch: &epoch,
@@ -1064,9 +1075,14 @@ mod tests {
             assert!(sys.contains("JSON"), "ja Single missing JSON declaration:\n{sys}");
             assert!(sys.contains(her_view.text(wife_i18n::PromptKey::BodyHeaderLabel).as_str()), "ja Single missing body heading:\n{sys}");
             assert!(sys.contains("pursue"), "ja Single missing pursue:\n{sys}");
-            let p_t = l5.find("inner_thought").expect("inner_thought in L5");
-            let p_b = l5.find("\"body\"").expect("body in L5");
-            let p_s = l5.find("\"voice\"").expect("voice in L5");
+            let beat_hdr = format!("[{}]", her_view.text(wife_i18n::PromptKey::SectionBeat).as_str());
+            let beat_pos = l5.find(&beat_hdr).expect("beat section in L5");
+            let beat_schema = &l5[beat_pos..];
+            let schema_open = beat_schema.find('{').expect("JSON schema in L5 beat");
+            let schema_tail = &beat_schema[schema_open..];
+            let p_t = schema_tail.find("inner_thought").expect("inner_thought in L5 beat schema");
+            let p_b = schema_tail.find("\"body\"").expect("body in L5 beat schema");
+            let p_s = schema_tail.find("\"voice\"").expect("voice in L5 beat schema");
             assert!(p_t < p_b && p_b < p_s, "ja Single L5 v59 order mismatch:\n{l5}");
             assert!(sys.contains(her_view.text(wife_i18n::PromptKey::CoreIdentity).as_str()), "ja identity mismatch:\n{sys}");
             assert!(resp.schema["properties"].get("voice_kana").is_some());
@@ -1451,6 +1467,68 @@ mod tests {
         assert_eq!(exported["body_enum_tables"]["moods"].as_array().unwrap().len(), 12);
         assert_eq!(exported["body_enum_tables"]["paces"], json!(["slow", "fast", "hesitant"]));
         assert_eq!(exported["speech_limits"]["voice_kana"], protocol::RUNAWAY_MAX_CHARS);
+        assert_eq!(
+            exported["beat_mode_prefill_prefix"]["single"],
+            json!(BeatMode::Single.assistant_prefill())
+        );
+        assert_eq!(
+            exported["beat_mode_prefill_prefix"]["proactive"],
+            json!(BeatMode::Proactive.assistant_prefill())
+        );
+        assert_eq!(
+            exported["beat_mode_prefill_prefix"]["double"],
+            json!(BeatMode::Double.assistant_prefill())
+        );
+        assert_eq!(
+            exported["qsa_l1_prefix_pin"]["default_pasta_alpha"],
+            json!(wife_infer::DEFAULT_PASTA_ALPHA)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn p3_zh_bridge_activates_only_for_his_lang_zh_in_wife_render() -> Result<()> {
+        let ctx = wife_i18n::LocaleContext::default();
+        let her_view = ctx.her();
+        for (mode_str, bridge_key) in [
+            ("single", wife_i18n::PromptKey::BeatZhBridgeSingle),
+            ("continue", wife_i18n::PromptKey::BeatZhBridgeContinue),
+            ("proactive", wife_i18n::PromptKey::BeatZhBridgeProactive),
+            ("silent", wife_i18n::PromptKey::BeatZhBridgeSilent),
+            ("double", wife_i18n::PromptKey::BeatZhBridgeDouble),
+        ] {
+            let user_text = if matches!(mode_str, "continue" | "proactive") { "" } else { "hello" };
+            let req_zh: RenderRequest = serde_json::from_value(json!({
+                "her_lang": "ja",
+                "his_lang": "zh",
+                "beat_mode": mode_str,
+                "user_text": user_text,
+            }))?;
+            let req_en: RenderRequest = serde_json::from_value(json!({
+                "her_lang": "ja",
+                "his_lang": "en",
+                "beat_mode": mode_str,
+                "user_text": user_text,
+            }))?;
+            let req_ja: RenderRequest = serde_json::from_value(json!({
+                "her_lang": "ja",
+                "his_lang": "ja",
+                "beat_mode": mode_str,
+                "user_text": user_text,
+            }))?;
+            let resp_zh = render_with_ctx(&req_zh, &ctx)?;
+            let resp_en = render_with_ctx(&req_en, &ctx)?;
+            let resp_ja = render_with_ctx(&req_ja, &ctx)?;
+            assert_eq!(resp_zh.prompt_locales_hash, wife_i18n::PROMPT_LOCALES_BLAKE3);
+            assert_eq!(resp_zh.messages[0].content, resp_en.messages[0].content);
+            assert_eq!(resp_zh.messages[0].content, resp_ja.messages[0].content);
+            let bridge_text = her_view.text(bridge_key).into_string();
+            let zh_lock_line = bridge_text.lines().nth(1).expect("P3 lock line");
+            assert!(resp_zh.messages[1].content.contains(&bridge_text));
+            assert!(!resp_en.messages[1].content.contains(zh_lock_line));
+            assert!(!resp_ja.messages[1].content.contains(zh_lock_line));
+            assert_eq!(resp_en.messages[1].content, resp_ja.messages[1].content);
+        }
         Ok(())
     }
 

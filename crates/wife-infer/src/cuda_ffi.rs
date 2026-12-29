@@ -102,7 +102,9 @@ pub struct Qwen4StepParams {
     pub cvec_v2_num_channels: i32,
     pub cvec_v2_global_max_rad: f32,
     pub cvec_v2_total_l1_cap: f32,
-    pub _pad: [i32; 6],
+    pub qsa_l1_token_end: i32,
+    pub qsa_pasta_alpha: f32,
+    pub _pad: [i32; 4],
 }
 
 impl Default for Qwen4StepParams {
@@ -131,7 +133,9 @@ impl Default for Qwen4StepParams {
             cvec_v2_num_channels: 0,
             cvec_v2_global_max_rad: 0.0,
             cvec_v2_total_l1_cap: 0.0,
-            _pad: [0; 6],
+            qsa_l1_token_end: 0,
+            qsa_pasta_alpha: 0.0,
+            _pad: [0; 4],
         }
     }
 }
@@ -187,6 +191,8 @@ pub struct Qwen4Arch7QsaOpts {
     pub seka_rank_neg: i32,
     pub seka_prefix_tokens: i32,
     pub pin_prefix_blocks: i32,
+    pub pasta_token_end: i32,
+    pub pasta_alpha: f32,
     pub gdn_block_drift: *const f32,
     pub deltas_weight_cap: f32,
     pub deltas_inv_scale: f32,
@@ -210,6 +216,8 @@ impl Default for Qwen4Arch7QsaOpts {
             seka_rank_neg: 0,
             seka_prefix_tokens: 0,
             pin_prefix_blocks: 0,
+            pasta_token_end: 0,
+            pasta_alpha: 0.0,
             gdn_block_drift: ptr::null(),
             deltas_weight_cap: 0.0,
             deltas_inv_scale: 1.0,
@@ -235,6 +243,23 @@ pub struct Qwen4GcadAxisParam {
     pub crop_cos_max: f32,
     pub max_delta_ratio: f32,
     pub emo_slot: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Qwen4QsaPinPastaTestParams {
+    pub m: i32,
+    pub seq_pos_base: i32,
+    pub layer: i32,
+    pub nh: i32,
+    pub nk: i32,
+    pub d: i32,
+    pub ratio: i32,
+    pub keep: i32,
+    pub stride: i32,
+    pub pin_blocks: i32,
+    pub pasta_token_end: i32,
+    pub pasta_alpha: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<Qwen4GcadAxisParam>() == 32);
@@ -2055,6 +2080,20 @@ extern "C" {
         stream: CudaStreamRaw,
     ) -> i32;
 
+    pub fn qwen4_qsa_l1_pin_pasta_decode_test(
+        q: *const f32,
+        kv_rows: *const *mut u16,
+        scores: *const f32,
+        ids: *mut i32,
+        split_ws: *mut f32,
+        ctx_split: *mut f32,
+        ctx_single: *mut f32,
+        ctx_dense: *mut f32,
+        sp: *const Qwen4StepParams,
+        p: Qwen4QsaPinPastaTestParams,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
     pub fn qwen4_qsa_step_kv_f16_fast_arch7(
         x: *const f32,
         x_q8: *const c_void,
@@ -2214,6 +2253,28 @@ extern "C" {
         sec_w: i32,
         eps: f32,
         arch7: *const Qwen4Arch7QsaOpts,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_qsa_l1_pin_pasta_prefill_test(
+        q_all: *const f32,
+        kv_rows: *const *mut u16,
+        scores: *const f32,
+        ids: *mut i32,
+        ctx_fa2: *mut f32,
+        ctx_sparse: *mut f32,
+        m: i32,
+        seq_pos_base: i32,
+        layer: i32,
+        nh: i32,
+        nk: i32,
+        d: i32,
+        ratio: i32,
+        keep: i32,
+        stride: i32,
+        pin_blocks: i32,
+        pasta_token_end: i32,
+        pasta_alpha: f32,
         stream: CudaStreamRaw,
     ) -> i32;
 }

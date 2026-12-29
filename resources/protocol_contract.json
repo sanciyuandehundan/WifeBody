@@ -182,6 +182,16 @@
     "max_tokens": 8192,
     "max_chars": 32768
   },
+  "beat_mode_prefill_prefix": {
+    "single": "{\"inner_thought\":\"",
+    "continue": "{\"inner_thought\":\"",
+    "proactive": "{\"interpretation\":\"",
+    "silent": "{\"interpretation\":\"",
+    "double": "{\"voice\":\""
+  },
+  "qsa_l1_prefix_pin": {
+    "default_pasta_alpha": 0.5
+  },
   "speech_limits": {
     "fsm_text": 32768,
     "long_reply": 32768,

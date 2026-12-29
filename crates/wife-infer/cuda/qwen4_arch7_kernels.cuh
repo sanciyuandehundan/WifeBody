@@ -18,8 +18,10 @@ struct Qwen4Arch7QsaOpts {
     int32_t seka_rank_pos;
     int32_t seka_rank_neg;
     int32_t seka_prefix_tokens;
-    // 2. QSA L1 prefix pinning (0 disables)
+    // 2. QSA L1 prefix pinning + PASTA attention reweighting (0 disables)
     int32_t pin_prefix_blocks;
+    int32_t pasta_token_end;       // key positions k < pasta_token_end receive +pasta_alpha
+    float   pasta_alpha;           // pre-softmax additive QK logit boost (default 0.5f)
     // 3. GDN DeltaS bounded surprise prior (gdn_block_drift == nullptr disables)
     const float* gdn_block_drift;  // [max_seq / compress_ratio] fp32
     float deltas_weight_cap;       // surprise_weight * surprise_cap

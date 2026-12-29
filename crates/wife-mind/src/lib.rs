@@ -103,6 +103,7 @@ mod tests {
         };
         let assembled = assemble_5layer_messages(&Assemble5LayerRequest {
             her: &ctx.her(),
+            his_lang: ctx.his().lang(),
             caps: &caps,
             slots: &slots,
             epoch: &epoch,

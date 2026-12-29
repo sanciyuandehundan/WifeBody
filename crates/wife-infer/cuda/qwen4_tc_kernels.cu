@@ -968,6 +968,8 @@ __global__ void qsa_fa2_prefill_causal_f16_kernel(
     int nh,
     int nk,
     int d,
+    int pasta_token_end,
+    float pasta_alpha_log2,
     const float* __restrict__ mem_k_rot,
     const float* __restrict__ mem_v,
     int mem_num_slots,
@@ -1047,6 +1049,7 @@ __global__ void qsa_fa2_prefill_causal_f16_kernel(
                     dot = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, dot));
                 }
                 float sc = warp_reduce_sum(dot) * scale_log2;
+                if (kv_start + kt < pasta_token_end) sc += pasta_alpha_log2;
                 tile_scores[kt] = sc;
                 if (sc > tile_max) tile_max = sc;
             }
@@ -1151,7 +1154,7 @@ __global__ void qsa_select_blocks_tc_kernel(
     scores += static_cast<size_t>(row) * stride;
     ids += static_cast<size_t>(row) * keep;
     int n = (pos + row + 1) / ratio;
-    select_qsa_blocks_256_pinned(scores, ids, n, keep, pin_blocks);
+    select_qsa_blocks_256_after_pin(scores, ids, n, keep, pin_blocks);
 }
 
 // Cache the query in registers and load two independent K rows together.
@@ -1161,6 +1164,7 @@ template<int HeadDim>
 __global__ void qsa_sparse_context_tc_kernel(
     const float* q, __half* const* rows, int layer, const int* ids,
     float* ctx, int pos, int nh, int nk, int dim, int ratio, int keep,
+    int pin_blocks, int pasta_token_end, float pasta_alpha,
     const float* mem_k_rot, const float* mem_v, int mem_num_slots, float mem_log_scale
 ) {
     // The runtime scale retains the original rsqrtf rounding. Only
@@ -1175,8 +1179,11 @@ __global__ void qsa_sparse_context_tc_kernel(
     const int kvh = h / (nh / nk);
     const int n = pos + row + 1;
     const int full = n / ratio;
-    const int selected = min(full, keep) * ratio;
-    const int count = selected + n % ratio;
+    const int p = (pin_blocks > 0) ? pin_blocks : 0;
+    const bool full_dense = (full <= p + keep);
+    const int pinned_toks = full_dense ? 0 : (p * ratio);
+    const int selected_toks = full_dense ? 0 : (keep * ratio);
+    const int count = full_dense ? n : (pinned_toks + selected_toks + (n % ratio));
     ids += size_t(row) * keep;
     const size_t off = (size_t(row) * nh + h) * width;
     const size_t head = (size_t(layer) * 2 * nk + kvh) * width;
@@ -1190,12 +1197,21 @@ __global__ void qsa_sparse_context_tc_kernel(
     float sum = 0.0f, peak = -FLT_MAX;
     for (int base = 0; base < count; base += Unroll) {
         const __half* keys[Unroll];
+        int toks[Unroll];
         float dots[Unroll] = {};
 #pragma unroll
         for (int u = 0; u < Unroll; ++u) {
             const int i = min(base + u, count - 1);
-            const int tok = full <= keep ? i :
-                (i < selected ? ids[i / ratio] * ratio + i % ratio : full * ratio + i - selected);
+            int tok;
+            if (full_dense || i < pinned_toks) {
+                tok = i;
+            } else if (i < pinned_toks + selected_toks) {
+                const int si = i - pinned_toks;
+                tok = ids[si / ratio] * ratio + (si % ratio);
+            } else {
+                tok = full * ratio + (i - pinned_toks - selected_toks);
+            }
+            toks[u] = tok;
             keys[u] = rows[tok] + head;
         }
 #pragma unroll
@@ -1210,9 +1226,10 @@ __global__ void qsa_sparse_context_tc_kernel(
 #pragma unroll
         for (int u = 0; u < Unroll; ++u) {
             if (base + u >= count) break;
-            const float score = warp_reduce_sum(dots[u]) * scale;
+            float score = warp_reduce_sum(dots[u]) * scale;
+            if (toks[u] < pasta_token_end) score += pasta_alpha;
             const float next = fmaxf(peak, score);
-            const float alpha = expf(peak - next);
+            const float alpha = (peak == -FLT_MAX) ? 0.0f : expf(peak - next);
             const float beta = expf(score - next);
             sum = sum * alpha + beta;
             const __half* values = keys[u] + nk * width;
@@ -1920,6 +1937,8 @@ int qwen4_batch_sparse_qsa_arch7(
     const float deltas_wcap = arch7 ? arch7->deltas_weight_cap : 0.0f;
     const float deltas_invs = arch7 ? arch7->deltas_inv_scale : 1.0f;
     const int pin_blocks = arch7 ? arch7->pin_prefix_blocks : 0;
+    const int pasta_end = arch7 ? arch7->pasta_token_end : 0;
+    const float pasta_alpha = arch7 ? arch7->pasta_alpha : 0.0f;
     const int mem_slots = (arch7 && arch7->mem_num_slots > 0 && arch7->mem_k_virt_rot && arch7->mem_v_slots)
         ? arch7->mem_num_slots : 0;
     const float* mem_k = mem_slots > 0 ? arch7->mem_k_virt_rot : nullptr;
@@ -1938,14 +1957,17 @@ int qwen4_batch_sparse_qsa_arch7(
     if (head_dim == 256) {
         qsa_sparse_context_tc_kernel<256><<<queries, 128, 0, stream>>>(
             q_all, kv_rows, layer, ids, ctx_all, seq_pos_base, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+            pin_blocks, pasta_end, pasta_alpha,
             mem_k, mem_v, mem_slots, mem_log_scale);
     } else if (head_dim == 128) {
         qsa_sparse_context_tc_kernel<128><<<queries, 128, 0, stream>>>(
             q_all, kv_rows, layer, ids, ctx_all, seq_pos_base, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+            pin_blocks, pasta_end, pasta_alpha,
             mem_k, mem_v, mem_slots, mem_log_scale);
     } else {
         qsa_sparse_context_tc_kernel<0><<<queries, 128, 0, stream>>>(
             q_all, kv_rows, layer, ids, ctx_all, seq_pos_base, n_heads, n_kv_heads, head_dim, compress_ratio, keep,
+            pin_blocks, pasta_end, pasta_alpha,
             mem_k, mem_v, mem_slots, mem_log_scale);
     }
     return check_cuda_tc(cudaGetLastError());
@@ -2073,6 +2095,9 @@ int qwen4_tc_qsa_prefill_fa2_arch7(
             m, seq_pos_base, rope_pos_base,
             idx_dim, compress_ratio, rotary_dim, theta, sec_h, sec_w, eps
         );
+        const int pasta_end = arch7 ? arch7->pasta_token_end : 0;
+        const float pasta_alpha = arch7 ? arch7->pasta_alpha : 0.0f;
+        const float pasta_alpha_log2 = pasta_alpha * 1.4426950408889634f;
         const int mem_slots = (arch7 && arch7->mem_num_slots > 0 && arch7->mem_k_virt_rot && arch7->mem_v_slots)
             ? arch7->mem_num_slots : 0;
         const float* mem_k = mem_slots > 0 ? arch7->mem_k_virt_rot : nullptr;
@@ -2083,6 +2108,7 @@ int qwen4_tc_qsa_prefill_fa2_arch7(
         dim3 g_fa(n_heads, (m + BM - 1) / BM);
         qsa_fa2_prefill_causal_f16_kernel<BM, BC, 256><<<g_fa, BM * 32, 0, stream>>>(
             q_all, kv_rows, layer, ctx_all, seq_pos_base, m, n_heads, n_kv_heads, head_dim,
+            pasta_end, pasta_alpha_log2,
             mem_k, mem_v, mem_slots, mem_log2_scale
         );
     }
@@ -2139,6 +2165,70 @@ int qwen4_tc_qsa_prefill_fa2(
         idx_heads, idx_dim, compress_ratio, budget, rotary_dim, theta, sec_h, sec_w, eps,
         nullptr, stream
     );
+}
+
+int qwen4_qsa_l1_pin_pasta_prefill_test(
+    const float* q_all,
+    __half* const* kv_rows,
+    const float* scores,
+    int* ids,
+    float* ctx_fa2,
+    float* ctx_sparse,
+    int m,
+    int seq_pos_base,
+    int layer,
+    int nh,
+    int nk,
+    int d,
+    int ratio,
+    int keep,
+    int stride,
+    int pin_blocks,
+    int pasta_token_end,
+    float pasta_alpha,
+    cudaStream_t stream
+) {
+    if (!q_all || !kv_rows || m <= 0 || nh <= 0 || nk <= 0 || d <= 0 || ratio <= 0 || keep <= 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (ctx_fa2 != nullptr) {
+        const float pasta_alpha_log2 = pasta_alpha * 1.4426950408889634f;
+        constexpr int BM = 8;
+        constexpr int BC = 16;
+        dim3 g_fa(nh, (m + BM - 1) / BM);
+        qsa_fa2_prefill_causal_f16_kernel<BM, BC, 256><<<g_fa, BM * 32, 0, stream>>>(
+            q_all, kv_rows, layer, ctx_fa2, seq_pos_base, m, nh, nk, d,
+            pasta_token_end, pasta_alpha_log2,
+            nullptr, nullptr, 0, 0.0f
+        );
+    }
+    if (ctx_sparse != nullptr) {
+        if (!scores || !ids) return static_cast<int>(cudaErrorInvalidValue);
+        qsa_select_blocks_tc_kernel<<<m, 256, 0, stream>>>(
+            scores, ids, seq_pos_base, ratio, keep, stride, pin_blocks
+        );
+        const dim3 queries((nh + 3) / 4, m);
+        if (d == 256) {
+            qsa_sparse_context_tc_kernel<256><<<queries, 128, 0, stream>>>(
+                q_all, kv_rows, layer, ids, ctx_sparse, seq_pos_base, nh, nk, d, ratio, keep,
+                pin_blocks, pasta_token_end, pasta_alpha,
+                nullptr, nullptr, 0, 0.0f
+            );
+        } else if (d == 128) {
+            qsa_sparse_context_tc_kernel<128><<<queries, 128, 0, stream>>>(
+                q_all, kv_rows, layer, ids, ctx_sparse, seq_pos_base, nh, nk, d, ratio, keep,
+                pin_blocks, pasta_token_end, pasta_alpha,
+                nullptr, nullptr, 0, 0.0f
+            );
+        } else {
+            qsa_sparse_context_tc_kernel<0><<<queries, 128, 0, stream>>>(
+                q_all, kv_rows, layer, ids, ctx_sparse, seq_pos_base, nh, nk, d, ratio, keep,
+                pin_blocks, pasta_token_end, pasta_alpha,
+                nullptr, nullptr, 0, 0.0f
+            );
+        }
+    }
+    return check_cuda_tc(cudaGetLastError());
 }
 
 }  // extern "C"

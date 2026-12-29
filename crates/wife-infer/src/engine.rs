@@ -22,7 +22,8 @@ use serde_json::Value;
 use crate::grammar::JsonSchemaFsm;
 use crate::kv_cache::PagedKvPool;
 #[cfg(not(cpu_only))]
-use crate::sampler::{SamplerRng, SamplingConfig};
+use crate::sampler::SamplerRng;
+use crate::sampler::SamplingConfig;
 use crate::state::{AnchorPool, MtpPendingReplay, RecurrentStateSnapshot};
 use crate::tokenizer::Qwen4Tokenizer;
 use crate::vision::{EncodedVisionSpan, Qwen4VitWeightsF32, RgbFrameView};
@@ -295,6 +296,14 @@ pub struct LivingBrain {
     pub vram_guard: Option<crate::vram_guard::VramGuard>,
 }
 
+/// Typed request for dialogue streaming with optional I1 structured assistant prefill (`prefill4`).
+pub struct SpeechStreamRequest<'a> {
+    pub seed_tokens: &'a [u32],
+    pub assistant_prefill: Option<&'a str>,
+    pub max_new_tokens: usize,
+    pub sampling: &'a SamplingConfig,
+}
+
 impl LivingBrain {
     pub fn new(
         cfg: LivingBrainConfig,
@@ -498,12 +507,38 @@ impl LivingBrain {
         cancel: &AtomicBool,
         mut on_token: impl FnMut(u32, &str),
     ) -> Result<Vec<u32>> {
-        sampling.validate()?;
+        self.stream_speech_with_prefill(
+            SpeechStreamRequest {
+                seed_tokens,
+                assistant_prefill: None,
+                max_new_tokens,
+                sampling,
+            },
+            cancel,
+            &mut on_token,
+        )
+    }
+
+    /// Stream dialogue generation with optional structured `assistant_prefill` (`I1_prefill4`).
+    /// Prefills the prefix tokens right after `seed_tokens` and emits the prefix text first so
+    /// downstream JSON decoders receive the complete single-line JSON seamlessly.
+    #[cfg(not(cpu_only))]
+    pub fn stream_speech_with_prefill(
+        &mut self,
+        req: SpeechStreamRequest<'_>,
+        cancel: &AtomicBool,
+        mut on_token: impl FnMut(u32, &str),
+    ) -> Result<Vec<u32>> {
+        req.sampling.validate()?;
         let task_name = format!("speech_{}", self.cfg.language);
         let task_name = task_name.as_str();
-        let mut rng = SamplerRng::new(sampling.seed);
+        let mut rng = SamplerRng::new(req.sampling.seed);
         let mut decoder = self.tokenizer.new_stream_decoder();
         let mut generated = Vec::new();
+        let prefill_str = req.assistant_prefill.filter(|s| !s.is_empty());
+        let prefill_ids = prefill_str
+            .map(|s| self.tokenizer.encode(s))
+            .unwrap_or_default();
         let history_len = self.stream.exact_token_count();
         let lora_scales = self.lora_scale_array();
 
@@ -512,19 +547,38 @@ impl LivingBrain {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("stream_speech requires attached gpu_runner"))?;
 
-        if runner.seq_pos>history_len{bail!("stream and GPU lengths disagree");}
-        let occupied = history_len.saturating_add(seed_tokens.len());
-        if occupied >= runner.context_limit() { bail!("no generation context remains"); }
-        let max_new_tokens = crate::generation_budget(max_new_tokens, occupied, runner.context_limit());
+        if runner.seq_pos > history_len {
+            bail!("stream and GPU lengths disagree");
+        }
+        let occupied = history_len
+            .saturating_add(req.seed_tokens.len())
+            .saturating_add(prefill_ids.len());
+        if occupied >= runner.context_limit() {
+            bail!("no generation context remains");
+        }
+        let max_new_tokens =
+            crate::generation_budget(req.max_new_tokens, occupied, runner.context_limit());
         let cancelled = || cancel.load(Ordering::Acquire);
-        let pending: Vec<_> = self.stream.layers.iter().flatten().skip(runner.seq_pos).copied().collect();
-        if !runner.prefill_interruptible(&pending, task_name, true,
-            &self.emotions.snapshot_capped_scales(), &lora_scales, &cancelled)? {
+        let pending: Vec<_> = self
+            .stream
+            .layers
+            .iter()
+            .flatten()
+            .skip(runner.seq_pos)
+            .copied()
+            .collect();
+        if !runner.prefill_interruptible(
+            &pending,
+            task_name,
+            true,
+            &self.emotions.snapshot_capped_scales(),
+            &lora_scales,
+            &cancelled,
+        )? {
             return Ok(generated);
         }
-        self.asr_prefill_base_len=None;
-        // Prefill seed tokens in one batched pass (0 B D2H during prefill)
-        if seed_tokens.is_empty() {
+        self.asr_prefill_base_len = None;
+        if req.seed_tokens.is_empty() {
             bail!("speech requires a seed");
         }
         if cancel.load(Ordering::Acquire) {
@@ -532,14 +586,45 @@ impl LivingBrain {
         }
         let cvec0 = self.emotions.snapshot_capped_scales();
         let start = runner.seq_pos;
-        let complete = runner.prefill_interruptible(seed_tokens, task_name, true, &cvec0, &lora_scales, &cancelled)?;
-        self.stream.append_segment(ContextLayer::L5Sensory, &seed_tokens[..runner.seq_pos - start]);
-        if !complete { return Ok(generated); }
+        let complete = runner.prefill_interruptible(
+            req.seed_tokens,
+            task_name,
+            true,
+            &cvec0,
+            &lora_scales,
+            &cancelled,
+        )?;
+        self.stream
+            .append_segment(ContextLayer::L5Sensory, &req.seed_tokens[..runner.seq_pos - start]);
+        if !complete {
+            return Ok(generated);
+        }
+        if !prefill_ids.is_empty() {
+            let p_start = runner.seq_pos;
+            let p_complete = runner.prefill_interruptible(
+                &prefill_ids,
+                task_name,
+                true,
+                &cvec0,
+                &lora_scales,
+                &cancelled,
+            )?;
+            let committed = runner.seq_pos - p_start;
+            self.stream
+                .append_segment(ContextLayer::L5Sensory, &prefill_ids[..committed]);
+            if !p_complete {
+                return Ok(generated);
+            }
+            generated.extend_from_slice(&prefill_ids);
+            if let Some(prefix) = prefill_str {
+                on_token(0, prefix);
+            }
+        }
         for _ in 0..max_new_tokens {
             if cancel.load(Ordering::Acquire) {
                 break;
             }
-            let tok = runner.sample_last_logits_gpu(sampling, &mut rng, &generated, None)?;
+            let tok = runner.sample_last_logits_gpu(req.sampling, &mut rng, &generated, None)?;
             if tok == self.tokenizer.special.im_end || tok == self.tokenizer.special.ple_eos {
                 break;
             }

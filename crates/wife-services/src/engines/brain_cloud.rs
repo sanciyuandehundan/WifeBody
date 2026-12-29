@@ -310,6 +310,7 @@ impl TextCondenser for CloudBrainClient {
             task_id: "reflect".into(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
         let raw = self.base_call(&req, cancel).map_err(|e| anyhow!(e))?;
         Ok(raw.trim().to_string())
@@ -334,6 +335,7 @@ impl TextCondenser for CloudBrainClient {
             task_id: "reflect".into(),
             images: Vec::new(),
             epoch_checkpoint_id: None,
+            assistant_prefill: None,
         };
         let raw = self.base_call(&req, cancel).map_err(|e| anyhow!(e))?;
         Ok(raw.trim().to_string())
