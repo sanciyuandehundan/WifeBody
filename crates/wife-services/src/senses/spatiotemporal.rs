@@ -23,12 +23,13 @@
 //! imports, zero imports of `outputs/`, `mind_loop/`, or `bootstrap`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use wife_continuous::{ChannelId, NUM_CHANNELS};
 use wife_mind::capability::{CapabilityId, CapabilitySet};
 use wife_mind::slots::{
     render_spatiotemporal_cue, AudioKind, ExternalSourceKind, HrLevel, MotionKind, PhoneStateKind,
@@ -910,9 +911,126 @@ struct SpatiotemporalInner {
     cooldowns: HashMap<(SenseDomain, String), f64>,
 }
 
+/// Lock-free 16-channel scalar feed bridging Layer 2a `SpatiotemporalWorld` to the 20Hz
+/// `wife-continuous::ContinuousMindEngine` without taking `RwLock` or allocating heap memory.
+pub struct ContinuousScalarFeed {
+    values: [AtomicU32; NUM_CHANNELS],
+    obs_mask: AtomicU32,
+    last_updated_bits: AtomicU64,
+}
+
+impl Default for ContinuousScalarFeed {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContinuousScalarFeed {
+    pub fn new() -> Self {
+        Self {
+            values: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            obs_mask: AtomicU32::new(0),
+            last_updated_bits: AtomicU64::new(0.0f64.to_bits()),
+        }
+    }
+
+    #[inline]
+    pub fn publish(&self, channel: ChannelId, value: f32, at: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let idx = channel.index();
+        self.values[idx].store(value.to_bits(), Ordering::Release);
+        self.obs_mask.fetch_or(1u32 << idx, Ordering::Release);
+        if at.is_finite() {
+            self.last_updated_bits.store(at.to_bits(), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn clear_channel(&self, channel: ChannelId) {
+        let idx = channel.index();
+        self.values[idx].store(0.0f32.to_bits(), Ordering::Release);
+        self.obs_mask.fetch_and(!(1u32 << idx), Ordering::Release);
+    }
+
+    pub fn clear_domain(&self, domain: SenseDomain) {
+        match domain {
+            SenseDomain::Camera => {
+                self.clear_channel(ChannelId::CameraLuma);
+                self.clear_channel(ChannelId::CameraMotion);
+                self.clear_channel(ChannelId::CameraThirdPerson);
+            }
+            SenseDomain::Screen => self.clear_channel(ChannelId::ScreenActivity),
+            SenseDomain::PcAudio => self.clear_channel(ChannelId::PcAudioEnergy),
+            SenseDomain::Ambient => {
+                self.clear_channel(ChannelId::AmbientCough);
+                self.clear_channel(ChannelId::AmbientSigh);
+                self.clear_channel(ChannelId::AmbientNoiseFloor);
+            }
+            SenseDomain::MicVoice => {
+                self.clear_channel(ChannelId::MicVad);
+                self.clear_channel(ChannelId::MicRms);
+                self.clear_channel(ChannelId::MicPitchNorm);
+            }
+            SenseDomain::DesktopOs => {
+                self.clear_channel(ChannelId::DesktopHidRate);
+                self.clear_channel(ChannelId::UserPresence);
+            }
+            SenseDomain::Mobile => self.clear_channel(ChannelId::HrNorm),
+            SenseDomain::GameWorld => {}
+        }
+    }
+
+    /// Snapshot and consume the observed-channel mask atomically (zero locks, zero allocations).
+    pub fn take_snapshot(&self) -> ContinuousScalarSnapshot {
+        let mask_bits = self.obs_mask.swap(0, Ordering::AcqRel);
+        let mut x_obs = [0.0f32; NUM_CHANNELS];
+        let mut obs_mask = [0.0f32; NUM_CHANNELS];
+        for i in 0..NUM_CHANNELS {
+            if (mask_bits & (1u32 << i)) != 0 {
+                let v = f32::from_bits(self.values[i].load(Ordering::Acquire));
+                if v.is_finite() {
+                    x_obs[i] = v;
+                    obs_mask[i] = 1.0;
+                }
+            }
+        }
+        let at = f64::from_bits(self.last_updated_bits.load(Ordering::Acquire));
+        ContinuousScalarSnapshot { x_obs, obs_mask, at }
+    }
+
+    /// Peek current scalar values and mask without clearing pending observation bits.
+    pub fn peek_snapshot(&self) -> ContinuousScalarSnapshot {
+        let mask_bits = self.obs_mask.load(Ordering::Acquire);
+        let mut x_obs = [0.0f32; NUM_CHANNELS];
+        let mut obs_mask = [0.0f32; NUM_CHANNELS];
+        for i in 0..NUM_CHANNELS {
+            let v = f32::from_bits(self.values[i].load(Ordering::Acquire));
+            if v.is_finite() {
+                x_obs[i] = v;
+            }
+            if (mask_bits & (1u32 << i)) != 0 {
+                obs_mask[i] = 1.0;
+            }
+        }
+        let at = f64::from_bits(self.last_updated_bits.load(Ordering::Acquire));
+        ContinuousScalarSnapshot { x_obs, obs_mask, at }
+    }
+}
+
+/// Zero-allocation scalar frame returned by `SpatiotemporalWorld::take_continuous_scalars`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContinuousScalarSnapshot {
+    pub x_obs: [f32; NUM_CHANNELS],
+    pub obs_mask: [f32; NUM_CHANNELS],
+    pub at: f64,
+}
+
 /// Thread-safe unified cross-modal spatiotemporal state buffer integrated into `LiveWorld`.
 pub struct SpatiotemporalWorld {
     inner: RwLock<SpatiotemporalInner>,
+    scalars: ContinuousScalarFeed,
 }
 
 impl Default for SpatiotemporalWorld {
@@ -943,7 +1061,23 @@ impl SpatiotemporalWorld {
                 active_observations: HashMap::new(),
                 cooldowns: HashMap::new(),
             }),
+            scalars: ContinuousScalarFeed::new(),
         }
+    }
+
+    /// Lock-free read-and-clear of the latest 16D continuous sensory scalar frame.
+    pub fn take_continuous_scalars(&self) -> ContinuousScalarSnapshot {
+        self.scalars.take_snapshot()
+    }
+
+    /// Lock-free peek of the latest 16D continuous sensory scalar frame.
+    pub fn peek_continuous_scalars(&self) -> ContinuousScalarSnapshot {
+        self.scalars.peek_snapshot()
+    }
+
+    /// Lock-free direct scalar publish for high-frequency senses (mic VAD/RMS, TTS progress).
+    pub fn publish_continuous_scalar(&self, channel: ChannelId, value: f32, at: f64) {
+        self.scalars.publish(channel, value, at);
     }
 
     pub fn spec(&self) -> SpatiotemporalSpec {
@@ -1050,6 +1184,9 @@ impl SpatiotemporalWorld {
     /// Resets `DesktopContinuousDwell` and `ScreenStagnation` when the desktop OS detects
     /// the user stepped away / went idle, preventing ghost alerts in an empty room.
     pub fn note_desktop_away(&self) {
+        self.scalars.publish(ChannelId::UserPresence, 0.0, 0.0);
+        self.scalars.clear_channel(ChannelId::ScreenActivity);
+        self.scalars.clear_channel(ChannelId::DesktopHidRate);
         let mut st = self.inner.write();
         st.behavioral.desktop_session_start = None;
         st.behavioral.desktop_dwell_emitted = false;
@@ -1072,6 +1209,7 @@ impl SpatiotemporalWorld {
 
     /// Clears all state, anchors, and observations for a disabled/revoked domain (zero leak).
     pub fn clear_domain(&self, domain: SenseDomain) {
+        self.scalars.clear_domain(domain);
         let mut st = self.inner.write();
         st.channels.retain(|slot, _| domain_for_slot(*slot) != Some(domain));
         if domain == SenseDomain::Camera {
@@ -1086,6 +1224,7 @@ impl SpatiotemporalWorld {
 
     /// Clears a single slot's temporal state, corresponding tracker/observations, AND cooldowns.
     pub fn clear_slot(&self, slot: SlotId) {
+        clear_slot_scalars(&self.scalars, slot);
         let mut st = self.inner.write();
         st.channels.remove(&slot);
         match slot {
@@ -1296,6 +1435,8 @@ impl SpatiotemporalWorld {
         };
         let mut emitted = Vec::new();
         evaluate_slot_persistence(&mut st, &ctx, &mut emitted);
+        drop(st);
+        publish_slot_scalars(&self.scalars, slot, value, changed_now, at);
         emitted
     }
 
@@ -1311,6 +1452,16 @@ impl SpatiotemporalWorld {
         let mut emitted = Vec::new();
 
         let lighting = measure_frame_lighting(input.frame);
+        self.scalars.publish(
+            ChannelId::CameraLuma,
+            (lighting.mean_luma as f32 / 255.0).clamp(0.0, 1.0),
+            input.at,
+        );
+        self.scalars.publish(
+            ChannelId::UserPresence,
+            if input.person_visible || input.user_active { 1.0 } else { 0.0 },
+            input.at,
+        );
         let was_dim = st.camera_lighting.dim_since.is_some();
         if let Some(obs) = st
             .camera_lighting
@@ -2209,6 +2360,95 @@ fn evaluate_slot_persistence(
                     .remove(&(SenseDomain::GameWorld, "game_stuck".to_string()));
             }
             emitted.extend(advance_game_locked(st, at));
+        }
+        _ => {}
+    }
+}
+
+fn clear_slot_scalars(scalars: &ContinuousScalarFeed, slot: SlotId) {
+    match slot {
+        SlotId::CameraScene | SlotId::MicroExpr => {
+            scalars.clear_channel(ChannelId::CameraLuma);
+            scalars.clear_channel(ChannelId::CameraMotion);
+            scalars.clear_channel(ChannelId::CameraThirdPerson);
+        }
+        SlotId::ScreenVision | SlotId::ScreenOcr | SlotId::ScreenDelta => {
+            scalars.clear_channel(ChannelId::ScreenActivity);
+        }
+        SlotId::FgWindow | SlotId::PcRhythm => {
+            scalars.clear_channel(ChannelId::DesktopHidRate);
+            scalars.clear_channel(ChannelId::UserPresence);
+        }
+        SlotId::PcAudio => scalars.clear_channel(ChannelId::PcAudioEnergy),
+        SlotId::AmbientSound => scalars.clear_channel(ChannelId::AmbientNoiseFloor),
+        SlotId::VocalEvent => {
+            scalars.clear_channel(ChannelId::AmbientCough);
+            scalars.clear_channel(ChannelId::AmbientSigh);
+        }
+        SlotId::VoiceProsody => scalars.clear_channel(ChannelId::MicPitchNorm),
+        SlotId::Hr => scalars.clear_channel(ChannelId::HrNorm),
+        _ => {}
+    }
+}
+
+fn publish_slot_scalars(
+    scalars: &ContinuousScalarFeed,
+    slot: SlotId,
+    value: &SlotValue,
+    changed_now: bool,
+    at: f64,
+) {
+    match (slot, value) {
+        (SlotId::ScreenVision | SlotId::ScreenOcr | SlotId::ScreenDelta, _) => {
+            scalars.publish(
+                ChannelId::ScreenActivity,
+                if changed_now { 1.0 } else { 0.15 },
+                at,
+            );
+        }
+        (SlotId::FgWindow | SlotId::PcRhythm, _) => {
+            scalars.publish(
+                ChannelId::DesktopHidRate,
+                if changed_now { 1.0 } else { 0.35 },
+                at,
+            );
+            scalars.publish(ChannelId::UserPresence, 1.0, at);
+        }
+        (SlotId::PcAudio, SlotValue::PcAudio { kind, .. }) => {
+            let energy = if *kind == AudioKind::Silence { 0.0 } else { 0.75 };
+            scalars.publish(ChannelId::PcAudioEnergy, energy, at);
+        }
+        (SlotId::AmbientSound, SlotValue::AmbientSounds(list)) => {
+            let floor = (list.len() as f32 * 0.35).clamp(0.2, 1.0);
+            scalars.publish(ChannelId::AmbientNoiseFloor, floor, at);
+        }
+        (SlotId::AmbientSound, SlotValue::AmbientQuiet) => {
+            scalars.publish(ChannelId::AmbientNoiseFloor, 0.0, at);
+        }
+        (SlotId::VocalEvent, SlotValue::VocalEvent(kind)) => match kind {
+            VocalKind::Cough | VocalKind::ThroatClear | VocalKind::Sneeze => {
+                scalars.publish(ChannelId::AmbientCough, 1.0, at);
+            }
+            VocalKind::Sigh | VocalKind::LongSigh | VocalKind::Yawn | VocalKind::Sob => {
+                scalars.publish(ChannelId::AmbientSigh, 1.0, at);
+            }
+            _ => {}
+        },
+        (SlotId::Hr, SlotValue::Hr(level)) => {
+            let norm = match level {
+                HrLevel::Calm => 0.25,
+                HrLevel::Steady => 0.45,
+                HrLevel::Elevated => 0.75,
+                HrLevel::Spike => 1.0,
+            };
+            scalars.publish(ChannelId::HrNorm, norm, at);
+        }
+        (SlotId::CameraScene, _) => {
+            scalars.publish(
+                ChannelId::CameraMotion,
+                if changed_now { 0.85 } else { 0.1 },
+                at,
+            );
         }
         _ => {}
     }

@@ -22,6 +22,7 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 url.workspace = true
+wife-continuous = { path = "../wife-continuous" }
 wife-core = { path = "../wife-core" }
 wife-i18n = { path = "../wife-i18n" }
 wife-infer = { path = "../wife-infer" }

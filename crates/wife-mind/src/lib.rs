@@ -15,8 +15,8 @@ pub use cognition::{
     acting, brain, consolidation, early, going_on, life, listening, reflection, snapshot, thinking,
 };
 pub use core_types::{
-    ambient, capability, clock, emotion_constants, policy as preference_policy, protocol, sanitize,
-    sanitize as saying, slots, spec,
+    ambient, capability, clock, continuous, emotion_constants, policy as preference_policy, protocol,
+    sanitize, sanitize as saying, slots, spec,
 };
 pub use domain::{
     context_epoch, daily_slices, emotions, held_back, his_works, intuition, lived_attitudes,

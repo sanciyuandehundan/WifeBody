@@ -4,6 +4,7 @@ members = [
     "crates/wife-i18n",
     "crates/wife-core",
     "crates/wife-infer",
+    "crates/wife-continuous",
     "crates/wife-mind",
     "crates/wife-services",
     "crates/wife-ui",

@@ -186,6 +186,55 @@ pub trait BrainClient: Send + Sync {
     /// Lock-free mid-turn emotion steering update (takes effect on the very next GPU token
     /// without recapturing CUDA Graphs).
     fn set_live_emotion(&self, _dim: usize, _value: f32) {}
+    /// Opt-in Arch-7: install or clear a `.w4seka` bundle for one-shot QSA prefill L1 key editing.
+    fn set_seka_bundle(
+        &self,
+        _bundle: Option<&wife_infer::arch7_seka::SekaBundle>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Opt-in Arch-7: pin the first `tokens` L1 prefix tokens in QSA sparse block selection.
+    fn set_qsa_pin_prefix_tokens(&self, _tokens: usize) -> Result<(), String> {
+        Ok(())
+    }
+    /// Opt-in Arch-7: enable or disable 30L GDN 64K DeltaS/DASC on-device bounded surprise prior.
+    fn set_gdn_deltas_config(
+        &self,
+        _cfg: Option<wife_infer::arch7_seka::GdnDeltaSConfig>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Opt-in Arch-7: install or clear a `< 2 MiB` `.w4mem` Memory Inception pre-RoPE rule-slot bank.
+    fn set_memory_inception_bank(
+        &self,
+        _bank: Option<&wife_infer::arch7_seka::MemoryInceptionBank>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Opt-in Arch-7: install or clear a unified `.w4cv` v1/v2 bundle (18-axis tangent-space angular steering).
+    fn set_cvec_v2_bundle(
+        &self,
+        _bundle: Option<&wife_infer::arch7_seka::W4CvV2Bundle>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Opt-in Arch-7: update functional `.w4cv v2` axis weights without blocking active decode
+    /// or recapturing CUDA Graphs.
+    fn set_cvec_v2_axis_weights(
+        &self,
+        _weights: &std::collections::HashMap<String, f32>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Returns whether a `.w4cv v2` angular steering bundle is currently installed.
+    fn has_cvec_v2_bundle(&self) -> bool {
+        false
+    }
+    /// Lock-free read of the latest bounded GDN `DeltaS` surprise drift scalar in `[0.0, 1.0]`
+    /// for bidirectional cognitive surprise coupling into Arch-8.
+    fn last_gdn_surprise_drift(&self) -> f32 {
+        0.0
+    }
     /// Returns lightweight logit entropy & top-1-vs-top-2 confidence margin from the latest turn.
     fn last_turn_logit_telemetry(&self) -> Option<wife_infer::sampler::LogitTelemetry> {
         None

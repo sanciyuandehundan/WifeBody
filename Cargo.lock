@@ -3628,6 +3628,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wife-continuous"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "wife-core"
 version = "0.1.0"
 dependencies = [
@@ -3716,6 +3725,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "url",
+ "wife-continuous",
  "wife-core",
  "wife-i18n",
  "wife-infer",

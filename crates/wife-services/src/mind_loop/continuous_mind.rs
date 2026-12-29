@@ -73,6 +73,9 @@ use wife_mind::steering::{self, ControlVectorEntry, CANONICAL_EMOTIONS_16};
 use crate::engines::livekit_turn::LiveKitTurnOrt;
 use crate::engines::rgb_frame::RgbFrame;
 use crate::engines::traits::{CapabilityHealth, ServicesSpec};
+use crate::mind_loop::continuous_bridge::{
+    AtomicMindPhase, ContinuousEventDirective, ContinuousMindBridge, MindPhase,
+};
 use crate::mind_loop::external_attention::{
     AttentionSelectRequest, AttentionSelection, ExternalAttention,
 };
@@ -692,6 +695,7 @@ struct DeliveryCommitState {
     committed_epoch: bool,
     consumed_cooldowns: bool,
     scheduled_post_turn: bool,
+    rolled_back_zero_heard: bool,
     committed_len: usize,
 }
 
@@ -755,10 +759,41 @@ impl PendingDeliveryCommit {
             return;
         };
         let confirmed = settlement.confirmed_text.trim();
+        let full_delivery = matches!(settlement.status, "full" | "text");
         if confirmed.is_empty() {
+            // When async TTS is cancelled/interrupted before clause 1 completes (`confirmed == ""`),
+            // roll back GPU KV exactly once idempotently and record the unspoken remainder without
+            // committing unspoken output into epoch history.
+            if !full_delivery {
+                let should_rollback = {
+                    let mut p = self.progress.lock();
+                    if p.rolled_back_zero_heard || p.committed_epoch || p.committed_len > 0 {
+                        false
+                    } else {
+                        p.rolled_back_zero_heard = true;
+                        true
+                    }
+                };
+                if should_rollback {
+                    self.brain.commit_delivered_text(&self.full_spoken, "");
+                    let unspoken = self.full_spoken.trim().to_string();
+                    if !unspoken.is_empty() {
+                        self.world.record_interrupted_unsaid(unspoken.clone(), self.now);
+                        let mut st = self.state.lock();
+                        if Arc::ptr_eq(&st.owner, &self.owner) {
+                            st.interrupted_thought = Some(InterruptedThoughtContext {
+                                turn_id: self.turn_id,
+                                spoken_prefix: String::new(),
+                                unspoken_remainder: unspoken,
+                                recorded_at: self.now,
+                                remaining_turns: DuplexVoiceSpec::global().interrupted_thought_ttl_turns,
+                            });
+                        }
+                    }
+                }
+            }
             return;
         }
-        let full_delivery = matches!(settlement.status, "full" | "text");
         let (should_commit_epoch, should_consume_cooldowns, should_schedule_post_turn, is_partial_now) = {
             let mut p = self.progress.lock();
             if confirmed.len() < p.committed_len {
@@ -997,6 +1032,8 @@ pub struct ContinuousMind {
     speculative_metrics: SpeculativeMetricsCounters,
     epoch_counter: Arc<AtomicU64>,
     busy: Arc<AtomicBool>,
+    mind_phase: Arc<AtomicMindPhase>,
+    continuous_bridge: Arc<ContinuousMindBridge>,
     cvec_table: RwLock<Vec<ControlVectorEntry>>,
     total_l1_cap: RwLock<Option<f64>>,
     sleep_runner: RwLock<Option<Arc<SleepAmbienceRunner>>>,
@@ -1040,6 +1077,8 @@ impl ContinuousMind {
             speculative_metrics: SpeculativeMetricsCounters::default(),
             epoch_counter: Arc::new(AtomicU64::new(init_epoch)),
             busy: Arc::new(AtomicBool::new(false)),
+            mind_phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
+            continuous_bridge: Arc::new(ContinuousMindBridge::new_default(init_epoch)),
             cvec_table: RwLock::new(default_control_vector_table()),
             total_l1_cap: RwLock::new(Some(steering::default_total_l1_cap())),
             sleep_runner: RwLock::new(None),
@@ -1116,6 +1155,51 @@ impl ContinuousMind {
 
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Acquire)
+    }
+
+    /// Lock-free explicit consciousness phase that closes the async TTS "false-idle" gap.
+    pub fn mind_phase(&self) -> MindPhase {
+        let phase = self.mind_phase.load();
+        if phase == MindPhase::Idle && self.voice_out.is_speaking() {
+            MindPhase::Speaking
+        } else {
+            phase
+        }
+    }
+
+    pub fn continuous_bridge(&self) -> &Arc<ContinuousMindBridge> {
+        &self.continuous_bridge
+    }
+
+    /// Apply a P4 continuous expression directive (`Slow / Pause / Revise / Stop / Replan`)
+    /// during active generation, beat gap, or async TTS playback without leaking `backchannel_duck`
+    /// and while preserving exact `commit_delivered_text` rollback semantics.
+    pub fn apply_continuous_directive(
+        &self,
+        directive: ContinuousEventDirective,
+        reason: &str,
+    ) -> bool {
+        if directive.should_slow_tts {
+            if let Some(tid) = self.state.lock().active_turn_id {
+                self.voice_out.update_tts_options(tid, |opts| {
+                    if let Some(serde_json::Value::Object(ref mut m)) = opts.motion {
+                        m.insert("pace".into(), json!("slow"));
+                    }
+                });
+            }
+        }
+        if directive.should_interrupt_audio {
+            // Never store `MindPhase::Replanning` unguarded across async boundaries;
+            // `run_proactive_turn` scopes `MindPhaseGuard` over the entire replan lifecycle.
+            let _ = self.interrupt_active_turn(None);
+            tracing::debug!(
+                action = directive.action.as_str(),
+                privacy_guarded = directive.privacy_guarded,
+                reason,
+                "applied continuous mid-utterance interrupt directive"
+            );
+        }
+        directive.should_replan
     }
 
     pub fn last_turn_at(&self) -> f64 {
@@ -1288,6 +1372,7 @@ impl ContinuousMind {
         }
         self.external_attention.reset_proactive_cooldown();
         self.subconscious.reset();
+        self.mind_phase.store(MindPhase::Idle);
         switch_outputs();
         let tier = self.context_tier();
         let n_ctx = match tier {
@@ -1296,6 +1381,7 @@ impl ContinuousMind {
         };
         let owner = self.world.activate(&new_mind.character.id);
         let next_epoch = owner.character_activation_epoch;
+        self.continuous_bridge.reset_for_epoch(next_epoch);
         let next = MindLoopState::new(new_mind, n_ctx, owner);
         let prev_mind = {
             let mut st = self.state.lock();
@@ -2085,6 +2171,7 @@ impl ContinuousMind {
         self.inbox.submit(&owner, text, &opts, |content_id| {
             let _serial_guard = self.turn_lock.lock();
             let _busy_guard = BusyFlagGuard::enter(&self.busy);
+            let _phase_guard = MindPhaseGuard::enter(&self.mind_phase, MindPhase::Thinking);
             owner.check()?;
             if let Err(err) = self.compile_card_for(&owner) {
                 tracing::warn!("character card compilation before user turn failed: {err}");
@@ -2103,6 +2190,12 @@ impl ContinuousMind {
         self.cancel_speculative_prefill(None);
         let _serial_guard = self.turn_lock.lock();
         let _busy_guard = BusyFlagGuard::enter(&self.busy);
+        let initial_phase = if req.beat_mode == BeatMode::Continue {
+            MindPhase::Replanning
+        } else {
+            MindPhase::Thinking
+        };
+        let _phase_guard = MindPhaseGuard::enter(&self.mind_phase, initial_phase);
         let (active_owner, active) = self.active_snapshot();
         let owner = match req.expected_owner.take() {
             Some(expected) => {
@@ -3056,6 +3149,7 @@ impl ContinuousMind {
             state: &self.state,
             turn_id: turn.id,
         };
+        let _phase_guard = MindPhaseGuard::enter(&self.mind_phase, MindPhase::Thinking);
 
         let brain = self.brain();
         let _fg_guard = brain.register_foreground_guard();
@@ -3257,6 +3351,7 @@ impl ContinuousMind {
                     tail.clone()
                 };
                 if sink_started {
+                    self.mind_phase.store(MindPhase::BeatGap);
                     self.voice_out
                         .set_follow_beat(turn.id, pause_ms, &tail, Some(tail.as_str()));
                     self.voice_out
@@ -3306,6 +3401,7 @@ impl ContinuousMind {
                     }
                     self.voice_out.begin_follow_beat(turn.id, pause_ms);
                     self.voice_out.deliver_follow_beat(&turn, &tail);
+                    self.mind_phase.store(MindPhase::Speaking);
                 } else if turn.cancel.load(Ordering::Acquire) || !owner.is_current() {
                     return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {
                         owner: &owner,
@@ -3457,6 +3553,7 @@ impl ContinuousMind {
                     committed_epoch: false,
                     consumed_cooldowns: false,
                     scheduled_post_turn: false,
+                    rolled_back_zero_heard: false,
                     committed_len: 0,
                 }),
             });
@@ -4125,6 +4222,23 @@ impl<'a> BusyFlagGuard<'a> {
 impl Drop for BusyFlagGuard<'_> {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::Release);
+    }
+}
+
+struct MindPhaseGuard<'a> {
+    phase: &'a AtomicMindPhase,
+}
+
+impl<'a> MindPhaseGuard<'a> {
+    fn enter(phase: &'a AtomicMindPhase, initial: MindPhase) -> Self {
+        phase.store(initial);
+        Self { phase }
+    }
+}
+
+impl Drop for MindPhaseGuard<'_> {
+    fn drop(&mut self) {
+        self.phase.store(MindPhase::Idle);
     }
 }
 
@@ -6959,6 +7073,224 @@ mod tests {
         assert!(cm.cancel_speculative_prefill(Some(42)));
         assert_eq!(cm.speculative_prefill_metrics().rolled_back, 1);
         assert_eq!(mind.db.hot_index_revision(), rev_before);
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn arch8_policy_suppressed_vocal_replan_never_sticks_mind_phase_in_replanning() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_arch8_phase_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mind = make_test_mind(&tmp.join("char_a"), "char_a", "Aoi");
+
+        // Disable proactive speech so `run_proactive_turn` exits early via `suppressed_by_policy`.
+        let settings = wife_mind::preference_policy::Settings::parse(
+            serde_json::json!({ "proactive_enabled": false }),
+        )
+        .unwrap();
+        assert!(mind.db.save_requirement(
+            "disable proactive",
+            None,
+            Some(99.0),
+            None,
+            Some(&settings),
+        ));
+        assert!(!PreferencePolicy::from_db(&mind.db).proactive_enabled);
+
+        let bus = Bus::new();
+        let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: String::new(),
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let brain: Arc<dyn BrainClient> = Arc::new(FollowBeatBrain {
+            reply_json: r#"{"reply":"ok","inner_thought":"ok"}"#.to_string(),
+        });
+        let cm = ContinuousMind::with_client(
+            Arc::clone(&mind),
+            brain,
+            voice_out,
+            bus.clone(),
+            rt.handle().clone(),
+        );
+
+        let dir = cm.continuous_bridge().evaluate_vocal_burst(
+            crate::mind_loop::continuous_bridge::VocalBurstEvalInput {
+                channel: wife_continuous::ChannelId::AmbientCough,
+                intensity: 1.0,
+                phase: MindPhase::Speaking,
+                tts_speaking: true,
+                should_wake_conscious: true,
+                now: 100.0,
+            },
+        );
+        assert!(dir.should_replan);
+        assert!(cm.apply_continuous_directive(dir, "vocal: cough"));
+        assert_eq!(
+            cm.mind_phase(),
+            MindPhase::Idle,
+            "apply_continuous_directive must never leave an unguarded Replanning state"
+        );
+
+        let outcome = cm
+            .run_proactive_turn(ProactiveTurnRequest {
+                beat_mode: BeatMode::Continue,
+                trigger_note: "vocal: cough".into(),
+                reason: "vocal: cough".into(),
+                voice: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(outcome.reason, "suppressed_by_policy");
+        assert_eq!(
+            cm.mind_phase(),
+            MindPhase::Idle,
+            "policy-suppressed replan must always return MindPhase to Idle"
+        );
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_epoch() {
+        struct RecordingDeliveryBrain {
+            commits: Mutex<Vec<(String, String)>>,
+        }
+        impl BrainClient for RecordingDeliveryBrain {
+            fn stream_turn(
+                &self,
+                _req: &TurnRequest,
+                _cancel: &AtomicBool,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<(), String> {
+                on_chunk(r#"{"reply":"ok","inner_thought":"ok"}"#);
+                Ok(())
+            }
+            fn adapter_call(
+                &self,
+                _req: &TurnRequest,
+                _cancel: &AtomicBool,
+            ) -> std::result::Result<String, String> {
+                Ok("{}".into())
+            }
+            fn base_call(
+                &self,
+                _req: &TurnRequest,
+                _cancel: &AtomicBool,
+            ) -> std::result::Result<String, String> {
+                Ok("{}".into())
+            }
+            fn commit_delivered_text(&self, full: &str, heard: &str) {
+                self.commits.lock().push((full.to_string(), heard.to_string()));
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_arch8_zero_heard_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mind = make_test_mind(&tmp.join("char_a"), "char_a", "Aoi");
+        let rec_brain = Arc::new(RecordingDeliveryBrain {
+            commits: Mutex::new(Vec::new()),
+        });
+        let brain_dyn: Arc<dyn BrainClient> = rec_brain.clone();
+        let bus = Bus::new();
+        let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: String::new(),
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let cm = ContinuousMind::with_client(
+            Arc::clone(&mind),
+            Arc::clone(&brain_dyn),
+            voice_out,
+            bus.clone(),
+            rt.handle().clone(),
+        );
+        let owner = cm.activation();
+        let commit = PendingDeliveryCommit {
+            owner: Arc::clone(&owner),
+            mind: Arc::clone(&mind),
+            brain: brain_dyn,
+            state: Arc::clone(&cm.state),
+            world: Arc::clone(&cm.world),
+            external_attention: Arc::clone(&cm.external_attention),
+            livekit_turn: None,
+            epoch_counter: Arc::clone(&cm.epoch_counter),
+            post_turn: cm.post_turn.clone(),
+            tools: Arc::clone(&cm.tools.read()),
+            tool_ctx: cm.tool_ctx.read().clone(),
+            outputs: Arc::clone(&cm.outputs),
+            his_lang: Lang::En,
+            turn_id: 77,
+            user_event_id: None,
+            user_text: "tell me a story".into(),
+            full_spoken: "Long unspoken sentence that never played.".into(),
+            raw_stream: r#"{"voice":"Long unspoken sentence that never played."}"#.into(),
+            current_user_content: "tell me a story".into(),
+            emitted_revisions: Vec::new(),
+            emitted_memory_ids: Vec::new(),
+            surfaced_spatiotemporal: Vec::new(),
+            pending_care: None,
+            due_thread_id: None,
+            approx_total_tokens: 64,
+            is_proactive: false,
+            first_event_id: None,
+            now: 1_770_000_000.0,
+            progress: Mutex::new(DeliveryCommitState {
+                committed_epoch: false,
+                consumed_cooldowns: false,
+                scheduled_post_turn: false,
+                rolled_back_zero_heard: false,
+                committed_len: 0,
+            }),
+        };
+
+        // Call twice with empty confirmed_text + cancelled status -> idempotent single KV rollback.
+        for _ in 0..2 {
+            commit.apply(PlaybackSettlement {
+                status: "cancelled",
+                first: None,
+                tail: None,
+                confirmed_text: String::new(),
+                chat_text: false,
+            });
+        }
+        let calls = rec_brain.commits.lock().clone();
+        assert_eq!(
+            calls,
+            vec![("Long unspoken sentence that never played.".to_string(), String::new())],
+            "zero-heard cancelled async TTS must invoke commit_delivered_text(full, \"\") once"
+        );
+        assert!(
+            cm.state.lock().epoch.turns.is_empty(),
+            "zero-heard cancelled utterance must not commit unspoken text into epoch history"
+        );
+        assert!(cm.pending_interrupted_thought().is_some());
 
         bus.stop();
         let _ = std::fs::remove_dir_all(&tmp);

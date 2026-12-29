@@ -10,12 +10,17 @@
 //! Imports ONLY Layers 0-2 (zero sibling Layer 3 dependencies).
 
 use crate::core_types::clock::now_secs;
+use crate::core_types::continuous::{
+    FastWeightConsolidationReport, FastWeightConsolidationSummary,
+};
 use crate::core_types::emotion_constants::canonical_emotion_name;
 use crate::core_types::protocol::{task_object, RUNAWAY_MAX_CHARS};
 use crate::core_types::sanitize::{clean_model_text, sanitize_untrusted_external_text};
 use crate::core_types::spec::MindSpec;
 use crate::domain::daily_slices::{load_state, DailySlice};
-use crate::domain::lived_attitudes::{evolve_attitude, ExposureInput};
+use crate::domain::lived_attitudes::{
+    consolidate_fast_weight_summaries, evolve_attitude, ExposureInput,
+};
 use crate::domain::memory::{
     HippocampalHints, HotIndexSnapshot, Memory, MemoryExtra, RememberRequest, SupersedeRequest,
     VALID_AT, WEB_SEARCH,
@@ -49,6 +54,7 @@ pub struct ConsolidationReport {
 pub struct IdleSleepComputeReport {
     pub maintenance: ConsolidationReport,
     pub associations_decayed: usize,
+    pub fast_weight_consolidation: FastWeightConsolidationReport,
     pub hot_index: HotIndexSnapshot,
 }
 
@@ -349,17 +355,33 @@ pub fn run_idle_sleep_compute(
     character_epoch: u64,
     now: f64,
 ) -> anyhow::Result<IdleSleepComputeReport> {
+    run_idle_sleep_compute_with_fast_weights(memory, character_epoch, &[], now)
+}
+
+/// Extended deterministic idle sleep-time compute channel (P5):
+/// Consolidates waking fast-weight behavioral summaries into scoped `lived_attitudes` before
+/// running offline maintenance and rebuilding the sub-ms read-only hot index.
+pub fn run_idle_sleep_compute_with_fast_weights(
+    memory: &Memory,
+    character_epoch: u64,
+    fast_weight_summaries: &[FastWeightConsolidationSummary],
+    now: f64,
+) -> anyhow::Result<IdleSleepComputeReport> {
     let eff_now = if now.is_finite() && now > 0.0 {
         now
     } else {
         now_secs()
     };
-    let (maintenance, associations_decayed) =
+    let fast_weight_consolidation =
+        consolidate_fast_weight_summaries(&memory.db, fast_weight_summaries, eff_now)?;
+    let (mut maintenance, associations_decayed) =
         apply_deterministic_maintenance_inner(&memory.db, eff_now);
+    maintenance.attitudes_evolved += fast_weight_consolidation.attitudes_updated;
     let hot_index = memory.rebuild_hot_index(character_epoch, Some(eff_now))?;
     Ok(IdleSleepComputeReport {
         maintenance,
         associations_decayed,
+        fast_weight_consolidation,
         hot_index,
     })
 }
@@ -571,4 +593,57 @@ pub fn apply_consolidation_output(req: &ConsolidationApplyRequest<'_>) -> Option
     report.tentative_profiles_pruned = maint.tentative_profiles_pruned;
 
     Some(report)
+}
+
+#[cfg(test)]
+mod fast_weight_consolidation_tests {
+    use super::*;
+    use crate::domain::lived_attitudes::list_scoped_attitudes;
+    use std::sync::Arc;
+
+    #[test]
+    fn sleep_compute_consolidates_high_surprise_fast_weights_and_skips_low_surprise() {
+        let db = Arc::new(Database::open(":memory:").unwrap());
+        let mem = Memory::new(Arc::clone(&db), None, true);
+        let now = 1_770_000_000.0;
+        let summaries = vec![
+            FastWeightConsolidationSummary {
+                scope: "late_night".into(),
+                target: "sudden_cough_during_story".into(),
+                summary: "He coughed sharply mid-sentence; pausing gently helped.".into(),
+                dominant_emotion: "worried".into(),
+                peak_surprise: 0.85,
+                mean_arousal: 0.72,
+                valence_bias: -0.25,
+                frobenius_norm: 1.4,
+                active_head_count: 4,
+                source_event_id: None,
+                observed_at: now - 30.0,
+            },
+            FastWeightConsolidationSummary {
+                scope: "daily".into(),
+                target: "routine_typing_hum".into(),
+                summary: "Routine quiet typing.".into(),
+                dominant_emotion: "relaxed".into(),
+                peak_surprise: 0.05,
+                mean_arousal: 0.10,
+                valence_bias: 0.10,
+                frobenius_norm: 0.2,
+                active_head_count: 1,
+                source_event_id: None,
+                observed_at: now - 15.0,
+            },
+        ];
+
+        let report = run_idle_sleep_compute_with_fast_weights(&mem, 3, &summaries, now).unwrap();
+        assert_eq!(report.fast_weight_consolidation.summaries_considered, 2);
+        assert_eq!(report.fast_weight_consolidation.attitudes_updated, 1);
+        assert_eq!(report.fast_weight_consolidation.skipped_low_surprise, 1);
+        assert_eq!(report.maintenance.attitudes_evolved, 1);
+
+        let scoped = list_scoped_attitudes(&db, Some("late_night"), 8);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].attitude.target, "sudden_cough_during_story");
+        assert!(list_scoped_attitudes(&db, Some("daily"), 8).is_empty());
+    }
 }

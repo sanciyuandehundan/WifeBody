@@ -1,6 +1,7 @@
 pub mod ambient;
 pub mod capability;
 pub mod clock;
+pub mod continuous;
 pub mod emotion_constants;
 pub mod policy;
 pub mod protocol;
