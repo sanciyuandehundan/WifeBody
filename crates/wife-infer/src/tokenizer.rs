@@ -762,6 +762,75 @@ impl Qwen4Tokenizer {
             crate::grammar::VocabByteIndex::build(vb)
         })
     }
+
+    /// Build deterministic token-ID sequence breakers for DRY repetition penalty:
+    /// JSON structural punctuation (`"`, `,`, `:`, `{`, `}`, `\n`) and Japanese sentence pauses
+    /// matched strictly by exact raw UTF-8 byte slices (zero regex, zero NLP, zero CJK literals).
+    pub fn build_dry_seq_breaker_ids(&self, vocab_size: usize) -> Vec<u32> {
+        const BREAKERS: &[&[u8]] = &[
+            b"\"",
+            b",",
+            b":",
+            b"{",
+            b"}",
+            b"\n",
+            &[0xE3, 0x80, 0x82], // Ideographic full stop
+            &[0xE3, 0x80, 0x81], // Ideographic comma
+            &[0xEF, 0xBC, 0x81], // Fullwidth exclamation mark
+            &[0xEF, 0xBC, 0x9F], // Fullwidth question mark
+        ];
+        let vb = self.vocab_token_bytes(vocab_size);
+        let mut out = Vec::new();
+        for (id, piece) in vb.iter().enumerate() {
+            if !piece.is_empty() && BREAKERS.iter().any(|b| *b == piece.as_slice()) {
+                out.push(id as u32);
+            }
+        }
+        out
+    }
+
+    /// Build packed 1-bit-per-token foreign-script bitmap for Adaptive-LATB suppression.
+    /// Flags tokens containing non-Japanese scripts (Cyrillic, Arabic, Devanagari, Thai, Hangul)
+    /// or pure multi-letter ASCII Latin words strictly via numeric Unicode scalar bounds
+    /// (zero regex, zero wordlists, zero CJK literals).
+    pub fn build_foreign_script_bitmap(&self, vocab_size: usize) -> Vec<u64> {
+        let vb = self.vocab_token_bytes(vocab_size);
+        let mut bits = vec![0u64; vocab_size.div_ceil(64)];
+        for (id, piece) in vb.iter().enumerate() {
+            if piece.is_empty() {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(piece) else {
+                continue;
+            };
+            let mut has_foreign_script = false;
+            let mut ascii_letters = 0usize;
+            let mut non_ascii_or_digit = false;
+            for ch in text.chars() {
+                let cp = ch as u32;
+                let foreign_block = (0x0400..=0x052F).contains(&cp) // Cyrillic
+                    || (0x0600..=0x06FF).contains(&cp)              // Arabic
+                    || (0x0900..=0x097F).contains(&cp)              // Devanagari
+                    || (0x0E00..=0x0E7F).contains(&cp)              // Thai
+                    || (0xAC00..=0xD7AF).contains(&cp)              // Hangul syllables
+                    || (0x1100..=0x11FF).contains(&cp);             // Hangul Jamo
+                if foreign_block {
+                    has_foreign_script = true;
+                    break;
+                }
+                if ch.is_ascii_alphabetic() {
+                    ascii_letters += 1;
+                } else if !ch.is_ascii_whitespace() {
+                    non_ascii_or_digit = true;
+                }
+            }
+            let pure_latin_word = ascii_letters >= 2 && !non_ascii_or_digit;
+            if has_foreign_script || pure_latin_word {
+                bits[id >> 6] |= 1u64 << (id & 63);
+            }
+        }
+        bits
+    }
 }
 
 /// Incremental streaming UTF-8 decoder: buffers incomplete multibyte CJK / Japanese / emoji
@@ -1006,6 +1075,38 @@ mod tests {
             &[256, 23811, 256, 1879],
             "unexpected livekit pre-tokenized tail IDs: {ids:?}"
         );
+    }
+
+    #[test]
+    fn dry_seq_breakers_and_foreign_script_bitmap_are_deterministic() {
+        let tok = Qwen4Tokenizer::byte_level_fallback();
+        let breakers = tok.build_dry_seq_breaker_ids(256);
+        assert!(breakers.contains(&(b'"' as u32)));
+        assert!(breakers.contains(&(b',' as u32)));
+        assert!(breakers.contains(&(b':' as u32)));
+        assert!(breakers.contains(&(b'{' as u32)));
+        assert!(breakers.contains(&(b'}' as u32)));
+        assert!(breakers.contains(&(b'\n' as u32)));
+
+        let tj = json!({
+            "model": {
+                "vocab": {
+                    "\"": 0,
+                    "hello": 1,
+                    "16GB": 2,
+                    "a": 3
+                },
+                "merges": []
+            },
+            "added_tokens": []
+        });
+        let cfg = json!({ "tokenizer_files": { "tokenizer.json": serde_json::to_string(&tj).unwrap() } });
+        let custom = Qwen4Tokenizer::from_w4m_config(&cfg);
+        let bits = custom.build_foreign_script_bitmap(8);
+        assert_eq!((bits[0] >> 0) & 1, 0, "quote must not be flagged foreign");
+        assert_eq!((bits[0] >> 1) & 1, 1, "pure multi-letter Latin word must be flagged foreign");
+        assert_eq!((bits[0] >> 2) & 1, 0, "alphanumeric unit token 16GB must not be flagged");
+        assert_eq!((bits[0] >> 3) & 1, 0, "single ASCII char must not be flagged");
     }
 }
 

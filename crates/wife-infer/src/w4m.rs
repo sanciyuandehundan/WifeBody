@@ -16,12 +16,19 @@ use serde::{Deserialize, Serialize};
 pub const W4M_MAGIC: [u8; 4] = *b"W4M\0";
 pub const W4LORA_MAGIC: [u8; 4] = *b"W4L\0";
 pub const W4CV_MAGIC: [u8; 4] = *b"W4C\0";
+pub const W4M_FORMAT_VERSION_V1: u32 = 1;
 pub const W4M_FORMAT_VERSION: u32 = 2;
 pub const ARCH_ID_QWEN4_35B_A3B: u32 = 1;
 
 pub const FLAG_HAS_VISION: u32 = 1 << 0;
 pub const FLAG_HAS_MTP: u32 = 1 << 1;
 pub const FLAG_INLINE_PLE: u32 = 1 << 2;
+pub const FLAG_MIXED_PRECISION_EXPERTS: u32 = 1 << 3;
+pub const FLAG_HAS_TIER_METADATA: u32 = 1 << 4;
+
+pub const TIER_PRUNED_DEAD: u8 = 0;
+pub const TIER_VRAM_RESIDENT: u8 = 1;
+pub const TIER_PINNED_RAM_CLEAN_OFFLOAD: u8 = 2;
 
 pub const TENSOR_FLAG_NORM_FOLDED_PLUS_ONE: u32 = 1 << 0;
 pub const TENSOR_FLAG_VISION_SECTION: u32 = 1 << 1;
@@ -65,10 +72,46 @@ pub fn align_up_usize(value: usize, alignment: usize) -> usize {
     (value + alignment - 1) & !(alignment - 1)
 }
 
+/// Three-tier expert residency classification aligned with Python `w4m_format.py`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExpertTier {
+    /// Permanently pruned by behavioral contrast (0-bit).
+    /// HARD INVARIANT: never loaded to VRAM, never placed in Pinned RAM, never fetched.
+    PrunedDead = 0,
+    /// Hot clean experts resident in GPU VRAM (mixed precision HuffQ3/HuffQ4/HuffQ5MagSign).
+    VramResident = 1,
+    /// Clean active experts outside VRAM budget (`Clean_Active \ VRAM_Resident`),
+    /// held as HuffQ3 in host Pinned RAM for async PCIe 4.0 DMA offload.
+    PinnedRamCleanOffload = 2,
+}
+
+impl ExpertTier {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            0 => Ok(Self::PrunedDead),
+            1 => Ok(Self::VramResident),
+            2 => Ok(Self::PinnedRamCleanOffload),
+            other => bail!("invalid ExpertTier value: {other}"),
+        }
+    }
+
+    #[inline]
+    pub fn is_pruned_dead(self) -> bool {
+        self == Self::PrunedDead
+    }
+
+    #[inline]
+    pub fn is_pinned_ram_offload(self) -> bool {
+        self == Self::PinnedRamCleanOffload
+    }
+}
+
 /// Exact `WeightCodec` enum matching `w4m_format.py`.
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WeightCodec {
+    PrunedDead = 0,
     Fp16 = 1,
     Bf16 = 2,
     Fp32 = 3,
@@ -78,6 +121,10 @@ pub enum WeightCodec {
     MarlinW5 = 21,
     HuffQ4 = 30,
     HuffQ5MagSign = 31,
+    HuffQ3 = 32,
+    FixedQ4 = 40,
+    FixedQ5 = 41,
+    FixedQ3 = 42,
 }
 
 impl WeightCodec {
@@ -94,6 +141,7 @@ impl WeightCodec {
 
     pub fn from_u16(v: u16) -> Result<Self> {
         match v {
+            0 => Ok(Self::PrunedDead),
             1 => Ok(Self::Fp16),
             2 => Ok(Self::Bf16),
             3 => Ok(Self::Fp32),
@@ -103,8 +151,25 @@ impl WeightCodec {
             21 => Ok(Self::MarlinW5),
             30 => Ok(Self::HuffQ4),
             31 => Ok(Self::HuffQ5MagSign),
+            32 => Ok(Self::HuffQ3),
+            40 => Ok(Self::FixedQ4),
+            41 => Ok(Self::FixedQ5),
+            42 => Ok(Self::FixedQ3),
             other => bail!("unknown WeightCodec id: {other}"),
         }
+    }
+
+    #[inline]
+    pub fn is_expert_compressed(self) -> bool {
+        matches!(
+            self,
+            Self::MarlinW4 | Self::MarlinW5 | Self::HuffQ4 | Self::HuffQ5MagSign | Self::HuffQ3
+        )
+    }
+
+    #[inline]
+    pub fn is_expert_fixed(self) -> bool {
+        matches!(self, Self::FixedQ4 | Self::FixedQ5 | Self::FixedQ3)
     }
 }
 
@@ -201,6 +266,371 @@ pub struct ExpertSlabHeader {
     pub codebook_id: u16,
     pub codec: u16,
     pub _reserved: [u32; 5],
+}
+
+impl ExpertSlabHeader {
+    /// Residence tier stored at byte offset 44 (`_reserved[0]`):
+    /// `1 = VramResident`, `2 = PinnedRamCleanOffload`, `0 = unset (legacy)`.
+    #[inline]
+    pub fn residence_tier(&self) -> u8 {
+        self._reserved[0] as u8
+    }
+}
+
+/// Optional BLAKE3-protected three-tier metadata stored under `config_json["w4m_v2_three_tier"]`.
+/// Bitmask rows use flexible `Vec<u64>` (`ceil(num_experts / 64)` words, `<= 4`) so both
+/// 256-expert production artifacts (`[u64; 4]`) and smaller synthetic test fixtures (`E <= 192`)
+/// match Python `w4m_format.py::bool_matrix_to_bitmasks` identically.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct W4mThreeTierConfig {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub pruned_dead_mask: Vec<Vec<u64>>,
+    #[serde(default)]
+    pub vram_resident_mask: Vec<Vec<u64>>,
+    #[serde(default)]
+    pub pinned_ram_offload_mask: Vec<Vec<u64>>,
+    #[serde(default)]
+    pub per_expert_tier: Vec<Vec<u8>>,
+    #[serde(default)]
+    pub per_expert_codec: Vec<Vec<u16>>,
+}
+
+/// Normalize flexible `Vec<Vec<u64>>` bitmasks (`ceil(E/64)..=4` words per layer) into `[u64; 4]`.
+fn normalize_flex_bitmasks(
+    rows: &[Vec<u64>],
+    num_layers: usize,
+    num_experts: usize,
+    field_name: &str,
+) -> Result<Vec<[u64; 4]>> {
+    if rows.len() != num_layers {
+        bail!("{field_name} layer len {} != expected {num_layers}", rows.len());
+    }
+    let min_words = num_experts.div_ceil(64).max(1);
+    let mut out = vec![[0u64; 4]; num_layers];
+    for (l, row) in rows.iter().enumerate() {
+        if row.len() < min_words || row.len() > 4 {
+            bail!(
+                "{field_name} layer {l} word count {} outside [{min_words}..=4] for num_experts={num_experts}",
+                row.len()
+            );
+        }
+        for (w, &bits) in row.iter().enumerate() {
+            out[l][w] = bits;
+        }
+        // Reject any stray bits set at expert index >= num_experts.
+        for e in num_experts..256 {
+            if bit_is_set(&out[l], e) {
+                bail!("{field_name} layer {l} sets out-of-range expert bit {e} >= {num_experts}");
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Partition of a layer's Top-K routed experts for ProMoE out-of-order overlap execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProMoERoutePartition {
+    /// `(slot_idx, expert_id)` entries already resident in GPU VRAM (Tier 1).
+    pub vram_resident_slots: Vec<(usize, u16)>,
+    /// `(slot_idx, expert_id)` entries residing in clean Pinned RAM offload pool (Tier 2).
+    pub pinned_offload_slots: Vec<(usize, u16)>,
+    /// Bitmask of Top-K slots (`0..top_k`) belonging to Tier 1.
+    pub vram_slot_mask: u32,
+    /// Bitmask of Top-K slots (`0..top_k`) belonging to Tier 2.
+    pub offload_slot_mask: u32,
+}
+
+/// Validated three-tier expert placement table enforcing hard Tier-0 isolation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreeTierExpertPlan {
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub tiers: Vec<Vec<ExpertTier>>,
+    pub codecs: Vec<Vec<WeightCodec>>,
+    pub pruned_dead_masks: Vec<[u64; 4]>,
+    pub vram_resident_masks: Vec<[u64; 4]>,
+    pub pinned_ram_offload_masks: Vec<[u64; 4]>,
+}
+
+#[inline]
+fn bit_is_set(mask: &[u64; 4], idx: usize) -> bool {
+    let w = idx >> 6;
+    w < 4 && ((mask[w] >> (idx & 63)) & 1) != 0
+}
+
+#[inline]
+fn set_bit(mask: &mut [u64; 4], idx: usize) {
+    let w = idx >> 6;
+    if w < 4 {
+        mask[w] |= 1u64 << (idx & 63);
+    }
+}
+
+impl ThreeTierExpertPlan {
+    /// Construct and validate a three-tier plan from per-layer `ExpertTier` and `WeightCodec` grids.
+    pub fn from_grids(
+        tiers: Vec<Vec<ExpertTier>>,
+        codecs: Vec<Vec<WeightCodec>>,
+    ) -> Result<Self> {
+        let num_layers = tiers.len();
+        if num_layers == 0 || codecs.len() != num_layers {
+            bail!("ThreeTierExpertPlan grid layer mismatch");
+        }
+        let num_experts = tiers[0].len();
+        if num_experts == 0 || num_experts > 256 {
+            bail!("ThreeTierExpertPlan invalid expert count {num_experts}");
+        }
+        let mut pruned_dead_masks = vec![[0u64; 4]; num_layers];
+        let mut vram_resident_masks = vec![[0u64; 4]; num_layers];
+        let mut pinned_ram_offload_masks = vec![[0u64; 4]; num_layers];
+
+        for l in 0..num_layers {
+            if tiers[l].len() != num_experts || codecs[l].len() != num_experts {
+                bail!("ThreeTierExpertPlan ragged layer {l}");
+            }
+            for e in 0..num_experts {
+                match tiers[l][e] {
+                    ExpertTier::PrunedDead => {
+                        set_bit(&mut pruned_dead_masks[l], e);
+                    }
+                    ExpertTier::VramResident => {
+                        if codecs[l][e] == WeightCodec::PrunedDead {
+                            bail!("Tier-1 VRAM expert ({l}, {e}) cannot use PrunedDead codec");
+                        }
+                        set_bit(&mut vram_resident_masks[l], e);
+                    }
+                    ExpertTier::PinnedRamCleanOffload => {
+                        if codecs[l][e] == WeightCodec::PrunedDead {
+                            bail!("Tier-2 Pinned-RAM expert ({l}, {e}) cannot use PrunedDead codec");
+                        }
+                        set_bit(&mut pinned_ram_offload_masks[l], e);
+                    }
+                }
+            }
+        }
+        let plan = Self {
+            num_layers,
+            num_experts,
+            tiers,
+            codecs,
+            pruned_dead_masks,
+            vram_resident_masks,
+            pinned_ram_offload_masks,
+        };
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    /// Build a three-tier plan from a serialized `W4mThreeTierConfig` and validate all masks.
+    pub fn from_config(
+        cfg: &W4mThreeTierConfig,
+        num_layers: usize,
+        num_experts: usize,
+    ) -> Result<Self> {
+        if cfg.schema_version != 2 {
+            bail!(
+                "unsupported w4m_v2_three_tier schema_version {} (expected 2)",
+                cfg.schema_version
+            );
+        }
+        if cfg.per_expert_tier.len() != num_layers || cfg.per_expert_codec.len() != num_layers {
+            bail!(
+                "w4m_v2_three_tier layer count mismatch: tiers={}, codecs={}, expected={num_layers}",
+                cfg.per_expert_tier.len(),
+                cfg.per_expert_codec.len()
+            );
+        }
+        let mut tiers = Vec::with_capacity(num_layers);
+        let mut codecs = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            if cfg.per_expert_tier[l].len() != num_experts
+                || cfg.per_expert_codec[l].len() != num_experts
+            {
+                bail!("w4m_v2_three_tier expert count mismatch at layer {l}");
+            }
+            let row_t = cfg.per_expert_tier[l]
+                .iter()
+                .map(|&v| ExpertTier::from_u8(v))
+                .collect::<Result<Vec<_>>>()?;
+            let row_c = cfg.per_expert_codec[l]
+                .iter()
+                .map(|&v| WeightCodec::from_u16(v))
+                .collect::<Result<Vec<_>>>()?;
+            tiers.push(row_t);
+            codecs.push(row_c);
+        }
+        let plan = Self::from_grids(tiers, codecs)?;
+        if !cfg.pruned_dead_mask.is_empty() {
+            let norm = normalize_flex_bitmasks(
+                &cfg.pruned_dead_mask,
+                num_layers,
+                num_experts,
+                "w4m_v2_three_tier.pruned_dead_mask",
+            )?;
+            if norm != plan.pruned_dead_masks {
+                bail!("w4m_v2_three_tier pruned_dead_mask disagrees with per_expert_tier");
+            }
+        }
+        if !cfg.vram_resident_mask.is_empty() {
+            let norm = normalize_flex_bitmasks(
+                &cfg.vram_resident_mask,
+                num_layers,
+                num_experts,
+                "w4m_v2_three_tier.vram_resident_mask",
+            )?;
+            if norm != plan.vram_resident_masks {
+                bail!("w4m_v2_three_tier vram_resident_mask disagrees with per_expert_tier");
+            }
+        }
+        if !cfg.pinned_ram_offload_mask.is_empty() {
+            let norm = normalize_flex_bitmasks(
+                &cfg.pinned_ram_offload_mask,
+                num_layers,
+                num_experts,
+                "w4m_v2_three_tier.pinned_ram_offload_mask",
+            )?;
+            if norm != plan.pinned_ram_offload_masks {
+                bail!("w4m_v2_three_tier pinned_ram_offload_mask disagrees with per_expert_tier");
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Derive a three-tier plan from `(clean_active_plan, vram_resident_plan)` plus optional
+    /// explicit Tier-0 dead bitmasks. Strictly enforces `Tier2 = Clean_Active \ VRAM_Resident`
+    /// and guarantees zero overlap with `Tier0`.
+    pub fn from_clean_and_vram_plans(
+        clean_active: &ActiveUnionPlan,
+        vram_resident: &ActiveUnionPlan,
+        explicit_pruned_dead: Option<&[[u64; 4]]>,
+    ) -> Result<Self> {
+        let num_layers = clean_active.num_layers;
+        let num_experts = clean_active.num_experts;
+        if vram_resident.num_layers != num_layers || vram_resident.num_experts != num_experts {
+            bail!("three-tier plan shape mismatch between clean_active and vram_resident");
+        }
+        if let Some(dead) = explicit_pruned_dead {
+            if dead.len() != num_layers {
+                bail!("explicit_pruned_dead layer len {} != {num_layers}", dead.len());
+            }
+        }
+        let mut tiers = vec![vec![ExpertTier::PrunedDead; num_experts]; num_layers];
+        let mut codecs = vec![vec![WeightCodec::PrunedDead; num_experts]; num_layers];
+        for l in 0..num_layers {
+            let mut clean_set = vec![false; num_experts];
+            for &eid in &clean_active.layer_union_experts[l] {
+                let e = eid as usize;
+                if e < num_experts {
+                    if explicit_pruned_dead.is_some_and(|d| bit_is_set(&d[l], e)) {
+                        bail!("Tier-0 pruned dead expert ({l}, {e}) cannot be in clean_active plan");
+                    }
+                    clean_set[e] = true;
+                    tiers[l][e] = ExpertTier::PinnedRamCleanOffload;
+                    codecs[l][e] = WeightCodec::HuffQ3;
+                }
+            }
+            for &eid in &vram_resident.layer_union_experts[l] {
+                let e = eid as usize;
+                if e >= num_experts || !clean_set[e] {
+                    bail!("Tier-1 VRAM expert ({l}, {e}) must be a subset of clean_active plan");
+                }
+                tiers[l][e] = ExpertTier::VramResident;
+                codecs[l][e] = WeightCodec::HuffQ4;
+            }
+        }
+        Self::from_grids(tiers, codecs)
+    }
+
+    /// Enforce hard pairwise disjointness and complete coverage across Tier 0 / Tier 1 / Tier 2.
+    pub fn validate(&self) -> Result<()> {
+        for l in 0..self.num_layers {
+            let p = self.pruned_dead_masks[l];
+            let v = self.vram_resident_masks[l];
+            let o = self.pinned_ram_offload_masks[l];
+            for w in 0..4 {
+                if (p[w] & v[w]) != 0 || (p[w] & o[w]) != 0 || (v[w] & o[w]) != 0 {
+                    bail!("ThreeTierExpertPlan tier masks overlap at layer {l} word {w}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn tier_of(&self, layer: usize, expert_id: usize) -> Option<ExpertTier> {
+        self.tiers.get(layer).and_then(|row| row.get(expert_id)).copied()
+    }
+
+    /// Hard assertion preventing Tier-0 (`PrunedDead`) resurrection on any load, route, or DMA path.
+    pub fn assert_not_pruned_dead(&self, layer: usize, expert_id: usize) -> Result<ExpertTier> {
+        let tier = self
+            .tier_of(layer, expert_id)
+            .with_context(|| format!("expert ({layer}, {expert_id}) out of bounds"))?;
+        if tier.is_pruned_dead() {
+            bail!(
+                "HARD INVARIANT VIOLATION: Tier-0 pruned dead expert ({layer}, {expert_id}) cannot be loaded or fetched"
+            );
+        }
+        Ok(tier)
+    }
+
+    /// Partition routed `top_experts` into Tier-1 VRAM compute slots and Tier-2 async DMA slots.
+    /// Immediately returns `Err` if any selected expert is Tier-0 (`PrunedDead`).
+    pub fn partition_topk(&self, layer: usize, top_experts: &[i32]) -> Result<ProMoERoutePartition> {
+        if layer >= self.num_layers {
+            bail!("layer {layer} out of bounds for ThreeTierExpertPlan");
+        }
+        if top_experts.len() > 32 {
+            bail!("top_k {} exceeds 32-slot bitmask", top_experts.len());
+        }
+        let mut vram_resident_slots = Vec::with_capacity(top_experts.len());
+        let mut pinned_offload_slots = Vec::new();
+        let mut vram_slot_mask = 0u32;
+        let mut offload_slot_mask = 0u32;
+
+        for (slot, &eid_i32) in top_experts.iter().enumerate() {
+            if eid_i32 < 0 {
+                continue;
+            }
+            let eid = eid_i32 as usize;
+            let tier = self.assert_not_pruned_dead(layer, eid)?;
+            match tier {
+                ExpertTier::VramResident => {
+                    vram_resident_slots.push((slot, eid as u16));
+                    vram_slot_mask |= 1u32 << slot;
+                }
+                ExpertTier::PinnedRamCleanOffload => {
+                    pinned_offload_slots.push((slot, eid as u16));
+                    offload_slot_mask |= 1u32 << slot;
+                }
+                ExpertTier::PrunedDead => unreachable!(),
+            }
+        }
+        Ok(ProMoERoutePartition {
+            vram_resident_slots,
+            pinned_offload_slots,
+            vram_slot_mask,
+            offload_slot_mask,
+        })
+    }
+
+    /// Count `(tier0_dead, tier1_vram, tier2_pinned_offload)` across all layers.
+    pub fn tier_counts(&self) -> (usize, usize, usize) {
+        let mut t0 = 0usize;
+        let mut t1 = 0usize;
+        let mut t2 = 0usize;
+        for row in &self.tiers {
+            for &t in row {
+                match t {
+                    ExpertTier::PrunedDead => t0 += 1,
+                    ExpertTier::VramResident => t1 += 1,
+                    ExpertTier::PinnedRamCleanOffload => t2 += 1,
+                }
+            }
+        }
+        (t0, t1, t2)
+    }
 }
 
 /// Exact 128-byte `.w4lora` header (`<4s5Iff32sQQQ40s`).
@@ -374,6 +804,7 @@ pub struct W4mFile {
     tensor_map: HashMap<String, usize>,
     pub expert_index: Vec<ExpertSlabEntry>,
     pub layer_max_slab_bytes: [u32; NUM_TOTAL_MOE_LAYERS],
+    pub three_tier_plan: Option<ThreeTierExpertPlan>,
 }
 
 impl W4mFile {
@@ -390,9 +821,11 @@ impl W4mFile {
         if header.magic != W4M_MAGIC {
             bail!("invalid .w4m magic: {:?}", header.magic);
         }
-        if header.format_version != W4M_FORMAT_VERSION {
+        if header.format_version != W4M_FORMAT_VERSION_V1
+            && header.format_version != W4M_FORMAT_VERSION
+        {
             bail!(
-                "unsupported .w4m format_version: {} (expected {})",
+                "unsupported .w4m format_version: {} (expected 1 or {})",
                 header.format_version,
                 W4M_FORMAT_VERSION
             );
@@ -407,10 +840,22 @@ impl W4mFile {
 
         let layers = u64::from(header.num_total_moe_layers);
         let experts = u64::from(header.num_experts);
-        if header.arch_id != ARCH_ID_QWEN4_35B_A3B || !(1..=41).contains(&layers)
-            || !(1..=256).contains(&experts) || header.codebook_bytes != layers * HUFF_LUT_SIZE as u64 {
+        let mixed_prec = (header.flags & FLAG_MIXED_PRECISION_EXPERTS) != 0;
+        let min_cb_bytes = layers * HUFF_LUT_SIZE as u64;
+        let cb_ok = if mixed_prec {
+            header.codebook_bytes >= min_cb_bytes
+                && header.codebook_bytes % HUFF_LUT_SIZE as u64 == 0
+        } else {
+            header.codebook_bytes == min_cb_bytes
+        };
+        if header.arch_id != ARCH_ID_QWEN4_35B_A3B
+            || !(1..=41).contains(&layers)
+            || !(1..=256).contains(&experts)
+            || !cb_ok
+        {
             bail!("invalid W4M architecture or directory dimensions");
         }
+        let num_codebooks = header.codebook_bytes / HUFF_LUT_SIZE as u64;
         if header.ple_bytes != 0 || header.ple_multipliers != [0;3] || header.ple_head_offsets != [0;16] || header.ple_head_vocab_sizes != [0;16] {
             for (&off, &size) in header.ple_head_offsets.iter().zip(&header.ple_head_vocab_sizes) {
                 validate_ple_extent(off, size)?;
@@ -482,12 +927,30 @@ impl W4mFile {
             let entry: ExpertSlabEntry = bytemuck::pod_read_unaligned(
                 &mmap[off..off + std::mem::size_of::<ExpertSlabEntry>()],
             );
-            if (entry.layer as usize, entry.expert_id as usize) != (i / experts as usize, i % experts as usize)
-                || entry.byte_len < 80 || entry.byte_len % 16 != 0 || u64::from(entry.codebook_id) >= layers
-                || !matches!(WeightCodec::from_u16(entry.codec)?,WeightCodec::HuffQ4|WeightCodec::HuffQ5MagSign|WeightCodec::MarlinW4|WeightCodec::MarlinW5) {
-                bail!("invalid expert index entry {i}");
+            if (entry.layer as usize, entry.expert_id as usize)
+                != (i / experts as usize, i % experts as usize)
+            {
+                bail!("invalid expert index coordinates at {i}");
             }
-            section(entry.file_offset, entry.byte_len.into())?;
+            let codec = WeightCodec::from_u16(entry.codec)?;
+            if codec == WeightCodec::PrunedDead {
+                if entry.file_offset != 0
+                    || entry.byte_len != 0
+                    || entry.slab_crc32 != 0
+                    || entry.codebook_id != 0
+                {
+                    bail!("invalid Tier-0 PrunedDead expert entry {i}: must be zero-length");
+                }
+            } else {
+                if entry.byte_len < 80
+                    || entry.byte_len % 16 != 0
+                    || u64::from(entry.codebook_id) >= num_codebooks
+                    || !codec.is_expert_compressed()
+                {
+                    bail!("invalid expert index entry {i}");
+                }
+                section(entry.file_offset, entry.byte_len.into())?;
+            }
             expert_index.push(entry);
         }
 
@@ -499,6 +962,9 @@ impl W4mFile {
             *dst = u32::from_le_bytes(mmap[off..off + 4].try_into().unwrap());
         }
         for e in &expert_index {
+            if e.codec == WeightCodec::PrunedDead as u16 {
+                continue;
+            }
             let stride = layer_max_slab_bytes[e.layer as usize];
             if stride % SLAB_STRIDE_ALIGN != 0 || stride < e.byte_len {
                 bail!("invalid layer {} slab stride",e.layer);
@@ -509,6 +975,42 @@ impl W4mFile {
             section(header.ple_offset,header.ple_bytes)?;
         } else if header.ple_offset != 0 { bail!("unexpected inline PLE offset"); }
         if cursor != meta.len() { bail!("invalid W4M padded size"); }
+
+        // Parse optional BLAKE3-protected three-tier metadata (`config_json["w4m_v2_three_tier"]`).
+        let three_tier_plan = if let Some(val) = config_json.get("w4m_v2_three_tier") {
+            let parsed: W4mThreeTierConfig = serde_json::from_value(val.clone())
+                .context("failed to parse config_json[\"w4m_v2_three_tier\"]")?;
+            let plan = ThreeTierExpertPlan::from_config(&parsed, layers as usize, experts as usize)?;
+            for entry in &expert_index {
+                let l = entry.layer as usize;
+                let e = entry.expert_id as usize;
+                let tier = plan.tiers[l][e];
+                let entry_codec = WeightCodec::from_u16(entry.codec)?;
+                if tier.is_pruned_dead() && entry_codec != WeightCodec::PrunedDead {
+                    bail!(
+                        "Tier-0 PrunedDead expert ({l}, {e}) must not carry slab payload (codec={entry_codec:?})"
+                    );
+                }
+                if !tier.is_pruned_dead() && entry_codec == WeightCodec::PrunedDead {
+                    bail!(
+                        "active Tier-{} expert ({l}, {e}) has missing PrunedDead slab payload",
+                        tier as u8
+                    );
+                }
+                if plan.codecs[l][e] != entry_codec {
+                    bail!(
+                        "three-tier codec mismatch at ({l}, {e}): metadata={:?}, slab={entry_codec:?}",
+                        plan.codecs[l][e]
+                    );
+                }
+            }
+            Some(plan)
+        } else if (header.flags & FLAG_HAS_TIER_METADATA) != 0 {
+            bail!("W4mHeader sets FLAG_HAS_TIER_METADATA but config_json[\"w4m_v2_three_tier\"] is missing");
+        } else {
+            None
+        };
+
         Ok(Self {
             #[cfg(not(cpu_only))]
             source_path: path_ref.to_owned(),
@@ -520,7 +1022,24 @@ impl W4mFile {
             tensor_map,
             expert_index,
             layer_max_slab_bytes,
+            three_tier_plan,
         })
+    }
+
+    #[inline]
+    pub fn three_tier_plan(&self) -> Option<&ThreeTierExpertPlan> {
+        self.three_tier_plan.as_ref()
+    }
+
+    #[inline]
+    pub fn is_expert_pruned_dead(&self, layer: usize, expert_id: usize) -> bool {
+        if let Some(plan) = &self.three_tier_plan {
+            if plan.tier_of(layer, expert_id).is_some_and(ExpertTier::is_pruned_dead) {
+                return true;
+            }
+        }
+        self.expert_entry(layer, expert_id)
+            .is_some_and(|e| e.codec == WeightCodec::PrunedDead as u16)
     }
 
     pub fn tensor_desc(&self, name: &str) -> Option<&TensorDesc> {
@@ -553,6 +1072,13 @@ impl W4mFile {
     }
 
     pub fn expert_slab_bytes(&self, entry: &ExpertSlabEntry) -> Result<&[u8]> {
+        if entry.codec == WeightCodec::PrunedDead as u16 {
+            bail!(
+                "refusing to read Tier-0 pruned dead expert ({}, {})",
+                entry.layer,
+                entry.expert_id
+            );
+        }
         let start = entry.file_offset as usize;
         let end = start.checked_add(entry.byte_len as usize).context("section overflow")?;
         if end > self.mmap.len() {
@@ -583,6 +1109,9 @@ impl W4mFile {
                 let entry = self
                     .expert_entry(l as usize, e as usize)
                     .with_context(|| format!("missing expert ({l}, {e})"))?;
+                if entry.codec == WeightCodec::PrunedDead as u16 {
+                    bail!("refusing coalesced read of Tier-0 pruned dead expert ({l}, {e})");
+                }
                 Ok((i, entry.file_offset, entry.byte_len as u64))
             })
             .collect::<Result<_>>()?;
@@ -819,7 +1348,7 @@ pub struct LayerMaskJson {
     pub expert_mass: Vec<f32>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskMaskFileJson {
     pub schema_version: u32,
     #[serde(default)]
@@ -830,6 +1359,27 @@ pub struct TaskMaskFileJson {
     /// Optional KL-distilled per-layer router bias (40x256 or 41x256 FP32 -> stored as FP16 on GPU).
     #[serde(default)]
     pub router_bias: Option<Vec<Vec<f32>>>,
+    /// Optional per-expert tier grid (`0=PrunedDead, 1=VramResident, 2=PinnedRamCleanOffload`).
+    #[serde(default)]
+    pub tier_map: Option<Vec<Vec<u8>>>,
+    /// Optional per-layer Tier-0 pruned dead bitmask (`ceil(E/64)..=4` u64 words per layer).
+    #[serde(default)]
+    pub pruned_dead_mask: Option<Vec<Vec<u64>>>,
+    /// Optional per-layer Tier-1 VRAM resident bitmask (`ceil(E/64)..=4` u64 words per layer).
+    #[serde(default)]
+    pub vram_resident_mask: Option<Vec<Vec<u64>>>,
+    /// Optional per-layer Tier-2 clean Pinned-RAM offload bitmask (`ceil(E/64)..=4` u64 words per layer).
+    #[serde(default)]
+    pub pinned_ram_offload_mask: Option<Vec<Vec<u64>>>,
+    /// Optional per-expert `WeightCodec` table (`[L][E]`).
+    #[serde(default)]
+    pub expert_codecs: Option<Vec<Vec<u16>>>,
+    /// Optional 82-scalar calibration: per-layer router temperature `tau_l` (`> 0.0`).
+    #[serde(default)]
+    pub layer_router_temp: Option<Vec<f32>>,
+    /// Optional 82-scalar calibration: per-layer routed branch scale `beta_l` (`>= 0.0`).
+    #[serde(default)]
+    pub layer_routed_scale: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Debug)]
@@ -841,6 +1391,9 @@ pub struct TaskMaskTable {
     pub bitmasks: Vec<[u64; 4]>,
     pub masses: Vec<Vec<(u16, f32)>>,
     pub router_bias: Option<Vec<Vec<u16>>>,
+    pub three_tier_plan: Option<ThreeTierExpertPlan>,
+    pub layer_router_temp: Option<Vec<f32>>,
+    pub layer_routed_scale: Option<Vec<f32>>,
 }
 
 impl TaskMaskTable {
@@ -955,6 +1508,92 @@ impl TaskMaskTable {
         } else {
             None
         };
+        let three_tier_plan = if let Some(tier_map) = parsed.tier_map {
+            let codecs_u16 = parsed.expert_codecs.unwrap_or_else(|| {
+                tier_map
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|&t| match t {
+                                TIER_PRUNED_DEAD => WeightCodec::PrunedDead as u16,
+                                TIER_PINNED_RAM_CLEAN_OFFLOAD => WeightCodec::HuffQ3 as u16,
+                                _ => WeightCodec::HuffQ4 as u16,
+                            })
+                            .collect()
+                    })
+                    .collect()
+            });
+            let cfg = W4mThreeTierConfig {
+                schema_version: 2,
+                pruned_dead_mask: parsed.pruned_dead_mask.unwrap_or_default(),
+                vram_resident_mask: parsed.vram_resident_mask.unwrap_or_default(),
+                pinned_ram_offload_mask: parsed.pinned_ram_offload_mask.unwrap_or_default(),
+                per_expert_tier: tier_map,
+                per_expert_codec: codecs_u16,
+            };
+            let plan = ThreeTierExpertPlan::from_config(&cfg, num_total_moe_layers, num_experts)?;
+            for l in 0..num_total_moe_layers {
+                for w in 0..4 {
+                    if (bitmasks[l][w] & plan.pruned_dead_masks[l][w]) != 0 {
+                        bail!(
+                            "mask {} layer {l} activates a Tier-0 pruned dead expert",
+                            parsed.task_id
+                        );
+                    }
+                }
+            }
+            Some(plan)
+        } else if let Some(dead_masks_raw) = parsed.pruned_dead_mask {
+            let dead_masks = normalize_flex_bitmasks(
+                &dead_masks_raw,
+                num_total_moe_layers,
+                num_experts,
+                "pruned_dead_mask",
+            )?;
+            for l in 0..num_total_moe_layers {
+                for w in 0..4 {
+                    if (bitmasks[l][w] & dead_masks[l][w]) != 0 {
+                        bail!(
+                            "mask {} layer {l} activates a Tier-0 pruned dead expert",
+                            parsed.task_id
+                        );
+                    }
+                }
+            }
+            None
+        } else {
+            None
+        };
+
+        let validate_layer_scalars =
+            |opt: Option<Vec<f32>>, min_exclusive: bool, name: &str| -> Result<Option<Vec<f32>>> {
+                let Some(vals) = opt else { return Ok(None); };
+                if vals.len() != num_trunk_layers && vals.len() != num_total_moe_layers {
+                    bail!(
+                        "mask {} {name} must have {} or {} entries, got {}",
+                        parsed.task_id,
+                        num_trunk_layers,
+                        num_total_moe_layers,
+                        vals.len()
+                    );
+                }
+                let mut full = vec![1.0f32; num_total_moe_layers];
+                for (l, &v) in vals.iter().enumerate() {
+                    let ok = if min_exclusive {
+                        v.is_finite() && v > 0.0
+                    } else {
+                        v.is_finite() && v >= 0.0
+                    };
+                    if !ok {
+                        bail!("mask {} invalid {name} at layer {l}: {v}", parsed.task_id);
+                    }
+                    full[l] = v;
+                }
+                Ok(Some(full))
+            };
+        let layer_router_temp = validate_layer_scalars(parsed.layer_router_temp, true, "layer_router_temp")?;
+        let layer_routed_scale = validate_layer_scalars(parsed.layer_routed_scale, false, "layer_routed_scale")?;
+
         Ok(Self {
             language: parsed.language,
             task_id: TaskId(parsed.task_id),
@@ -963,6 +1602,9 @@ impl TaskMaskTable {
             bitmasks,
             masses,
             router_bias,
+            three_tier_plan,
+            layer_router_temp,
+            layer_routed_scale,
         })
     }
 
@@ -1004,6 +1646,9 @@ impl TaskMaskTable {
             bitmasks,
             masses,
             router_bias: None,
+            three_tier_plan: None,
+            layer_router_temp: None,
+            layer_routed_scale: None,
         }
     }
 
@@ -1163,6 +1808,106 @@ impl ActiveUnionPlan {
             load,
             kept_count,
         }
+    }
+}
+
+/// Per-task 82-scalar (41 layers x {tau_l, beta_l}) router calibration table.
+/// Carried alongside `ActiveUnionPlan` without breaking existing workspace struct literals.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RouterCalibrationTable {
+    pub num_layers: usize,
+    pub task_router_temp: HashMap<TaskId, Vec<f32>>,
+    pub task_routed_scale: HashMap<TaskId, Vec<f32>>,
+}
+
+impl RouterCalibrationTable {
+    pub fn is_empty(&self) -> bool {
+        self.task_router_temp.is_empty() && self.task_routed_scale.is_empty()
+    }
+
+    /// Build a validated calibration table from loaded `TaskMaskTable` entries.
+    pub fn from_tables(tables: &[TaskMaskTable]) -> Result<Self> {
+        let num_layers = tables.first().map(|t| t.num_layers).unwrap_or(NUM_TOTAL_MOE_LAYERS);
+        let mut task_router_temp = HashMap::new();
+        let mut task_routed_scale = HashMap::new();
+        for t in tables {
+            if let Some(ref temps) = t.layer_router_temp {
+                if temps.len() != num_layers {
+                    bail!(
+                        "task '{}' layer_router_temp len {} != num_layers {num_layers}",
+                        t.task_id.0,
+                        temps.len()
+                    );
+                }
+                if temps.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                    bail!("task '{}' has non-positive or non-finite layer_router_temp", t.task_id.0);
+                }
+                task_router_temp.insert(t.task_id.clone(), temps.clone());
+            }
+            if let Some(ref scales) = t.layer_routed_scale {
+                if scales.len() != num_layers {
+                    bail!(
+                        "task '{}' layer_routed_scale len {} != num_layers {num_layers}",
+                        t.task_id.0,
+                        scales.len()
+                    );
+                }
+                if scales.iter().any(|&v| !v.is_finite()) {
+                    bail!("task '{}' has non-finite layer_routed_scale", t.task_id.0);
+                }
+                task_routed_scale.insert(t.task_id.clone(), scales.clone());
+            }
+        }
+        Ok(Self {
+            num_layers,
+            task_router_temp,
+            task_routed_scale,
+        })
+    }
+
+    /// Parse optional default per-layer `(layer_router_temp, layer_routed_scale)` embedded in
+    /// `.w4m` v2 `config_json["w4m_v2_three_tier"]`, applying them across all tasks in `plan`.
+    pub fn from_w4m_for_plan(w4m: &W4mFile, plan: &ActiveUnionPlan) -> Result<Option<Self>> {
+        let Some(meta) = w4m.config_json.get("w4m_v2_three_tier") else {
+            return Ok(None);
+        };
+        let num_layers = plan.num_layers();
+        let parse_vec = |key: &str, require_pos: bool| -> Result<Option<Vec<f32>>> {
+            let Some(arr) = meta.get(key).and_then(|v| v.as_array()) else {
+                return Ok(None);
+            };
+            if arr.len() != num_layers {
+                bail!("w4m_v2_three_tier.{key} len {} != num_layers {num_layers}", arr.len());
+            }
+            let mut out = Vec::with_capacity(num_layers);
+            for (i, v) in arr.iter().enumerate() {
+                let f = v.as_f64().with_context(|| format!("{key}[{i}] not numeric"))? as f32;
+                if !f.is_finite() || (require_pos && f <= 0.0) {
+                    bail!("invalid {key}[{i}] = {f}");
+                }
+                out.push(f);
+            }
+            Ok(Some(out))
+        };
+        let temps = parse_vec("layer_router_temp", true)?;
+        let scales = parse_vec("layer_routed_scale", false)?;
+        if temps.is_none() && scales.is_none() {
+            return Ok(None);
+        }
+        let mut cal = Self {
+            num_layers,
+            task_router_temp: HashMap::new(),
+            task_routed_scale: HashMap::new(),
+        };
+        for tid in plan.task_bitmasks.keys() {
+            if let Some(ref t) = temps {
+                cal.task_router_temp.insert(tid.clone(), t.clone());
+            }
+            if let Some(ref s) = scales {
+                cal.task_routed_scale.insert(tid.clone(), s.clone());
+            }
+        }
+        Ok(Some(cal))
     }
 }
 
@@ -1472,6 +2217,7 @@ mod tests {
                 task_id: task.to_string(),
                 layers,
                 router_bias: None,
+                ..Default::default()
             })
             .unwrap()
         };
@@ -1720,6 +2466,7 @@ with open(out, "wb") as f:
             task_id: "think_ja_in_zh".into(),
             layers: layers.clone(),
             router_bias: Some(vec![vec![0.25f32; DEFAULT_NUM_EXPERTS]; NUM_TRUNK_LAYERS]),
+            ..Default::default()
         })
         .unwrap();
         let b40 = ok40.router_bias.unwrap();
@@ -1733,6 +2480,7 @@ with open(out, "wb") as f:
             task_id: "think_ja_in_zh".into(),
             layers: layers.clone(),
             router_bias: Some(vec![vec![0.0f32; 128]; NUM_TRUNK_LAYERS]),
+            ..Default::default()
         });
         assert!(bad_len.is_err());
 
@@ -1743,6 +2491,7 @@ with open(out, "wb") as f:
             task_id: "think_ja_in_zh".into(),
             layers,
             router_bias: Some(vec![vec![f32::NAN; DEFAULT_NUM_EXPERTS]; NUM_TRUNK_LAYERS]),
+            ..Default::default()
         });
         assert!(bad_nan.is_err());
     }
@@ -1758,4 +2507,293 @@ with open(out, "wb") as f:
         assert!(LoraFamily::SpeechPersona.allows_task("vision"));
         assert!(LoraFamily::SpeechPersona.allows_task("speech_ja"));
     }
+
+    fn build_synthetic_w4m_bytes(version: u32, mixed_three_tier: bool) -> Vec<u8> {
+        let num_layers = 2u32;
+        let num_experts = 4u32;
+        let lut_q3 = crate::codec::fixed_uniform_huff_q3_lut();
+        let dummy_slab = {
+            let mut s = vec![0x22u8; 128];
+            s.extend_from_slice(&[0u8; 16]);
+            s
+        };
+        let mut cfg_obj = serde_json::json!({ "model_type": "qwen4_moe_test" });
+        let mut flags = 0u32;
+        let cb_raw = if mixed_three_tier {
+            flags = FLAG_MIXED_PRECISION_EXPERTS | FLAG_HAS_TIER_METADATA;
+            let pruned = vec![[1u64 << 0, 0, 0, 0]; 2];
+            let vram = vec![[(1u64 << 1) | (1u64 << 2), 0, 0, 0]; 2];
+            let pinned = vec![[1u64 << 3, 0, 0, 0]; 2];
+            let tiers = vec![
+                vec![TIER_PRUNED_DEAD, TIER_VRAM_RESIDENT, TIER_VRAM_RESIDENT, TIER_PINNED_RAM_CLEAN_OFFLOAD];
+                2
+            ];
+            let codecs = vec![
+                vec![
+                    WeightCodec::PrunedDead as u16,
+                    WeightCodec::HuffQ5MagSign as u16,
+                    WeightCodec::HuffQ4 as u16,
+                    WeightCodec::HuffQ3 as u16,
+                ];
+                2
+            ];
+            cfg_obj["w4m_v2_three_tier"] = serde_json::json!({
+                "schema_version": 2,
+                "pruned_dead_mask": pruned,
+                "vram_resident_mask": vram,
+                "pinned_ram_offload_mask": pinned,
+                "per_expert_tier": tiers,
+                "per_expert_codec": codecs,
+            });
+            let mut cbs = vec![0x10u8; (num_layers as usize) * 3 * HUFF_LUT_SIZE];
+            for l in 0..num_layers as usize {
+                let off = (l * 3 + 2) * HUFF_LUT_SIZE;
+                cbs[off..off + HUFF_LUT_SIZE].copy_from_slice(&lut_q3);
+            }
+            cbs
+        } else {
+            vec![0x10u8; (num_layers as usize) * HUFF_LUT_SIZE]
+        };
+
+        let cfg_bytes = serde_json::to_vec(&cfg_obj).unwrap();
+        let pad4k = |v: &[u8]| -> Vec<u8> {
+            let n = align_up_usize(v.len(), PAGE_ALIGN as usize);
+            let mut b = v.to_vec();
+            b.resize(n, 0);
+            b
+        };
+        let cfg_sec = pad4k(&cfg_bytes);
+        let cfg_off = PAGE_ALIGN;
+        let td_off = cfg_off + cfg_sec.len() as u64;
+        let td_sec = Vec::<u8>::new();
+        let ex_off = td_off;
+        let ex_raw_len = (num_layers * num_experts) as usize * std::mem::size_of::<ExpertSlabEntry>();
+        let ex_sec_len = align_up_usize(ex_raw_len, PAGE_ALIGN as usize);
+        let lms_off = ex_off + ex_sec_len as u64;
+        let lms_raw: Vec<u8> = (0..num_layers).flat_map(|_| 256u32.to_le_bytes()).collect();
+        let lms_sec = pad4k(&lms_raw);
+        let cb_off = lms_off + lms_sec.len() as u64;
+        let cb_sec = pad4k(&cb_raw);
+
+        let mut slab_cursor = cb_off + cb_sec.len() as u64;
+        let mut entries = Vec::new();
+        let mut slab_pages = Vec::new();
+        for l in 0..num_layers as u16 {
+            for e in 0..num_experts as u16 {
+                if mixed_three_tier && e == 0 {
+                    entries.push(ExpertSlabEntry {
+                        layer: l,
+                        expert_id: e,
+                        codec: WeightCodec::PrunedDead as u16,
+                        codebook_id: 0,
+                        file_offset: 0,
+                        byte_len: 0,
+                        slab_crc32: 0,
+                    });
+                    continue;
+                }
+                let (codec, cb_id) = if mixed_three_tier {
+                    match e {
+                        1 => (WeightCodec::HuffQ5MagSign as u16, l * 3 + 1),
+                        2 => (WeightCodec::HuffQ4 as u16, l * 3),
+                        _ => (WeightCodec::HuffQ3 as u16, l * 3 + 2),
+                    }
+                } else {
+                    (WeightCodec::HuffQ4 as u16, l)
+                };
+                entries.push(ExpertSlabEntry {
+                    layer: l,
+                    expert_id: e,
+                    codec,
+                    codebook_id: cb_id,
+                    file_offset: slab_cursor,
+                    byte_len: dummy_slab.len() as u32,
+                    slab_crc32: 0,
+                });
+                let page = pad4k(&dummy_slab);
+                slab_cursor += page.len() as u64;
+                slab_pages.push(page);
+            }
+        }
+        let mut ex_sec = Vec::with_capacity(ex_sec_len);
+        for ent in &entries {
+            ex_sec.extend_from_slice(bytemuck::bytes_of(ent));
+        }
+        ex_sec.resize(ex_sec_len, 0);
+
+        let mut hdr = W4mHeader {
+            magic: W4M_MAGIC,
+            format_version: version,
+            arch_id: ARCH_ID_QWEN4_35B_A3B,
+            flags,
+            num_layers: 1,
+            num_total_moe_layers: num_layers,
+            num_experts,
+            top_k: 2,
+            hidden_size: 128,
+            moe_intermediate: 128,
+            vocab_size: 256,
+            ple_eos_token_id: DEFAULT_PLE_EOS_TOKEN_ID,
+            image_token_id: DEFAULT_IMAGE_TOKEN_ID,
+            _pad0: 0,
+            ple_multipliers: [0; 3],
+            ple_head_offsets: [0; 16],
+            ple_head_vocab_sizes: [0; 16],
+            config_offset: cfg_off,
+            config_bytes: cfg_bytes.len() as u64,
+            tensor_dir_offset: td_off,
+            tensor_dir_count: 0,
+            expert_index_offset: ex_off,
+            layer_max_slab_offset: lms_off,
+            codebook_offset: cb_off,
+            codebook_bytes: cb_raw.len() as u64,
+            ple_offset: 0,
+            ple_bytes: 0,
+            total_file_bytes: slab_cursor,
+            header_blake3: [0u8; 32],
+            _reserved: [0u8; 56],
+        };
+        let hpad = vec![0u8; PAGE_ALIGN as usize - 512];
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(bytemuck::bytes_of(&hdr));
+        hasher.update(&hpad);
+        hasher.update(&cfg_sec);
+        hasher.update(&td_sec);
+        hasher.update(&ex_sec);
+        hasher.update(&lms_sec);
+        hasher.update(&cb_sec);
+        hdr.header_blake3 = *hasher.finalize().as_bytes();
+
+        let mut file_bytes = Vec::with_capacity(slab_cursor as usize);
+        file_bytes.extend_from_slice(bytemuck::bytes_of(&hdr));
+        file_bytes.extend_from_slice(&hpad);
+        file_bytes.extend_from_slice(&cfg_sec);
+        file_bytes.extend_from_slice(&td_sec);
+        file_bytes.extend_from_slice(&ex_sec);
+        file_bytes.extend_from_slice(&lms_sec);
+        file_bytes.extend_from_slice(&cb_sec);
+        for p in slab_pages {
+            file_bytes.extend_from_slice(&p);
+        }
+        file_bytes
+    }
+
+    pub(crate) fn build_synthetic_three_tier_w4m_bytes_inner() -> Result<Vec<u8>> {
+        Ok(build_synthetic_w4m_bytes(W4M_FORMAT_VERSION, true))
+    }
+
+    #[test]
+    fn w4m_v1_compat_and_v2_mixed_precision_three_tier_isolation() {
+        let tmp = std::env::temp_dir().join("wife_infer_w4m_v1_v2_mix_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let v1_path = tmp.join("legacy_v1.w4m");
+        std::fs::write(&v1_path, build_synthetic_w4m_bytes(W4M_FORMAT_VERSION_V1, false)).unwrap();
+        let v1 = W4mFile::open(&v1_path).unwrap();
+        v1.verify_header_blake3().unwrap();
+        assert_eq!(v1.header.format_version, 1);
+        assert!(v1.three_tier_plan().is_none());
+        assert!(!v1.is_expert_pruned_dead(0, 0));
+
+        let v2_path = tmp.join("mixed_v2.w4m");
+        std::fs::write(&v2_path, build_synthetic_w4m_bytes(W4M_FORMAT_VERSION, true)).unwrap();
+        let v2 = W4mFile::open(&v2_path).unwrap();
+        v2.verify_header_blake3().unwrap();
+        assert_eq!(v2.header.format_version, 2);
+        let plan = v2.three_tier_plan().expect("v2 three-tier plan must be present");
+        assert_eq!(plan.tier_counts(), (2, 4, 2));
+        assert!(v2.is_expert_pruned_dead(0, 0));
+        assert!(!v2.is_expert_pruned_dead(0, 3));
+
+        let dead_entry = v2.expert_entry(0, 0).unwrap();
+        assert!(v2.expert_slab_bytes(dead_entry).is_err());
+        assert!(v2.read_expert_slabs_coalesced(&[(0, 0)], 4096).is_err());
+        assert!(v2.read_expert_slabs_coalesced(&[(0, 1), (0, 3)], 4096).is_ok());
+
+        let part = plan.partition_topk(0, &[1, 3, 2]).unwrap();
+        assert_eq!(part.vram_resident_slots, vec![(0, 1), (2, 2)]);
+        assert_eq!(part.pinned_offload_slots, vec![(1, 3)]);
+        assert_eq!(part.vram_slot_mask, 0b101);
+        assert_eq!(part.offload_slot_mask, 0b010);
+        assert!(plan.partition_topk(0, &[1, 0]).is_err());
+
+        let est = crate::vram_guard::estimate_three_tier_residency(plan, 128, 128, 2, 1024);
+        assert_eq!(est.tier0_pruned_count, 2);
+        assert_eq!(est.tier0_vram_bytes, 0);
+        assert_eq!(est.tier0_pinned_bytes, 0);
+        assert!(est.tier1_vram_bytes > 0);
+        assert!(est.tier2_pinned_bytes > 0);
+        assert!(est.staging_vram_bytes > 0);
+
+        let bad_mask = TaskMaskTable::from_json_with_shape(
+            TaskMaskFileJson {
+                schema_version: 2,
+                language: "ja".into(),
+                task_id: "speech_ja".into(),
+                layers: vec![
+                    LayerMaskJson { layer: 0, keep_experts: vec![0, 1], expert_mass: vec![0.5, 0.5] },
+                    LayerMaskJson { layer: 1, keep_experts: vec![1, 2], expert_mass: vec![0.5, 0.5] },
+                ],
+                pruned_dead_mask: Some(vec![vec![1u64 << 0]; 2]),
+                ..Default::default()
+            },
+            1,
+            2,
+            4,
+        );
+        assert!(bad_mask.is_err());
+
+        let ok_82 = TaskMaskTable::from_json_with_shape(
+            TaskMaskFileJson {
+                schema_version: 2,
+                language: "ja".into(),
+                task_id: "speech_ja".into(),
+                layers: vec![
+                    LayerMaskJson { layer: 0, keep_experts: vec![1, 2], expert_mass: vec![0.6, 0.4] },
+                    LayerMaskJson { layer: 1, keep_experts: vec![1, 3], expert_mass: vec![0.7, 0.3] },
+                ],
+                pruned_dead_mask: Some(vec![vec![1u64 << 0]; 2]),
+                layer_router_temp: Some(vec![1.15, 0.92]),
+                layer_routed_scale: Some(vec![1.05, 0.98]),
+                ..Default::default()
+            },
+            1,
+            2,
+            4,
+        )
+        .unwrap();
+        // Verify compact 1-word bitmask (matching Python bool_matrix_to_bitmasks for E <= 64) deserializes cleanly.
+        let compact_cfg: W4mThreeTierConfig = serde_json::from_value(serde_json::json!({
+            "schema_version": 2,
+            "pruned_dead_mask": [[1]],
+            "vram_resident_mask": [[6]],
+            "pinned_ram_offload_mask": [[8]],
+            "per_expert_tier": [[0, 1, 1, 2]],
+            "per_expert_codec": [[0, 31, 30, 32]]
+        }))
+        .unwrap();
+        let compact_plan = ThreeTierExpertPlan::from_config(&compact_cfg, 1, 4).unwrap();
+        assert_eq!(compact_plan.tier_of(0, 0), Some(ExpertTier::PrunedDead));
+        assert_eq!(compact_plan.tier_of(0, 3), Some(ExpertTier::PinnedRamCleanOffload));
+        assert_eq!(ok_82.layer_router_temp.as_deref(), Some(&[1.15f32, 0.92][..]));
+        assert_eq!(ok_82.layer_routed_scale.as_deref(), Some(&[1.05f32, 0.98][..]));
+
+        let cal = RouterCalibrationTable::from_tables(&[ok_82]).unwrap();
+        assert_eq!(
+            cal.task_router_temp.get(&TaskId("speech_ja".into())).map(Vec::as_slice),
+            Some(&[1.15f32, 0.92][..])
+        );
+        assert_eq!(
+            cal.task_routed_scale.get(&TaskId("speech_ja".into())).map(Vec::as_slice),
+            Some(&[1.05f32, 0.98][..])
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn build_synthetic_three_tier_w4m_bytes() -> Result<Vec<u8>> {
+    tests::build_synthetic_three_tier_w4m_bytes_inner()
 }

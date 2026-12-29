@@ -2165,6 +2165,206 @@ impl JsonSchemaFsm {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JsonContainer {
+    Object,
+    Array,
+}
+
+/// Checkpoint snapshot of `JsonFieldRegionTracker` for O(1) MTP rollback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsonFieldRegionCheckpoint {
+    containers: Vec<JsonContainer>,
+    in_string: bool,
+    escape: bool,
+    reading_key: bool,
+    expect_value: bool,
+    key_buf: Vec<u8>,
+    active_key: Vec<u8>,
+}
+
+/// Pure byte-level deterministic JSON field cursor (zero regex, zero NLP).
+/// Tracks container nesting (`Object` vs `Array`), top-level `"inner_thought"` string bodies,
+/// natural-language LATB eligibility, and BPE cross-quote boundary safety for `blk.40` MTP.
+#[derive(Clone, Debug, Default)]
+pub struct JsonFieldRegionTracker {
+    containers: Vec<JsonContainer>,
+    in_string: bool,
+    escape: bool,
+    reading_key: bool,
+    expect_value: bool,
+    key_buf: Vec<u8>,
+    active_key: Vec<u8>,
+}
+
+impl JsonFieldRegionTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn checkpoint(&self) -> JsonFieldRegionCheckpoint {
+        JsonFieldRegionCheckpoint {
+            containers: self.containers.clone(),
+            in_string: self.in_string,
+            escape: self.escape,
+            reading_key: self.reading_key,
+            expect_value: self.expect_value,
+            key_buf: self.key_buf.clone(),
+            active_key: self.active_key.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, ckpt: &JsonFieldRegionCheckpoint) {
+        self.containers.clone_from(&ckpt.containers);
+        self.in_string = ckpt.in_string;
+        self.escape = ckpt.escape;
+        self.reading_key = ckpt.reading_key;
+        self.expect_value = ckpt.expect_value;
+        self.key_buf.clone_from(&ckpt.key_buf);
+        self.active_key.clone_from(&ckpt.active_key);
+    }
+
+    pub fn advance_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.advance_byte(b);
+        }
+    }
+
+    pub fn advance_byte(&mut self, b: u8) {
+        if self.in_string {
+            if self.escape {
+                if self.reading_key && self.key_buf.len() < 64 {
+                    self.key_buf.push(b);
+                }
+                self.escape = false;
+                return;
+            }
+            if b == b'\\' {
+                self.escape = true;
+                return;
+            }
+            if b == b'"' {
+                self.in_string = false;
+                if self.reading_key {
+                    self.active_key.clear();
+                    self.active_key.extend_from_slice(&self.key_buf);
+                    self.reading_key = false;
+                } else {
+                    self.expect_value = matches!(self.containers.last(), Some(JsonContainer::Array));
+                }
+                return;
+            }
+            if self.reading_key && self.key_buf.len() < 64 {
+                self.key_buf.push(b);
+            }
+            return;
+        }
+
+        match b {
+            b'{' => {
+                self.containers.push(JsonContainer::Object);
+                self.expect_value = false;
+                self.active_key.clear();
+            }
+            b'[' => {
+                self.containers.push(JsonContainer::Array);
+                self.expect_value = true;
+            }
+            b'}' | b']' => {
+                self.containers.pop();
+                self.expect_value = matches!(self.containers.last(), Some(JsonContainer::Array));
+                if !self.expect_value {
+                    self.active_key.clear();
+                }
+            }
+            b':' => {
+                self.expect_value = true;
+            }
+            b',' => {
+                if matches!(self.containers.last(), Some(JsonContainer::Array)) {
+                    // Array elements are always values, never object keys.
+                    self.expect_value = true;
+                } else {
+                    self.expect_value = false;
+                    self.active_key.clear();
+                }
+            }
+            b'"' => {
+                self.in_string = true;
+                self.escape = false;
+                self.reading_key =
+                    !self.expect_value && matches!(self.containers.last(), Some(JsonContainer::Object));
+                if self.reading_key {
+                    self.key_buf.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Current active JSON field name (empty outside an object property).
+    pub fn active_key_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.active_key).ok()
+    }
+
+    /// Classify the current decode cursor for regional `blk.40` MTP verification.
+    /// Only a top-level object's `"inner_thought"` string body returns `InnerThoughtValue`.
+    pub fn region(&self) -> crate::sampler::DecodeFieldRegion {
+        if self.in_string && !self.reading_key && self.expect_value {
+            if self.containers.as_slice() == [JsonContainer::Object]
+                && self.active_key.as_slice() == b"inner_thought"
+            {
+                return crate::sampler::DecodeFieldRegion::InnerThoughtValue;
+            }
+            return crate::sampler::DecodeFieldRegion::UserVisibleValue;
+        }
+        crate::sampler::DecodeFieldRegion::Structural
+    }
+
+    /// True ONLY inside natural-language text string values where Adaptive-LATB foreign-script
+    /// suppression is semantically valid; strictly `false` on JSON keys, structure, and enum
+    /// fields such as `"body"` / `"mood"` / `"action"`.
+    pub fn allows_latb_suppression(&self) -> bool {
+        if !self.in_string || self.reading_key || !self.expect_value {
+            return false;
+        }
+        matches!(
+            self.active_key.as_slice(),
+            b"inner_thought" | b"voice" | b"voice_kana" | b"text" | b"interpretation" | b"reply" | b"thought"
+        )
+    }
+
+    /// Returns `true` ONLY if the cursor is currently inside top-level `"inner_thought"` AND
+    /// consuming every byte of `token_bytes` keeps the cursor strictly inside `"inner_thought"`
+    /// without ever closing the string (guards against cross-quote BPE tokens such as `","voice":"`).
+    pub fn token_stays_strictly_inside_inner_thought(&self, token_bytes: &[u8]) -> bool {
+        if self.region() != crate::sampler::DecodeFieldRegion::InnerThoughtValue {
+            return false;
+        }
+        let mut probe = self.clone();
+        for &b in token_bytes {
+            probe.advance_byte(b);
+            if probe.region() != crate::sampler::DecodeFieldRegion::InnerThoughtValue {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Compute the safe effective `DecodeFieldRegion` for verifying a multi-byte BPE `draft_bytes`:
+    /// any draft token that exits or closes `"inner_thought"` is downgraded to `Structural` so
+    /// 100% strict lossless Leviathan verification protects the JSON boundary.
+    pub fn effective_mtp_region(&self, draft_bytes: &[u8]) -> crate::sampler::DecodeFieldRegion {
+        let cur = self.region();
+        if cur == crate::sampler::DecodeFieldRegion::InnerThoughtValue
+            && !self.token_stays_strictly_inside_inner_thought(draft_bytes)
+        {
+            return crate::sampler::DecodeFieldRegion::Structural;
+        }
+        cur
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3145,4 +3345,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn json_field_region_tracker_distinguishes_inner_thought_and_supports_rollback() {
+        use crate::sampler::DecodeFieldRegion;
+
+        let mut tr = JsonFieldRegionTracker::new();
+        assert_eq!(tr.region(), DecodeFieldRegion::Structural);
+
+        tr.advance_bytes(br#"{"inner_thought":""#);
+        assert_eq!(tr.active_key_str(), Some("inner_thought"));
+        assert_eq!(tr.region(), DecodeFieldRegion::InnerThoughtValue);
+
+        let ckpt = tr.checkpoint();
+        // Escaped quotes inside inner_thought must NOT exit the string early.
+        tr.advance_bytes(br#"brief \"quote\" check"#);
+        assert_eq!(tr.region(), DecodeFieldRegion::InnerThoughtValue);
+
+        // Close inner_thought and enter user-visible voice field.
+        tr.advance_bytes(br#"","voice":""#);
+        assert_eq!(tr.active_key_str(), Some("voice"));
+        assert_eq!(tr.region(), DecodeFieldRegion::UserVisibleValue);
+
+        tr.advance_bytes(br#"hello","voice_kana":""#);
+        assert_eq!(tr.active_key_str(), Some("voice_kana"));
+        assert_eq!(tr.region(), DecodeFieldRegion::UserVisibleValue);
+
+        tr.advance_bytes(br#"kana","body":{"pose":""#);
+        assert_eq!(tr.active_key_str(), Some("pose"));
+        assert_eq!(tr.region(), DecodeFieldRegion::UserVisibleValue);
+
+        // Rollback to inner_thought checkpoint restores exact state for MTP reject recovery.
+        tr.restore(&ckpt);
+        assert_eq!(tr.active_key_str(), Some("inner_thought"));
+        assert_eq!(tr.region(), DecodeFieldRegion::InnerThoughtValue);
+        assert!(tr.allows_latb_suppression());
+
+        // Cross-quote BPE token guard inside inner_thought:
+        assert!(tr.token_stays_strictly_inside_inner_thought(b"plain thought"));
+        assert!(tr.token_stays_strictly_inside_inner_thought(br#"escaped \"quote\""#));
+        assert!(!tr.token_stays_strictly_inside_inner_thought(br#"","voice":""#));
+        assert_eq!(
+            tr.effective_mtp_region(br#"","voice":""#),
+            DecodeFieldRegion::Structural
+        );
+        // Cross-token escape: previous token ends with `\`, next token starts with `"` (escaped quote!)
+        let mut tr_esc = tr.clone();
+        tr_esc.advance_bytes(br#"end\"#);
+        assert!(tr_esc.token_stays_strictly_inside_inner_thought(br#""still_inside"#));
+        // Followed by real closing quote:
+        assert!(!tr_esc.token_stays_strictly_inside_inner_thought(br#""close""#));
+    }
+
+    #[test]
+    fn json_field_region_tracker_handles_arrays_nested_objects_and_latb_gating() {
+        use crate::sampler::DecodeFieldRegion;
+
+        // 1. Array of strings must NOT corrupt key/value state or misclassify elements as keys.
+        let mut tr = JsonFieldRegionTracker::new();
+        tr.advance_bytes(br#"{"tags":["a","b"],"#);
+        assert_eq!(tr.region(), DecodeFieldRegion::Structural);
+        assert!(!tr.allows_latb_suppression());
+
+        // Inside array string element: UserVisibleValue, active_key remains "tags" (not LATB text).
+        let mut tr_arr = JsonFieldRegionTracker::new();
+        tr_arr.advance_bytes(br#"{"tags":["first","sec"#);
+        assert_eq!(tr_arr.active_key_str(), Some("tags"));
+        assert_eq!(tr_arr.region(), DecodeFieldRegion::UserVisibleValue);
+        assert!(!tr_arr.allows_latb_suppression());
+
+        // After closing array, next top-level "inner_thought" is recognized properly.
+        tr.advance_bytes(br#""inner_thought":"ok"#);
+        assert_eq!(tr.region(), DecodeFieldRegion::InnerThoughtValue);
+        assert!(tr.allows_latb_suppression());
+
+        // 2. Nested object with same-named "inner_thought" MUST NOT trigger InnerThoughtValue!
+        let mut tr_nest = JsonFieldRegionTracker::new();
+        tr_nest.advance_bytes(br#"{"meta":{"inner_thought":"nested"#);
+        assert_eq!(tr_nest.active_key_str(), Some("inner_thought"));
+        assert_eq!(tr_nest.region(), DecodeFieldRegion::UserVisibleValue);
+
+        // Exiting nested object restores depth 1 so top-level "inner_thought" works cleanly.
+        tr_nest.advance_bytes(br#""},"inner_thought":"top"#);
+        assert_eq!(tr_nest.region(), DecodeFieldRegion::InnerThoughtValue);
+
+        // 3. LATB gating: false on JSON keys and "body" enum, true on "voice"/"text".
+        let mut tr_latb = JsonFieldRegionTracker::new();
+        tr_latb.advance_bytes(br#"{"vo"#);
+        assert!(!tr_latb.allows_latb_suppression(), "JSON key must never enable LATB");
+        tr_latb.advance_bytes(br#"ice":"hi"#);
+        assert!(tr_latb.allows_latb_suppression(), "voice text must enable LATB");
+        tr_latb.advance_bytes(br#"","body":"smile"#);
+        assert!(!tr_latb.allows_latb_suppression(), "body enum must never enable LATB");
+    }
 }

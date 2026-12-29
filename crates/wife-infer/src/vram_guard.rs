@@ -22,6 +22,118 @@ pub struct TierResidency {
     pub in_game: bool,
 }
 
+/// Exact Scheme-Alpha fixed VRAM slab size (matching CUDA `make_fixed_header`) for mixed-precision
+/// `FixedQ3` (`42`), `FixedQ4` (`40`), and `FixedQ5` (`41`).
+pub fn fixed_expert_slab_bytes(codec: crate::w4m::WeightCodec, hidden: usize, inter: usize) -> usize {
+    use crate::w4m::{align_up_usize, WeightCodec, GROUP_SIZE};
+    let gu_rows = 2 * inter;
+    let dn_rows = hidden;
+    let gu_sc = gu_rows * (hidden / GROUP_SIZE) * 2;
+    let dn_sc = dn_rows * (inter / GROUP_SIZE) * 2;
+    let (gu_lo, gu_hi, dn_lo, dn_hi) = match codec {
+        WeightCodec::HuffQ3 | WeightCodec::FixedQ3 => (
+            gu_rows * (hidden / 32) * 12,
+            0usize,
+            dn_rows * (inter / 32) * 12,
+            0usize,
+        ),
+        WeightCodec::MarlinW5 | WeightCodec::HuffQ5MagSign | WeightCodec::FixedQ5 => (
+            gu_rows * (hidden / 32) * 16,
+            gu_rows * (hidden / 32) * 4,
+            dn_rows * (inter / 32) * 16,
+            dn_rows * (inter / 32) * 4,
+        ),
+        _ => (
+            gu_rows * (hidden / 32) * 16,
+            0usize,
+            dn_rows * (inter / 32) * 16,
+            0usize,
+        ),
+    };
+    let mut off = 64usize;
+    off = align_up_usize(off + gu_sc, 16);
+    off = align_up_usize(off + gu_lo, 16);
+    if gu_hi > 0 {
+        off = align_up_usize(off + gu_hi, 16);
+    }
+    off = align_up_usize(off + dn_sc, 16);
+    off = align_up_usize(off + dn_lo, 16);
+    if dn_hi > 0 {
+        off = align_up_usize(off + dn_hi, 16);
+    }
+    align_up_usize(off, 256)
+}
+
+/// Three-tier VRAM + Pinned-RAM residency breakdown aligned with `.w4m` v2 mixed precision
+/// and ProMoE+HOBBIT double-buffered staging slabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreeTierResidencyEstimate {
+    pub tier0_pruned_count: usize,
+    pub tier1_vram_count: usize,
+    pub tier2_pinned_count: usize,
+    /// Always 0: Tier-0 pruned dead experts NEVER occupy VRAM.
+    pub tier0_vram_bytes: usize,
+    /// Always 0: Tier-0 pruned dead experts NEVER occupy Pinned RAM.
+    pub tier0_pinned_bytes: usize,
+    /// Unpacked mixed-precision VRAM bytes (`FixedQ3`/`FixedQ4`/`FixedQ5`) for Tier-1 experts.
+    pub tier1_vram_bytes: usize,
+    /// Compressed Pinned-RAM bytes (`HuffQ3`) for Tier-2 clean offload pool.
+    pub tier2_pinned_bytes: usize,
+    /// Fixed small VRAM double-buffered staging slab (`2 * top_k * max_offload_slab_bytes`).
+    pub staging_vram_bytes: usize,
+}
+
+/// Estimate exact three-tier VRAM & Pinned-RAM footprint from a validated `ThreeTierExpertPlan`.
+pub fn estimate_three_tier_residency(
+    plan: &crate::w4m::ThreeTierExpertPlan,
+    hidden: usize,
+    inter: usize,
+    top_k: usize,
+    avg_huff_q3_slab_bytes: usize,
+) -> ThreeTierResidencyEstimate {
+    use crate::w4m::{align_up_usize, ExpertTier};
+    let mut tier0_pruned_count = 0usize;
+    let mut tier1_vram_count = 0usize;
+    let mut tier2_pinned_count = 0usize;
+    let mut tier1_vram_bytes = 0usize;
+    let mut tier2_pinned_bytes = 0usize;
+    let q3_slab = align_up_usize(avg_huff_q3_slab_bytes.max(256), 256);
+
+    for l in 0..plan.num_layers {
+        for e in 0..plan.num_experts {
+            match plan.tiers[l][e] {
+                ExpertTier::PrunedDead => {
+                    tier0_pruned_count += 1;
+                }
+                ExpertTier::VramResident => {
+                    tier1_vram_count += 1;
+                    tier1_vram_bytes = tier1_vram_bytes
+                        .saturating_add(fixed_expert_slab_bytes(plan.codecs[l][e], hidden, inter));
+                }
+                ExpertTier::PinnedRamCleanOffload => {
+                    tier2_pinned_count += 1;
+                    tier2_pinned_bytes = tier2_pinned_bytes.saturating_add(q3_slab);
+                }
+            }
+        }
+    }
+    let staging_vram_bytes = if tier2_pinned_count > 0 {
+        2usize.saturating_mul(top_k).saturating_mul(q3_slab)
+    } else {
+        0
+    };
+    ThreeTierResidencyEstimate {
+        tier0_pruned_count,
+        tier1_vram_count,
+        tier2_pinned_count,
+        tier0_vram_bytes: 0,
+        tier0_pinned_bytes: 0,
+        tier1_vram_bytes,
+        tier2_pinned_bytes,
+        staging_vram_bytes,
+    }
+}
+
 pub const GAME_MAX_ACTIVE_TOKENS: usize = 32_768;
 pub const DAILY_MAX_ACTIVE_TOKENS: usize = 131_072;
 pub const DAILY_SLOT_CTX: usize = DAILY_MAX_ACTIVE_TOKENS;

@@ -151,11 +151,28 @@ impl VramSample {
     /// Only release pages the runner will actually replace. Round claims up
     /// and releases down, even when the driver reports less than a nominal card.
     pub fn budget(self, plan: TierResidency, low: bool) -> Option<TierBudget> {
+        self.budget_with_offload(plan, 0, low)
+    }
+
+    /// Three-tier residency budget helper that also accounts for the fixed small VRAM
+    /// double-buffered ProMoE staging slab (`offload_staging_bytes`) active in Game mode,
+    /// while Tier-2 clean offload experts stay in Pinned RAM (0 VRAM) and Tier-0 pruned dead
+    /// experts occupy 0 VRAM and 0 Pinned RAM.
+    pub fn budget_with_offload(
+        self,
+        plan: TierResidency,
+        offload_staging_bytes: usize,
+        low: bool,
+    ) -> Option<TierBudget> {
         let total = self.total_mib?;
         let free = self.free_mib?.min(total);
         let mapped = (plan.mapped_bytes / MIB) as u64;
-        let target = if low { plan.game_bytes } else { plan.daily_bytes };
-        let target = target.div_ceil(MIB) as u64;
+        let target_bytes = if low {
+            plan.game_bytes.saturating_add(offload_staging_bytes)
+        } else {
+            plan.daily_bytes
+        };
+        let target = target_bytes.div_ceil(MIB) as u64;
         let used = total - free;
         let own = self.own_mib.map(|own| own.min(used));
         let reclaim = mapped.min(own.unwrap_or(used));
@@ -870,6 +887,31 @@ mod tests {
         assert_eq!(brain2.calls.lock().as_slice(), &[true]);
         assert_eq!(tier_hits.load(Ordering::Relaxed), 2);
         watcher2.stop();
+    }
+
+    #[test]
+    fn three_tier_offload_staging_budget_respects_rtx4070tis_headroom() {
+        // Real RTX 4070 Ti SUPER 16,376 MiB: Game mode must keep >= 8,192 MiB free even with
+        // double-buffered ProMoE staging slab (~14 MiB), while Tier-2 experts live in Pinned RAM.
+        let plan = TierResidency {
+            mapped_bytes: 5_800 * MIB,
+            daily_bytes: 12_800 * MIB,
+            game_bytes: 5_800 * MIB,
+            in_game: true,
+        };
+        let staging_bytes = 14 * MIB;
+        let sample = VramSample {
+            total_mib: Some(16_376),
+            free_mib: Some(8_220),
+            own_mib: Some(8_000),
+            in_game: true,
+        };
+        let game = sample.budget_with_offload(plan, staging_bytes, true).unwrap();
+        assert!(game.fits(), "Game mode with 14 MiB staging must still leave >= 8 GiB free");
+        assert_eq!(game.projected_free_mib, 8_206);
+        // Oversized staging that would dip below 8 GiB free is rejected cleanly.
+        let too_big = sample.budget_with_offload(plan, 64 * MIB, true).unwrap();
+        assert!(!too_big.fits());
     }
 }
 
