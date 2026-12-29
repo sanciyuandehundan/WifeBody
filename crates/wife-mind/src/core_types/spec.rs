@@ -169,6 +169,38 @@ pub struct SnapshotSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct LivingMemorySpec {
+    pub assoc_step: f64,
+    pub assoc_max_weight: f64,
+    pub assoc_half_life_secs: f64,
+    pub assoc_ppr_floor: f64,
+    pub assoc_hop_boost_max: f64,
+    pub assoc_prune_min_weight: f64,
+    pub assoc_max_co_recall_ids: usize,
+    pub salience_step: f64,
+    pub salience_max_boost: f64,
+    pub salience_half_life_secs: f64,
+    pub surprise_eta: f64,
+    pub surprise_ema_beta: f64,
+    pub surprise_momentum_half_life_secs: f64,
+    pub surprise_high_threshold: f64,
+    pub surprise_habituation_threshold: f64,
+    pub surprise_inflection_emotion_floor: f64,
+    pub surprise_duplicate_cosine_floor: f64,
+    pub surprise_protected_retention_min: f64,
+    pub surprise_protected_retention_max: f64,
+    pub surprise_habituated_retention_min: f64,
+    pub surprise_dishabituation_gain: f64,
+    pub hot_index_max_threads: usize,
+    pub hot_index_max_episodes: usize,
+    pub hot_index_max_anchors: usize,
+    pub hot_index_max_attitudes: usize,
+    pub hot_index_max_profiles: usize,
+    pub hot_index_default_limit: usize,
+    pub hot_index_max_anchor_neighbors: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct MindSpec {
     pub recall: RecallSpec,
     pub memory_decay: MemoryDecaySpec,
@@ -181,6 +213,7 @@ pub struct MindSpec {
     pub emotions: EmotionsSpec,
     pub thinking: ThinkingSpec,
     pub snapshot: SnapshotSpec,
+    pub living_memory: LivingMemorySpec,
 }
 
 fn parse_flat_toml(raw: &str) -> HashMap<String, String> {
@@ -413,6 +446,36 @@ impl MindSpec {
                 talking_secs: get_f64(&m, "snapshot.talking_secs", 600.0),
                 greet_after_secs: get_f64(&m, "snapshot.greet_after_secs", 21600.0),
                 scene_within_secs: get_f64(&m, "snapshot.scene_within_secs", 10800.0),
+            },
+            living_memory: LivingMemorySpec {
+                assoc_step: get_f64(&m, "living_memory.assoc_step", 0.22),
+                assoc_max_weight: get_f64(&m, "living_memory.assoc_max_weight", 1.0),
+                assoc_half_life_secs: get_f64(&m, "living_memory.assoc_half_life_secs", 14.0 * 86400.0),
+                assoc_ppr_floor: get_f64(&m, "living_memory.assoc_ppr_floor", 0.18),
+                assoc_hop_boost_max: get_f64(&m, "living_memory.assoc_hop_boost_max", 0.35),
+                assoc_prune_min_weight: get_f64(&m, "living_memory.assoc_prune_min_weight", 0.02),
+                assoc_max_co_recall_ids: get_usize(&m, "living_memory.assoc_max_co_recall_ids", 12),
+                salience_step: get_f64(&m, "living_memory.salience_step", 0.12),
+                salience_max_boost: get_f64(&m, "living_memory.salience_max_boost", 0.60),
+                salience_half_life_secs: get_f64(&m, "living_memory.salience_half_life_secs", 7.0 * 86400.0),
+                surprise_eta: get_f64(&m, "living_memory.surprise_eta", 0.65),
+                surprise_ema_beta: get_f64(&m, "living_memory.surprise_ema_beta", 0.25),
+                surprise_momentum_half_life_secs: get_f64(&m, "living_memory.surprise_momentum_half_life_secs", 1800.0),
+                surprise_high_threshold: get_f64(&m, "living_memory.surprise_high_threshold", 0.55),
+                surprise_habituation_threshold: get_f64(&m, "living_memory.surprise_habituation_threshold", 0.22),
+                surprise_inflection_emotion_floor: get_f64(&m, "living_memory.surprise_inflection_emotion_floor", 0.70),
+                surprise_duplicate_cosine_floor: get_f64(&m, "living_memory.surprise_duplicate_cosine_floor", 0.90),
+                surprise_protected_retention_min: get_f64(&m, "living_memory.surprise_protected_retention_min", 1.5),
+                surprise_protected_retention_max: get_f64(&m, "living_memory.surprise_protected_retention_max", 3.5),
+                surprise_habituated_retention_min: get_f64(&m, "living_memory.surprise_habituated_retention_min", 0.25),
+                surprise_dishabituation_gain: get_f64(&m, "living_memory.surprise_dishabituation_gain", 0.42),
+                hot_index_max_threads: get_usize(&m, "living_memory.hot_index_max_threads", 12),
+                hot_index_max_episodes: get_usize(&m, "living_memory.hot_index_max_episodes", 24),
+                hot_index_max_anchors: get_usize(&m, "living_memory.hot_index_max_anchors", 16),
+                hot_index_max_attitudes: get_usize(&m, "living_memory.hot_index_max_attitudes", 12),
+                hot_index_max_profiles: get_usize(&m, "living_memory.hot_index_max_profiles", 16),
+                hot_index_default_limit: get_usize(&m, "living_memory.hot_index_default_limit", 6),
+                hot_index_max_anchor_neighbors: get_usize(&m, "living_memory.hot_index_max_anchor_neighbors", 4),
             },
         }
     }

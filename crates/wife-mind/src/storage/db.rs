@@ -53,7 +53,10 @@ CREATE TABLE IF NOT EXISTS memories(
     emotion_peak REAL NOT NULL DEFAULT 0, emotion_name TEXT NOT NULL DEFAULT '',
     felt_note TEXT NOT NULL DEFAULT '', valid_from REAL, valid_until REAL,
     revision_of INTEGER REFERENCES memories(id) ON DELETE CASCADE,
-    entities TEXT NOT NULL DEFAULT '[]', trigger_cues TEXT NOT NULL DEFAULT '');
+    entities TEXT NOT NULL DEFAULT '[]', trigger_cues TEXT NOT NULL DEFAULT '',
+    salience_boost REAL NOT NULL DEFAULT 0.0, recall_count INTEGER NOT NULL DEFAULT 0,
+    last_recalled_at REAL, surprise_score REAL NOT NULL DEFAULT 0.0,
+    retention_factor REAL NOT NULL DEFAULT 1.0);
 CREATE INDEX IF NOT EXISTS memories_source ON memories(source_event_id);
 CREATE INDEX IF NOT EXISTS memories_valid ON memories(valid_until, updated_at);
 CREATE TABLE IF NOT EXISTS memory_links(
@@ -63,6 +66,28 @@ CREATE TABLE IF NOT EXISTS memory_links(
     rel_type TEXT NOT NULL DEFAULT 'related',
     created_at REAL NOT NULL, PRIMARY KEY(src_id, dst_id));
 CREATE INDEX IF NOT EXISTS memory_links_dst ON memory_links(dst_id);
+CREATE TABLE IF NOT EXISTS memory_associations(
+    src_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    dst_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    weight REAL NOT NULL,
+    co_recall_count INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY(src_id, dst_id));
+CREATE INDEX IF NOT EXISTS memory_associations_dst ON memory_associations(dst_id);
+CREATE INDEX IF NOT EXISTS memory_associations_src_weight ON memory_associations(src_id, weight DESC);
+CREATE TABLE IF NOT EXISTS surprise_state(
+    scope_key TEXT PRIMARY KEY,
+    momentum REAL NOT NULL DEFAULT 0.0,
+    ema_embedding BLOB,
+    ema_emotion_peak REAL NOT NULL DEFAULT 0.0,
+    ema_valence REAL NOT NULL DEFAULT 0.0,
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_hot_index(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    character_epoch INTEGER NOT NULL DEFAULT 0,
+    built_at REAL NOT NULL,
+    payload_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS lived_attitudes(
     id INTEGER PRIMARY KEY,
     target TEXT NOT NULL,
@@ -74,6 +99,8 @@ CREATE TABLE IF NOT EXISTS lived_attitudes(
     attitude_summary TEXT NOT NULL,
     source_event_ids TEXT NOT NULL DEFAULT '[]',
     embedding BLOB,
+    scope TEXT NOT NULL DEFAULT 'daily',
+    surprise_momentum REAL NOT NULL DEFAULT 0.0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS lived_attitudes_key ON lived_attitudes(target_key);
@@ -188,6 +215,55 @@ pub struct MemoryLinkWrite<'a> {
     pub weight: f64,
     pub rel_type: &'a str,
     pub now: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryAssociationRow {
+    pub src_id: i64,
+    pub dst_id: i64,
+    pub weight: f64,
+    pub co_recall_count: i64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReconsolidationDbUpdate<'a> {
+    pub memory_ids: &'a [i64],
+    pub assoc_step: f64,
+    pub assoc_max_weight: f64,
+    pub assoc_half_life_secs: f64,
+    pub salience_step: f64,
+    pub salience_max_boost: f64,
+    pub salience_half_life_secs: f64,
+    pub feedback_gain: f64,
+    pub max_co_recall_ids: usize,
+    pub now: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReconsolidationDbStats {
+    pub memories_boosted: usize,
+    pub association_pairs_updated: usize,
+    pub max_salience_after: f64,
+    pub max_edge_weight_after: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurpriseStateRow {
+    pub scope_key: String,
+    pub momentum: f64,
+    pub ema_embedding: Option<Vec<u8>>,
+    pub ema_emotion_peak: f64,
+    pub ema_valence: f64,
+    pub sample_count: i64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HotIndexRow {
+    pub character_epoch: u64,
+    pub built_at: f64,
+    pub payload_json: String,
 }
 
 /// Portraits and post-hoc reflection rely only on verified owner utterances. Her own lines provide context only.
@@ -384,7 +460,14 @@ impl Database {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
         ensure_column(&conn, "memories", "source_event_ids", "TEXT NOT NULL DEFAULT '[]'")?;
+        ensure_column(&conn, "memories", "salience_boost", "REAL NOT NULL DEFAULT 0.0")?;
+        ensure_column(&conn, "memories", "recall_count", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "memories", "last_recalled_at", "REAL")?;
+        ensure_column(&conn, "memories", "surprise_score", "REAL NOT NULL DEFAULT 0.0")?;
+        ensure_column(&conn, "memories", "retention_factor", "REAL NOT NULL DEFAULT 1.0")?;
         ensure_column(&conn, "memory_links", "rel_type", "TEXT NOT NULL DEFAULT 'related'")?;
+        ensure_column(&conn, "lived_attitudes", "scope", "TEXT NOT NULL DEFAULT 'daily'")?;
+        ensure_column(&conn, "lived_attitudes", "surprise_momentum", "REAL NOT NULL DEFAULT 0.0")?;
         conn.execute_batch(MEMORY_REVISIONS)?;
 
         Ok(Self {
@@ -1538,6 +1621,326 @@ impl Database {
             .into_iter()
             .map(|(s, d, w, _)| (s, d, w))
             .collect()
+    }
+
+    /// Atomically applies post-retrieval reconsolidation (REALM):
+    /// 1. Refreshes bounded time-decayed `salience_boost`, `recall_count`, and `last_recalled_at` on recalled memories.
+    /// 2. Strengthens symmetric co-retrieval edges in `memory_associations` along a bounded asymptotic curve.
+    pub fn apply_reconsolidation_tx(
+        &self,
+        req: &ReconsolidationDbUpdate<'_>,
+    ) -> anyhow::Result<ReconsolidationDbStats> {
+        let mut uniq: Vec<i64> = Vec::with_capacity(req.memory_ids.len());
+        for &id in req.memory_ids {
+            if id > 0 && !uniq.contains(&id) {
+                uniq.push(id);
+            }
+        }
+        if uniq.is_empty() {
+            return Ok(ReconsolidationDbStats::default());
+        }
+        let eff_gain = if req.feedback_gain.is_finite() {
+            req.feedback_gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let max_sal = req.salience_max_boost.clamp(0.01, 2.0);
+        let sal_step = req.salience_step.clamp(0.0, max_sal);
+        let sal_hl = req.salience_half_life_secs.max(60.0);
+        let max_w = req.assoc_max_weight.clamp(0.01, 1.0);
+        let assoc_step = req.assoc_step.clamp(0.0, max_w);
+        let assoc_hl = req.assoc_half_life_secs.max(60.0);
+        let now = req.now;
+
+        let _write = self.memory_write.lock();
+        let stats = {
+            let conn = self.conn.lock();
+            let tx = conn.unchecked_transaction()?;
+            let mut valid_ids = Vec::with_capacity(uniq.len());
+            let mut out = ReconsolidationDbStats::default();
+
+            for &id in &uniq {
+                let row: Option<(f64, Option<f64>, f64)> = tx
+                    .query_row(
+                        "SELECT salience_boost, last_recalled_at, updated_at FROM memories WHERE id=?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((prev_sal, last_at, updated_at)) = row else {
+                    continue;
+                };
+                valid_ids.push(id);
+                let dt = (now - last_at.unwrap_or(updated_at)).max(0.0);
+                let decayed = prev_sal.clamp(0.0, max_sal) * 2.0f64.powf(-dt / sal_hl);
+                let delta = sal_step * eff_gain * (1.0 - decayed / max_sal).max(0.0);
+                let next_sal = (((decayed + delta).clamp(0.0, max_sal)) * 10000.0).round() / 10000.0;
+                tx.execute(
+                    "UPDATE memories SET salience_boost=?1, recall_count=recall_count+1, last_recalled_at=?2 WHERE id=?3",
+                    params![next_sal, now, id],
+                )?;
+                out.memories_boosted += 1;
+                if next_sal > out.max_salience_after {
+                    out.max_salience_after = next_sal;
+                }
+            }
+
+            let pair_cap = req.max_co_recall_ids.max(2).min(valid_ids.len());
+            let co_ids = &valid_ids[..pair_cap];
+            for i in 0..co_ids.len() {
+                for j in (i + 1)..co_ids.len() {
+                    let a = co_ids[i];
+                    let b = co_ids[j];
+                    let prev: Option<(f64, i64, f64)> = tx
+                        .query_row(
+                            "SELECT weight, co_recall_count, updated_at FROM memory_associations WHERE src_id=?1 AND dst_id=?2",
+                            params![a, b],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    let (decayed_w, next_count) = match prev {
+                        Some((w, cnt, prev_at)) => {
+                            let dt = (now - prev_at).max(0.0);
+                            (w.clamp(0.0, max_w) * 2.0f64.powf(-dt / assoc_hl), cnt.saturating_add(1))
+                        }
+                        None => (0.0, 1),
+                    };
+                    let delta = assoc_step * eff_gain * (1.0 - decayed_w / max_w).max(0.0);
+                    let next_w = (((decayed_w + delta).clamp(0.0, max_w)) * 10000.0).round() / 10000.0;
+                    let upsert_sql = "INSERT INTO memory_associations(src_id, dst_id, weight, co_recall_count, updated_at) \
+                                      VALUES(?1, ?2, ?3, ?4, ?5) \
+                                      ON CONFLICT(src_id, dst_id) DO UPDATE SET \
+                                      weight=excluded.weight, co_recall_count=excluded.co_recall_count, updated_at=excluded.updated_at";
+                    tx.execute(upsert_sql, params![a, b, next_w, next_count, now])?;
+                    tx.execute(upsert_sql, params![b, a, next_w, next_count, now])?;
+                    out.association_pairs_updated += 1;
+                    if next_w > out.max_edge_weight_after {
+                        out.max_edge_weight_after = next_w;
+                    }
+                }
+            }
+
+            tx.commit()?;
+            out
+        };
+        drop(_write);
+        if stats.memories_boosted > 0 {
+            self.notify_changed();
+        }
+        Ok(stats)
+    }
+
+    /// Batch-loads 1-hop co-retrieval edges from `memory_associations` originating at `seed_ids`.
+    pub fn memory_associations_for_seeds(&self, seed_ids: &[i64]) -> Vec<MemoryAssociationRow> {
+        if seed_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut uniq: Vec<i64> = Vec::with_capacity(seed_ids.len());
+        for &id in seed_ids {
+            if id > 0 && !uniq.contains(&id) {
+                uniq.push(id);
+            }
+        }
+        if uniq.is_empty() {
+            return Vec::new();
+        }
+        let marks = vec!["?"; uniq.len()].join(",");
+        let sql = format!(
+            "SELECT src_id, dst_id, weight, co_recall_count, updated_at \
+             FROM memory_associations WHERE src_id IN ({marks}) \
+             ORDER BY weight DESC, updated_at DESC, dst_id ASC"
+        );
+        let param_refs: Vec<&dyn rusqlite::ToSql> = uniq.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let guard = self.conn.lock();
+        let Ok(mut stmt) = guard.prepare(&sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(param_refs.as_slice(), |r| {
+            Ok(MemoryAssociationRow {
+                src_id: r.get(0)?,
+                dst_id: r.get(1)?,
+                weight: r.get(2)?,
+                co_recall_count: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect()
+    }
+
+    /// Loads strongest co-retrieval association edges across valid memories for hot-index anchor synthesis.
+    pub fn top_memory_associations(&self, limit: usize) -> Vec<MemoryAssociationRow> {
+        let cap = limit.max(1) as i64;
+        let guard = self.conn.lock();
+        let Ok(mut stmt) = guard.prepare(
+            "SELECT a.src_id, a.dst_id, a.weight, a.co_recall_count, a.updated_at \
+             FROM memory_associations a \
+             JOIN memories s ON s.id = a.src_id AND s.valid_until IS NULL \
+             JOIN memories d ON d.id = a.dst_id AND d.valid_until IS NULL \
+             ORDER BY a.weight DESC, a.updated_at DESC, a.src_id ASC, a.dst_id ASC \
+             LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([cap], |r| {
+            Ok(MemoryAssociationRow {
+                src_id: r.get(0)?,
+                dst_id: r.get(1)?,
+                weight: r.get(2)?,
+                co_recall_count: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect()
+    }
+
+    /// Decays stale `memory_associations` weights using half-life and prunes edges below `min_weight`.
+    pub fn decay_and_prune_memory_associations(
+        &self,
+        now: f64,
+        half_life_secs: f64,
+        min_weight: f64,
+    ) -> usize {
+        let hl = half_life_secs.max(60.0);
+        let floor = min_weight.clamp(0.0, 0.5);
+        let _write = self.memory_write.lock();
+        let changed = self
+            .with_conn(|conn| -> rusqlite::Result<usize> {
+                let tx = conn.unchecked_transaction()?;
+                let rows: Vec<(i64, i64, f64, f64)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT src_id, dst_id, weight, updated_at FROM memory_associations WHERE updated_at < ?1",
+                    )?;
+                    let collected = stmt
+                        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .filter_map(Result::ok)
+                        .collect();
+                    collected
+                };
+                let mut touched = 0usize;
+                for (src_id, dst_id, weight, updated_at) in rows {
+                    let dt = (now - updated_at).max(0.0);
+                    if dt < 3600.0 {
+                        continue;
+                    }
+                    let next_w = ((weight * 2.0f64.powf(-dt / hl)) * 10000.0).round() / 10000.0;
+                    if next_w < floor {
+                        touched += tx.execute(
+                            "DELETE FROM memory_associations WHERE src_id=?1 AND dst_id=?2",
+                            params![src_id, dst_id],
+                        )?;
+                    } else if (next_w - weight).abs() >= 1e-4 {
+                        touched += tx.execute(
+                            "UPDATE memory_associations SET weight=?1, updated_at=?2 WHERE src_id=?3 AND dst_id=?4",
+                            params![next_w, now, src_id, dst_id],
+                        )?;
+                    }
+                }
+                tx.commit()?;
+                Ok(touched)
+            })
+            .unwrap_or(0);
+        drop(_write);
+        if changed > 0 {
+            self.notify_changed();
+        }
+        changed
+    }
+
+    pub fn load_surprise_state(&self, scope_key: &str) -> Option<SurpriseStateRow> {
+        let guard = self.conn.lock();
+        guard
+            .query_row(
+                "SELECT scope_key, momentum, ema_embedding, ema_emotion_peak, ema_valence, sample_count, updated_at \
+                 FROM surprise_state WHERE scope_key=?1",
+                [scope_key],
+                |r| {
+                    Ok(SurpriseStateRow {
+                        scope_key: r.get(0)?,
+                        momentum: r.get(1)?,
+                        ema_embedding: r.get(2)?,
+                        ema_emotion_peak: r.get(3)?,
+                        ema_valence: r.get(4)?,
+                        sample_count: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn save_surprise_state(&self, row: &SurpriseStateRow) -> anyhow::Result<()> {
+        let guard = self.conn.lock();
+        guard.execute(
+            "INSERT INTO surprise_state(scope_key, momentum, ema_embedding, ema_emotion_peak, ema_valence, sample_count, updated_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(scope_key) DO UPDATE SET \
+             momentum=excluded.momentum, ema_embedding=excluded.ema_embedding, \
+             ema_emotion_peak=excluded.ema_emotion_peak, ema_valence=excluded.ema_valence, \
+             sample_count=excluded.sample_count, updated_at=excluded.updated_at",
+            params![
+                row.scope_key,
+                row.momentum,
+                row.ema_embedding,
+                row.ema_emotion_peak,
+                row.ema_valence,
+                row.sample_count,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_hot_index(
+        &self,
+        character_epoch: u64,
+        built_at: f64,
+        payload_json: &str,
+    ) -> anyhow::Result<()> {
+        let epoch_i = character_epoch as i64;
+        let guard = self.conn.lock();
+        guard.execute(
+            "INSERT INTO memory_hot_index(id, character_epoch, built_at, payload_json) \
+             VALUES(1, ?1, ?2, ?3) \
+             ON CONFLICT(id) DO UPDATE SET \
+             character_epoch=excluded.character_epoch, built_at=excluded.built_at, payload_json=excluded.payload_json",
+            params![epoch_i, built_at, payload_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_hot_index(&self) -> Option<HotIndexRow> {
+        let guard = self.conn.lock();
+        guard
+            .query_row(
+                "SELECT character_epoch, built_at, payload_json FROM memory_hot_index WHERE id=1",
+                [],
+                |r| {
+                    Ok(HotIndexRow {
+                        character_epoch: r.get::<_, i64>(0)?.max(0) as u64,
+                        built_at: r.get(1)?,
+                        payload_json: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn clear_hot_index(&self) -> anyhow::Result<()> {
+        let guard = self.conn.lock();
+        guard.execute("DELETE FROM memory_hot_index WHERE id=1", [])?;
+        Ok(())
     }
 
     pub fn media_file(&self, name: &str) -> Option<PathBuf> {

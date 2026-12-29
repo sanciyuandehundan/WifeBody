@@ -24,6 +24,14 @@ pub use domain::{
 };
 pub use storage::db;
 
+/// Top-level read-only sub-millisecond speculative hot recall entry point for `arch8a` prefill.
+pub fn speculative_hot_recall(
+    memory: &memory::Memory,
+    req: &memory::SpeculativeHotRecallRequest<'_>,
+) -> memory::SpeculativeHotRecallResult {
+    memory.speculative_hot_recall(req)
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{FixedOffset, TimeZone};

@@ -17,8 +17,8 @@ use crate::core_types::spec::MindSpec;
 use crate::domain::daily_slices::{load_state, DailySlice};
 use crate::domain::lived_attitudes::{evolve_attitude, ExposureInput};
 use crate::domain::memory::{
-    HippocampalHints, Memory, MemoryExtra, RememberRequest, SupersedeRequest, VALID_AT,
-    WEB_SEARCH,
+    HippocampalHints, HotIndexSnapshot, Memory, MemoryExtra, RememberRequest, SupersedeRequest,
+    VALID_AT, WEB_SEARCH,
 };
 use crate::storage::db::Database;
 use chrono::{FixedOffset, TimeZone};
@@ -43,6 +43,13 @@ pub struct ConsolidationReport {
     pub memories_decayed: usize,
     pub web_search_pruned: usize,
     pub tentative_profiles_pruned: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdleSleepComputeReport {
+    pub maintenance: ConsolidationReport,
+    pub associations_decayed: usize,
+    pub hot_index: HotIndexSnapshot,
 }
 
 pub struct ConsolidationApplyRequest<'a> {
@@ -255,20 +262,42 @@ pub fn apply_deterministic_maintenance(db: &Database, now: f64) -> Consolidation
         db.set_kv("memory_strength", &json!(strength));
     }
 
-    let emo_decay = (1.0 - spec.memory_decay.emotion_peak_decay_rate.clamp(0.0, 0.5)).clamp(0.5, 1.0);
+    let base_rate = spec.memory_decay.emotion_peak_decay_rate.clamp(0.0, 0.5);
+    let emo_decay_normal = (1.0 - base_rate).clamp(0.5, 1.0);
+    let emo_decay_protected = (1.0 - base_rate * 0.25).clamp(0.85, 1.0);
+    let emo_decay_habituated = (1.0 - (base_rate * 1.5).min(0.5)).clamp(0.5, 1.0);
+    let high_surprise_floor = spec.living_memory.surprise_high_threshold;
+    let protected_ret_min = spec.living_memory.surprise_protected_retention_min;
     let cutoff_stale_emo = now - 86400.0;
     let decayed = db
         .with_conn(|conn| {
             conn.execute(
                 "UPDATE memories \
-                 SET emotion_peak = ROUND(MAX(0.0, emotion_peak * ?1), 4) \
+                 SET emotion_peak = ROUND(MAX(0.0, emotion_peak * CASE \
+                     WHEN retention_factor >= ?4 OR surprise_score >= ?5 THEN ?2 \
+                     WHEN retention_factor < 0.7 AND recall_count = 0 THEN ?3 \
+                     ELSE ?1 END), 4) \
                  WHERE kind NOT IN ('self', 'felt') AND valid_until IS NULL \
-                   AND emotion_peak > 0.05 AND updated_at < ?2",
-                params![emo_decay, cutoff_stale_emo],
+                   AND emotion_peak > 0.05 AND updated_at < ?6",
+                params![
+                    emo_decay_normal,
+                    emo_decay_protected,
+                    emo_decay_habituated,
+                    protected_ret_min,
+                    high_surprise_floor,
+                    cutoff_stale_emo
+                ],
             )
         })
         .unwrap_or(0);
     report.memories_decayed = decayed;
+
+    let living = &spec.living_memory;
+    let decayed_assocs = db.decay_and_prune_memory_associations(
+        now,
+        living.assoc_half_life_secs,
+        living.assoc_prune_min_weight,
+    );
 
     // 2. Prune expired web_search memories.
     let web_cutoff = now - spec.memory_decay.web_search_days * 86400.0;
@@ -295,10 +324,39 @@ pub fn apply_deterministic_maintenance(db: &Database, now: f64) -> Consolidation
         .unwrap_or(0);
     report.tentative_profiles_pruned = pruned_tentative;
 
-    if decayed > 0 || pruned_web > 0 || pruned_tentative > 0 {
+    if decayed > 0 || decayed_assocs > 0 || pruned_web > 0 || pruned_tentative > 0 {
         db.notify_changed();
     }
     report
+}
+
+/// Deterministic idle sleep-time compute channel (Letta):
+/// Executes offline maintenance, decays stale co-retrieval associations, and precomputes the
+/// compact hot index (active threads, high-salience episodes, strong associative emotional anchors,
+/// core attitudes, and confirmed profiles) into both RAM cache and `wife.db`.
+pub fn run_idle_sleep_compute(
+    memory: &Memory,
+    character_epoch: u64,
+    now: f64,
+) -> anyhow::Result<IdleSleepComputeReport> {
+    let eff_now = if now.is_finite() && now > 0.0 {
+        now
+    } else {
+        now_secs()
+    };
+    let living = &MindSpec::global().living_memory;
+    let associations_decayed = memory.db.decay_and_prune_memory_associations(
+        eff_now,
+        living.assoc_half_life_secs,
+        living.assoc_prune_min_weight,
+    );
+    let maintenance = apply_deterministic_maintenance(&memory.db, eff_now);
+    let hot_index = memory.rebuild_hot_index(character_epoch, Some(eff_now))?;
+    Ok(IdleSleepComputeReport {
+        maintenance,
+        associations_decayed,
+        hot_index,
+    })
 }
 
 /// Applies a validated offline CLS consolidation JSON output against `db`, `memory`, and

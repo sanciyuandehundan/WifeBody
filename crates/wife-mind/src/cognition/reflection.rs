@@ -14,7 +14,8 @@ use crate::core_types::sanitize::{
 };
 use crate::core_types::spec::MindSpec;
 use crate::domain::memory::{
-    HippocampalHints, Memory, MemoryExtra, RememberRequest, SupersedeRequest, VALID_AT,
+    HippocampalHints, HotIndexSnapshot, Memory, MemoryExtra, RememberRequest, SupersedeRequest,
+    VALID_AT,
 };
 use crate::domain::threads::{planned_time, Threads};
 use crate::storage::db::{
@@ -1647,6 +1648,16 @@ fn apply_profile_ops_with_locale(req: &ProfileApplyRequest<'_>) -> Option<usize>
     }
 
     Some(applied)
+}
+
+/// Refreshes the deterministic idle hot index after reflection or profile consolidation commits
+/// new facts, plans, or confirmed user understanding items.
+pub fn refresh_hot_index_after_reflection(
+    memory: &Memory,
+    character_epoch: u64,
+    now: f64,
+) -> anyhow::Result<HotIndexSnapshot> {
+    memory.rebuild_hot_index(character_epoch, Some(now))
 }
 
 #[cfg(test)]
