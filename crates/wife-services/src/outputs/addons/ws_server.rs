@@ -243,6 +243,7 @@ pub struct AddonApiServer {
     tts_pending: Mutex<HashMap<(u64, String), oneshot::Sender<()>>>,
     relay_playback: RelayPlayback,
     last_sensory_gates: Mutex<Value>,
+    last_ui_lang: Mutex<String>,
     recent_msg_replies: Mutex<VecDeque<(String, Value)>>,
     away_state: RwLock<bool>,
     shutdown_flag: Arc<AtomicBool>,
@@ -276,6 +277,7 @@ impl AddonApiServer {
     ) -> Self {
         let actions = Arc::new(AddonActions::new(Arc::clone(&policy)));
         let initial_gates = sensory_gates(&policy.read());
+        let initial_ui_lang = wife_i18n::global().his().lang().code().to_string();
         Self {
             port,
             auth,
@@ -294,6 +296,7 @@ impl AddonApiServer {
             tts_pending: Mutex::new(HashMap::new()),
             relay_playback: RelayPlayback::default(),
             last_sensory_gates: Mutex::new(initial_gates),
+            last_ui_lang: Mutex::new(initial_ui_lang),
             recent_msg_replies: Mutex::new(VecDeque::new()),
             away_state: RwLock::new(false),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
@@ -351,6 +354,16 @@ impl AddonApiServer {
             *last = new_gates.clone();
             drop(last);
             self.publish("sensory.gates", new_gates);
+        }
+    }
+
+    pub fn set_ui_lang(&self, lang: wife_i18n::Lang) {
+        let code = lang.code().to_string();
+        let mut last = self.last_ui_lang.lock();
+        if *last != code {
+            *last = code.clone();
+            drop(last);
+            self.publish("ui_lang.changed", json!({ "ui_lang": code }));
         }
     }
 
@@ -867,6 +880,11 @@ impl AddonApiServer {
             .read()
             .as_ref()
             .and_then(|s| s.character_info_snapshot());
+        let ui_lang = char_info
+            .as_ref()
+            .and_then(|c| c.get("ui_lang"))
+            .cloned()
+            .unwrap_or_else(|| json!(wife_i18n::global().his().lang().code()));
         json!({
             "type": "ready",
             "version": ADDON_PROTOCOL_VERSION,
@@ -874,6 +892,7 @@ impl AddonApiServer {
             "character": char_info.as_ref().and_then(|c| c.get("character").or_else(|| c.get("id"))).cloned().unwrap_or(Value::Null),
             "name": char_info.as_ref().and_then(|c| c.get("name")).cloned().unwrap_or(Value::Null),
             "her_lang": char_info.as_ref().and_then(|c| c.get("her_lang")).cloned().unwrap_or(Value::Null),
+            "ui_lang": ui_lang,
             "sensory_gates": sensory_gates(&self.policy.read()),
         })
     }
@@ -1079,6 +1098,7 @@ impl AddonApiServer {
         .collect();
         if initial_addon_id == MOBILE_ADDON_ID {
             default_events.insert("sleep.state".to_string());
+            default_events.insert("ui_lang.changed".to_string());
         }
         let peer = Arc::new(PeerEntry {
             peer_id,
@@ -1881,6 +1901,8 @@ impl AddonApiServer {
                     obj.insert("awake".into(), json!(sink.is_some()));
                     obj.insert("llm_ready".into(), json!(sink.is_some()));
                     obj.insert("mobile_sleep".into(), json!(true));
+                    obj.entry("ui_lang")
+                        .or_insert_with(|| json!(wife_i18n::global().his().lang().code()));
                     obj.insert("expression".into(), json!(expr));
                     obj.insert(
                         "sensory_gates".into(),
@@ -2882,5 +2904,70 @@ mod tests {
             server.start().await.is_err(),
             "start() must fail fast when TCP port is already in use"
         );
+    }
+
+    #[tokio::test]
+    async fn ui_lang_in_ready_health_and_live_change_broadcast() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sink = Arc::new(RecordingSink::new());
+        let server = Arc::new(
+            AddonApiServer::with_policy(
+                0,
+                "loop-tok",
+                Arc::new(RwLock::new(PreferencePolicy::default())),
+                tx,
+            )
+            .with_inbound_sink(Arc::clone(&sink) as Arc<dyn InboundSenseSink>, None),
+        );
+        let phone = server
+            .auth()
+            .pair_phone("dev-lang", "Phone", Some("pair-lang-secret".into()));
+        let addr = server.start().await.expect("bind");
+
+        let (mut ws, ready) = ws_connect_hello(addr, MOBILE_ADDON_ID, &phone.pair_token).await;
+        assert_eq!(ready["type"], "ready");
+        let initial_lang = ready["ui_lang"].as_str().expect("ready ui_lang");
+        assert!(matches!(initial_lang, "zh" | "ja" | "en"));
+
+        let sub = ws_request(
+            &mut ws,
+            "sub-lang",
+            "subscribe",
+            json!({ "topics": ["ui_lang.changed"], "session": "phone-lang-1" }),
+        )
+        .await;
+        assert_eq!(sub["ok"], true);
+
+        let health = ws_request(&mut ws, "health-lang", "health", json!({})).await;
+        assert_eq!(health["ok"], true);
+        let health_lang = health["body"]["ui_lang"].as_str().expect("health ui_lang");
+        assert!(matches!(health_lang, "zh" | "ja" | "en"));
+
+        // Pick a target language guaranteed to differ from initial_lang so set_ui_lang broadcasts.
+        let target = if initial_lang == "ja" {
+            wife_i18n::Lang::En
+        } else {
+            wife_i18n::Lang::Ja
+        };
+        server.set_ui_lang(target);
+        // Duplicate set_ui_lang must not emit a second event.
+        server.set_ui_lang(target);
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let Message::Text(txt) = ws.next().await.unwrap().unwrap() else {
+                    continue;
+                };
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v.get("type").and_then(Value::as_str) == Some("ui_lang.changed") {
+                    return v;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for ui_lang.changed");
+        assert_eq!(ev["body"]["ui_lang"], target.code());
+
+        server.stop();
     }
 }

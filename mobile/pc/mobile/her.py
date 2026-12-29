@@ -30,7 +30,7 @@ _MSG = json.loads(Path(__file__).with_name("messages.json").read_text(encoding="
 
 ADDON_ID = "wife-mobile"
 TOPICS = ["reply.delta", "reply.final", "reply.clause_end", "reply.cancel", "reply.audio_done",
-          "presence", "share", "message", "character.changed", "sensory_gates", "sleep.state"]
+          "presence", "share", "message", "character.changed", "sensory_gates", "sleep.state", "ui_lang.changed"]
 TURN_SECONDS = 130
 MISSING_VOICE_SECONDS = 45.0
 # Normally finalized immediately by reply.audio_done; fallback leaves room for CPU synthesis of the next clause.
@@ -170,6 +170,7 @@ class Her:
         self.client: Client | None = None
         self.name, self.awake, self.away, self.voiceprints = "", None, False, 0
         self.character = ""
+        self.ui_lang = ""
         self._role_revision = 0
         self.avatar_id = ""
         self.avatar: dict | None = None
@@ -423,6 +424,8 @@ class Her:
                  "awake": bool(self.awake), "away": self.away,
                  "avatar_id": self.avatar_id, "voiceprint": self.voiceprints, "sleep": self.sleep_supported}
         state["gates"] = dict(self.gates) if (self.awake and self.gates is not None) else dict(self._DEFAULT_DENY_GATES)
+        if self.ui_lang:
+            state["ui_lang"] = self.ui_lang
         if self.bt_pan_protected is not None:
             state["bt_pan_protected"] = self.bt_pan_protected
         return state
@@ -1291,12 +1294,32 @@ class Her:
         self._role_revision += 1
         self._sync_health(health, self._state())
 
+    @staticmethod
+    def _normalize_ui_lang(raw) -> str:
+        if not isinstance(raw, str):
+            return ""
+        return raw.strip()
+
     def _gates_changed(self, raw) -> None:
         """Push sensory gate updates (e.g. location) to connected phones immediately without waiting for polling."""
         if not isinstance(raw, dict):
             return
         before = self._state()
         self.gates = {key: raw.get(key) is True for key in self._DEFAULT_DENY_GATES}
+        self._publish_state(before)
+
+    def _ui_lang_changed(self, raw) -> None:
+        """Push desktop UI language updates to connected phones immediately without waiting for polling."""
+        if isinstance(raw, dict):
+            ui_lang = self._normalize_ui_lang(raw.get("ui_lang"))
+        elif isinstance(raw, str):
+            ui_lang = self._normalize_ui_lang(raw)
+        else:
+            return
+        if not ui_lang:
+            return
+        before = self._state()
+        self.ui_lang = ui_lang
         self._publish_state(before)
 
     def _publish_state(self, before):
@@ -1313,6 +1336,10 @@ class Her:
         self.name = health.get("name") or ""
         self.character = character
         self.sleep_supported = bool(health.get("mobile_sleep"))
+        if "ui_lang" in health:
+            ui_lang = self._normalize_ui_lang(health.get("ui_lang"))
+            if ui_lang:
+                self.ui_lang = ui_lang
         raw = health.get("sensory_gates")
         self.gates = {key: raw.get(key) is True for key in self._DEFAULT_DENY_GATES} if isinstance(raw, dict) else None
         self.awake = health.get("awake", True) is True
@@ -1383,6 +1410,7 @@ class Her:
         client.on("presence", lambda b: later(self._presence, bool(b.get("away"))))
         client.on("character.changed", lambda b: later(self._character_changed, b))
         client.on("sensory_gates", lambda b: later(self._gates_changed, b))
+        client.on("ui_lang.changed", lambda b: later(self._ui_lang_changed, b))
         client.on("share", lambda b: later(self._share, b))
         client.on("message", lambda b: later(self._written, b))
         client.on("sleep.state", lambda b: later(self._sleep_state, b))

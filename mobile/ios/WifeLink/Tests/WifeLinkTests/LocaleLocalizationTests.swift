@@ -3,109 +3,35 @@ import WifeLocale
 import XCTest
 
 final class LocaleLocalizationTests: XCTestCase {
-    private let fullAvailable = ["Base", "en", "zh-Hans", "zh-Hant", "ja"]
-    private let missingHantAvailable = ["Base", "en", "zh-Hans", "ja"]
-    private let missingHansAvailable = ["Base", "en", "zh-Hant", "ja"]
+    private let fullAvailable = ["Base", "en", "zh-Hans", "ja"]
+    private let onlyZhAvailable = ["Base", "en", "zh", "ja"]
 
-    func testPreferredLanguageMapping() {
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-Hant-TW", "en-TW"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hant"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-Hant-HK", "en-US"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hant"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-Hant-MO"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hant"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-TW", "en-US"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hant"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-HK"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hant"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-MO"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hant"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-Hans-CN", "en-US"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hans"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-Hans-TW", "en-TW"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hans"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-Hans-HK"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hans"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-Hans-MO"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hans"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-Hant-CN", "en-US"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hant"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-CN"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hans"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-SG"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hans"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh"],
-                availableLocalizations: fullAvailable
-            ),
-            "zh-Hans"
-        )
+    func testPreferredLanguageMappingAlwaysUsesSimplifiedChinese() {
+        for tag in [
+            "zh-Hant-TW",
+            "zh-Hant-HK",
+            "zh-Hant-MO",
+            "zh-Hant-CN",
+            "zh-TW",
+            "zh-HK",
+            "zh-MO",
+            "zh-Hans-CN",
+            "zh-Hans-TW",
+            "zh-Hans-HK",
+            "zh-Hans-MO",
+            "zh-CN",
+            "zh-SG",
+            "zh",
+        ] {
+            XCTAssertEqual(
+                LocaleResolver.resolveLocalization(
+                    preferredLanguages: [tag, "en-US"],
+                    availableLocalizations: fullAvailable
+                ),
+                "zh-Hans",
+                "Expected \(tag) to map to zh-Hans"
+            )
+        }
         XCTAssertEqual(
             LocaleResolver.resolveLocalization(
                 preferredLanguages: ["ja-JP", "en-US"],
@@ -122,34 +48,20 @@ final class LocaleLocalizationTests: XCTestCase {
         )
     }
 
-    func testChineseNeverFallsBackToEnglishWhenAnyChineseBundleExists() {
+    func testChineseNeverFallsBackToEnglishWhenSimplifiedChineseExists() {
         XCTAssertEqual(
             LocaleResolver.resolveLocalization(
                 preferredLanguages: ["zh-Hant-TW", "en-TW"],
-                availableLocalizations: missingHantAvailable
+                availableLocalizations: onlyZhAvailable
             ),
-            "zh-Hans"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-TW", "en-US"],
-                availableLocalizations: missingHantAvailable
-            ),
-            "zh-Hans"
-        )
-        XCTAssertEqual(
-            LocaleResolver.resolveLocalization(
-                preferredLanguages: ["zh-Hans-CN", "en-US"],
-                availableLocalizations: missingHansAvailable
-            ),
-            "zh-Hant"
+            "zh"
         )
         XCTAssertEqual(
             LocaleResolver.resolveLocalization(
                 preferredLanguages: ["fr-FR", "zh-Hant-TW"],
                 availableLocalizations: fullAvailable
             ),
-            "zh-Hant"
+            "zh-Hans"
         )
         XCTAssertEqual(
             LocaleResolver.resolveLocalization(
@@ -160,21 +72,137 @@ final class LocaleLocalizationTests: XCTestCase {
         )
     }
 
-    func testAllFourLocalizableStringsAreKeyAlignedAndNonEmpty() throws {
-        let iosRoot = Self.iosRootURL()
-        try assertStringsAligned(
-            directory: iosRoot.appendingPathComponent("Shared"),
-            filename: "Localizable.strings",
-            regions: ["en", "zh-Hans", "zh-Hant", "ja"]
+    func testHostUiLangOverridesDevicePreferredLanguages() {
+        // Desktop "zh" always resolves to Simplified Chinese regardless of phone locale.
+        for devicePrefs in [["en-US"], ["ja-JP"], ["zh-Hant-TW"], ["zh-Hans-CN"]] {
+            XCTAssertEqual(
+                LocaleResolver.resolveLocalization(
+                    hostUiLang: "zh",
+                    preferredLanguages: devicePrefs,
+                    availableLocalizations: fullAvailable
+                ),
+                "zh-Hans"
+            )
+        }
+        // Any zh* host tag also resolves strictly to Simplified Chinese.
+        for hostTag in ["zh", "ZH", "zh-Hans", "zh-CN", "zh-Hant", "zh-TW"] {
+            XCTAssertEqual(
+                LocaleResolver.resolveLocalization(
+                    hostUiLang: hostTag,
+                    preferredLanguages: ["en-US"],
+                    availableLocalizations: fullAvailable
+                ),
+                "zh-Hans"
+            )
+        }
+        // Desktop "ja" and "en" override Chinese or other device languages immediately.
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                hostUiLang: "ja",
+                preferredLanguages: ["zh-Hans-CN", "en-US"],
+                availableLocalizations: fullAvailable
+            ),
+            "ja"
+        )
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                hostUiLang: "en",
+                preferredLanguages: ["zh-Hans-CN", "ja-JP"],
+                availableLocalizations: fullAvailable
+            ),
+            "en"
         )
     }
 
-    func testAllFourInfoPlistStringsAreKeyAlignedAndNonEmpty() throws {
+    func testHostUiLangRuntimeSwitchingAndEmptyFallback() {
+        let devicePrefs = ["zh-Hant-TW", "en-US"]
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                hostUiLang: nil,
+                preferredLanguages: devicePrefs,
+                availableLocalizations: fullAvailable
+            ),
+            "zh-Hans"
+        )
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                hostUiLang: "ja",
+                preferredLanguages: devicePrefs,
+                availableLocalizations: fullAvailable
+            ),
+            "ja"
+        )
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                hostUiLang: "en",
+                preferredLanguages: devicePrefs,
+                availableLocalizations: fullAvailable
+            ),
+            "en"
+        )
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                hostUiLang: "",
+                preferredLanguages: devicePrefs,
+                availableLocalizations: fullAvailable
+            ),
+            "zh-Hans"
+        )
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                hostUiLang: "   ",
+                preferredLanguages: ["ja-JP"],
+                availableLocalizations: fullAvailable
+            ),
+            "ja"
+        )
+        XCTAssertEqual(
+            LocaleResolver.resolveLocalization(
+                hostUiLang: "fr",
+                preferredLanguages: ["zh-CN"],
+                availableLocalizations: fullAvailable
+            ),
+            "zh-Hans"
+        )
+    }
+
+    func testNormalizeHostUiLang() {
+        XCTAssertEqual(LocaleResolver.normalizeHostUiLang("zh"), "zh")
+        XCTAssertEqual(LocaleResolver.normalizeHostUiLang("ZH-Hant-TW"), "zh")
+        XCTAssertEqual(LocaleResolver.normalizeHostUiLang("zh_CN"), "zh")
+        XCTAssertEqual(LocaleResolver.normalizeHostUiLang("ja-JP"), "ja")
+        XCTAssertEqual(LocaleResolver.normalizeHostUiLang(" EN_us "), "en")
+        XCTAssertEqual(LocaleResolver.normalizeHostUiLang(""), "")
+        XCTAssertEqual(LocaleResolver.normalizeHostUiLang("   "), "")
+        XCTAssertEqual(LocaleResolver.normalizeHostUiLang(nil), "")
+        XCTAssertEqual(LocaleResolver.normalizeHostUiLang("fr-FR"), "")
+    }
+
+    func testAllThreeLocalizableStringsAreKeyAlignedAndTraditionalChineseRemoved() throws {
         let iosRoot = Self.iosRootURL()
+        let sharedDir = iosRoot.appendingPathComponent("Shared")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: sharedDir.appendingPathComponent("zh-Hant.lproj").path),
+            "Shared/zh-Hant.lproj must not exist"
+        )
         try assertStringsAligned(
-            directory: iosRoot.appendingPathComponent("App"),
+            directory: sharedDir,
+            filename: "Localizable.strings",
+            regions: ["en", "zh-Hans", "ja"]
+        )
+    }
+
+    func testAllThreeInfoPlistStringsAreKeyAlignedAndTraditionalChineseRemoved() throws {
+        let iosRoot = Self.iosRootURL()
+        let appDir = iosRoot.appendingPathComponent("App")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: appDir.appendingPathComponent("zh-Hant.lproj").path),
+            "App/zh-Hant.lproj must not exist"
+        )
+        try assertStringsAligned(
+            directory: appDir,
             filename: "InfoPlist.strings",
-            regions: ["en", "zh-Hans", "zh-Hant", "ja"]
+            regions: ["en", "zh-Hans", "ja"]
         )
     }
 

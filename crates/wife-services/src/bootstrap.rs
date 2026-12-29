@@ -398,6 +398,7 @@ impl InboundSenseSink for BootstrapInboundSink {
             "address": m.character.address,
             "primary_language": m.character.primary_language,
             "her_lang": m.character.her_lang().code(),
+            "ui_lang": wife_i18n::global().his().lang().code(),
             "avatar_id": avatar_id,
         }))
     }
@@ -1515,6 +1516,8 @@ impl WifeRuntime {
             Arc::new(NullAudioSink::new())
         };
 
+        let initial_ui_lang = wife_cfg.ui_language();
+        wife_i18n::global().set_his_lang(initial_ui_lang);
         let (inbound_tx, _inbound_rx) = mpsc::unbounded_channel();
         let addon_base = AddonApiServer::with_policy(
             cfg.addon_port,
@@ -2043,9 +2046,19 @@ impl WifeRuntime {
         }
     }
 
+    pub fn set_ui_language(&self, lang: wife_i18n::Lang) {
+        wife_i18n::global().set_his_lang(lang);
+        self.coordinator.set_his_lang(lang);
+        if let Some(ref kernel) = self.brain_kernel {
+            kernel.set_his_language(lang);
+        }
+        self.addon.set_ui_lang(lang);
+    }
+
     pub fn reload_policy(&self) -> Result<()> {
         let active = self.coordinator.active_mind();
         let wife_cfg = WifeConfig::load(self.home.root(), None);
+        self.set_ui_language(wife_cfg.ui_language());
         active.db.configure_desktop(&wife_cfg);
         let next = PreferencePolicy::from_db(&active.db);
         let live_caps = self.coordinator.derive_live_capabilities(&next, unix_now());
@@ -2148,6 +2161,7 @@ impl WifeRuntime {
                 "character": active_after.character.id,
                 "name": active_after.character.name,
                 "her_lang": active_after.character.her_lang().code(),
+                "ui_lang": wife_i18n::global().his().lang().code(),
                 "awake": true,
                 "avatar_id": avatar_id,
                 "sensory_gates": sensory_gates(&self.policy.read()),

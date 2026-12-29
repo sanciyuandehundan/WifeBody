@@ -1738,3 +1738,33 @@ async def test_cancelled_wait_and_late_binary_cannot_restart_a_turn(her):
     assert not her._streams and not her._turns and not her._voice_tasks
     assert not phone.outbox.waiting() and not [v for v in link.sent if v["type"] == "her"]
 
+
+async def test_ui_lang_syncs_from_health_and_live_desktop_event(her):
+    phone, link = Device(b"lang0001", "iPhone", b"k" * 32, 0), session()
+    her.connected(link, phone)
+    assert "ui_lang" not in link.sent[-1]
+    assert "ui_lang.changed" in her._subscription()["topics"]
+
+    her._sync_health({"name": _FIX["her"], "ui_lang": "zh"}, her._state())
+    assert link.sent[-1]["type"] == "state"
+    assert link.sent[-1]["ui_lang"] == "zh"
+
+    # Live desktop UI language switch pushes immediately without waiting for poll or reconnect.
+    her._ui_lang_changed({"ui_lang": "ja"})
+    assert link.sent[-1]["type"] == "state"
+    assert link.sent[-1]["ui_lang"] == "ja"
+
+    # Duplicate events and invalid/empty payloads must not re-broadcast.
+    count = len(link.sent)
+    her._ui_lang_changed({"ui_lang": "ja"})
+    her._ui_lang_changed({"ui_lang": ""})
+    her._ui_lang_changed("   ")
+    her._ui_lang_changed(123)
+    assert len(link.sent) == count
+
+    # Health poll update also broadcasts when ui_lang changes.
+    her._sync_health({"name": _FIX["her"], "ui_lang": "en"}, her._state())
+    assert link.sent[-1]["type"] == "state"
+    assert link.sent[-1]["ui_lang"] == "en"
+
+

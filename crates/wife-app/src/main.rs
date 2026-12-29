@@ -479,6 +479,7 @@ fn wire_ui_callbacks(
     shutdown: Arc<DesktopShutdown>,
 ) -> UiCallbacks {
     let rt_policy = Arc::clone(runtime_slot);
+    let rt_lang = Arc::clone(runtime_slot);
     let rt_char = Arc::clone(runtime_slot);
     let rt_wake = Arc::clone(runtime_slot);
     let wake_flag = Arc::clone(waking);
@@ -527,6 +528,11 @@ fn wire_ui_callbacks(
         on_policy_changed: Some(Arc::new(move |_| {
             if let Some(rt) = rt_policy.lock().as_ref().cloned() {
                 let _ = rt.reload_policy();
+            }
+        })),
+        on_ui_language_changed: Some(Arc::new(move |lang| {
+            if let Some(rt) = rt_lang.lock().as_ref().cloned() {
+                rt.set_ui_language(lang);
             }
         })),
         on_character_switched: Some(Arc::new(move |char_id| {

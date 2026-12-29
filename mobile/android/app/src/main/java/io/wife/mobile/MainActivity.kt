@@ -2,6 +2,7 @@ package io.wife.mobile
 
 import android.Manifest
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
@@ -59,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -78,6 +80,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -121,15 +124,23 @@ class MainActivity : ComponentActivity() {
     private var shot: File? = null
     private var photoOwner: Chat? = null
 
+    override fun attachBaseContext(newBase: Context) {
+        val persisted = HostLocale.loadPersisted(newBase)
+        super.attachBaseContext(HostLocale.applyToContext(newBase, persisted))
+    }
+
+    private fun localizedString(resId: Int): String =
+        Wife.localizedContext(this).getString(resId)
+
     private val scan = registerForActivityResult(ScanContract()) { result ->
         val qr = result.contents ?: return@registerForActivityResult
         val address = qr.startsWith("wife://here?")
-        Wife.note(getString(if (address) R.string.note_updating_address else R.string.note_pairing))
+        Wife.note(localizedString(if (address) R.string.note_updating_address else R.string.note_pairing))
         Wife.scope.launch {
             val problem = if (address) {
-                if (Wife.link.applyHereURI(qr)) null else getString(R.string.note_here_code_invalid)
+                if (Wife.link.applyHereURI(qr)) null else localizedString(R.string.note_here_code_invalid)
             } else {
-                Wife.link.pair(qr, Build.MODEL)?.let(::getString)
+                Wife.link.pair(qr, Build.MODEL)?.let(::localizedString)
             }
             Wife.refresh()
             Wife.note(problem ?: "")
@@ -142,7 +153,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val microphone = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) afterMicrophone?.invoke() else Wife.note(getString(R.string.note_mic_permission))
+        if (granted) afterMicrophone?.invoke() else Wife.note(localizedString(R.string.note_mic_permission))
         afterMicrophone = null
     }
 
@@ -209,7 +220,7 @@ class MainActivity : ComponentActivity() {
             scan = {
                 scan.launch(
                     ScanOptions()
-                        .setPrompt(getString(R.string.scan_prompt))
+                        .setPrompt(localizedString(R.string.scan_prompt))
                         .setBeepEnabled(false)
                         .setOrientationLocked(false),
                 )
@@ -254,8 +265,16 @@ class MainActivity : ComponentActivity() {
                 darkColorScheme(primary = palette.accent, background = palette.seaBase, surface = palette.surface)
             }
 
-            MaterialTheme(colorScheme = colorScheme) {
-                WifeRootScreen(screen = screen, palette = palette, actions = actions)
+            val localizedContext = remember(screen.hostUiLang) {
+                HostLocale.applyToContext(this@MainActivity, screen.hostUiLang)
+            }
+            CompositionLocalProvider(
+                LocalContext provides localizedContext,
+                LocalConfiguration provides localizedContext.resources.configuration,
+            ) {
+                MaterialTheme(colorScheme = colorScheme) {
+                    WifeRootScreen(screen = screen, palette = palette, actions = actions)
+                }
             }
         }
     }

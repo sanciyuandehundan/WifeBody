@@ -80,7 +80,7 @@ class LinkService : Service() {
         if (showing == null) {
             showing = Wife.scope.launch {
                 Wife.screen
-                    .map { s -> listOf(s.connected, s.call, s.sleeping, s.voiceMode, s.lockLiveNotificationEnabled, s.latestHerLine) }
+                    .map { s -> listOf(s.connected, s.call, s.sleeping, s.voiceMode, s.lockLiveNotificationEnabled, s.latestHerLine, s.hostUiLang) }
                     .distinctUntilChanged()
                     .collect { foreground(Wife.screen.value.call) }
             }
@@ -111,27 +111,29 @@ class LinkService : Service() {
     }
 
     private fun text(inCall: Boolean): String {
+        val ctx = Wife.localizedContext(this)
         val screen = Wife.screen.value
-        val her = screen.her.ifEmpty { getString(R.string.default_her_name) }
+        val her = screen.her.ifEmpty { ctx.getString(R.string.default_her_name) }
         if (screen.lockLiveNotificationEnabled && screen.latestHerLine.isNotEmpty() && screen.connected) {
             return screen.latestHerLine
         }
         return when {
-            inCall -> getString(R.string.status_in_call, her)
-            screen.sleeping -> getString(R.string.status_sleeping)
-            screen.connected -> getString(R.string.status_connected_her, her)
-            else -> getString(R.string.status_offline_retry)
+            inCall -> ctx.getString(R.string.status_in_call, her)
+            screen.sleeping -> ctx.getString(R.string.status_sleeping)
+            screen.connected -> ctx.getString(R.string.status_connected_her, her)
+            else -> ctx.getString(R.string.status_offline_retry)
         }
     }
 
     private fun notice(text: String): Notification {
+        val ctx = Wife.localizedContext(this)
         val screen = Wife.screen.value
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel("link", getString(R.string.channel_link_connected), NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel("link", ctx.getString(R.string.channel_link_connected), NotificationManager.IMPORTANCE_LOW),
         )
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val herTitle = screen.her.ifEmpty { getString(R.string.default_her_name) }
+        val herTitle = screen.her.ifEmpty { ctx.getString(R.string.default_her_name) }
         val builder = Notification.Builder(this, "link")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(herTitle)
@@ -140,7 +142,7 @@ class LinkService : Service() {
             .setVisibility(if (screen.lockLiveNotificationEnabled) Notification.VISIBILITY_PUBLIC else Notification.VISIBILITY_PRIVATE)
             .setOngoing(true)
 
-        val toggleLabel = getString(
+        val toggleLabel = ctx.getString(
             if (screen.voiceMode == VoiceMode.OFF) R.string.voice_status_always else R.string.voice_status_off,
         )
         val toggle = PendingIntent.getService(

@@ -19,11 +19,12 @@ class WifeQuickTileService : TileService() {
 
     private fun syncTile() {
         val tile = qsTile ?: return
+        val ctx = Wife.localizedContext(this)
         val mode = Wife.screen.value.voiceMode
         val active = mode != VoiceMode.OFF
-        tile.label = getString(R.string.qs_tile_label)
+        tile.label = ctx.getString(R.string.qs_tile_label)
         if (Build.VERSION.SDK_INT >= 29) {
-            tile.subtitle = getString(
+            tile.subtitle = ctx.getString(
                 when (mode) {
                     VoiceMode.ALWAYS -> R.string.voice_status_always
                     VoiceMode.HOLD -> R.string.voice_status_hold

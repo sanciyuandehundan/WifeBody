@@ -8,6 +8,7 @@ import UIKit
 import UserNotifications
 import WidgetKit
 import WifeLink
+import WifeLocale
 
 /// Global iPhone app state: PC link (USB > Wi-Fi/BT-PAN > BLE), cellular handoff reconnect, background keep-alive, and away wakeup.
 final class Wife: ObservableObject {
@@ -83,6 +84,7 @@ final class Wife: ObservableObject {
 
     @Published var paired = false
     @Published var computer = ""
+    @Published var hostUiLang: String = L10n.currentHostUiLang()
     @Published var her = L("her.default_name")
     @Published private(set) var avatar: UIImage?
     @Published private(set) var connectionVia: String?
@@ -344,6 +346,7 @@ final class Wife: ObservableObject {
     private var cueGeneration: UInt64 = 0
     private var sentItems = Set<String>()
     private var character = ""
+    private var rawHerName = ""
     private var avatarID = ""
     private var avatarFile: URL {
         let key = ChatCharacter.key(character: avatarID, name: "") ?? "none"
@@ -401,6 +404,7 @@ final class Wife: ObservableObject {
 
     private func showRole(name: String, character: String) {
         self.character = character
+        self.rawHerName = name
         let title = name.isEmpty ? L("her.default_name") : name
         if her != title { her = title }
         let key = ChatCharacter.key(character: character, name: name) ?? "unassigned"
@@ -433,6 +437,20 @@ final class Wife: ObservableObject {
         cueGeneration &+= 1
         waitingForVoice = false
         player.stop()
+    }
+
+    private func applyHostUiLang(_ raw: String?) {
+        let normalized = LocaleResolver.normalizeHostUiLang(raw)
+        guard normalized != hostUiLang else { return }
+        L10n.setHostUiLang(normalized)
+        hostUiLang = normalized
+        if rawHerName.isEmpty {
+            let title = L("her.default_name")
+            if her != title { her = title }
+        }
+        updateConnection()
+        syncLiveActivity()
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     private func rememberRole(_ message: [String: Any]) {
@@ -833,6 +851,12 @@ final class Wife: ObservableObject {
         case "state":
             let wasAway = away
             let wasAwake = awake
+            if let rawUiLang = message["ui_lang"] as? String {
+                let normalizedUiLang = LocaleResolver.normalizeHostUiLang(rawUiLang)
+                if !normalizedUiLang.isEmpty {
+                    applyHostUiLang(normalizedUiLang)
+                }
+            }
             awake = message["awake"] as? Bool
             away = message["away"] as? Bool ?? false
             sleepAvailable = message["sleep"] as? Bool ?? false
@@ -2103,6 +2127,7 @@ final class Wife: ObservableObject {
         keep.update { state in
             state.removeAll()
         }
+        applyHostUiLang("")
         selectAvatar("")
         WifeActivityManager.shared.endAll()
         refresh()

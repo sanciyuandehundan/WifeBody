@@ -19,6 +19,8 @@ struct WifeApp: App {
             Group {
                 if wife.paired { ChatView() } else { PairingView() }
             }
+            .id(wife.hostUiLang)
+            .environment(\.locale, L10n.activeLocale())
             .environmentObject(wife)
             .preferredColorScheme(wife.appearance.scheme)
             .tint(T.accent)

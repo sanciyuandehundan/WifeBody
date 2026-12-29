@@ -35,6 +35,7 @@ import java.io.File
 data class Screen(
     val paired: Boolean = false,
     val computer: String = "",
+    val hostUiLang: String = "",
     val her: String = "",
     val avatarId: String = "",
     val avatar: Bitmap? = null,
@@ -128,8 +129,10 @@ object Wife {
         private set
     private lateinit var characters: File
     private var character = ""
+    private var rawHerName = ""
     private var replyOrder = ReplyOrder()
     private lateinit var app: Context
+    @Volatile private lateinit var localizedApp: Context
     val screen = MutableStateFlow(Screen())
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile var session: Session? = null
@@ -142,12 +145,13 @@ object Wife {
 
     fun start(context: Context) {
         app = context.applicationContext
+        localizedApp = app
         ContextCompat.registerReceiver(app, object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (bedtime == null) return
                 session?.message(JSONObject().put("type", "sleep").put("on", false))
                 stopBedtime()
-                note(app.getString(R.string.note_headset_disconnected))
+                note(str(R.string.note_headset_disconnected))
             }
         }, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED)
         keep = Vault(File(context.filesDir, "link.bin"))
@@ -188,10 +192,14 @@ object Wife {
 
     private fun loadPreferences() {
         val prefs = settings()
+        val hostUiLang = HostLocale.normalizeHostUiLang(prefs.getString(HostLocale.PREF_KEY, ""))
+        localizedApp = HostLocale.applyToContext(app, hostUiLang)
+        HostLocale.applyApplicationLocales(app, hostUiLang)
         val voiceMode = VoiceMode.fromKey(prefs.getString("voiceMode", VoiceMode.ALWAYS.key))
         val outputDevice = OutputDevice.fromKey(prefs.getString("outputDevice", OutputDevice.HEADPHONES.key))
         screen.update {
             it.copy(
+                hostUiLang = hostUiLang,
                 voiceReplies = prefs.getBoolean("voiceReplies", true),
                 voiceMode = voiceMode,
                 muted = voiceMode == VoiceMode.OFF,
@@ -225,9 +233,39 @@ object Wife {
 
     private fun avatarFile(id: String) = File(app.cacheDir, "wife-avatar-${Chat.characterKey(id, "")}.jpg")
 
+    fun localizedContext(base: Context = app): Context =
+        HostLocale.applyToContext(base, screen.value.hostUiLang)
+
+    private fun str(resId: Int, vararg args: Any): String {
+        if (!::app.isInitialized) return ""
+        val ctx = if (::localizedApp.isInitialized) localizedApp else app
+        return if (args.isEmpty()) ctx.getString(resId) else ctx.getString(resId, *args)
+    }
+
+    private fun applyHostUiLang(raw: String?) {
+        val normalized = HostLocale.normalizeHostUiLang(raw)
+        if (normalized == screen.value.hostUiLang) return
+        val editor = settings().edit()
+        if (normalized.isEmpty()) {
+            editor.remove(HostLocale.PREF_KEY)
+        } else {
+            editor.putString(HostLocale.PREF_KEY, normalized)
+        }
+        editor.apply()
+        localizedApp = HostLocale.applyToContext(app, normalized)
+        HostLocale.applyApplicationLocales(app, normalized)
+        screen.update { cur ->
+            cur.copy(
+                hostUiLang = normalized,
+                her = if (rawHerName.isEmpty()) str(R.string.default_her_name) else cur.her,
+            )
+        }
+    }
+
     @Synchronized
     private fun showRole(name: String, character: String, avatarId: String) {
         this.character = character
+        this.rawHerName = name
         val key = Chat.characterKey(character, name) ?: "unassigned"
         val changed = key != chat.key
         if (changed) {
@@ -245,7 +283,7 @@ object Wife {
         }
         screen.update {
             it.copy(
-                her = name.ifEmpty { if (::app.isInitialized) app.getString(R.string.default_her_name) else "" },
+                her = name.ifEmpty { str(R.string.default_her_name) },
                 chatKey = key,
                 avatarId = avatarId,
                 avatar = avatar,
@@ -427,6 +465,7 @@ object Wife {
         keep.update { saved ->
             for (k in saved.keys().asSequence().toList()) saved.remove(k)
         }
+        applyHostUiLang("")
         refresh()
         screen.update {
             it.copy(
@@ -437,7 +476,7 @@ object Wife {
                 computer = "",
                 avatar = null,
                 avatarId = "",
-                note = app.getString(R.string.note_unpaired),
+                note = str(R.string.note_unpaired),
             )
         }
     }
@@ -463,7 +502,7 @@ object Wife {
                     it.copy(
                         connecting = false,
                         connected = false,
-                        note = if (front) app.getString(R.string.note_wait_her_return) else it.note,
+                        note = if (front) str(R.string.note_wait_her_return) else it.note,
                     )
                 }
                 withTimeoutOrNull(wait) { wake.receive() }
@@ -530,6 +569,10 @@ object Wife {
     private fun heard(message: JSONObject) {
         when (message.optString("type")) {
             "state" -> {
+                val syncedLang = HostLocale.normalizeHostUiLang(message.optString("ui_lang"))
+                if (syncedLang.isNotEmpty()) {
+                    applyHostUiLang(syncedLang)
+                }
                 rememberRole(message)
                 if (screen.value.awake != true || !message.optBoolean("awake")) replyOrder = ReplyOrder()
                 screen.update {
@@ -558,18 +601,18 @@ object Wife {
             "her" -> try {
                 herSaid(message)
             } catch (_: java.io.IOException) {
-                note(app.getString(R.string.note_chat_io_failed))
+                note(str(R.string.note_chat_io_failed))
             }
             "input_wait" -> {
                 if (chatStore(message) !== chat) return
-                val speech = app.getString(R.string.input_wait_speech)
-                val text = app.getString(R.string.input_wait_text)
+                val speech = str(R.string.input_wait_speech)
+                val text = str(R.string.input_wait_text)
                 if (message.optBoolean("waiting")) note(if (message.optString("reason") == "stt") speech else text)
                 else if (screen.value.note == speech || screen.value.note == text) note("")
             }
             "input_error" -> {
                 val store = chatStore(message)
-                val reason = message.optString("message").ifBlank { app.getString(R.string.input_error_default) }
+                val reason = message.optString("message").ifBlank { str(R.string.input_error_default) }
                 store.update(message.optString("id")) { it.copy(pending = false, deliveryError = reason) }
                 if (store === chat) { shown(); note(reason) }
             }
@@ -579,7 +622,7 @@ object Wife {
                     it.copy(
                         text = message.optString("text"),
                         heard = message.optBoolean("ok", true),
-                        deliveryError = if (message.optString("reason") == "empty") app.getString(R.string.heard_empty_retry) else it.deliveryError,
+                        deliveryError = if (message.optString("reason") == "empty") str(R.string.heard_empty_retry) else it.deliveryError,
                     )
                 }
                 if (store === chat) shown()
@@ -653,9 +696,9 @@ object Wife {
         triggerSeaBurst(0.84f)
         if (!front && new) {
             LinkService.notify(
-                app,
-                screen.value.her.ifEmpty { app.getString(R.string.default_her_name) },
-                if (message.has("link")) app.getString(R.string.notify_link_prefix, text) else text,
+                localizedApp,
+                screen.value.her.ifEmpty { str(R.string.default_her_name) },
+                if (message.has("link")) str(R.string.notify_link_prefix, text) else text,
                 screen.value.sleeping || screen.value.muted,
             )
         } else if (
@@ -673,7 +716,7 @@ object Wife {
     fun type(text: String, owner: Chat): Boolean {
         val words = text.trim().ifEmpty { return false }
         if (words.codePointCount(0, words.length) > 8000) {
-            note(app.getString(R.string.note_message_too_long))
+            note(str(R.string.note_message_too_long))
             return false
         }
         triggerSeaBurst(0.70f)
@@ -690,14 +733,14 @@ object Wife {
     }
 
     fun sendPhoto(data: ByteArray, owner: Chat) {
-        if (owner !== chat) return note(app.getString(R.string.note_role_switched_photo))
+        if (owner !== chat) return note(str(R.string.note_role_switched_photo))
         scope.launch(Dispatchers.IO) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
             var sample = 1
             while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 1600) sample *= 2
             val decoded = BitmapFactory.decodeByteArray(data, 0, data.size, BitmapFactory.Options().apply { inSampleSize = sample })
-                ?: return@launch note(app.getString(R.string.note_photo_unreadable))
+                ?: return@launch note(str(R.string.note_photo_unreadable))
             val scale = minOf(1f, 1600f / maxOf(decoded.width, decoded.height))
             val turn = when (ExifInterface(ByteArrayInputStream(data)).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1)) {
                 ExifInterface.ORIENTATION_ROTATE_90 -> 90f
@@ -716,16 +759,16 @@ object Wife {
     @Synchronized
     private fun post(item: Item, voice: ByteArray? = null, photo: ByteArray? = null, owner: Chat = chat): Boolean {
         if (owner !== chat) {
-            note(app.getString(R.string.note_role_switched_message))
+            note(str(R.string.note_role_switched_message))
             return false
         }
         if (chat.key == "unassigned") {
-            note(app.getString(R.string.note_connect_before_send))
+            note(str(R.string.note_connect_before_send))
             connectNow()
             return false
         }
         val appended = try { chat.add(item, voice, photo) } catch (_: java.io.IOException) {
-            note(app.getString(R.string.note_message_save_failed))
+            note(str(R.string.note_message_save_failed))
             return false
         }
         shown()
@@ -742,7 +785,7 @@ object Wife {
         val message = JSONObject()
             .put("id", item.id)
             .put("t", item.t)
-            .put("her", screen.value.her.ifEmpty { app.getString(R.string.default_her_name) })
+            .put("her", screen.value.her.ifEmpty { str(R.string.default_her_name) })
             .put("character", character)
         if (screen.value.voiceReplies) message.put("voice", true)
         when (item.kind) {
@@ -795,9 +838,9 @@ object Wife {
     // -- live voice stream (mic permission granted) --
 
     fun call(context: Context) {
-        if (screen.value.sleeping) return note(app.getString(R.string.note_stop_sleep_before_call))
+        if (screen.value.sleeping) return note(str(R.string.note_stop_sleep_before_call))
         val s = session ?: run {
-            note(app.getString(R.string.note_connect_before_call))
+            note(str(R.string.note_connect_before_call))
             connectNow()
             return
         }

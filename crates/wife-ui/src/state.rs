@@ -596,6 +596,7 @@ pub struct VoiceprintStatus {
 #[derive(Default, Clone)]
 pub struct UiCallbacks {
     pub on_policy_changed: Option<Arc<dyn Fn(&PreferencePolicy) + Send + Sync>>,
+    pub on_ui_language_changed: Option<Arc<dyn Fn(wife_i18n::Lang) + Send + Sync>>,
     pub on_character_switched: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_first_meet_greet: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -626,6 +627,7 @@ pub struct UiCallbacks {
 #[derive(Debug, Clone)]
 pub enum PendingHostAction {
     PolicyChanged(PreferencePolicy),
+    UiLanguageChanged(wife_i18n::Lang),
     CharacterSwitched(String),
     Wake,
     FirstMeetGreet,
@@ -887,6 +889,11 @@ impl WifeUiState {
                         cb(&policy);
                     }
                 }
+                PendingHostAction::UiLanguageChanged(lang) => {
+                    if let Some(ref cb) = callbacks.on_ui_language_changed {
+                        cb(lang);
+                    }
+                }
                 PendingHostAction::CharacterSwitched(char_id) => {
                     if let Some(ref cb) = callbacks.on_character_switched {
                         cb(char_id);
@@ -1069,6 +1076,7 @@ impl WifeUiState {
         config.save()?;
         self.config = config;
         wife_i18n::global().set_his_lang(lang);
+        self.enqueue_host_action(PendingHostAction::UiLanguageChanged(lang));
         self.policy_summary = PolicySummary::from_policy(&self.policy);
         self.refresh_characters_list();
         self.refresh_memories_and_dialogue();
@@ -3465,5 +3473,35 @@ mod tests {
         assert!(reloaded2.spotlight.effective_click_through());
         assert_eq!(reloaded2.spotlight.anchor_pos.x, 260.0);
         assert_eq!(reloaded2.spotlight.anchor_pos.y, 180.0);
+    }
+
+    #[test]
+    fn apply_ui_language_persists_and_notifies_host_callback() {
+        let prev_lang = wife_i18n::global().his().lang();
+        let workspace = wife_core::TestWorkspace::new("apply_ui_lang_cb");
+        let root = workspace.path();
+        let exe = root.join("Wife.exe");
+
+        let mut st =
+            WifeUiState::open_headless(root.clone(), exe, None, Bus::new(), None).unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<wife_i18n::Lang>::new()));
+        let seen_cb = Arc::clone(&seen);
+        st.set_callbacks(UiCallbacks {
+            on_ui_language_changed: Some(Arc::new(move |lang| {
+                seen_cb.lock().push(lang);
+            })),
+            ..Default::default()
+        });
+
+        st.apply_ui_language(wife_i18n::Lang::Ja).unwrap();
+        st.drain_and_dispatch_host_actions();
+        assert_eq!(st.config.ui_language(), wife_i18n::Lang::Ja);
+        assert_eq!(wife_i18n::global().his().lang(), wife_i18n::Lang::Ja);
+        assert_eq!(*seen.lock(), vec![wife_i18n::Lang::Ja]);
+
+        let disk_cfg = WifeConfig::load(&root, None);
+        assert_eq!(disk_cfg.ui_language(), wife_i18n::Lang::Ja);
+
+        wife_i18n::global().set_his_lang(prev_lang);
     }
 }

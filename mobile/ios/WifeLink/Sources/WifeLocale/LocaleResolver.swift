@@ -1,14 +1,28 @@
 import Foundation
 
 /// Deterministic localization identifier resolver for iOS app and widget extension bundles.
-/// Ensures `zh-Hant*` / `zh-TW` / `zh-HK` / `zh-MO` resolve to `zh-Hant` (falling back to `zh-Hans`
-/// if `zh-Hant` is absent) and that any `zh*` preference never falls back to `en` when Chinese exists.
+/// Supports desktop UI language synchronization (`zh`, `ja`, `en`) and always resolves any
+/// `zh*` preference or host language to Simplified Chinese (`zh-Hans`), never Traditional
+/// Chinese and never falling back to `en` when Simplified Chinese exists.
 public enum LocaleResolver {
-    private static let traditionalRegions: Set<String> = ["tw", "hk", "mo"]
+    /// Normalizes a desktop host UI language tag to a canonical code (`"zh"`, `"ja"`, `"en"`),
+    /// or returns `""` when empty or unsupported.
+    public static func normalizeHostUiLang(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        let subtags = splitSubtags(raw)
+        guard let primary = subtags.first else { return "" }
+        switch primary {
+        case "zh", "ja", "en":
+            return primary
+        default:
+            return ""
+        }
+    }
 
-    /// Resolves the best matching localization identifier from `availableLocalizations`
-    /// for the ordered `preferredLanguages` list.
+    /// Resolves the best matching localization identifier from `availableLocalizations`,
+    /// prioritizing a synced desktop `hostUiLang` over device `preferredLanguages`.
     public static func resolveLocalization(
+        hostUiLang: String?,
         preferredLanguages: [String],
         availableLocalizations: [String]
     ) -> String {
@@ -25,36 +39,14 @@ public enum LocaleResolver {
             }
         }
 
+        if let host = hostUiLang,
+           let matched = resolveCandidate(host, canonicalMap: canonicalMap) {
+            return matched
+        }
+
         for preferred in preferredLanguages {
-            let subtags = splitSubtags(preferred)
-            guard let primary = subtags.first else { continue }
-
-            if primary == "zh" {
-                let isTraditional: Bool
-                if subtags.contains("hant") {
-                    isTraditional = true
-                } else if subtags.contains("hans") {
-                    isTraditional = false
-                } else {
-                    isTraditional = subtags.dropFirst().contains(where: { traditionalRegions.contains($0) })
-                }
-                if isTraditional {
-                    if let hant = canonicalMap["zh-hant"] { return hant }
-                    if let hans = canonicalMap["zh-hans"] { return hans }
-                } else {
-                    if let hans = canonicalMap["zh-hans"] { return hans }
-                    if let hant = canonicalMap["zh-hant"] { return hant }
-                }
-                if let exactZh = canonicalMap["zh"] { return exactZh }
-                continue
-            }
-
-            let joined = subtags.joined(separator: "-")
-            if let exact = canonicalMap[joined] {
-                return exact
-            }
-            if let base = canonicalMap[primary] {
-                return base
+            if let matched = resolveCandidate(preferred, canonicalMap: canonicalMap) {
+                return matched
             }
         }
 
@@ -64,12 +56,28 @@ public enum LocaleResolver {
         return nonBaseOrdered.first ?? "en"
     }
 
-    /// Resolves the localized sub-bundle (`.lproj`) inside `baseBundle` for `preferredLanguages`.
+    /// Resolves the best matching localization identifier from `availableLocalizations`
+    /// for the ordered `preferredLanguages` list when no host UI language override is set.
+    public static func resolveLocalization(
+        preferredLanguages: [String],
+        availableLocalizations: [String]
+    ) -> String {
+        resolveLocalization(
+            hostUiLang: nil,
+            preferredLanguages: preferredLanguages,
+            availableLocalizations: availableLocalizations
+        )
+    }
+
+    /// Resolves the localized sub-bundle (`.lproj`) inside `baseBundle` for the optional
+    /// synced desktop `hostUiLang` and device `preferredLanguages`.
     public static func localizedBundle(
         baseBundle: Bundle,
+        hostUiLang: String? = nil,
         preferredLanguages: [String] = Locale.preferredLanguages
     ) -> Bundle {
         let localization = resolveLocalization(
+            hostUiLang: hostUiLang,
             preferredLanguages: preferredLanguages,
             availableLocalizations: baseBundle.localizations
         )
@@ -78,6 +86,29 @@ public enum LocaleResolver {
             return subBundle
         }
         return baseBundle
+    }
+
+    private static func resolveCandidate(
+        _ raw: String,
+        canonicalMap: [String: String]
+    ) -> String? {
+        let subtags = splitSubtags(raw)
+        guard let primary = subtags.first else { return nil }
+
+        if primary == "zh" {
+            if let hans = canonicalMap["zh-hans"] { return hans }
+            if let exactZh = canonicalMap["zh"] { return exactZh }
+            return nil
+        }
+
+        let joined = subtags.joined(separator: "-")
+        if let exact = canonicalMap[joined] {
+            return exact
+        }
+        if let base = canonicalMap[primary] {
+            return base
+        }
+        return nil
     }
 
     private static func splitSubtags(_ raw: String) -> [String] {
