@@ -100,6 +100,11 @@ impl ExpertTier {
     pub fn is_pruned_dead(self) -> bool {
         self == Self::PrunedDead
     }
+
+    #[inline]
+    pub fn is_pinned_ram_offload(self) -> bool {
+        self == Self::PinnedRamCleanOffload
+    }
 }
 
 /// Exact `WeightCodec` enum matching `w4m_format.py`.
@@ -1746,6 +1751,106 @@ impl ActiveUnionPlan {
     }
 }
 
+/// Per-task 82-scalar (41 layers x {tau_l, beta_l}) router calibration table.
+/// Carried alongside `ActiveUnionPlan` without breaking existing workspace struct literals.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RouterCalibrationTable {
+    pub num_layers: usize,
+    pub task_router_temp: HashMap<TaskId, Vec<f32>>,
+    pub task_routed_scale: HashMap<TaskId, Vec<f32>>,
+}
+
+impl RouterCalibrationTable {
+    pub fn is_empty(&self) -> bool {
+        self.task_router_temp.is_empty() && self.task_routed_scale.is_empty()
+    }
+
+    /// Build a validated calibration table from loaded `TaskMaskTable` entries.
+    pub fn from_tables(tables: &[TaskMaskTable]) -> Result<Self> {
+        let num_layers = tables.first().map(|t| t.num_layers).unwrap_or(NUM_TOTAL_MOE_LAYERS);
+        let mut task_router_temp = HashMap::new();
+        let mut task_routed_scale = HashMap::new();
+        for t in tables {
+            if let Some(ref temps) = t.layer_router_temp {
+                if temps.len() != num_layers {
+                    bail!(
+                        "task '{}' layer_router_temp len {} != num_layers {num_layers}",
+                        t.task_id.0,
+                        temps.len()
+                    );
+                }
+                if temps.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                    bail!("task '{}' has non-positive or non-finite layer_router_temp", t.task_id.0);
+                }
+                task_router_temp.insert(t.task_id.clone(), temps.clone());
+            }
+            if let Some(ref scales) = t.layer_routed_scale {
+                if scales.len() != num_layers {
+                    bail!(
+                        "task '{}' layer_routed_scale len {} != num_layers {num_layers}",
+                        t.task_id.0,
+                        scales.len()
+                    );
+                }
+                if scales.iter().any(|&v| !v.is_finite()) {
+                    bail!("task '{}' has non-finite layer_routed_scale", t.task_id.0);
+                }
+                task_routed_scale.insert(t.task_id.clone(), scales.clone());
+            }
+        }
+        Ok(Self {
+            num_layers,
+            task_router_temp,
+            task_routed_scale,
+        })
+    }
+
+    /// Parse optional default per-layer `(layer_router_temp, layer_routed_scale)` embedded in
+    /// `.w4m` v2 `config_json["w4m_v2_three_tier"]`, applying them across all tasks in `plan`.
+    pub fn from_w4m_for_plan(w4m: &W4mFile, plan: &ActiveUnionPlan) -> Result<Option<Self>> {
+        let Some(meta) = w4m.config_json.get("w4m_v2_three_tier") else {
+            return Ok(None);
+        };
+        let num_layers = plan.num_layers();
+        let parse_vec = |key: &str, require_pos: bool| -> Result<Option<Vec<f32>>> {
+            let Some(arr) = meta.get(key).and_then(|v| v.as_array()) else {
+                return Ok(None);
+            };
+            if arr.len() != num_layers {
+                bail!("w4m_v2_three_tier.{key} len {} != num_layers {num_layers}", arr.len());
+            }
+            let mut out = Vec::with_capacity(num_layers);
+            for (i, v) in arr.iter().enumerate() {
+                let f = v.as_f64().with_context(|| format!("{key}[{i}] not numeric"))? as f32;
+                if !f.is_finite() || (require_pos && f <= 0.0) {
+                    bail!("invalid {key}[{i}] = {f}");
+                }
+                out.push(f);
+            }
+            Ok(Some(out))
+        };
+        let temps = parse_vec("layer_router_temp", true)?;
+        let scales = parse_vec("layer_routed_scale", false)?;
+        if temps.is_none() && scales.is_none() {
+            return Ok(None);
+        }
+        let mut cal = Self {
+            num_layers,
+            task_router_temp: HashMap::new(),
+            task_routed_scale: HashMap::new(),
+        };
+        for tid in plan.task_bitmasks.keys() {
+            if let Some(ref t) = temps {
+                cal.task_router_temp.insert(tid.clone(), t.clone());
+            }
+            if let Some(ref s) = scales {
+                cal.task_routed_scale.insert(tid.clone(), s.clone());
+            }
+        }
+        Ok(Some(cal))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exact uint64 PLE 2-gram / 3-gram 16-head hashing (matches w4m_format.py)
 // ---------------------------------------------------------------------------
@@ -2513,6 +2618,10 @@ with open(out, "wb") as f:
         file_bytes
     }
 
+    pub(crate) fn build_synthetic_three_tier_w4m_bytes_inner() -> Result<Vec<u8>> {
+        Ok(build_synthetic_w4m_bytes(W4M_FORMAT_VERSION, true))
+    }
+
     #[test]
     fn w4m_v1_compat_and_v2_mixed_precision_three_tier_isolation() {
         let tmp = std::env::temp_dir().join("wife_infer_w4m_v1_v2_mix_test");
@@ -2597,6 +2706,21 @@ with open(out, "wb") as f:
         assert_eq!(ok_82.layer_router_temp.as_deref(), Some(&[1.15f32, 0.92][..]));
         assert_eq!(ok_82.layer_routed_scale.as_deref(), Some(&[1.05f32, 0.98][..]));
 
+        let cal = RouterCalibrationTable::from_tables(&[ok_82]).unwrap();
+        assert_eq!(
+            cal.task_router_temp.get(&TaskId("speech_ja".into())).map(Vec::as_slice),
+            Some(&[1.15f32, 0.92][..])
+        );
+        assert_eq!(
+            cal.task_routed_scale.get(&TaskId("speech_ja".into())).map(Vec::as_slice),
+            Some(&[1.05f32, 0.98][..])
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn build_synthetic_three_tier_w4m_bytes() -> Result<Vec<u8>> {
+    tests::build_synthetic_three_tier_w4m_bytes_inner()
 }

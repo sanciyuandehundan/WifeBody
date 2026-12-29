@@ -1172,6 +1172,43 @@ struct TaskMaskGpuTables {
     task_index_map: HashMap<String, usize>,
     d_task_masks: DeviceBuffer<u64>,
     d_router_bias: Option<DeviceBuffer<u16>>,
+    d_router_temp: Option<DeviceBuffer<f32>>,
+    d_routed_scale: Option<DeviceBuffer<f32>>,
+}
+
+/// Classify whether a layer's non-pruned experts are predominantly 3/4-bit (`HuffQ3`/`HuffQ4`/`MarlinW4`)
+/// rather than 5-bit (`HuffQ5MagSign`/`MarlinW5`). Ignores Tier-0 `PrunedDead` (`codec == 0`) slots.
+#[cfg(any(not(cpu_only), test))]
+pub(crate) fn classify_layer_is_q4_dominant(w4m: &W4mFile, layer_idx: usize) -> bool {
+    let n = w4m.header.num_experts as usize;
+    let mut q34 = 0usize;
+    let mut q5 = 0usize;
+    for e in 0..n {
+        if w4m.is_expert_pruned_dead(layer_idx, e) {
+            continue;
+        }
+        let Some(entry) = w4m.expert_entry(layer_idx, e) else {
+            continue;
+        };
+        match entry.codec {
+            0 => continue,
+            20 | 30 | 32 => q34 += 1,
+            21 | 31 => q5 += 1,
+            _ => {}
+        }
+    }
+    q34 > 0 && q34 >= q5
+}
+
+/// Exact double-buffered ProMoE staging VRAM bytes required when Tier-2 Pinned-RAM offload is active.
+#[cfg(any(not(cpu_only), test))]
+pub(crate) fn promoe_staging_budget_bytes(top_k: usize, strides: &[u32], has_offload: bool) -> usize {
+    if !has_offload || top_k == 0 {
+        return 0;
+    }
+    let max_stride = strides.iter().copied().max().unwrap_or(256) as usize;
+    let aligned = crate::w4m::align_up_usize(max_stride.max(256), 256);
+    2usize.saturating_mul(top_k).saturating_mul(aligned)
 }
 
 #[cfg(not(cpu_only))]
@@ -1374,6 +1411,7 @@ pub struct DeviceMtpStep {
 pub struct RegionalMtpVerifyRequest<'a> {
     pub tokens: [u32; 2],
     pub draft_probs: &'a [(u32, f32)],
+    pub draft_token_bytes: &'a [u8],
     pub task_name: &'a str,
     pub steer_enabled: bool,
     pub cvec_scales: [f32; 16],
@@ -1381,6 +1419,7 @@ pub struct RegionalMtpVerifyRequest<'a> {
     pub sampling: &'a crate::sampler::EnhancedSamplingConfig,
     pub history_prefix: &'a [u32],
     pub region: crate::sampler::DecodeFieldRegion,
+    pub region_tracker: Option<&'a crate::grammar::JsonFieldRegionTracker>,
 }
 
 #[cfg(not(cpu_only))]
@@ -1800,10 +1839,12 @@ pub struct Qwen4GpuRunner {
     // Optional 27L ViT
     pub vit_weights: Option<std::sync::Arc<Qwen4VitWeightsF32>>,
     pub vision_cache: crate::vision::VisionCache,
-    // Task masks & optional FP16 KL-distilled router bias on GPU: [num_tasks, num_total_moe_layers, ...]
+    // Task masks, optional FP16 KL-distilled router bias, and 82-scalar (tau_l, beta_l) calibration
     task_index_map: HashMap<String, usize>,
     d_task_masks: DeviceBuffer<u64>,
     d_router_bias: Option<DeviceBuffer<u16>>,
+    d_router_temp: Option<DeviceBuffer<f32>>,
+    d_routed_scale: Option<DeviceBuffer<f32>>,
     // Control vectors (.w4cv): [17, 16, hidden] FP16
     d_cvec_f16: Option<DeviceBuffer<u16>>,
     d_cvec_deltas: DeviceBuffer<f32>,
@@ -1844,6 +1885,8 @@ pub struct Qwen4GpuRunner {
     d_argmax_scratch: DeviceBuffer<u32>,
     d_projection_scratch: DeviceBuffer<f32>,
     d_sample_mask: DeviceBuffer<u64>,
+    d_latb_mask: DeviceBuffer<u64>,
+    h_latb_mask: UploadSlot<u64>,
     d_history_mask: DeviceBuffer<u64>,
     d_dry_ids: DeviceBuffer<i32>,
     d_dry_vals: DeviceBuffer<f32>,
@@ -2035,9 +2078,7 @@ impl Qwen4GpuRunner {
         let sh_down_w = Projection::load(w4m, &format!("{prefix}.mlp.shared_expert.down_proj.weight"))?;
         let sh_gate_inp = DeviceBuffer::from_slice(&decode_tensor_f32(w4m, &format!("{prefix}.mlp.shared_expert_gate.weight"))?)?;
         let slab_ptrs=DeviceBuffer::alloc(offsets.len())?;
-        let is_q4_layer = w4m
-            .expert_entry(layer_idx, 0)
-            .is_some_and(|e| e.codec == 20 || e.codec == 30);
+        let is_q4_layer = classify_layer_is_q4_dominant(w4m, layer_idx);
         Ok(GpuMoeWeights {
             gate_w,
             sh_gate_w,
@@ -2096,6 +2137,55 @@ impl Qwen4GpuRunner {
             raw_idx_k_tail: DeviceBuffer::from_slice(&vec![0.0f32; cfg.qsa_compress_ratio * cfg.qsa_idx_dim + 3])?,
             pooled_k: IndexKeys::Isolated(VmmPool::reserve(0, max_pooled * std::mem::size_of::<u16>())?),
         })
+    }
+
+    fn build_gpu_router_calibration(
+        task_index_map: &HashMap<String, usize>,
+        num_total_layers: usize,
+        cal: &crate::w4m::RouterCalibrationTable,
+    ) -> Result<(Option<DeviceBuffer<f32>>, Option<DeviceBuffer<f32>>)> {
+        if cal.is_empty() || task_index_map.is_empty() {
+            return Ok((None, None));
+        }
+        let n_tasks = task_index_map.len();
+        let total = n_tasks * num_total_layers;
+        let d_temp = if !cal.task_router_temp.is_empty() {
+            let mut flat = vec![1.0f32; total];
+            for (name, &idx) in task_index_map {
+                let tid = crate::w4m::TaskId(name.clone());
+                if let Some(vals) = cal.task_router_temp.get(&tid) {
+                    if vals.len() != num_total_layers {
+                        bail!(
+                            "router_temp len {} != num_total_layers {num_total_layers} for task '{name}'",
+                            vals.len()
+                        );
+                    }
+                    flat[idx * num_total_layers..(idx + 1) * num_total_layers].copy_from_slice(vals);
+                }
+            }
+            Some(DeviceBuffer::from_slice(&flat)?)
+        } else {
+            None
+        };
+        let d_scale = if !cal.task_routed_scale.is_empty() {
+            let mut flat = vec![1.0f32; total];
+            for (name, &idx) in task_index_map {
+                let tid = crate::w4m::TaskId(name.clone());
+                if let Some(vals) = cal.task_routed_scale.get(&tid) {
+                    if vals.len() != num_total_layers {
+                        bail!(
+                            "routed_scale len {} != num_total_layers {num_total_layers} for task '{name}'",
+                            vals.len()
+                        );
+                    }
+                    flat[idx * num_total_layers..(idx + 1) * num_total_layers].copy_from_slice(vals);
+                }
+            }
+            Some(DeviceBuffer::from_slice(&flat)?)
+        } else {
+            None
+        };
+        Ok((d_temp, d_scale))
     }
 
     fn build_gpu_task_tables(
@@ -2381,9 +2471,15 @@ impl Qwen4GpuRunner {
                 (None, None, None, None, None, None)
             };
 
-        // Flatten task masks & optional FP16 router_bias onto GPU
+        // Flatten task masks, optional FP16 router_bias, and optional 82-scalar (tau_l, beta_l) onto GPU
         let (task_index_map, d_task_masks, d_router_bias) =
             Self::build_gpu_task_tables(union_plan, cfg.num_experts)?;
+        let (d_router_temp, d_routed_scale) =
+            if let Some(cal) = crate::w4m::RouterCalibrationTable::from_w4m_for_plan(w4m, union_plan)? {
+                Self::build_gpu_router_calibration(&task_index_map, union_plan.num_layers(), &cal)?
+            } else {
+                (None, None)
+            };
 
         // Optional .w4cv control vector table
         let cvec_layers = cfg.cvec_end_inclusive - cfg.cvec_start_layer + 1;
@@ -2426,6 +2522,8 @@ impl Qwen4GpuRunner {
         let d_argmax_scratch = DeviceBuffer::<u32>::alloc(512)?;
         let telemetry = telemetry::TelemetryBuffer::new(cfg.vocab_size)?;
         let d_sample_mask = DeviceBuffer::<u64>::alloc((cfg.vocab_size + 63) / 64)?;
+        let d_latb_mask = DeviceBuffer::<u64>::alloc((cfg.vocab_size + 63) / 64)?;
+        let h_latb_mask = UploadSlot::new(d_latb_mask.len())?;
         let d_history_mask = DeviceBuffer::<u64>::alloc((cfg.vocab_size + 63) / 64)?;
         let d_dry_ids = DeviceBuffer::<i32>::alloc(256)?;
         let d_dry_vals = DeviceBuffer::<f32>::alloc(256)?;
@@ -2508,22 +2606,42 @@ impl Qwen4GpuRunner {
             .iter()
             .map(|&s| (s as usize) * GAME_LRU_SLOTS)
             .sum();
+        let has_three_tier_offload = w4m
+            .three_tier_plan
+            .as_ref()
+            .is_some_and(|p| p.pinned_ram_offload_masks.iter().any(|m| *m != [0u64; 4]));
+        let promoe_staging_bytes = promoe_staging_budget_bytes(
+            cfg.top_k,
+            &w4m.layer_max_slab_bytes[..cfg.num_layers],
+            has_three_tier_offload || game_plan.is_none(),
+        );
         let (free_after_dense, total_vram) = VmmPool::query_vram_info()?;
         let local = crate::vram_guard::query_dxgi_video_memory_info();
-        let daily_expert_budget = daily_residency(free_after_dense, 0, local).saturating_sub(daily_init_kv_bytes);
+        let daily_expert_budget = daily_residency(free_after_dense, 0, local)
+            .saturating_sub(daily_init_kv_bytes)
+            .saturating_sub(if has_three_tier_offload { promoe_staging_bytes } else { 0 });
         let game_min_free = game_min_free_bytes(total_vram);
         let game_expert_budget = free_after_dense
             .saturating_sub(game_init_kv_bytes)
             .saturating_sub(game_lru_bytes)
+            .saturating_sub(promoe_staging_bytes)
             .saturating_sub(game_min_free);
         let mut layout = Self::expert_layout_tiered(w4m, union_plan, game_plan, daily_expert_budget, game_expert_budget)?;
         let inactive_task_tables = if layout.game_nested_active {
             let gp = game_plan.expect("game_nested_active implies game_plan is Some");
             let (g_tasks, g_masks, g_bias) = Self::build_gpu_task_tables(gp, cfg.num_experts)?;
+            let (g_temp, g_scale) =
+                if let Some(cal) = crate::w4m::RouterCalibrationTable::from_w4m_for_plan(w4m, gp)? {
+                    Self::build_gpu_router_calibration(&g_tasks, gp.num_layers(), &cal)?
+                } else {
+                    (None, None)
+                };
             Some(TaskMaskGpuTables {
                 task_index_map: g_tasks,
                 d_task_masks: g_masks,
                 d_router_bias: g_bias,
+                d_router_temp: g_temp,
+                d_routed_scale: g_scale,
             })
         } else {
             None
@@ -2654,6 +2772,8 @@ impl Qwen4GpuRunner {
             task_index_map,
             d_task_masks,
             d_router_bias,
+            d_router_temp,
+            d_routed_scale,
             d_cvec_f16,
             d_cvec_deltas,
             adapters,
@@ -2690,6 +2810,8 @@ impl Qwen4GpuRunner {
             d_projection_scratch,
             telemetry,
             d_sample_mask,
+            d_latb_mask,
+            h_latb_mask,
             d_history_mask,
             d_dry_ids,
             d_dry_vals,
@@ -2752,6 +2874,7 @@ impl Qwen4GpuRunner {
             runner.set_game(true)?;
         } else {
             runner.refresh_tables()?;
+            runner.bind_promoe_offload_if_needed()?;
             // The complete hot set is resident. Queue unpack on the same
             // stream while the host finishes the independent vision load.
             if runner.supports_tc_prefill() {
@@ -2782,7 +2905,9 @@ impl Qwen4GpuRunner {
         let mut aligned_lens = vec![vec![0usize; n]; total_layers];
         let mut mirror_aligned_lens = vec![vec![0usize; n]; total_layers];
         let mut ranked: Vec<Vec<(usize, usize, usize)>> = Vec::with_capacity(total_layers);
+        let mut pinned_only_tier2: Vec<Vec<(usize, usize)>> = vec![Vec::new(); total_layers];
         let mut total_union_experts = 0usize;
+        let ttp = file.three_tier_plan();
 
         for l in 0..total_layers {
             let mut row = Vec::new();
@@ -2804,7 +2929,16 @@ impl Qwen4GpuRunner {
                 };
                 aligned_lens[l][e] = flen;
                 mirror_aligned_lens[l][e] = mlen;
-                row.push((e, flen, mlen));
+                // Strict three-tier discipline: Tier-2 Pinned-RAM clean offload experts MUST stay
+                // in Pinned Host RAM ONLY (never greedily unpacked into VRAM offsets).
+                if ttp
+                    .and_then(|p| p.tier_of(l, e))
+                    .is_some_and(crate::w4m::ExpertTier::is_pinned_ram_offload)
+                {
+                    pinned_only_tier2[l].push((e, mlen));
+                } else {
+                    row.push((e, flen, mlen));
+                }
             }
             for (task, mask) in &plan.task_bitmasks {
                 let active = (0..n).filter(|e| mask[l][e / 64] & (1u64 << (e % 64)) != 0);
@@ -3039,9 +3173,16 @@ impl Qwen4GpuRunner {
         );
         let daily_hot_bytes = vram_cursor;
 
-        // Tier 2: Remaining cold union experts stay compressed in Pinned Host RAM only!
+        // Tier 2: Remaining cold union experts and explicit Tier-2 clean offload experts
+        // stay compressed in Pinned Host RAM ONLY (offsets[l][e] == None).
         for l in 0..total_layers {
             for &(e, _flen, mlen) in &ranked[l] {
+                if mirror_offsets[l][e].is_none() {
+                    mirror_offsets[l][e] = Some(mir_cursor);
+                    mir_cursor += mlen;
+                }
+            }
+            for &(e, mlen) in &pinned_only_tier2[l] {
                 if mirror_offsets[l][e].is_none() {
                     mirror_offsets[l][e] = Some(mir_cursor);
                     mir_cursor += mlen;
@@ -3471,11 +3612,18 @@ impl Qwen4GpuRunner {
         }
         debug_assert_eq!(offset, bytes);
         self.promoe_planner.clear_banks();
-        self.promoe_offload = Some(crate::dma_pipeline::ProMoECleanOffloadEngine::new(
-            self.cfg.top_k,
-            max_stride,
-            promoe_bindings,
-        )?);
+        let has_tier2_offload = promoe_bindings
+            .iter()
+            .any(|b| b.clean_offload_allowed != [0u64; 4]);
+        self.promoe_offload = if has_tier2_offload {
+            Some(crate::dma_pipeline::ProMoECleanOffloadEngine::new(
+                self.cfg.top_k,
+                max_stride,
+                promoe_bindings,
+            )?)
+        } else {
+            None
+        };
         self.game_cache = Some(GameCache {
             feeder: crate::dma_pipeline::DmaFeeder::start(0, depth, bindings)?,
             _lru: lru,
@@ -3629,6 +3777,15 @@ impl Qwen4GpuRunner {
             .iter()
             .map(|&s| (s as usize) * self.game_lru_slots)
             .sum();
+        let has_three_tier_offload = file
+            .three_tier_plan
+            .as_ref()
+            .is_some_and(|p| p.pinned_ram_offload_masks.iter().any(|m| *m != [0u64; 4]));
+        let promoe_bytes = promoe_staging_budget_bytes(
+            self.cfg.top_k,
+            &self.strides[..self.cfg.num_layers],
+            has_three_tier_offload || game_plan.is_none(),
+        );
         let game_init_kv_bytes = crate::vmm::align_up_chunk(
             self.cfg.max_seq_len.min(GAME_INITIAL_KV_TOKENS) * self.row_bytes,
             self.memory.kv_pool.granularity(),
@@ -3639,15 +3796,30 @@ impl Qwen4GpuRunner {
             .saturating_add(kv_mapped)
             .saturating_sub(game_init_kv_bytes)
             .saturating_sub(game_lru_bytes)
+            .saturating_sub(promoe_bytes)
             .saturating_sub(game_min_free);
         let mut layout = Self::expert_layout_tiered(file, plan, game_plan, daily_budget, game_budget)?;
+        let (daily_temp, daily_scale) =
+            if let Some(cal) = crate::w4m::RouterCalibrationTable::from_w4m_for_plan(file, plan)? {
+                Self::build_gpu_router_calibration(&tasks, plan.num_layers(), &cal)?
+            } else {
+                (None, None)
+            };
         let new_inactive_tables = if layout.game_nested_active {
             let gp = game_plan.expect("game_nested_active implies game_plan is Some");
             let (gt, gm, gb) = Self::build_gpu_task_tables(gp, self.cfg.num_experts)?;
+            let (gtemp, gscale) =
+                if let Some(cal) = crate::w4m::RouterCalibrationTable::from_w4m_for_plan(file, gp)? {
+                    Self::build_gpu_router_calibration(&gt, gp.num_layers(), &cal)?
+                } else {
+                    (None, None)
+                };
             Some(TaskMaskGpuTables {
                 task_index_map: gt,
                 d_task_masks: gm,
                 d_router_bias: gb,
+                d_router_temp: gtemp,
+                d_routed_scale: gscale,
             })
         } else {
             None
@@ -3817,6 +3989,7 @@ impl Qwen4GpuRunner {
             }
         }
         self.poisoned = None;
+        self.three_tier_plan = file.three_tier_plan.clone();
         self.game_nested_plan_active = next_nested;
         self.game_nested_resident = new_nested_resident;
         if new_nested_resident {
@@ -3824,16 +3997,25 @@ impl Qwen4GpuRunner {
             self.task_index_map = g_tbl.task_index_map;
             self.d_task_masks = g_tbl.d_task_masks;
             self.d_router_bias = g_tbl.d_router_bias;
+            self.d_router_temp = g_tbl.d_router_temp;
+            self.d_routed_scale = g_tbl.d_routed_scale;
             self.inactive_task_tables = Some(TaskMaskGpuTables {
                 task_index_map: tasks,
                 d_task_masks: masks,
                 d_router_bias: bias,
+                d_router_temp: daily_temp,
+                d_routed_scale: daily_scale,
             });
         } else {
             self.task_index_map = tasks;
             self.d_task_masks = masks;
             self.d_router_bias = bias;
+            self.d_router_temp = daily_temp;
+            self.d_routed_scale = daily_scale;
             self.inactive_task_tables = new_inactive_tables;
+        }
+        if !self.game {
+            self.bind_promoe_offload_if_needed()?;
         }
         self.adapters = adapters;
         self.lora_ranks = ranks;
@@ -3880,8 +4062,14 @@ impl Qwen4GpuRunner {
 
     pub fn tier_residency(&self) -> crate::vram_guard::TierResidency {
         let (daily_kv, game_kv) = self.tier_kv_sizes();
+        let promoe_bytes = self
+            .promoe_offload
+            .as_ref()
+            .map_or(0, crate::dma_pipeline::ProMoECleanOffloadEngine::staging_vram_bytes);
         crate::vram_guard::TierResidency {
-            mapped_bytes: self.memory.expert_pool.mapped_bytes() + self.memory.kv_pool.mapped_bytes(),
+            mapped_bytes: self.memory.expert_pool.mapped_bytes()
+                + self.memory.kv_pool.mapped_bytes()
+                + promoe_bytes,
             daily_bytes: self.daily_hot_bytes.saturating_add(daily_kv),
             game_bytes: self.game_hot_bytes.saturating_add(game_kv),
             in_game: self.game,
@@ -3980,7 +4168,13 @@ impl Qwen4GpuRunner {
                     .iter()
                     .map(|&s| (s as usize) * self.game_lru_slots)
                     .sum();
-                let free_if_zero_exp = free_if_zero_exp_no_lru.saturating_sub(lru_bytes);
+                let promoe_bytes = promoe_staging_budget_bytes(
+                    self.cfg.top_k,
+                    &self.strides[..self.cfg.num_layers],
+                    true,
+                );
+                let extra_game_bytes = lru_bytes.saturating_add(promoe_bytes);
+                let free_if_zero_exp = free_if_zero_exp_no_lru.saturating_sub(extra_game_bytes);
                 let min_free = game_min_free_bytes(total_vram);
                 let max_keep = free_if_zero_exp.saturating_sub(min_free);
                 let mut target_hot = max_keep.min(self.game_hot_bytes).min(cur_exp) / exp_gran * exp_gran;
@@ -3993,8 +4187,8 @@ impl Qwen4GpuRunner {
                 self.memory.transition_daily_to_game_kv_only(
                     target_hot, game_kv_bytes, self.seq_pos, cap, self.row_bytes,
                 )?;
-                // Closed-loop WDDM guard: ensure free VRAM leaves headroom for Game LRU + live game reserve.
-                let min_free_before_lru = game_min_free_bytes(total_vram) + lru_bytes;
+                // Closed-loop WDDM guard: ensure free VRAM leaves headroom for Game LRU + ProMoE staging + live game reserve.
+                let min_free_before_lru = game_min_free_bytes(total_vram).saturating_add(extra_game_bytes);
                 for _ in 0..3 {
                     let (free_chk, _total_chk) = VmmPool::query_vram_info()?;
                     if free_chk >= min_free_before_lru || target_hot == 0 {
@@ -4070,6 +4264,7 @@ impl Qwen4GpuRunner {
             }
             self.ensure_snap_buffers()?;
             self.refresh_tables()?;
+            self.bind_promoe_offload_if_needed()?;
         }
         Ok(())
     }
@@ -4078,13 +4273,104 @@ impl Qwen4GpuRunner {
         self.game && self.game_nested_plan_active
     }
 
+    /// Bind `ProMoECleanOffloadEngine` in Daily mode when a `.w4m` v2 three-tier artifact contains
+    /// Tier-2 Pinned-RAM-only clean offload experts (`offsets[l][e] == None` and `mirror_offsets[l][e] == Some`).
+    fn bind_promoe_offload_if_needed(&mut self) -> Result<()> {
+        let Some(ref plan) = self.three_tier_plan else {
+            return Ok(());
+        };
+        if self.promoe_offload.is_some() {
+            return Ok(());
+        }
+        let host = self.host_expert_mirror.host_ptr() as usize;
+        let n = self.cfg.num_experts;
+        let depth = self.blocks.len();
+        let mut promoe_bindings = Vec::with_capacity(depth);
+        let mut max_stride = 256usize;
+        let mut has_tier2 = false;
+        for (l, block) in self.blocks.iter().enumerate() {
+            max_stride = max_stride.max(self.strides[l] as usize);
+            let mut pinned = vec![0usize; n];
+            let mut clean_offload_allowed = [0u64; 4];
+            for e in 0..n {
+                if block.moe.offsets[e].is_some_and(|off| {
+                    off.saturating_add(self.aligned_lens[l][e]) <= self.active_hot_bytes
+                }) {
+                    continue;
+                }
+                if plan
+                    .tier_of(l, e)
+                    .is_some_and(crate::w4m::ExpertTier::is_pinned_ram_offload)
+                {
+                    if let Some(moff) = self.mirror_offsets[l][e] {
+                        pinned[e] = host + moff;
+                        let w = e >> 6;
+                        if w < 4 {
+                            clean_offload_allowed[w] |= 1u64 << (e & 63);
+                            has_tier2 = true;
+                        }
+                    }
+                }
+            }
+            let lens = self.slab_sizes[l * n..(l + 1) * n].to_vec();
+            promoe_bindings.push(crate::dma_pipeline::ProMoELayerOffloadBinding {
+                pinned_host_ptrs: pinned,
+                slab_byte_lens: lens,
+                clean_offload_allowed,
+            });
+        }
+        if has_tier2 {
+            self.promoe_planner.clear_banks();
+            self.promoe_offload = Some(crate::dma_pipeline::ProMoECleanOffloadEngine::new(
+                self.cfg.top_k,
+                max_stride,
+                promoe_bindings,
+            )?);
+        }
+        Ok(())
+    }
+
     fn swap_task_tables(&mut self) {
         if let Some(mut inactive) = self.inactive_task_tables.take() {
             std::mem::swap(&mut self.task_index_map, &mut inactive.task_index_map);
             std::mem::swap(&mut self.d_task_masks, &mut inactive.d_task_masks);
             std::mem::swap(&mut self.d_router_bias, &mut inactive.d_router_bias);
+            std::mem::swap(&mut self.d_router_temp, &mut inactive.d_router_temp);
+            std::mem::swap(&mut self.d_routed_scale, &mut inactive.d_routed_scale);
             self.inactive_task_tables = Some(inactive);
         }
+    }
+
+    /// Install per-task 82-scalar `(layer_router_temp, layer_routed_scale)` calibration onto the
+    /// live GPU router without requiring any CUDA Graph recapture (`Qwen4StepParams` carries pointers).
+    pub fn set_router_calibration(&mut self, cal: &crate::w4m::RouterCalibrationTable) -> Result<()> {
+        self.check_not_poisoned()?;
+        let (d_temp, d_scale) =
+            Self::build_gpu_router_calibration(&self.task_index_map, self.task_mask_layers(), cal)?;
+        self.stream.sync()?;
+        self.d_router_temp = d_temp;
+        self.d_routed_scale = d_scale;
+        Ok(())
+    }
+
+    /// Install per-task 82-scalar `(layer_router_temp, layer_routed_scale)` onto the inactive
+    /// nested Game task tables so `set_game(true)` activates them atomically.
+    pub fn set_game_router_calibration(
+        &mut self,
+        cal: &crate::w4m::RouterCalibrationTable,
+    ) -> Result<()> {
+        self.check_not_poisoned()?;
+        let Some(ref mut inactive) = self.inactive_task_tables else {
+            bail!("no inactive nested game task tables loaded");
+        };
+        let tasks = inactive.task_index_map.len().max(1);
+        let layers = (inactive.d_task_masks.len() / (tasks * 4)).max(1);
+        let (d_temp, d_scale) =
+            Self::build_gpu_router_calibration(&inactive.task_index_map, layers, cal)?;
+        self.stream.sync()?;
+        inactive.d_router_temp = d_temp;
+        inactive.d_routed_scale = d_scale;
+        Ok(())
     }
 
     pub fn router_bias_bytes(&self) -> usize {
@@ -4130,27 +4416,30 @@ impl Qwen4GpuRunner {
     }
 
     /// Use `blk.40` MTP draft lookahead expert predictions to asynchronously prefetch
-    /// Tier-2 clean Pinned-RAM slabs into the standby double-buffer staging bank.
+    /// Tier-2 clean Pinned-RAM slabs into monotonic free slots of the standby staging bank.
     /// Hard-enforces Tier-0 (`PrunedDead`) exclusion.
     pub fn prefetch_mtp_tier2_experts(
         &mut self,
         layer: usize,
         predicted_experts: &[i32],
-    ) -> Result<Vec<u16>> {
+    ) -> Result<Vec<crate::dma_pipeline::StagedExpertSlot>> {
         let Some(ref plan) = self.three_tier_plan else {
             return Ok(Vec::new());
         };
-        let issued = self
+        let staged = self
             .promoe_planner
             .enqueue_mtp_lookahead(layer, predicted_experts, plan)?;
-        if !issued.is_empty() {
+        if !staged.is_empty() {
             if let Some(ref mut offload) = self.promoe_offload {
-                let bank = self.promoe_planner.standby_bank();
-                let slots: Vec<(usize, u16)> = issued.iter().copied().enumerate().collect();
-                let _ = offload.submit_tier2_async_h2d(layer, bank, &slots)?;
+                let bank = staged[0].bank;
+                let pairs: Vec<(usize, u16)> = staged
+                    .iter()
+                    .map(|s| (s.staging_slot, s.expert_id))
+                    .collect();
+                let _ = offload.submit_tier2_async_h2d(layer, bank, &pairs)?;
             }
         }
-        Ok(issued)
+        Ok(staged)
     }
 
     pub fn promoe_overlap_stats(&self) -> crate::dma_pipeline::ProMoEOverlapStats {
@@ -4231,6 +4520,8 @@ impl Qwen4GpuRunner {
         self.task_index_map = tasks;
         self.d_task_masks = masks;
         self.d_router_bias = bias;
+        self.d_router_temp = None;
+        self.d_routed_scale = None;
         Ok(())
     }
 
@@ -4916,12 +5207,10 @@ impl Qwen4GpuRunner {
         Ok(())
     }
 
-    fn enqueue_trunk_forward(&self, m: i32, project_logits: bool) -> Result<()> {
+    fn enqueue_trunk_prefix(&self, m: i32) -> Result<()> {
         let c = &self.cfg;
         let hc = c.hc_count as i32;
         let d = c.hidden_size as i32;
-        let lr = c.hc_lr as i32;
-        let inter = c.moe_intermediate as i32;
         let cvec_layers = (c.cvec_end_inclusive - c.cvec_start_layer + 1) as i32;
 
         // 0. Embed lookup + broadcast across HC streams
@@ -4975,9 +5264,790 @@ impl Qwen4GpuRunner {
                 "ple_dequant_graph",
             )?;
         }
+        Ok(())
+    }
 
-        let mut pending_combine_steer: Option<*const f32> = None;
-        let mut has_pending_combine = false;
+    fn enqueue_layer_pre_moe(
+        &self,
+        l: usize,
+        m: i32,
+        use_m2_snap: bool,
+        pending_combine: &mut Option<*const f32>,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let hc = c.hc_count as i32;
+        let d = c.hidden_size as i32;
+        let lr = c.hc_lr as i32;
+        let blk = &self.blocks[l];
+
+        if l == c.ple_layer_idx {
+            if let (Some(pw), Some(ph)) = (&self.ple_weights, &self.ple_conv_hist) {
+                if let Some(prev_steer) = pending_combine.take() {
+                    check_rt(
+                        unsafe {
+                            qwen4_hc_combine_steer_step_f32(
+                                self.d_res_hc.as_ptr() as *mut f32,
+                                self.d_block_out.as_ptr(),
+                                self.d_inject.as_ptr(),
+                                prev_steer,
+                                self.d_step_params.as_ptr(),
+                                m, hc, d, self.stream.raw(),
+                            )
+                        },
+                        "pre_ple_hc_combine",
+                    )?;
+                }
+                let (wk_p, wk_q6) = pw.w_key.raw_ptr_and_q6();
+                let (wv_p, wv_q6) = pw.w_value.raw_ptr_and_q6();
+                if use_m2_snap {
+                    let snap_ph = self.d_snap_ple_hist.as_ref().map_or(std::ptr::null_mut(), |p| p.as_ptr() as *mut f32);
+                    check_rt(
+                        unsafe {
+                            qwen4_ple_layer1_q6k_ws_m2_snap(
+                                self.d_res_hc.as_ptr(),
+                                self.d_ple_emb.as_ptr(),
+                                wk_p, wk_q6,
+                                wv_p, wv_q6,
+                                pw.norm_key.as_ptr(),
+                                pw.norm_query.as_ptr(),
+                                pw.norm_conv.as_ptr(),
+                                pw.conv1d_w.as_ptr(),
+                                ph.as_ptr() as *mut f32,
+                                snap_ph,
+                                self.d_ple_res_tmp.as_ptr() as *mut f32,
+                                std::ptr::null_mut(),
+                                self.d_ws_ple_gated.as_ptr() as *mut f32,
+                                self.d_ws_ple_normed.as_ptr() as *mut f32,
+                                self.d_mixed.as_ptr() as *mut f32,
+                                hc,
+                                d,
+                                (c.ple_head_dim*c.ple_n_heads) as i32,
+                                c.ple_dilation as i32,
+                                c.eps,
+                                self.stream.raw(),
+                            )
+                        },
+                        "ple_layer1_m2_snap",
+                    )?;
+                } else {
+                    check_rt(
+                        unsafe {
+                            qwen4_ple_layer1_q6k_ws(
+                                self.d_res_hc.as_ptr(),
+                                self.d_ple_emb.as_ptr(),
+                                wk_p, wk_q6,
+                                wv_p, wv_q6,
+                                pw.norm_key.as_ptr(),
+                                pw.norm_query.as_ptr(),
+                                pw.norm_conv.as_ptr(),
+                                pw.conv1d_w.as_ptr(),
+                                ph.as_ptr() as *mut f32,
+                                self.d_ple_res_tmp.as_ptr() as *mut f32,
+                                std::ptr::null_mut(),
+                                self.d_ws_ple_gated.as_ptr() as *mut f32,
+                                self.d_ws_ple_normed.as_ptr() as *mut f32,
+                                self.d_mixed.as_ptr() as *mut f32,
+                                m,
+                                hc,
+                                d,
+                                (c.ple_head_dim*c.ple_n_heads) as i32,
+                                c.ple_dilation as i32,
+                                c.eps,
+                                self.stream.raw(),
+                            )
+                        },
+                        "ple_layer1",
+                    )?;
+                }
+                check_rt(
+                    unsafe {
+                        crate::cuda_ffi::qwen4_copy_f32(
+                            self.d_ple_res_tmp.as_ptr(),
+                            self.d_res_hc.as_ptr() as *mut f32,
+                            m * hc * d,
+                            self.stream.raw(),
+                        )
+                    },
+                    "ple_copy",
+                )?;
+            }
+        }
+
+        // Fused (prev mlp_combine_steer) + Attention / GDN HC pre-mix (Q6_K __dp4a + FP16 w_inject!)
+        let (awd_p, awd_q6) = blk.attn_hc.w_down.raw_ptr_and_q6();
+        let (awu_p, awu_q6) = blk.attn_hc.w_up.raw_ptr_and_q6();
+        let prev_steer_opt = pending_combine.take();
+        let prev_bo = if prev_steer_opt.is_some() { self.d_block_out.as_ptr() } else { std::ptr::null() };
+        let prev_inj = if prev_steer_opt.is_some() { self.d_inject.as_ptr() } else { std::ptr::null() };
+        let prev_st = prev_steer_opt.unwrap_or(std::ptr::null());
+        check_rt(
+            unsafe {
+                qwen4_hc_combine_and_pre_mix_q6k_q8_ws(
+                    self.d_res_hc.as_ptr() as *mut f32,
+                    prev_bo,
+                    prev_inj,
+                    prev_st,
+                    self.d_step_params.as_ptr().cast(),
+                    blk.attn_hc.hc_norm.as_ptr(),
+                    awd_p, awd_q6,
+                    awu_p, awu_q6,
+                    blk.attn_hc.w_inject_f16.as_ref().unwrap().as_ptr(),
+                    self.d_mixed.as_ptr() as *mut f32,
+                    self.d_inject.as_ptr() as *mut f32,
+                    self.d_ws_hc_xn.as_ptr() as *mut f32,
+                    self.d_hc_xn_q8.as_ptr() as *mut std::ffi::c_void,
+                    self.d_ws_hc_lo.as_ptr() as *mut f32,
+                    std::ptr::null_mut(),
+                    m,
+                    hc,
+                    d,
+                    lr,
+                    c.eps,
+                    self.stream.raw(),
+                )
+            },
+            "attn_hc_pre_mix",
+        )?;
+
+        match &blk.attn {
+            GpuAttnLayer::Gdn(g) => {
+                let si = self.gdn_layer_to_state_idx[l].unwrap();
+                let gdn_v_dim = (c.gdn_nv * c.gdn_d) as i32;
+                let gdn_c_dim = (2 * c.gdn_nk + c.gdn_nv) as i32 * c.gdn_d as i32;
+                let no_lora = self.projection(&g.w_qkv).count == 0
+                    && self.projection(&g.w_z).count == 0
+                    && self.projection(&g.w_a).count == 0
+                    && self.projection(&g.w_b).count == 0
+                    && self.projection(&g.w_out).count == 0;
+                if no_lora && (d & 255) == 0 && c.gdn_d == 128 {
+                    let (qkv_p, qkv_q6) = g.w_qkv.matrix.raw_ptr_and_q6();
+                    let (z_p, z_q6) = g.w_z.matrix.raw_ptr_and_q6();
+                    let (a_p, a_q6) = g.w_a.matrix.raw_ptr_and_q6();
+                    let (b_p, b_q6) = g.w_b.matrix.raw_ptr_and_q6();
+                    let (o_p, o_q6) = g.w_out.matrix.raw_ptr_and_q6();
+                    let use_q8_out = o_q6 != 0 && (gdn_v_dim & 255) == 0;
+                    let gated_f32_ptr = if use_q8_out {
+                        std::ptr::null_mut()
+                    } else {
+                        self.d_ws_gdn_gated.as_ptr() as *mut f32
+                    };
+                    let gated_q8_ptr = if use_q8_out {
+                        self.d_gdn_q8.as_ptr() as *mut std::ffi::c_void
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    check_rt(
+                        unsafe {
+                            crate::cuda_ffi::qwen4_quantize_q8_1(
+                                self.d_mixed.as_ptr(),
+                                self.d_x_q8.as_ptr() as *mut std::ffi::c_void,
+                                d >> 5,
+                                m,
+                                self.stream.raw(),
+                            )
+                        },
+                        "gdn_pre_quant_x_q8",
+                    )?;
+                    check_rt(
+                        unsafe {
+                            qwen4_gdn_qkvzab_proj_q8(
+                                self.d_mixed.as_ptr(),
+                                self.d_x_q8.as_ptr() as *const std::ffi::c_void,
+                                qkv_p, qkv_q6, z_p, z_q6, a_p, a_q6, b_p, b_q6,
+                                self.d_ws_gdn_qkv.as_ptr() as *mut f32,
+                                self.d_ws_gdn_z.as_ptr() as *mut f32,
+                                self.d_ws_gdn_a.as_ptr() as *mut f32,
+                                self.d_ws_gdn_b.as_ptr() as *mut f32,
+                                m, d, gdn_c_dim, gdn_v_dim, c.gdn_nv as i32,
+                                self.stream.raw(),
+                            )
+                        },
+                        "gdn_qkvzab_q8",
+                    )?;
+                    if use_m2_snap {
+                        check_rt(
+                            unsafe {
+                                qwen4_gdn_core_d128_q8_m2_snap(
+                                    self.d_ws_gdn_qkv.as_ptr(),
+                                    self.d_ws_gdn_z.as_ptr(),
+                                    self.d_ws_gdn_a.as_ptr(),
+                                    self.d_ws_gdn_b.as_ptr(),
+                                    g.conv1d_w.as_ptr(),
+                                    g.a_log.as_ptr(),
+                                    g.dt_bias.as_ptr(),
+                                    g.norm_w.as_ptr(),
+                                    self.gdn_states[si].as_ptr() as *mut f32,
+                                    self.gdn_convs[si].as_ptr() as *mut f32,
+                                    self.d_snap_gdn_states[si].as_ptr() as *mut f32,
+                                    self.d_snap_gdn_convs[si].as_ptr() as *mut f32,
+                                    self.d_ws_gdn_conv.as_ptr() as *mut f32,
+                                    self.d_gdn_o_raw.as_ptr() as *mut f32,
+                                    gated_f32_ptr,
+                                    gated_q8_ptr,
+                                    c.gdn_nk as i32, c.gdn_nv as i32, c.gdn_d as i32, c.eps,
+                                    self.stream.raw(),
+                                )
+                            },
+                            "gdn_core_d128_q8_m2_snap",
+                        )?;
+                    } else {
+                        check_rt(
+                            unsafe {
+                                qwen4_gdn_core_d128_q8(
+                                    self.d_ws_gdn_qkv.as_ptr(),
+                                    self.d_ws_gdn_z.as_ptr(),
+                                    self.d_ws_gdn_a.as_ptr(),
+                                    self.d_ws_gdn_b.as_ptr(),
+                                    g.conv1d_w.as_ptr(),
+                                    g.a_log.as_ptr(),
+                                    g.dt_bias.as_ptr(),
+                                    g.norm_w.as_ptr(),
+                                    self.gdn_states[si].as_ptr() as *mut f32,
+                                    self.gdn_convs[si].as_ptr() as *mut f32,
+                                    self.d_ws_gdn_conv.as_ptr() as *mut f32,
+                                    self.d_gdn_o_raw.as_ptr() as *mut f32,
+                                    gated_f32_ptr,
+                                    gated_q8_ptr,
+                                    m, c.gdn_nk as i32, c.gdn_nv as i32, c.gdn_d as i32, c.eps,
+                                    self.stream.raw(),
+                                )
+                            },
+                            "gdn_core_d128_q8",
+                        )?;
+                    }
+                    if use_q8_out {
+                        check_rt(
+                            unsafe {
+                                qwen4_q6k_gemv_from_q8(
+                                    o_p.cast(),
+                                    self.d_gdn_q8.as_ptr() as *const std::ffi::c_void,
+                                    self.d_block_out.as_ptr() as *mut f32,
+                                    m, d, gdn_v_dim, 1.0, 0, 0, self.stream.raw(),
+                                )
+                            },
+                            "gdn_out_q8",
+                        )?;
+                    } else {
+                        self.project(&g.w_out, &self.d_ws_gdn_gated, &self.d_block_out, m)?;
+                    }
+                } else {
+                    let projections = [&g.w_qkv, &g.w_z, &g.w_a, &g.w_b];
+                    let widths = projections.map(|p| p.rows);
+                    let matrices = projections.map(|p| self.projection(p));
+                    let outputs = [
+                        &self.d_ws_gdn_qkv, &self.d_ws_gdn_z, &self.d_ws_gdn_a, &self.d_ws_gdn_b,
+                    ];
+                    for (p, dst) in projections.iter().zip(outputs) {
+                        anyhow::ensure!(p.cols == d && p.rows > 0 && dst.len() >= m as usize * p.rows as usize,
+                            "invalid GDN projection shape");
+                    }
+                    let outputs = outputs.map(|dst| dst.as_ptr().cast_mut());
+                    check_rt(unsafe {
+                        crate::cuda_ffi::qwen4_project_group(
+                            matrices.as_ptr(), outputs.as_ptr(), widths.as_ptr(), matrices.len() as i32,
+                            self.d_step_params.as_ptr(), self.d_mixed.as_ptr(), m, d, self.stream.raw(),
+                        )
+                    }, "GDN input projections")?;
+                    if use_m2_snap {
+                        check_rt(
+                            unsafe {
+                                qwen4_gdn_core_d128_q8_m2_snap(
+                                    self.d_ws_gdn_qkv.as_ptr(),
+                                    self.d_ws_gdn_z.as_ptr(),
+                                    self.d_ws_gdn_a.as_ptr(),
+                                    self.d_ws_gdn_b.as_ptr(),
+                                    g.conv1d_w.as_ptr(),
+                                    g.a_log.as_ptr(),
+                                    g.dt_bias.as_ptr(),
+                                    g.norm_w.as_ptr(),
+                                    self.gdn_states[si].as_ptr() as *mut f32,
+                                    self.gdn_convs[si].as_ptr() as *mut f32,
+                                    self.d_snap_gdn_states[si].as_ptr() as *mut f32,
+                                    self.d_snap_gdn_convs[si].as_ptr() as *mut f32,
+                                    self.d_ws_gdn_conv.as_ptr() as *mut f32,
+                                    self.d_gdn_o_raw.as_ptr() as *mut f32,
+                                    self.d_ws_gdn_gated.as_ptr() as *mut f32,
+                                    std::ptr::null_mut(),
+                                    c.gdn_nk as i32,
+                                    c.gdn_nv as i32,
+                                    c.gdn_d as i32,
+                                    c.eps,
+                                    self.stream.raw(),
+                                )
+                            },
+                            "gdn_core_d128_q8_m2_snap_lora",
+                        )?;
+                    } else if c.gdn_d == 128 {
+                        check_rt(
+                            unsafe {
+                                qwen4_gdn_core_d128_q8(
+                                    self.d_ws_gdn_qkv.as_ptr(),
+                                    self.d_ws_gdn_z.as_ptr(),
+                                    self.d_ws_gdn_a.as_ptr(),
+                                    self.d_ws_gdn_b.as_ptr(),
+                                    g.conv1d_w.as_ptr(),
+                                    g.a_log.as_ptr(),
+                                    g.dt_bias.as_ptr(),
+                                    g.norm_w.as_ptr(),
+                                    self.gdn_states[si].as_ptr() as *mut f32,
+                                    self.gdn_convs[si].as_ptr() as *mut f32,
+                                    self.d_ws_gdn_conv.as_ptr() as *mut f32,
+                                    self.d_gdn_o_raw.as_ptr() as *mut f32,
+                                    self.d_ws_gdn_gated.as_ptr() as *mut f32,
+                                    std::ptr::null_mut(),
+                                    m,
+                                    c.gdn_nk as i32,
+                                    c.gdn_nv as i32,
+                                    c.gdn_d as i32,
+                                    c.eps,
+                                    self.stream.raw(),
+                                )
+                            },
+                            "gdn_core_d128_q8_lora",
+                        )?;
+                    } else {
+                        check_rt(
+                            unsafe {
+                                qwen4_deltanet_step_f32state_ws(
+                                    self.d_mixed.as_ptr(),
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    g.conv1d_w.as_ptr(),
+                                    g.a_log.as_ptr(),
+                                    g.dt_bias.as_ptr(),
+                                    g.norm_w.as_ptr(),
+                                    self.gdn_states[si].as_ptr() as *mut f32,
+                                    self.gdn_convs[si].as_ptr() as *mut f32,
+                                    self.d_block_out.as_ptr() as *mut f32,
+                                    self.d_ws_gdn_qkv.as_ptr() as *mut f32,
+                                    self.d_ws_gdn_conv.as_ptr() as *mut f32,
+                                    self.d_ws_gdn_z.as_ptr() as *mut f32,
+                                    self.d_ws_gdn_a.as_ptr() as *mut f32,
+                                    self.d_ws_gdn_b.as_ptr() as *mut f32,
+                                    self.d_ws_gdn_gated.as_ptr() as *mut f32,
+                                    m, d, c.gdn_nk as i32, c.gdn_nv as i32, c.gdn_d as i32, c.eps,
+                                    self.stream.raw(),
+                                )
+                            },
+                            "gdn_step",
+                        )?;
+                    }
+                    self.project(&g.w_out,&self.d_ws_gdn_gated,&self.d_block_out,m)?;
+                }
+            }
+            GpuAttnLayer::Qsa(q) => {
+                let ki = self.qsa_layer_to_kv_idx[l].unwrap();
+                let kv = &self.qsa_kv_states[ki];
+                if m == 2 {
+                    let snap_tail = if use_m2_snap {
+                        self.d_snap_qsa_tails[ki].as_ptr() as *mut f32
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    check_rt(
+                        unsafe {
+                            qwen4_qsa_step_kv_f16_fast_m2_snap(
+                                self.d_mixed.as_ptr(),
+                                self.d_x_q8.as_ptr() as *const std::ffi::c_void,
+                                self.d_step_params.as_ptr(),
+                                self.projection(&q.w_q),
+                                self.projection(&q.w_k),
+                                self.projection(&q.w_v),
+                                self.projection(&q.w_o),
+                                q.q_norm.as_ptr(),
+                                q.k_norm.as_ptr(),
+                                q.idx_qk_proj.as_ptr(),
+                                q.idx_q_norm.as_ptr(),
+                                q.idx_k_norm.as_ptr(),
+                                self.row_table(),
+                                ki as i32,
+                                kv.raw_idx_k_tail.as_ptr() as *mut f32,
+                                snap_tail,
+                                kv.pooled_k.as_ptr() as *mut u16,
+                                self.d_block_out.as_ptr() as *mut f32,
+                                self.d_ws_qsa.as_ptr() as *mut f32,
+                                self.d_qsa_split_ws.as_ptr() as *mut f32,
+                                self.d_gdn_q8.as_ptr() as *mut std::ffi::c_void,
+                                c.max_seq_len as i32,
+                                d,
+                                c.qsa_heads as i32,
+                                c.qsa_kv_heads as i32,
+                                c.qsa_head_dim as i32,
+                                c.qsa_idx_heads as i32,
+                                c.qsa_idx_dim as i32,
+                                c.qsa_compress_ratio as i32,
+                                c.qsa_budget as i32,
+                                c.rotary_dim as i32,
+                                c.rope_theta,
+                                c.mrope_sec_h as i32,
+                                c.mrope_sec_w as i32,
+                                c.eps,
+                                self.stream.raw(),
+                            )
+                        },
+                        "qsa_step_m2_snap",
+                    )?;
+                } else {
+                    check_rt(
+                        unsafe {
+                            qwen4_qsa_step_kv_f16_fast(
+                                self.d_mixed.as_ptr(),
+                                self.d_x_q8.as_ptr() as *const std::ffi::c_void,
+                                self.d_step_params.as_ptr(),
+                                self.projection(&q.w_q),
+                                self.projection(&q.w_k),
+                                self.projection(&q.w_v),
+                                self.projection(&q.w_o),
+                                q.q_norm.as_ptr(),
+                                q.k_norm.as_ptr(),
+                                q.idx_qk_proj.as_ptr(),
+                                q.idx_q_norm.as_ptr(),
+                                q.idx_k_norm.as_ptr(),
+                                self.row_table(),
+                                ki as i32,
+                                kv.raw_idx_k_tail.as_ptr() as *mut f32,
+                                kv.pooled_k.as_ptr() as *mut u16,
+                                self.d_block_out.as_ptr() as *mut f32,
+                                self.d_ws_qsa.as_ptr() as *mut f32,
+                                self.d_qsa_split_ws.as_ptr() as *mut f32,
+                                self.d_gdn_q8.as_ptr() as *mut std::ffi::c_void,
+                                m,
+                                c.max_seq_len as i32,
+                                d,
+                                c.qsa_heads as i32,
+                                c.qsa_kv_heads as i32,
+                                c.qsa_head_dim as i32,
+                                c.qsa_idx_heads as i32,
+                                c.qsa_idx_dim as i32,
+                                c.qsa_compress_ratio as i32,
+                                c.qsa_budget as i32,
+                                c.rotary_dim as i32,
+                                c.rope_theta,
+                                c.mrope_sec_h as i32,
+                                c.mrope_sec_w as i32,
+                                c.eps,
+                                self.stream.raw(),
+                            )
+                        },
+                        "qsa_step",
+                    )?;
+                }
+            }
+        }
+
+        // Fused Attention combine + MLP / MoE HC pre-mix!
+        let (mwd_p, mwd_q6) = blk.mlp_hc.w_down.raw_ptr_and_q6();
+        let (mwu_p, mwu_q6) = blk.mlp_hc.w_up.raw_ptr_and_q6();
+        check_rt(
+            unsafe {
+                qwen4_hc_combine_and_pre_mix_q6k_q8_ws(
+                    self.d_res_hc.as_ptr() as *mut f32,
+                    self.d_block_out.as_ptr(),
+                    self.d_inject.as_ptr(),
+                    std::ptr::null(),
+                    self.d_step_params.as_ptr().cast(),
+                    blk.mlp_hc.hc_norm.as_ptr(),
+                    mwd_p, mwd_q6,
+                    mwu_p, mwu_q6,
+                    blk.mlp_hc.w_inject_f16.as_ref().unwrap().as_ptr(),
+                    self.d_mixed.as_ptr() as *mut f32,
+                    self.d_inject.as_ptr() as *mut f32,
+                    self.d_ws_hc_xn.as_ptr() as *mut f32,
+                    self.d_hc_xn_q8.as_ptr() as *mut std::ffi::c_void,
+                    self.d_ws_hc_lo.as_ptr() as *mut f32,
+                    std::ptr::null_mut(),
+                    m,
+                    hc,
+                    d,
+                    lr,
+                    c.eps,
+                    self.stream.raw(),
+                )
+            },
+            "mlp_hc_pre_mix",
+        )?;
+
+        // Masked Top-K router reading task_mask_idx + 82-scalar (tau_l, beta_l) from StepParams
+        let bias_ptr = self.d_router_bias.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+        check_rt(
+            unsafe {
+                qwen4_router_step_top8_ws(
+                    self.d_mixed.as_ptr(),
+                    blk.moe.gate_w.as_ptr(),
+                    self.d_task_masks.as_ptr(),
+                    bias_ptr,
+                    self.d_step_params.as_ptr(),
+                    self.d_router_logits.as_ptr() as *mut f32,
+                    self.d_router_done.as_ptr() as *mut i32,
+                    l as i32,
+                    self.task_mask_layers() as i32,
+                    self.d_router_ids.as_ptr() as *mut i32,
+                    self.d_router_w.as_ptr() as *mut f32,
+                    m,
+                    d,
+                    c.num_experts as i32,
+                    c.top_k as i32,
+                    self.stream.raw(),
+                )
+            },
+            "router_step_top8",
+        )?;
+        Ok(())
+    }
+
+    fn layer_steer_ptr(&self, l: usize) -> *const f32 {
+        let c = &self.cfg;
+        if l >= c.cvec_start_layer && l <= c.cvec_end_inclusive && self.d_cvec_f16.is_some() {
+            unsafe { self.d_cvec_deltas.as_ptr().add((l - c.cvec_start_layer) * c.hidden_size) }
+        } else {
+            std::ptr::null()
+        }
+    }
+
+    fn enqueue_trunk_suffix(
+        &self,
+        m: i32,
+        pending_combine: Option<*const f32>,
+        project_logits: bool,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let hc = c.hc_count as i32;
+        let d = c.hidden_size as i32;
+        let lr = c.hc_lr as i32;
+        let (fwd_p, fwd_q6) = self.final_mixer.w_down.raw_ptr_and_q6();
+        let (fwu_p, fwu_q6) = self.final_mixer.w_up.raw_ptr_and_q6();
+        check_rt(
+            unsafe {
+                qwen4_hc_combine_and_pre_mix_q6k_q8_ws(
+                    self.d_res_hc.as_ptr() as *mut f32,
+                    if pending_combine.is_some() { self.d_block_out.as_ptr() } else { std::ptr::null() },
+                    if pending_combine.is_some() { self.d_inject.as_ptr() } else { std::ptr::null() },
+                    pending_combine.unwrap_or(std::ptr::null()),
+                    self.d_step_params.as_ptr().cast(),
+                    self.final_mixer.hc_norm.as_ptr(),
+                    fwd_p, fwd_q6,
+                    fwu_p, fwu_q6,
+                    std::ptr::null(),
+                    self.d_mixed.as_ptr() as *mut f32,
+                    std::ptr::null_mut(),
+                    self.d_ws_hc_xn.as_ptr() as *mut f32,
+                    self.d_hc_xn_q8.as_ptr() as *mut std::ffi::c_void,
+                    self.d_ws_hc_lo.as_ptr() as *mut f32,
+                    std::ptr::null_mut(),
+                    m,
+                    hc,
+                    d,
+                    lr,
+                    c.eps,
+                    self.stream.raw(),
+                )
+            },
+            "final_hc_mixer",
+        )?;
+        if project_logits {
+            self.project(&self.lm_head, &self.d_mixed, &self.d_logits, m)?;
+        }
+        Ok(())
+    }
+
+    /// True when live ProMoE out-of-order overlap + HOBBIT async PCIe 4.0 DMA is active.
+    pub fn has_active_promoe_overlap(&self) -> bool {
+        self.promoe_offload.is_some() && self.three_tier_plan.is_some()
+    }
+
+    /// Live per-layer ProMoE Out-of-Order Overlap + HOBBIT Async PCIe 4.0 DMA (`M = 1`):
+    ///   Phase 1 (Copy Stream): initiate async H2D of Tier-2 `HuffQ3` misses FIRST;
+    ///   Phase 2 (Compute Stream): execute all Tier-1 VRAM experts + Shared Expert concurrently;
+    ///   Phase 3 (Compute Stream): wait on ALL referenced `wait_banks`, unpack & accumulate Tier-2.
+    fn run_layer_moe_promoe_overlap(&mut self, l: usize) -> Result<()> {
+        let top_k = self.cfg.top_k;
+        let d = self.cfg.hidden_size as i32;
+        let inter = self.cfg.moe_intermediate as i32;
+        let stride = self.strides[l] as usize;
+        self.stream.sync()?;
+        let top_ids = self.d_router_ids.read_prefix(top_k)?;
+        let sched = {
+            let plan = self
+                .three_tier_plan
+                .as_ref()
+                .context("ProMoE overlap requires ThreeTierExpertPlan")?;
+            self.promoe_planner
+                .plan_layer_overlap(l, &top_ids, plan, stride)?
+        };
+
+        // Phase 1: Issue async Tier-2 H2D DMA on independent copy_stream FIRST.
+        let mut eff_ptrs_host = vec![0u64; top_k];
+        {
+            let offload = self
+                .promoe_offload
+                .as_mut()
+                .context("ProMoE overlap requires ProMoECleanOffloadEngine")?;
+            if !sched.pinned_dma_slots.is_empty() {
+                let pairs: Vec<(usize, u16)> = sched
+                    .pinned_dma_slots
+                    .iter()
+                    .map(|t| (t.staging_slot, t.expert_id))
+                    .collect();
+                let _ = offload.submit_tier2_async_h2d(l, sched.bank, &pairs)?;
+            }
+            for &(topk_slot, eid) in &sched.vram_resident_slots {
+                let e = eid as usize;
+                let voff = self.blocks[l].moe.offsets[e].with_context(|| {
+                    format!("Tier-1 VRAM expert ({l}, {e}) missing VRAM offset in ProMoE overlap")
+                })?;
+                eff_ptrs_host[topk_slot] = self.memory.expert_pool.va_base() + voff as u64;
+            }
+            for t in sched
+                .prefetched_hit_slots
+                .iter()
+                .chain(sched.pinned_dma_slots.iter())
+            {
+                eff_ptrs_host[t.topk_slot] =
+                    offload.staged_slot_ptr(t.bank, t.staging_slot)? as u64;
+            }
+        }
+        check_rt(
+            unsafe {
+                crate::cuda_ffi::cudaMemcpyAsync(
+                    self.d_effective_ptrs.as_mut_ptr().cast(),
+                    eff_ptrs_host.as_ptr().cast(),
+                    top_k * std::mem::size_of::<u64>(),
+                    crate::cuda_ffi::CUDA_MEMCPY_HOST_TO_DEVICE,
+                    self.stream.raw(),
+                )
+            },
+            "promoe eff_ptrs H2D",
+        )?;
+
+        let mws = self.moe_ws();
+        let io = crate::cuda_ffi::Qwen4ProMoESubsetIo {
+            x: self.d_mixed.as_ptr(),
+            top_weights: self.d_router_w.as_ptr(),
+            eff_ptrs: self.d_effective_ptrs.as_ptr().cast(),
+            codebooks_lut: self.codebooks_lut.as_ptr(),
+            y_out: self.d_block_out.as_mut_ptr(),
+        };
+
+        // Phase 2: Immediately run Tier-1 VRAM experts + Shared Expert on compute stream while DMA runs!
+        if sched.vram_slot_mask != 0 {
+            check_rt(
+                unsafe {
+                    crate::cuda_ffi::qwen4_promoe_compute_subset_ws(
+                        io,
+                        mws,
+                        crate::cuda_ffi::Qwen4ProMoESubsetParams {
+                            slot_mask: sched.vram_slot_mask,
+                            unpack_first: 0,
+                            overwrite: 1,
+                            quantize_x: 1,
+                            hidden: d,
+                            inter,
+                            top_k: top_k as i32,
+                        },
+                        self.stream.raw(),
+                    )
+                },
+                "promoe_phase2_tier1",
+            )?;
+        } else {
+            self.d_block_out.zero_async(&self.stream)?;
+        }
+
+        let sh_lora = self.shared_expert_lora_projections(&self.blocks[l].moe);
+        if let Some((sh_g, sh_u, sh_d)) = sh_lora {
+            check_rt(
+                unsafe {
+                    qwen4_shared_expert_proj_add_ws(
+                        self.d_mixed.as_ptr(),
+                        sh_g, sh_u, sh_d,
+                        self.blocks[l].moe.sh_gate_inp.as_ptr(),
+                        self.d_sh_gate.as_ptr() as *mut f32,
+                        self.d_sh_up.as_ptr() as *mut f32,
+                        self.d_sh_down.as_ptr() as *mut f32,
+                        self.d_sh_scale.as_ptr() as *mut f32,
+                        self.d_block_out.as_ptr() as *mut f32,
+                        self.d_step_params.as_ptr(),
+                        1, d, inter, self.stream.raw(),
+                    )
+                },
+                "promoe_shared_lora",
+            )?;
+        } else {
+            let (sg_p, sg_q6) = self.blocks[l].moe.sh_gate_w.matrix.raw_ptr_and_q6();
+            let (su_p, su_q6) = self.blocks[l].moe.sh_up_w.matrix.raw_ptr_and_q6();
+            let (sd_p, sd_q6) = self.blocks[l].moe.sh_down_w.matrix.raw_ptr_and_q6();
+            check_rt(
+                unsafe {
+                    crate::cuda_ffi::qwen4_shared_expert_add_ws(
+                        self.d_mixed.as_ptr(),
+                        sg_p, sg_q6, su_p, su_q6, sd_p, sd_q6,
+                        self.blocks[l].moe.sh_gate_inp.as_ptr(),
+                        self.d_block_out.as_ptr() as *mut f32,
+                        mws, 1, d, inter, self.stream.raw(),
+                    )
+                },
+                "promoe_shared_add",
+            )?;
+        }
+
+        // Phase 3: Wait on ALL staging banks referenced by prefetched hits or new DMAs, then accumulate Tier-2.
+        if !sched.wait_banks.is_empty() {
+            if let Some(ref offload) = self.promoe_offload {
+                for &bank in &sched.wait_banks {
+                    offload.wait_bank_on_compute(bank, &self.stream)?;
+                }
+            }
+            if sched.offload_slot_mask != 0 {
+                check_rt(
+                    unsafe {
+                        crate::cuda_ffi::qwen4_promoe_compute_subset_ws(
+                            io,
+                            mws,
+                            crate::cuda_ffi::Qwen4ProMoESubsetParams {
+                                slot_mask: sched.offload_slot_mask,
+                                unpack_first: 1,
+                                overwrite: 0,
+                                quantize_x: i32::from(sched.vram_slot_mask == 0),
+                                hidden: d,
+                                inter,
+                                top_k: top_k as i32,
+                            },
+                            self.stream.raw(),
+                        )
+                    },
+                    "promoe_phase3_tier2",
+                )?;
+            }
+            if let Some(ref offload) = self.promoe_offload {
+                for &bank in &sched.wait_banks {
+                    offload.record_bank_consumed(bank, &self.stream)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_trunk_forward_promoe_m1(&mut self, project_logits: bool) -> Result<()> {
+        self.enqueue_trunk_prefix(1)?;
+        let mut pending_combine: Option<*const f32> = None;
+        let depth = self.blocks.len();
+        for l in 0..depth {
+            self.enqueue_layer_pre_moe(l, 1, false, &mut pending_combine)?;
+            self.run_layer_moe_promoe_overlap(l)?;
+            pending_combine = Some(self.layer_steer_ptr(l));
+        }
+        self.enqueue_trunk_suffix(1, pending_combine, project_logits)
+    }
+
+    fn enqueue_trunk_forward(&self, m: i32, project_logits: bool) -> Result<()> {
+        let c = &self.cfg;
+        let d = c.hidden_size as i32;
+        let inter = c.moe_intermediate as i32;
+        self.enqueue_trunk_prefix(m)?;
+        let mut pending_combine: Option<*const f32> = None;
         let use_m2_snap = m == 2
             && !self.game
             && self.d_snap_allocated
@@ -4986,530 +6056,10 @@ impl Qwen4GpuRunner {
             && c.gdn_d == 128;
         let use_m2_union_moe = m == 2 && self.all_union_resident_vram();
 
-        // 2. Run all 40 trunk layers (+ Layer-1 PLE before layer `ple_layer_idx`)
         for (l, blk) in self.blocks.iter().enumerate() {
-            if l == c.ple_layer_idx {
-                if let (Some(pw), Some(ph)) = (&self.ple_weights, &self.ple_conv_hist) {
-                    if has_pending_combine {
-                        check_rt(
-                            unsafe {
-                                qwen4_hc_combine_steer_step_f32(
-                                    self.d_res_hc.as_ptr() as *mut f32,
-                                    self.d_block_out.as_ptr(),
-                                    self.d_inject.as_ptr(),
-                                    pending_combine_steer.unwrap_or(std::ptr::null()),
-                                    self.d_step_params.as_ptr(),
-                                    m, hc, d, self.stream.raw(),
-                                )
-                            },
-                            "pre_ple_hc_combine",
-                        )?;
-                        has_pending_combine = false;
-                        pending_combine_steer = None;
-                    }
-                    let (wk_p, wk_q6) = pw.w_key.raw_ptr_and_q6();
-                    let (wv_p, wv_q6) = pw.w_value.raw_ptr_and_q6();
-                    if use_m2_snap {
-                        let snap_ph = self.d_snap_ple_hist.as_ref().map_or(std::ptr::null_mut(), |p| p.as_ptr() as *mut f32);
-                        check_rt(
-                            unsafe {
-                                qwen4_ple_layer1_q6k_ws_m2_snap(
-                                    self.d_res_hc.as_ptr(),
-                                    self.d_ple_emb.as_ptr(),
-                                    wk_p, wk_q6,
-                                    wv_p, wv_q6,
-                                    pw.norm_key.as_ptr(),
-                                    pw.norm_query.as_ptr(),
-                                    pw.norm_conv.as_ptr(),
-                                    pw.conv1d_w.as_ptr(),
-                                    ph.as_ptr() as *mut f32,
-                                    snap_ph,
-                                    self.d_ple_res_tmp.as_ptr() as *mut f32,
-                                    std::ptr::null_mut(),
-                                    self.d_ws_ple_gated.as_ptr() as *mut f32,
-                                    self.d_ws_ple_normed.as_ptr() as *mut f32,
-                                    self.d_mixed.as_ptr() as *mut f32,
-                                    hc,
-                                    d,
-                                    (c.ple_head_dim*c.ple_n_heads) as i32,
-                                    c.ple_dilation as i32,
-                                    c.eps,
-                                    self.stream.raw(),
-                                )
-                            },
-                            "ple_layer1_m2_snap",
-                        )?;
-                    } else {
-                        check_rt(
-                            unsafe {
-                                qwen4_ple_layer1_q6k_ws(
-                                    self.d_res_hc.as_ptr(),
-                                    self.d_ple_emb.as_ptr(),
-                                    wk_p, wk_q6,
-                                    wv_p, wv_q6,
-                                    pw.norm_key.as_ptr(),
-                                    pw.norm_query.as_ptr(),
-                                    pw.norm_conv.as_ptr(),
-                                    pw.conv1d_w.as_ptr(),
-                                    ph.as_ptr() as *mut f32,
-                                    self.d_ple_res_tmp.as_ptr() as *mut f32,
-                                    std::ptr::null_mut(),
-                                    self.d_ws_ple_gated.as_ptr() as *mut f32,
-                                    self.d_ws_ple_normed.as_ptr() as *mut f32,
-                                    self.d_mixed.as_ptr() as *mut f32,
-                                    m,
-                                    hc,
-                                    d,
-                                    (c.ple_head_dim*c.ple_n_heads) as i32,
-                                    c.ple_dilation as i32,
-                                    c.eps,
-                                    self.stream.raw(),
-                                )
-                            },
-                            "ple_layer1",
-                        )?;
-                    }
-                    check_rt(
-                        unsafe {
-                            crate::cuda_ffi::qwen4_copy_f32(
-                                self.d_ple_res_tmp.as_ptr(),
-                                self.d_res_hc.as_ptr() as *mut f32,
-                                m * hc * d,
-                                self.stream.raw(),
-                            )
-                        },
-                        "ple_copy",
-                    )?;
-                }
-            }
-
-            // Fused (prev mlp_combine_steer) + Attention / GDN HC pre-mix (Q6_K __dp4a + FP16 w_inject!)
-            let (awd_p, awd_q6) = blk.attn_hc.w_down.raw_ptr_and_q6();
-            let (awu_p, awu_q6) = blk.attn_hc.w_up.raw_ptr_and_q6();
-            let prev_bo = if has_pending_combine { self.d_block_out.as_ptr() } else { std::ptr::null() };
-            let prev_inj = if has_pending_combine { self.d_inject.as_ptr() } else { std::ptr::null() };
-            let prev_st = if has_pending_combine { pending_combine_steer.unwrap_or(std::ptr::null()) } else { std::ptr::null() };
-            check_rt(
-                unsafe {
-                    qwen4_hc_combine_and_pre_mix_q6k_q8_ws(
-                        self.d_res_hc.as_ptr() as *mut f32,
-                        prev_bo,
-                        prev_inj,
-                        prev_st,
-                        self.d_step_params.as_ptr().cast(),
-                        blk.attn_hc.hc_norm.as_ptr(),
-                        awd_p, awd_q6,
-                        awu_p, awu_q6,
-                        blk.attn_hc.w_inject_f16.as_ref().unwrap().as_ptr(),
-                        self.d_mixed.as_ptr() as *mut f32,
-                        self.d_inject.as_ptr() as *mut f32,
-                        self.d_ws_hc_xn.as_ptr() as *mut f32,
-                        self.d_hc_xn_q8.as_ptr() as *mut std::ffi::c_void,
-                        self.d_ws_hc_lo.as_ptr() as *mut f32,
-                        std::ptr::null_mut(),
-                        m,
-                        hc,
-                        d,
-                        lr,
-                        c.eps,
-                        self.stream.raw(),
-                    )
-                },
-                "attn_hc_pre_mix",
-            )?;
-            let _ = (has_pending_combine, pending_combine_steer);
-
-            match &blk.attn {
-                GpuAttnLayer::Gdn(g) => {
-                    let si = self.gdn_layer_to_state_idx[l].unwrap();
-                    let gdn_v_dim = (c.gdn_nv * c.gdn_d) as i32;
-                    let gdn_c_dim = (2 * c.gdn_nk + c.gdn_nv) as i32 * c.gdn_d as i32;
-                    let no_lora = self.projection(&g.w_qkv).count == 0
-                        && self.projection(&g.w_z).count == 0
-                        && self.projection(&g.w_a).count == 0
-                        && self.projection(&g.w_b).count == 0
-                        && self.projection(&g.w_out).count == 0;
-                    if no_lora && (d & 255) == 0 && c.gdn_d == 128 {
-                        let (qkv_p, qkv_q6) = g.w_qkv.matrix.raw_ptr_and_q6();
-                        let (z_p, z_q6) = g.w_z.matrix.raw_ptr_and_q6();
-                        let (a_p, a_q6) = g.w_a.matrix.raw_ptr_and_q6();
-                        let (b_p, b_q6) = g.w_b.matrix.raw_ptr_and_q6();
-                        let (o_p, o_q6) = g.w_out.matrix.raw_ptr_and_q6();
-                        let use_q8_out = o_q6 != 0 && (gdn_v_dim & 255) == 0;
-                        let gated_f32_ptr = if use_q8_out {
-                            std::ptr::null_mut()
-                        } else {
-                            self.d_ws_gdn_gated.as_ptr() as *mut f32
-                        };
-                        let gated_q8_ptr = if use_q8_out {
-                            self.d_gdn_q8.as_ptr() as *mut std::ffi::c_void
-                        } else {
-                            std::ptr::null_mut()
-                        };
-                        check_rt(
-                            unsafe {
-                                crate::cuda_ffi::qwen4_quantize_q8_1(
-                                    self.d_mixed.as_ptr(),
-                                    self.d_x_q8.as_ptr() as *mut std::ffi::c_void,
-                                    d >> 5,
-                                    m,
-                                    self.stream.raw(),
-                                )
-                            },
-                            "gdn_pre_quant_x_q8",
-                        )?;
-                        check_rt(
-                            unsafe {
-                                qwen4_gdn_qkvzab_proj_q8(
-                                    self.d_mixed.as_ptr(),
-                                    self.d_x_q8.as_ptr() as *const std::ffi::c_void,
-                                    qkv_p, qkv_q6, z_p, z_q6, a_p, a_q6, b_p, b_q6,
-                                    self.d_ws_gdn_qkv.as_ptr() as *mut f32,
-                                    self.d_ws_gdn_z.as_ptr() as *mut f32,
-                                    self.d_ws_gdn_a.as_ptr() as *mut f32,
-                                    self.d_ws_gdn_b.as_ptr() as *mut f32,
-                                    m, d, gdn_c_dim, gdn_v_dim, c.gdn_nv as i32,
-                                    self.stream.raw(),
-                                )
-                            },
-                            "gdn_qkvzab_q8",
-                        )?;
-                        if use_m2_snap {
-                            check_rt(
-                                unsafe {
-                                    qwen4_gdn_core_d128_q8_m2_snap(
-                                        self.d_ws_gdn_qkv.as_ptr(),
-                                        self.d_ws_gdn_z.as_ptr(),
-                                        self.d_ws_gdn_a.as_ptr(),
-                                        self.d_ws_gdn_b.as_ptr(),
-                                        g.conv1d_w.as_ptr(),
-                                        g.a_log.as_ptr(),
-                                        g.dt_bias.as_ptr(),
-                                        g.norm_w.as_ptr(),
-                                        self.gdn_states[si].as_ptr() as *mut f32,
-                                        self.gdn_convs[si].as_ptr() as *mut f32,
-                                        self.d_snap_gdn_states[si].as_ptr() as *mut f32,
-                                        self.d_snap_gdn_convs[si].as_ptr() as *mut f32,
-                                        self.d_ws_gdn_conv.as_ptr() as *mut f32,
-                                        self.d_gdn_o_raw.as_ptr() as *mut f32,
-                                        gated_f32_ptr,
-                                        gated_q8_ptr,
-                                        c.gdn_nk as i32, c.gdn_nv as i32, c.gdn_d as i32, c.eps,
-                                        self.stream.raw(),
-                                    )
-                                },
-                                "gdn_core_d128_q8_m2_snap",
-                            )?;
-                        } else {
-                            check_rt(
-                                unsafe {
-                                    qwen4_gdn_core_d128_q8(
-                                        self.d_ws_gdn_qkv.as_ptr(),
-                                        self.d_ws_gdn_z.as_ptr(),
-                                        self.d_ws_gdn_a.as_ptr(),
-                                        self.d_ws_gdn_b.as_ptr(),
-                                        g.conv1d_w.as_ptr(),
-                                        g.a_log.as_ptr(),
-                                        g.dt_bias.as_ptr(),
-                                        g.norm_w.as_ptr(),
-                                        self.gdn_states[si].as_ptr() as *mut f32,
-                                        self.gdn_convs[si].as_ptr() as *mut f32,
-                                        self.d_ws_gdn_conv.as_ptr() as *mut f32,
-                                        self.d_gdn_o_raw.as_ptr() as *mut f32,
-                                        gated_f32_ptr,
-                                        gated_q8_ptr,
-                                        m, c.gdn_nk as i32, c.gdn_nv as i32, c.gdn_d as i32, c.eps,
-                                        self.stream.raw(),
-                                    )
-                                },
-                                "gdn_core_d128_q8",
-                            )?;
-                        }
-                        if use_q8_out {
-                            check_rt(
-                                unsafe {
-                                    qwen4_q6k_gemv_from_q8(
-                                        o_p.cast(),
-                                        self.d_gdn_q8.as_ptr() as *const std::ffi::c_void,
-                                        self.d_block_out.as_ptr() as *mut f32,
-                                        m, d, gdn_v_dim, 1.0, 0, 0, self.stream.raw(),
-                                    )
-                                },
-                                "gdn_out_q8",
-                            )?;
-                        } else {
-                            self.project(&g.w_out, &self.d_ws_gdn_gated, &self.d_block_out, m)?;
-                        }
-                    } else {
-                        let projections = [&g.w_qkv, &g.w_z, &g.w_a, &g.w_b];
-                        let widths = projections.map(|p| p.rows);
-                        let matrices = projections.map(|p| self.projection(p));
-                        let outputs = [
-                            &self.d_ws_gdn_qkv, &self.d_ws_gdn_z, &self.d_ws_gdn_a, &self.d_ws_gdn_b,
-                        ];
-                        for (p, dst) in projections.iter().zip(outputs) {
-                            anyhow::ensure!(p.cols == d && p.rows > 0 && dst.len() >= m as usize * p.rows as usize,
-                                "invalid GDN projection shape");
-                        }
-                        let outputs = outputs.map(|dst| dst.as_ptr().cast_mut());
-                        // SAFETY: the descriptors are consumed on the host.
-                        // All referenced device buffers live with the graph.
-                        check_rt(unsafe {
-                            crate::cuda_ffi::qwen4_project_group(
-                                matrices.as_ptr(), outputs.as_ptr(), widths.as_ptr(), matrices.len() as i32,
-                                self.d_step_params.as_ptr(), self.d_mixed.as_ptr(), m, d, self.stream.raw(),
-                            )
-                        }, "GDN input projections")?;
-                        if use_m2_snap {
-                            check_rt(
-                                unsafe {
-                                    qwen4_gdn_core_d128_q8_m2_snap(
-                                        self.d_ws_gdn_qkv.as_ptr(),
-                                        self.d_ws_gdn_z.as_ptr(),
-                                        self.d_ws_gdn_a.as_ptr(),
-                                        self.d_ws_gdn_b.as_ptr(),
-                                        g.conv1d_w.as_ptr(),
-                                        g.a_log.as_ptr(),
-                                        g.dt_bias.as_ptr(),
-                                        g.norm_w.as_ptr(),
-                                        self.gdn_states[si].as_ptr() as *mut f32,
-                                        self.gdn_convs[si].as_ptr() as *mut f32,
-                                        self.d_snap_gdn_states[si].as_ptr() as *mut f32,
-                                        self.d_snap_gdn_convs[si].as_ptr() as *mut f32,
-                                        self.d_ws_gdn_conv.as_ptr() as *mut f32,
-                                        self.d_gdn_o_raw.as_ptr() as *mut f32,
-                                        self.d_ws_gdn_gated.as_ptr() as *mut f32,
-                                        std::ptr::null_mut(),
-                                        c.gdn_nk as i32,
-                                        c.gdn_nv as i32,
-                                        c.gdn_d as i32,
-                                        c.eps,
-                                        self.stream.raw(),
-                                    )
-                                },
-                                "gdn_core_d128_q8_m2_snap_lora",
-                            )?;
-                        } else if c.gdn_d == 128 {
-                            check_rt(
-                                unsafe {
-                                    qwen4_gdn_core_d128_q8(
-                                        self.d_ws_gdn_qkv.as_ptr(),
-                                        self.d_ws_gdn_z.as_ptr(),
-                                        self.d_ws_gdn_a.as_ptr(),
-                                        self.d_ws_gdn_b.as_ptr(),
-                                        g.conv1d_w.as_ptr(),
-                                        g.a_log.as_ptr(),
-                                        g.dt_bias.as_ptr(),
-                                        g.norm_w.as_ptr(),
-                                        self.gdn_states[si].as_ptr() as *mut f32,
-                                        self.gdn_convs[si].as_ptr() as *mut f32,
-                                        self.d_ws_gdn_conv.as_ptr() as *mut f32,
-                                        self.d_gdn_o_raw.as_ptr() as *mut f32,
-                                        self.d_ws_gdn_gated.as_ptr() as *mut f32,
-                                        std::ptr::null_mut(),
-                                        m,
-                                        c.gdn_nk as i32,
-                                        c.gdn_nv as i32,
-                                        c.gdn_d as i32,
-                                        c.eps,
-                                        self.stream.raw(),
-                                    )
-                                },
-                                "gdn_core_d128_q8_lora",
-                            )?;
-                        } else {
-                            check_rt(
-                                unsafe {
-                                    qwen4_deltanet_step_f32state_ws(
-                                        self.d_mixed.as_ptr(),
-                                        std::ptr::null(),
-                                        std::ptr::null(),
-                                        std::ptr::null(),
-                                        std::ptr::null(),
-                                        std::ptr::null(),
-                                        g.conv1d_w.as_ptr(),
-                                        g.a_log.as_ptr(),
-                                        g.dt_bias.as_ptr(),
-                                        g.norm_w.as_ptr(),
-                                        self.gdn_states[si].as_ptr() as *mut f32,
-                                        self.gdn_convs[si].as_ptr() as *mut f32,
-                                        self.d_block_out.as_ptr() as *mut f32,
-                                        self.d_ws_gdn_qkv.as_ptr() as *mut f32,
-                                        self.d_ws_gdn_conv.as_ptr() as *mut f32,
-                                        self.d_ws_gdn_z.as_ptr() as *mut f32,
-                                        self.d_ws_gdn_a.as_ptr() as *mut f32,
-                                        self.d_ws_gdn_b.as_ptr() as *mut f32,
-                                        self.d_ws_gdn_gated.as_ptr() as *mut f32,
-                                        m, d, c.gdn_nk as i32, c.gdn_nv as i32, c.gdn_d as i32, c.eps,
-                                        self.stream.raw(),
-                                    )
-                                },
-                                "gdn_step",
-                            )?;
-                        }
-                        self.project(&g.w_out,&self.d_ws_gdn_gated,&self.d_block_out,m)?;
-                    }
-                }
-                GpuAttnLayer::Qsa(q) => {
-                    let ki = self.qsa_layer_to_kv_idx[l].unwrap();
-                    let kv = &self.qsa_kv_states[ki];
-                    if m == 2 {
-                        let snap_tail = if use_m2_snap {
-                            self.d_snap_qsa_tails[ki].as_ptr() as *mut f32
-                        } else {
-                            std::ptr::null_mut()
-                        };
-                        check_rt(
-                            unsafe {
-                                qwen4_qsa_step_kv_f16_fast_m2_snap(
-                                    self.d_mixed.as_ptr(),
-                                    self.d_x_q8.as_ptr() as *const std::ffi::c_void,
-                                    self.d_step_params.as_ptr(),
-                                    self.projection(&q.w_q),
-                                    self.projection(&q.w_k),
-                                    self.projection(&q.w_v),
-                                    self.projection(&q.w_o),
-                                    q.q_norm.as_ptr(),
-                                    q.k_norm.as_ptr(),
-                                    q.idx_qk_proj.as_ptr(),
-                                    q.idx_q_norm.as_ptr(),
-                                    q.idx_k_norm.as_ptr(),
-                                    self.row_table(),
-                                    ki as i32,
-                                    kv.raw_idx_k_tail.as_ptr() as *mut f32,
-                                    snap_tail,
-                                    kv.pooled_k.as_ptr() as *mut u16,
-                                    self.d_block_out.as_ptr() as *mut f32,
-                                    self.d_ws_qsa.as_ptr() as *mut f32,
-                                    self.d_qsa_split_ws.as_ptr() as *mut f32,
-                                    self.d_gdn_q8.as_ptr() as *mut std::ffi::c_void,
-                                    c.max_seq_len as i32,
-                                    d,
-                                    c.qsa_heads as i32,
-                                    c.qsa_kv_heads as i32,
-                                    c.qsa_head_dim as i32,
-                                    c.qsa_idx_heads as i32,
-                                    c.qsa_idx_dim as i32,
-                                    c.qsa_compress_ratio as i32,
-                                    c.qsa_budget as i32,
-                                    c.rotary_dim as i32,
-                                    c.rope_theta,
-                                    c.mrope_sec_h as i32,
-                                    c.mrope_sec_w as i32,
-                                    c.eps,
-                                    self.stream.raw(),
-                                )
-                            },
-                            "qsa_step_m2_snap",
-                        )?;
-                    } else {
-                        check_rt(
-                            unsafe {
-                                qwen4_qsa_step_kv_f16_fast(
-                                    self.d_mixed.as_ptr(),
-                                    self.d_x_q8.as_ptr() as *const std::ffi::c_void,
-                                    self.d_step_params.as_ptr(),
-                                    self.projection(&q.w_q),
-                                    self.projection(&q.w_k),
-                                    self.projection(&q.w_v),
-                                    self.projection(&q.w_o),
-                                    q.q_norm.as_ptr(),
-                                    q.k_norm.as_ptr(),
-                                    q.idx_qk_proj.as_ptr(),
-                                    q.idx_q_norm.as_ptr(),
-                                    q.idx_k_norm.as_ptr(),
-                                    self.row_table(),
-                                    ki as i32,
-                                    kv.raw_idx_k_tail.as_ptr() as *mut f32,
-                                    kv.pooled_k.as_ptr() as *mut u16,
-                                    self.d_block_out.as_ptr() as *mut f32,
-                                    self.d_ws_qsa.as_ptr() as *mut f32,
-                                    self.d_qsa_split_ws.as_ptr() as *mut f32,
-                                    self.d_gdn_q8.as_ptr() as *mut std::ffi::c_void,
-                                    m,
-                                    c.max_seq_len as i32,
-                                    d,
-                                    c.qsa_heads as i32,
-                                    c.qsa_kv_heads as i32,
-                                    c.qsa_head_dim as i32,
-                                    c.qsa_idx_heads as i32,
-                                    c.qsa_idx_dim as i32,
-                                    c.qsa_compress_ratio as i32,
-                                    c.qsa_budget as i32,
-                                    c.rotary_dim as i32,
-                                    c.rope_theta,
-                                    c.mrope_sec_h as i32,
-                                    c.mrope_sec_w as i32,
-                                    c.eps,
-                                    self.stream.raw(),
-                                )
-                            },
-                            "qsa_step",
-                        )?;
-                    }
-                }
-            }
-
-            // Fused Attention combine + MLP / MoE HC pre-mix!
-            let (mwd_p, mwd_q6) = blk.mlp_hc.w_down.raw_ptr_and_q6();
-            let (mwu_p, mwu_q6) = blk.mlp_hc.w_up.raw_ptr_and_q6();
-            check_rt(
-                unsafe {
-                    qwen4_hc_combine_and_pre_mix_q6k_q8_ws(
-                        self.d_res_hc.as_ptr() as *mut f32,
-                        self.d_block_out.as_ptr(),
-                        self.d_inject.as_ptr(),
-                        std::ptr::null(),
-                        self.d_step_params.as_ptr().cast(),
-                        blk.mlp_hc.hc_norm.as_ptr(),
-                        mwd_p, mwd_q6,
-                        mwu_p, mwu_q6,
-                        blk.mlp_hc.w_inject_f16.as_ref().unwrap().as_ptr(),
-                        self.d_mixed.as_ptr() as *mut f32,
-                        self.d_inject.as_ptr() as *mut f32,
-                        self.d_ws_hc_xn.as_ptr() as *mut f32,
-                        self.d_hc_xn_q8.as_ptr() as *mut std::ffi::c_void,
-                        self.d_ws_hc_lo.as_ptr() as *mut f32,
-                        std::ptr::null_mut(),
-                        m,
-                        hc,
-                        d,
-                        lr,
-                        c.eps,
-                        self.stream.raw(),
-                    )
-                },
-                "mlp_hc_pre_mix",
-            )?;
-
-            // Masked Top-K router reading task_mask_idx from StepParams (+ optional FP16 router_bias)
-            let bias_ptr = self.d_router_bias.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
-            check_rt(
-                unsafe {
-                    qwen4_router_step_top8_ws(
-                        self.d_mixed.as_ptr(),
-                        blk.moe.gate_w.as_ptr(),
-                        self.d_task_masks.as_ptr(),
-                        bias_ptr,
-                        self.d_step_params.as_ptr(),
-                        self.d_router_logits.as_ptr() as *mut f32,
-                        self.d_router_done.as_ptr() as *mut i32,
-                        l as i32,
-                        self.task_mask_layers() as i32,
-                        self.d_router_ids.as_ptr() as *mut i32,
-                        self.d_router_w.as_ptr() as *mut f32,
-                        m,
-                        d,
-                        c.num_experts as i32,
-                        c.top_k as i32,
-                        self.stream.raw(),
-                    )
-                },
-                "router_step_top8",
-            )?;
+            self.enqueue_layer_pre_moe(l, m, use_m2_snap, &mut pending_combine)?;
 
             let slabs = self.resolve_expert_routes(l, &blk.moe, m)?;
-            // Scheme-alpha FixedQ4/BitplaneQ5 uint4 + __dp4a MoE + Q6_K __dp4a Shared Expert (or LoRA path)
             let sh_lora = self.shared_expert_lora_projections(&blk.moe);
             let (sg_p, sg_q6, su_p, su_q6, sd_p, sd_q6, sh_inp_p) = if sh_lora.is_some() {
                 (std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null())
@@ -5587,50 +6137,9 @@ impl Qwen4GpuRunner {
                     "shared_expert_lora",
                 )?;
             }
-
-            // Defer MLP combine+steer into next layer's attn_hc_pre_mix (or pre-PLE / final_mixer)!
-            let steer_ptr = if l >= c.cvec_start_layer && l <= c.cvec_end_inclusive && self.d_cvec_f16.is_some() {
-                unsafe { self.d_cvec_deltas.as_ptr().add((l - c.cvec_start_layer) * c.hidden_size) }
-            } else {
-                std::ptr::null()
-            };
-            has_pending_combine = true;
-            pending_combine_steer = Some(steer_ptr);
+            pending_combine = Some(self.layer_steer_ptr(l));
         }
-
-        // 3. Fused last MLP combine+steer + Final hyper_connection_mixer -> lm_head
-        let (fwd_p, fwd_q6) = self.final_mixer.w_down.raw_ptr_and_q6();
-        let (fwu_p, fwu_q6) = self.final_mixer.w_up.raw_ptr_and_q6();
-        check_rt(
-            unsafe {
-                qwen4_hc_combine_and_pre_mix_q6k_q8_ws(
-                    self.d_res_hc.as_ptr() as *mut f32,
-                    if has_pending_combine { self.d_block_out.as_ptr() } else { std::ptr::null() },
-                    if has_pending_combine { self.d_inject.as_ptr() } else { std::ptr::null() },
-                    if has_pending_combine { pending_combine_steer.unwrap_or(std::ptr::null()) } else { std::ptr::null() },
-                    self.d_step_params.as_ptr().cast(),
-                    self.final_mixer.hc_norm.as_ptr(),
-                    fwd_p, fwd_q6,
-                    fwu_p, fwu_q6,
-                    std::ptr::null(),
-                    self.d_mixed.as_ptr() as *mut f32,
-                    std::ptr::null_mut(),
-                    self.d_ws_hc_xn.as_ptr() as *mut f32,
-                    self.d_hc_xn_q8.as_ptr() as *mut std::ffi::c_void,
-                    self.d_ws_hc_lo.as_ptr() as *mut f32,
-                    std::ptr::null_mut(),
-                    m,
-                    hc,
-                    d,
-                    lr,
-                    c.eps,
-                    self.stream.raw(),
-                )
-            },
-            "final_hc_mixer",
-        )?;
-        if project_logits { self.project(&self.lm_head,&self.d_mixed,&self.d_logits,m)?; }
-        Ok(())
+        self.enqueue_trunk_suffix(m, pending_combine, project_logits)
     }
 
     pub fn profile_decode_step(&mut self, token: u32, task_name: &str) -> Result<DecodeProfile> {
@@ -6184,7 +6693,9 @@ impl Qwen4GpuRunner {
         Ok(prof)
     }
 
-    fn upload_step(&mut self, sp: Qwen4StepParams) -> Result<()> {
+    fn upload_step(&mut self, mut sp: Qwen4StepParams) -> Result<()> {
+        sp.router_temp_ptr = self.d_router_temp.as_ref().map_or(0, |b| b.as_ptr() as u64);
+        sp.routed_scale_ptr = self.d_routed_scale.as_ref().map_or(0, |b| b.as_ptr() as u64);
         self.h_step_params.rotate_left(1);
         self.h_step_params[0].upload(&[sp], &self.d_step_params, &self.stream)
     }
@@ -6295,6 +6806,165 @@ impl Qwen4GpuRunner {
 
     /// Read only the sampled ID. Unbounded and large stochastic supports
     /// retain the CPU reference implementation with its original RNG order.
+    /// Sample the last logits row using `EnhancedSamplingConfig` (Min-P, DRY seq_breakers, local EDT,
+    /// and region-gated Adaptive-LATB) directly on GPU (4B D2H!) when `top_k in 1..=256` or greedy.
+    pub fn sample_last_logits_gpu_enhanced(
+        &mut self,
+        ext: &crate::sampler::EnhancedSamplingConfig,
+        rng: &mut crate::sampler::SamplerRng,
+        history: &[u32],
+        allowed_mask: Option<&[u64]>,
+    ) -> Result<u32> {
+        self.check_not_poisoned()?;
+        anyhow::ensure!(self.last_logits_valid && self.last_m != 0, "no live logits to sample");
+        ext.validate()?;
+        let cfg = &ext.base;
+        if cfg.temperature > 0.0 && cfg.top_k != 1 && !cfg.supports_device_mtp() {
+            self.sampling_stats.host_rows += 1;
+            return crate::sampler::sample_token_enhanced(
+                &self.read_last_logits()?,
+                ext,
+                rng,
+                history,
+                allowed_mask,
+            );
+        }
+        let off = self.last_m.saturating_sub(1) * self.cfg.vocab_size;
+        let logits = unsafe { self.d_logits.as_ptr().add(off) };
+        let u = if cfg.temperature == 0.0 || cfg.top_k == 1 { 0.0 } else { rng.next_f32() };
+        self.queue_distribution_enhanced(logits, ext, u, history, allowed_mask)?;
+        self.queue_read_ids(1)?;
+        self.stream.sync()?;
+        self.sample_id()
+    }
+
+    fn queue_distribution_enhanced(
+        &mut self,
+        logits: *const f32,
+        ext: &crate::sampler::EnhancedSamplingConfig,
+        u: f32,
+        history: &[u32],
+        allowed: Option<&[u64]>,
+    ) -> Result<()> {
+        use std::ptr::null;
+        let cfg = &ext.base;
+        let mask = if let Some(bits) = allowed {
+            self.sampling_stats.mask_rows += 1;
+            let dst = self.h_mask.writable()?;
+            let n = dst.len().min(bits.len());
+            dst[..n].copy_from_slice(&bits[..n]);
+            dst[n..].fill(0);
+            self.h_mask.submit(self.d_sample_mask.len(), &self.d_sample_mask, &self.stream)?;
+            self.d_sample_mask.as_ptr()
+        } else {
+            null()
+        };
+        let (latb_ptr, latb_margin, latb_pen) = if ext.latb_active {
+            if let Some(ref latb) = ext.latb {
+                if !latb.foreign_token_bits.is_empty() && latb.soft_penalty != 0.0 {
+                    let dst = self.h_latb_mask.writable()?;
+                    let n = dst.len().min(latb.foreign_token_bits.len());
+                    dst[..n].copy_from_slice(&latb.foreign_token_bits[..n]);
+                    dst[n..].fill(0);
+                    self.h_latb_mask
+                        .submit(self.d_latb_mask.len(), &self.d_latb_mask, &self.stream)?;
+                    (self.d_latb_mask.as_ptr(), latb.confidence_margin, latb.soft_penalty)
+                } else {
+                    (null(), 0.0, 0.0)
+                }
+            } else {
+                (null(), 0.0, 0.0)
+            }
+        } else {
+            (null(), 0.0, 0.0)
+        };
+        let repeat = cfg.presence_penalty != 0.0 || cfg.repeat_penalty != 1.0;
+        let dry = cfg.dry_multiplier > 0.0;
+        let staging = &mut self.penalty_upload[0];
+        if dry || repeat {
+            self.penalties
+                .reconcile(history, if repeat { self.cfg.vocab_size } else { 0 });
+        }
+        let history_mask = if repeat && !self.penalties.tokens.is_empty() {
+            self.sampling_stats.repeat_rows += 1;
+            if let Some(range) = self.penalties.dirty.clone() {
+                let n = range.len();
+                staging.mask.writable()?[..n].copy_from_slice(&self.penalties.mask[range.clone()]);
+                staging
+                    .mask
+                    .submit_at(n, range.start, &self.d_history_mask, &self.stream)?;
+                self.penalties.dirty = None;
+                self.sampling_stats.history_words += n as u64;
+            }
+            self.d_history_mask.as_ptr()
+        } else {
+            null()
+        };
+        if dry {
+            self.sampling_stats.dry_rows += 1;
+            let pairs = crate::sampler::compute_dry_penalties_with_breakers(
+                &self.penalties.tokens,
+                cfg.dry_multiplier,
+                cfg.dry_base,
+                cfg.dry_allowed_length,
+                &ext.dry_seq_breakers,
+            );
+            let dry_count = pairs.len();
+            self.dry_count = dry_count;
+            if dry_count > 0 {
+                anyhow::ensure!(dry_count <= self.d_dry_ids.len(), "DRY support overflow");
+                let ids = staging.ids.writable()?;
+                let vals = staging.values.writable()?;
+                for (i, (id, val)) in pairs.into_iter().enumerate() {
+                    ids[i] = id;
+                    vals[i] = val;
+                }
+                staging.ids.submit(dry_count, &self.d_dry_ids, &self.stream)?;
+                staging.values.submit(dry_count, &self.d_dry_vals, &self.stream)?;
+            }
+        }
+        let (edt_en, edt_min, edt_max, edt_lo, edt_hi) = match ext.edt {
+            Some(ref e) => (1, e.min_temp, e.max_temp, e.low_entropy, e.high_entropy),
+            None => (0, 0.0, 0.0, 0.0, 0.0),
+        };
+        check_rt(
+            unsafe {
+                crate::cuda_ffi::qwen4_sample_token_f32_enhanced(
+                    crate::cuda_ffi::Qwen4EnhancedSampleIo {
+                        logits,
+                        allowed_mask: mask,
+                        history_mask,
+                        latb_foreign_mask: latb_ptr,
+                        dry_ids: self.d_dry_ids.as_ptr(),
+                        dry_vals: self.d_dry_vals.as_ptr(),
+                        out_id: self.d_sample_id.as_mut_ptr(),
+                        scratch_u32: self.d_sample_scratch.as_mut_ptr(),
+                    },
+                    crate::cuda_ffi::Qwen4EnhancedSampleParams {
+                        vocab: self.cfg.vocab_size as i32,
+                        dry_count: if dry { self.dry_count as i32 } else { 0 },
+                        top_k: cfg.top_k as i32,
+                        edt_enabled: edt_en,
+                        presence_penalty: cfg.presence_penalty,
+                        repeat_penalty: cfg.repeat_penalty,
+                        latb_confidence_margin: latb_margin,
+                        latb_soft_penalty: latb_pen,
+                        temperature: cfg.temperature,
+                        min_p: ext.min_p,
+                        top_p: cfg.top_p,
+                        edt_min_temp: edt_min,
+                        edt_max_temp: edt_max,
+                        edt_low_entropy: edt_lo,
+                        edt_high_entropy: edt_hi,
+                        rand_u: u,
+                    },
+                    self.stream.raw(),
+                )
+            },
+            "qwen4_sample_token_f32_enhanced",
+        )
+    }
+
     pub fn sample_last_logits_gpu(
         &mut self,
         sampling: &crate::sampler::SamplingConfig,
@@ -8059,33 +8729,46 @@ impl Qwen4GpuRunner {
         }
         self.upload_step(sp)?;
 
-        // All inputs use the same parameterized graph. Intermediate image
-        // and cold-cache rows do not require a vocabulary projection.
-        let gi = m - 1 + if project_logits { 0 } else { 3 };
-        if self.graph_execs[gi].is_none() {
-            self.stream.sync()?;
-            let graph = self.stream.capture(|| self.enqueue_trunk_forward(m as i32, project_logits))?;
-            let exec = graph.instantiate()?;
-            self.graph_execs[gi] = Some(exec);
-            self.graph_capture_count += 1;
+        // Live ProMoE out-of-order overlap + HOBBIT async PCIe 4.0 DMA path for M=1 when
+        // Tier-2 Pinned-RAM offload is active (cannot be captured into a static single-stream graph).
+        if m == 1 && self.has_active_promoe_overlap() {
+            let run = self
+                .run_trunk_forward_promoe_m1(project_logits)
+                .and_then(|_| after_launch(self));
+            let completed = self.stream.sync();
+            if let Err(err) = run.and(completed) {
+                self.poisoned = Some(format!("promoe forward stream failed: {err:#}"));
+                return Err(err);
+            }
+        } else {
+            // All inputs use the same parameterized graph. Intermediate image
+            // and cold-cache rows do not require a vocabulary projection.
+            let gi = m - 1 + if project_logits { 0 } else { 3 };
+            if self.graph_execs[gi].is_none() {
+                self.stream.sync()?;
+                let graph = self.stream.capture(|| self.enqueue_trunk_forward(m as i32, project_logits))?;
+                let exec = graph.instantiate()?;
+                self.graph_execs[gi] = Some(exec);
+                self.graph_capture_count += 1;
+            }
+            if let Some(c)=&self.game_cache {
+                c.feeder.check_running()?;
+                c.timed_out.zero_async(&self.stream)?;
+                c.feeder.set_active(true);
+            }
+            let run = self.graph_execs[gi].as_ref().unwrap().launch(&self.stream)
+                .and_then(|_| after_launch(self));
+            let completed = self.stream.sync();
+            let feeder = if let Some(c) = &self.game_cache {
+                c.feeder.set_active(false);
+                c.feeder.check_running()
+            } else { Ok(()) };
+            if let Err(err) = run.and(completed).and(feeder) {
+                self.poisoned = Some(format!("forward stream failed: {err:#}"));
+                return Err(err);
+            }
+            self.graph_launch_count+=1;
         }
-        if let Some(c)=&self.game_cache {
-            c.feeder.check_running()?;
-            c.timed_out.zero_async(&self.stream)?;
-            c.feeder.set_active(true);
-        }
-        let run = self.graph_execs[gi].as_ref().unwrap().launch(&self.stream)
-            .and_then(|_| after_launch(self));
-        let completed = self.stream.sync();
-        let feeder = if let Some(c) = &self.game_cache {
-            c.feeder.set_active(false);
-            c.feeder.check_running()
-        } else { Ok(()) };
-        if let Err(err) = run.and(completed).and(feeder) {
-            self.poisoned = Some(format!("forward stream failed: {err:#}"));
-            return Err(err);
-        }
-        self.graph_launch_count+=1;
 
         for &tok in tokens {
             self.last_two_tokens = [self.last_two_tokens[1], tok as i64];
@@ -9170,6 +9853,7 @@ impl Qwen4GpuRunner {
                     .launch(&self.stream)?;
                 self.graph_launch_count += 1;
                 self.mtp_pos += 2;
+                self.trigger_mtp_lookahead_prefetch()?;
                 return Ok(());
             }
             if self.mtp_history_valid {
@@ -9209,6 +9893,19 @@ impl Qwen4GpuRunner {
             .launch(&self.stream)?;
         self.graph_launch_count += 1;
         self.mtp_pos += 1;
+        self.trigger_mtp_lookahead_prefetch()?;
+        Ok(())
+    }
+
+    /// Extract the `blk.40` MTP router's top-K expert predictions right after drafting and
+    /// asynchronously prefetch any Tier-2 clean Pinned-RAM experts into the standby staging bank.
+    fn trigger_mtp_lookahead_prefetch(&mut self) -> Result<()> {
+        if !self.has_active_promoe_overlap() {
+            return Ok(());
+        }
+        self.stream.sync()?;
+        let predicted = self.d_router_ids.read_prefix(self.cfg.top_k)?;
+        let _ = self.prefetch_mtp_tier2_experts(0, &predicted)?;
         Ok(())
     }
 
@@ -9315,10 +10012,17 @@ impl Qwen4GpuRunner {
         }
         let mut hist = req.history_prefix.to_vec();
         hist.push(tokens[0]);
+        let effective_region = req
+            .region_tracker
+            .map_or(req.region, |tr| tr.effective_mtp_region(req.draft_token_bytes));
+        let row0_sampling = match req.region_tracker {
+            Some(tr) => req.sampling.with_latb_active(tr.allows_latb_suppression()),
+            None => req.sampling.clone(),
+        };
         let row0_res = self
             .read_d_logits_row(0)
             .and_then(|l0| {
-                crate::sampler::distribution_from_logits_enhanced(&l0, req.sampling, &hist, None)
+                crate::sampler::distribution_from_logits_enhanced(&l0, &row0_sampling, &hist, None)
             })
             .and_then(|p0| {
                 crate::sampler::speculative_accept_or_resample_regional(
@@ -9326,8 +10030,9 @@ impl Qwen4GpuRunner {
                         draft_tok: tokens[1],
                         target_probs: &p0,
                         draft_probs: req.draft_probs,
-                        region: req.region,
+                        region: effective_region,
                         relaxed: req.sampling.mtp_relaxed_inner_thought,
+                        draft_token_bytes: Some(req.draft_token_bytes),
                     },
                     rng,
                 )
@@ -9354,10 +10059,18 @@ impl Qwen4GpuRunner {
             return Ok((vec![tokens[0]], next_from_row0, true));
         }
         hist.push(tokens[1]);
+        let row1_sampling = match req.region_tracker {
+            Some(tr) => {
+                let mut next_tr = tr.clone();
+                next_tr.advance_bytes(req.draft_token_bytes);
+                req.sampling.with_latb_active(next_tr.allows_latb_suppression())
+            }
+            None => req.sampling.clone(),
+        };
         let row1_logits = self.read_d_logits_row(1)?;
         let p1 = crate::sampler::distribution_from_logits_enhanced(
             &row1_logits,
-            req.sampling,
+            &row1_sampling,
             &hist,
             None,
         )?;
@@ -10056,5 +10769,344 @@ impl Drop for Qwen4GpuRunner {
         self.graph_execs_branch = Default::default();
         self.graph_execs_mtp = [None, None, None];
         self.graph_exec_mtp_m2 = None;
+    }
+}
+
+#[cfg(test)]
+mod arch56_r2_cpu_tests {
+    use super::*;
+
+    #[test]
+    fn classify_layer_is_q4_dominant_ignores_pruned_expert0_in_mixed_layers() {
+        let bytes = crate::w4m::build_synthetic_three_tier_w4m_bytes().unwrap();
+        let tmp = std::env::temp_dir().join("wife_test_is_q4_layer_mixed.w4m");
+        std::fs::write(&tmp, &bytes).unwrap();
+        let w4m = W4mFile::open(&tmp).unwrap();
+        // Synthetic three-tier w4m has: e0=PrunedDead(0), e1=HuffQ5(31), e2=HuffQ4(30), e3=HuffQ3(32).
+        // Old code checked ONLY e0 and misclassified as non-Q4 (false); scanning non-dead gives
+        // q34=2 >= q5=1 -> true!
+        assert!(classify_layer_is_q4_dominant(&w4m, 0));
+        assert!(classify_layer_is_q4_dominant(&w4m, 1));
+        assert_eq!(promoe_staging_budget_bytes(8, &[1024, 2048], false), 0);
+        assert_eq!(promoe_staging_budget_bytes(8, &[1024, 2048], true), 2 * 8 * 2048);
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(all(test, not(cpu_only)))]
+mod arch56_r2_gpu_tests {
+    use super::*;
+    use crate::cuda_ffi::{
+        check_rt, init_cuda_device, qwen4_router_step_top8_ws, qwen4_sample_token_f32_enhanced,
+        CudaStream, DeviceBuffer, Qwen4EnhancedSampleIo, Qwen4EnhancedSampleParams, Qwen4StepParams,
+    };
+
+    #[test]
+    fn cuda_82scalar_router_temp_and_routed_scale_apply_on_gpu() {
+        let _g = crate::cuda_ffi::GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _dev = init_cuda_device(0).expect("CUDA device 0");
+        let stream = CudaStream::new_non_blocking().unwrap();
+
+        let hidden = 128usize;
+        let num_experts = 8usize;
+        let top_k = 4usize;
+        let num_layers = 2usize;
+        // Construct deterministic hidden vector and router weights so expert logits are distinct.
+        let mut x_host = vec![0.0f32; hidden];
+        x_host[0] = 1.0;
+        let mut gate_f16 = vec![0u16; num_experts * hidden];
+        for e in 0..num_experts {
+            gate_f16[e * hidden] = f32_to_f16(1.0 + 0.5 * (e as f32));
+        }
+        let masks = vec![[0xFFu64, 0, 0, 0]; num_layers];
+        let d_x = DeviceBuffer::from_slice(&x_host).unwrap();
+        let d_gw = DeviceBuffer::from_slice(&gate_f16).unwrap();
+        let d_masks = DeviceBuffer::from_slice(&masks).unwrap();
+        let d_logits = DeviceBuffer::<f32>::alloc(num_experts).unwrap();
+        let d_done = DeviceBuffer::from_slice(&[0i32]).unwrap();
+        let d_ids_base = DeviceBuffer::<i32>::alloc(top_k).unwrap();
+        let d_w_base = DeviceBuffer::<f32>::alloc(top_k).unwrap();
+        let d_ids_cal = DeviceBuffer::<i32>::alloc(top_k).unwrap();
+        let d_w_cal = DeviceBuffer::<f32>::alloc(top_k).unwrap();
+
+        // 1. Baseline (null pointers => tau=1.0, beta=1.0)
+        let sp_base = DeviceBuffer::from_slice(&[Qwen4StepParams::default()]).unwrap();
+        check_rt(
+            unsafe {
+                qwen4_router_step_top8_ws(
+                    d_x.as_ptr(), d_gw.as_ptr(), d_masks.as_ptr().cast(), std::ptr::null(),
+                    sp_base.as_ptr(), d_logits.as_ptr() as *mut f32, d_done.as_ptr() as *mut i32,
+                    1, num_layers as i32, d_ids_base.as_ptr() as *mut i32, d_w_base.as_ptr() as *mut f32,
+                    1, hidden as i32, num_experts as i32, top_k as i32, stream.raw(),
+                )
+            },
+            "router base",
+        )
+        .unwrap();
+
+        // 2. Calibrated (layer 1: tau_l = 0.5 sharpens distribution; beta_l = 1.75 scales routed branch!)
+        let d_temp = DeviceBuffer::from_slice(&[1.0f32, 0.5f32]).unwrap();
+        let d_scale = DeviceBuffer::from_slice(&[1.0f32, 1.75f32]).unwrap();
+        let mut sp_c = Qwen4StepParams::default();
+        sp_c.router_temp_ptr = d_temp.as_ptr() as u64;
+        sp_c.routed_scale_ptr = d_scale.as_ptr() as u64;
+        let sp_cal = DeviceBuffer::from_slice(&[sp_c]).unwrap();
+        check_rt(
+            unsafe {
+                qwen4_router_step_top8_ws(
+                    d_x.as_ptr(), d_gw.as_ptr(), d_masks.as_ptr().cast(), std::ptr::null(),
+                    sp_cal.as_ptr(), d_logits.as_ptr() as *mut f32, d_done.as_ptr() as *mut i32,
+                    1, num_layers as i32, d_ids_cal.as_ptr() as *mut i32, d_w_cal.as_ptr() as *mut f32,
+                    1, hidden as i32, num_experts as i32, top_k as i32, stream.raw(),
+                )
+            },
+            "router calibrated",
+        )
+        .unwrap();
+        stream.sync().unwrap();
+
+        let w_base = d_w_base.to_vec().unwrap();
+        let w_cal = d_w_cal.to_vec().unwrap();
+        let sum_base: f32 = w_base.iter().sum();
+        let sum_cal: f32 = w_cal.iter().sum();
+        assert!((sum_base - 1.0).abs() < 1e-5, "baseline weights must sum to 1.0, got {sum_base}");
+        assert!(
+            (sum_cal - 1.75).abs() < 1e-4,
+            "calibrated routed weights must sum to beta_l=1.75 (scaling routed branch only!), got {sum_cal}"
+        );
+        // tau_l = 0.5 sharpens the top-1 share relative to baseline:
+        assert!(
+            (w_cal[0] / sum_cal) > (w_base[0] / sum_base) + 0.05,
+            "tau_l=0.5 must sharpen top-1 probability: base={} cal_norm={}",
+            w_base[0] / sum_base,
+            w_cal[0] / sum_cal
+        );
+
+        // 3. Verify beta_l scales routed MoE output while leaving shared_expert 100% unscaled!
+        let inter = 128usize;
+        let lut = crate::codec::fixed_uniform_huff_q3_lut();
+        let d_lut = DeviceBuffer::from_slice(&lut).unwrap();
+        let gu_q = vec![1i8; 2 * inter * hidden];
+        let dn_q = vec![1i8; hidden * inter];
+        let gu_sc = vec![f32_to_f16(0.1); 2 * inter * (hidden / crate::w4m::GROUP_SIZE)];
+        let dn_sc = vec![f32_to_f16(0.1); hidden * (inter / crate::w4m::GROUP_SIZE)];
+        let slab = crate::codec::pack_huff_q3_expert_slab(
+            &gu_q,
+            &gu_sc,
+            &dn_q,
+            &dn_sc,
+            crate::codec::HuffQ3SlabMeta {
+                hidden,
+                inter,
+                codebook_id: 0,
+                residence_tier: crate::w4m::TIER_VRAM_RESIDENT,
+            },
+        )
+        .unwrap();
+        let d_slab = DeviceBuffer::from_slice(&slab).unwrap();
+        let d_ptrs = DeviceBuffer::from_slice(&vec![d_slab.as_ptr() as u64; num_experts]).unwrap();
+        let d_sh_g = DeviceBuffer::from_slice(&vec![0.05f32; inter * hidden]).unwrap();
+        let d_sh_u = DeviceBuffer::from_slice(&vec![0.05f32; inter * hidden]).unwrap();
+        let d_sh_d = DeviceBuffer::from_slice(&vec![0.05f32; hidden * inter]).unwrap();
+        let d_sh_inp = DeviceBuffer::from_slice(&vec![0.25f32; hidden]).unwrap();
+        let d_y_base_routed = DeviceBuffer::<f32>::alloc(hidden).unwrap();
+        let d_y_base_full = DeviceBuffer::<f32>::alloc(hidden).unwrap();
+        let d_y_beta_full = DeviceBuffer::<f32>::alloc(hidden).unwrap();
+        // Use tau_l = 1.0, beta_l = 1.75 so routed weights are exact 1.75x of base.
+        let d_temp_one = DeviceBuffer::from_slice(&[1.0f32, 1.0f32]).unwrap();
+        let mut sp_beta_only = Qwen4StepParams::default();
+        sp_beta_only.router_temp_ptr = d_temp_one.as_ptr() as u64;
+        sp_beta_only.routed_scale_ptr = d_scale.as_ptr() as u64;
+        let d_sp_beta = DeviceBuffer::from_slice(&[sp_beta_only]).unwrap();
+        check_rt(
+            unsafe {
+                qwen4_router_step_top8_ws(
+                    d_x.as_ptr(), d_gw.as_ptr(), d_masks.as_ptr().cast(), std::ptr::null(),
+                    d_sp_beta.as_ptr(), d_logits.as_ptr() as *mut f32, d_done.as_ptr() as *mut i32,
+                    1, num_layers as i32, d_ids_cal.as_ptr() as *mut i32, d_w_cal.as_ptr() as *mut f32,
+                    1, hidden as i32, num_experts as i32, top_k as i32, stream.raw(),
+                )
+            },
+            "router beta_only",
+        )
+        .unwrap();
+        for (ids_b, w_b, with_sh, out_b) in [
+            (&d_ids_base, &d_w_base, false, &d_y_base_routed),
+            (&d_ids_base, &d_w_base, true, &d_y_base_full),
+            (&d_ids_cal, &d_w_cal, true, &d_y_beta_full),
+        ] {
+            check_rt(
+                unsafe {
+                    crate::cuda_ffi::qwen4_huff_q4_q5magsign_moe_fused(
+                        d_x.as_ptr(),
+                        ids_b.as_ptr(),
+                        w_b.as_ptr(),
+                        d_ptrs.as_ptr().cast(),
+                        d_lut.as_ptr(),
+                        if with_sh { d_sh_g.as_ptr() } else { std::ptr::null() },
+                        if with_sh { d_sh_u.as_ptr() } else { std::ptr::null() },
+                        if with_sh { d_sh_d.as_ptr() } else { std::ptr::null() },
+                        if with_sh { d_sh_inp.as_ptr() } else { std::ptr::null() },
+                        out_b.as_ptr() as *mut f32,
+                        1, hidden as i32, inter as i32, top_k as i32, stream.raw(),
+                    )
+                },
+                "beta_l shared independence moe",
+            )
+            .unwrap();
+        }
+        stream.sync().unwrap();
+        let y_r = d_y_base_routed.to_vec().unwrap();
+        let y_f = d_y_base_full.to_vec().unwrap();
+        let y_b = d_y_beta_full.to_vec().unwrap();
+        for i in 0..hidden {
+            let shared_contrib = y_f[i] - y_r[i];
+            let expected = shared_contrib + 1.75 * y_r[i];
+            assert!(
+                (y_b[i] - expected).abs() < 1e-4,
+                "beta_l must scale routed branch by 1.75x and leave shared_expert untouched at {i}: got={} exp={expected}",
+                y_b[i]
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_expert_layout_tiered_keeps_tier2_strictly_in_pinned_ram() {
+        let bytes = crate::w4m::build_synthetic_three_tier_w4m_bytes().unwrap();
+        let tmp = std::env::temp_dir().join("wife_test_tier2_layout_pinned_only.w4m");
+        std::fs::write(&tmp, &bytes).unwrap();
+        let w4m = W4mFile::open(&tmp).unwrap();
+        // Synthetic w4m has: e0=Tier0(PrunedDead), e1/e2=Tier1(VramResident), e3=Tier2(PinnedRamCleanOffload).
+        let tbl = crate::w4m::TaskMaskTable::from_json_with_shape(
+            crate::w4m::TaskMaskFileJson {
+                schema_version: 2,
+                language: "ja".into(),
+                task_id: "speech_ja".into(),
+                layers: vec![
+                    crate::w4m::LayerMaskJson { layer: 0, keep_experts: vec![1, 2, 3], expert_mass: vec![0.5, 0.3, 0.2] },
+                    crate::w4m::LayerMaskJson { layer: 1, keep_experts: vec![1, 2, 3], expert_mass: vec![0.5, 0.3, 0.2] },
+                ],
+                ..Default::default()
+            },
+            1,
+            2,
+            4,
+        )
+        .unwrap();
+        let plan = ActiveUnionPlan::build(&[tbl], None).unwrap();
+        let layout = Qwen4GpuRunner::expert_layout_tiered(
+            &w4m,
+            &plan,
+            None,
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        for l in 0..2 {
+            assert!(layout.offsets[l][0].is_none() && layout.mirror_offsets[l][0].is_none(), "Tier-0 dead must never be placed");
+            assert!(layout.offsets[l][1].is_some() && layout.offsets[l][2].is_some(), "Tier-1 must be placed in VRAM");
+            assert!(layout.offsets[l][3].is_none(), "Tier-2 Pinned-RAM expert MUST NOT be placed in VRAM offsets");
+            assert!(layout.mirror_offsets[l][3].is_some(), "Tier-2 Pinned-RAM expert MUST be placed in mirror_offsets");
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cuda_enhanced_sampler_matches_cpu_min_p_edt_dry_and_latb() {
+        let _g = crate::cuda_ffi::GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _dev = init_cuda_device(0).expect("CUDA device 0");
+        let stream = CudaStream::new_non_blocking().unwrap();
+
+        let vocab = 128usize;
+        let mut logits = vec![-2.0f32; vocab];
+        logits[3] = 5.0;
+        logits[7] = 4.6;
+        logits[11] = 5.4; // foreign token leading by +0.4 (< margin 3.0) -> suppressed when LATB active!
+        logits[19] = 0.2; // weak tail -> cut by Min-P = 0.05!
+
+        let latb = crate::sampler::AdaptiveLatbBias::new(vec![1u64 << 11, 0], 3.0, -8.0);
+        let mut ext = crate::sampler::EnhancedSamplingConfig::from_base(
+            crate::sampler::SamplingConfig {
+                temperature: 0.8,
+                top_k: 16,
+                top_p: 0.95,
+                dry_multiplier: 0.0,
+                ..Default::default()
+            },
+        );
+        ext.min_p = 0.05;
+        ext.edt = Some(crate::sampler::EdtConfig::default());
+        ext.latb = Some(latb.clone());
+
+        let d_logits = DeviceBuffer::from_slice(&logits).unwrap();
+        let d_latb = DeviceBuffer::from_slice(&latb.foreign_token_bits).unwrap();
+        let d_out = DeviceBuffer::<i32>::alloc(1).unwrap();
+        let d_scratch = DeviceBuffer::<u32>::alloc(SAMPLE_WORDS).unwrap();
+
+        for &latb_active in &[true, false] {
+            let cfg_case = ext.with_latb_active(latb_active);
+            let cpu_probs =
+                crate::sampler::distribution_from_logits_enhanced(&logits, &cfg_case, &[], None)
+                    .unwrap();
+            for &u in &[0.01f32, 0.25, 0.55, 0.90] {
+                let mut acc = 0.0f32;
+                let mut cpu_pick = cpu_probs.last().unwrap().0;
+                for &(id, p) in &cpu_probs {
+                    acc += p;
+                    if u <= acc {
+                        cpu_pick = id;
+                        break;
+                    }
+                }
+                let edt = cfg_case.edt.unwrap();
+                check_rt(
+                    unsafe {
+                        qwen4_sample_token_f32_enhanced(
+                            Qwen4EnhancedSampleIo {
+                                logits: d_logits.as_ptr(),
+                                allowed_mask: std::ptr::null(),
+                                history_mask: std::ptr::null(),
+                                latb_foreign_mask: if latb_active {
+                                    d_latb.as_ptr()
+                                } else {
+                                    std::ptr::null()
+                                },
+                                dry_ids: std::ptr::null(),
+                                dry_vals: std::ptr::null(),
+                                out_id: d_out.as_ptr() as *mut i32,
+                                scratch_u32: d_scratch.as_ptr() as *mut u32,
+                            },
+                            Qwen4EnhancedSampleParams {
+                                vocab: vocab as i32,
+                                dry_count: 0,
+                                top_k: cfg_case.base.top_k as i32,
+                                edt_enabled: 1,
+                                presence_penalty: 0.0,
+                                repeat_penalty: 1.0,
+                                latb_confidence_margin: latb.confidence_margin,
+                                latb_soft_penalty: latb.soft_penalty,
+                                temperature: cfg_case.base.temperature,
+                                min_p: cfg_case.min_p,
+                                top_p: cfg_case.base.top_p,
+                                edt_min_temp: edt.min_temp,
+                                edt_max_temp: edt.max_temp,
+                                edt_low_entropy: edt.low_entropy,
+                                edt_high_entropy: edt.high_entropy,
+                                rand_u: u,
+                            },
+                            stream.raw(),
+                        )
+                    },
+                    "qwen4_sample_token_f32_enhanced",
+                )
+                .unwrap();
+                stream.sync().unwrap();
+                let gpu_pick = d_out.to_vec().unwrap()[0] as u32;
+                assert_eq!(
+                    gpu_pick, cpu_pick,
+                    "GPU enhanced sampler mismatch (latb_active={latb_active}, u={u})"
+                );
+            }
+        }
     }
 }

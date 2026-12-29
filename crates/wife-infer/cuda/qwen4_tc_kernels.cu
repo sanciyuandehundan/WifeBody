@@ -232,6 +232,14 @@ __global__ void router_masked_top8_batch_kernel(
     const size_t row_off = static_cast<size_t>(task_idx) * num_layers + layer_idx;
     const uint64_t* mask = all_task_masks + row_off * 4;
     const __half* bias = all_router_bias ? (all_router_bias + row_off * num_experts) : nullptr;
+    const float* all_temp = (sp != nullptr && sp->router_temp_ptr != 0ull)
+        ? reinterpret_cast<const float*>(static_cast<uintptr_t>(sp->router_temp_ptr))
+        : nullptr;
+    const float* all_scale = (sp != nullptr && sp->routed_scale_ptr != 0ull)
+        ? reinterpret_cast<const float*>(static_cast<uintptr_t>(sp->routed_scale_ptr))
+        : nullptr;
+    const float inv_tau = all_temp ? (1.0f / fmaxf(__ldg(&all_temp[row_off]), 1e-6f)) : 1.0f;
+    const float beta_l = all_scale ? __ldg(&all_scale[row_off]) : 1.0f;
     const float* logits = all_logits + static_cast<size_t>(ti) * num_experts;
 
     __shared__ float s_raw[256];
@@ -249,7 +257,7 @@ __global__ void router_masked_top8_batch_kernel(
         active = ((mask[tid >> 6] >> (tid & 63)) & 1ull) != 0ull;
         if (active) {
             val = logits[tid];
-            bval = bias ? (val + __half2float(__ldg(&bias[tid]))) : val;
+            bval = (bias ? (val + __half2float(__ldg(&bias[tid]))) : val) * inv_tau;
         }
         s_raw[tid] = val;
         s_biased[tid] = bval;
@@ -326,7 +334,7 @@ __global__ void router_masked_top8_batch_kernel(
     if (tid == 0) {
         float wsum = 0.0f;
         for (int k = 0; k < top_k; ++k) wsum += s_picked_p[k];
-        float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+        float inv_w = (wsum > 0.0f) ? (beta_l / wsum) : 0.0f;
         for (int k = 0; k < top_k; ++k) {
             out_ids[static_cast<size_t>(ti) * top_k + k] = s_picked[k];
             out_weights[static_cast<size_t>(ti) * top_k + k] = s_picked_p[k] * inv_w;

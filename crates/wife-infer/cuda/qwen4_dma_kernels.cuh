@@ -24,7 +24,9 @@ struct alignas(64) Qwen4StepParams {
     float    lora_scale[4];         // 100..116
     float    cvec_scales[16];       // 116..180 (16-dim capped emotion scales)
     int32_t  use_vision_embed;      // 180..184 (bitmask per token 0..M-1)
-    int32_t  _pad[18];              // 184..256
+    uint64_t router_temp_ptr;       // 184..192 (nullable const float* [num_tasks * num_layers], 1/tau_l)
+    uint64_t routed_scale_ptr;      // 192..200 (nullable const float* [num_tasks * num_layers], beta_l)
+    int32_t  _pad[14];              // 200..256
 };
 
 // Projection adapters store B transposed at load time, so a warp reads
@@ -437,6 +439,44 @@ int qwen4_sample_token_f32(
     float rand_u,
     int32_t* out_id,
     uint32_t* scratch_u32,
+    cudaStream_t stream
+);
+
+struct Qwen4EnhancedSampleIo {
+    const float* logits;
+    const uint64_t* allowed_mask;
+    const uint64_t* history_mask;
+    const uint64_t* latb_foreign_mask;
+    const int32_t* dry_ids;
+    const float* dry_vals;
+    int32_t* out_id;
+    uint32_t* scratch_u32;
+};
+
+struct Qwen4EnhancedSampleParams {
+    int vocab;
+    int dry_count;
+    int top_k;
+    int edt_enabled;
+    float presence_penalty;
+    float repeat_penalty;
+    float latb_confidence_margin;
+    float latb_soft_penalty;
+    float temperature;
+    float min_p;
+    float top_p;
+    float edt_min_temp;
+    float edt_max_temp;
+    float edt_low_entropy;
+    float edt_high_entropy;
+    float rand_u;
+};
+
+// Zero-latency enhanced GPU sampler supporting Adaptive-LATB, DRY breakers, local EDT, Min-P, Top-P.
+// Returns 0 on success (4B out_id written) or -2 when CPU fallback is required (top_k == 0 || top_k > 256).
+int qwen4_sample_token_f32_enhanced(
+    Qwen4EnhancedSampleIo io,
+    Qwen4EnhancedSampleParams params,
     cudaStream_t stream
 );
 

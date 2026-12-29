@@ -92,7 +92,9 @@ pub struct Qwen4StepParams {
     pub lora_scale: [f32; 4],
     pub cvec_scales: [f32; 16],
     pub use_vision_embed: i32,
-    pub _pad: [i32; 18],
+    pub router_temp_ptr: u64,
+    pub routed_scale_ptr: u64,
+    pub _pad: [i32; 14],
 }
 
 impl Default for Qwen4StepParams {
@@ -111,7 +113,9 @@ impl Default for Qwen4StepParams {
             lora_scale: [0.0; 4],
             cvec_scales: [0.0; 16],
             use_vision_embed: 0,
-            _pad: [0; 18],
+            router_temp_ptr: 0,
+            routed_scale_ptr: 0,
+            _pad: [0; 14],
         }
     }
 }
@@ -176,6 +180,40 @@ pub struct Qwen4ProMoESubsetParams {
     pub hidden: i32,
     pub inter: i32,
     pub top_k: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen4EnhancedSampleIo {
+    pub logits: *const f32,
+    pub allowed_mask: *const u64,
+    pub history_mask: *const u64,
+    pub latb_foreign_mask: *const u64,
+    pub dry_ids: *const i32,
+    pub dry_vals: *const f32,
+    pub out_id: *mut i32,
+    pub scratch_u32: *mut u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen4EnhancedSampleParams {
+    pub vocab: i32,
+    pub dry_count: i32,
+    pub top_k: i32,
+    pub edt_enabled: i32,
+    pub presence_penalty: f32,
+    pub repeat_penalty: f32,
+    pub latb_confidence_margin: f32,
+    pub latb_soft_penalty: f32,
+    pub temperature: f32,
+    pub min_p: f32,
+    pub top_p: f32,
+    pub edt_min_temp: f32,
+    pub edt_max_temp: f32,
+    pub edt_low_entropy: f32,
+    pub edt_high_entropy: f32,
+    pub rand_u: f32,
 }
 
 #[repr(C)]
@@ -1492,6 +1530,11 @@ extern "C" {
         rand_u: f32,
         out_id: *mut i32,
         scratch_u32: *mut u32,
+        stream: CudaStreamRaw,
+    ) -> i32;
+    pub fn qwen4_sample_token_f32_enhanced(
+        io: Qwen4EnhancedSampleIo,
+        params: Qwen4EnhancedSampleParams,
         stream: CudaStreamRaw,
     ) -> i32;
     pub fn qwen4_router_logits_f16(

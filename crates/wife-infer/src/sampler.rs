@@ -473,6 +473,9 @@ pub struct EnhancedSamplingConfig {
     pub edt: Option<EdtConfig>,
     /// Optional Adaptive-LATB foreign-script logit suppression bitmap.
     pub latb: Option<AdaptiveLatbBias>,
+    /// Region gate for Adaptive-LATB: must be `false` on JSON keys/structure/`body` enums and
+    /// `true` only inside natural-language text values (`JsonFieldRegionTracker::allows_latb_suppression`).
+    pub latb_active: bool,
     /// Optional relaxed MTP verification strictly limited to `inner_thought`.
     pub mtp_relaxed_inner_thought: Option<MtpRelaxedRegionConfig>,
 }
@@ -485,6 +488,7 @@ impl Default for EnhancedSamplingConfig {
             dry_seq_breakers: Vec::new(),
             edt: None,
             latb: None,
+            latb_active: true,
             mtp_relaxed_inner_thought: None,
         }
     }
@@ -510,6 +514,7 @@ impl EnhancedSamplingConfig {
             dry_seq_breakers,
             edt: Some(EdtConfig::default()),
             latb,
+            latb_active: true,
             mtp_relaxed_inner_thought: Some(MtpRelaxedRegionConfig::default()),
         }
     }
@@ -519,6 +524,13 @@ impl EnhancedSamplingConfig {
             base,
             ..Self::default()
         }
+    }
+
+    /// Return a copy whose Adaptive-LATB gate matches the current JSON decode cursor.
+    pub fn with_latb_active(&self, active: bool) -> Self {
+        let mut out = self.clone();
+        out.latb_active = active;
+        out
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -706,8 +718,10 @@ pub fn distribution_from_logits_enhanced(
             }
         }
     }
-    if let Some(ref latb) = ext.latb {
-        latb.apply_to_logits(&mut logits);
+    if ext.latb_active {
+        if let Some(ref latb) = ext.latb {
+            latb.apply_to_logits(&mut logits);
+        }
     }
     if cfg.repeat_penalty != 1.0 || cfg.presence_penalty != 0.0 {
         let mut seen = vec![false; logits.len()];
@@ -913,19 +927,42 @@ pub struct RegionalSpeculativeInput<'a> {
     pub draft_probs: &'a [(u32, f32)],
     pub region: DecodeFieldRegion,
     pub relaxed: Option<MtpRelaxedRegionConfig>,
+    /// Optional raw UTF-8 bytes of `draft_tok`. If present and containing an unescaped `"`,
+    /// relaxed `inner_thought` verification is forcibly disabled to protect JSON boundaries.
+    pub draft_token_bytes: Option<&'a [u8]>,
+}
+
+fn bytes_contain_unescaped_quote(bytes: &[u8]) -> bool {
+    let mut esc = false;
+    for &b in bytes {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if b == b'\\' {
+            esc = true;
+        } else if b == b'"' {
+            return true;
+        }
+    }
+    false
 }
 
 /// Regional `blk.40` MTP verification:
 /// - In `UserVisibleValue` (`text`/`voice`/`voice_kana`/`body`) and `Structural` JSON regions:
 ///   100% strict lossless Leviathan rejection sampling (zero quality drift).
 /// - In `InnerThoughtValue` (invisible internal reasoning): allows support-safe relaxed
-///   acceptance when `draft_tok` is inside `p`'s Min-P/Top-P support (`p(x) >= min_target_prob`)
-///   and either `p(x)/q(x) >= accept_ratio_floor` or `JSD(p, q) <= max_js_divergence`.
+///   acceptance ONLY when `draft_tok` does NOT close the JSON string (`draft_token_bytes` has
+///   no unescaped `"`), is inside `p`'s support (`p(x) >= min_target_prob`), and either
+///   `p(x)/q(x) >= accept_ratio_floor` or `JSD(p, q) <= max_js_divergence`.
 pub fn speculative_accept_or_resample_regional(
     input: RegionalSpeculativeInput<'_>,
     rng: &mut SamplerRng,
 ) -> Result<(bool, u32)> {
-    if input.region == DecodeFieldRegion::InnerThoughtValue {
+    let crosses_quote = input
+        .draft_token_bytes
+        .is_some_and(bytes_contain_unescaped_quote);
+    if input.region == DecodeFieldRegion::InnerThoughtValue && !crosses_quote {
         if let Some(cfg) = input.relaxed {
             cfg.validate()?;
             let p_x = input
@@ -1216,12 +1253,38 @@ mod tests {
                     draft_probs: &draft,
                     region: DecodeFieldRegion::InnerThoughtValue,
                     relaxed,
+                    draft_token_bytes: Some(b"thinking"),
                 },
                 &mut rng_a,
             )
             .unwrap();
             assert!(acc && tok == 0);
         }
+
+        // Cross-quote BPE token `","voice":"` MUST force strict Leviathan even in InnerThoughtValue!
+        let mut rng_q = SamplerRng::new(777);
+        let mut cross_quote_rejects = 0usize;
+        for _ in 0..200 {
+            let (acc, _) = speculative_accept_or_resample_regional(
+                RegionalSpeculativeInput {
+                    draft_tok: 0,
+                    target_probs: &target,
+                    draft_probs: &draft,
+                    region: DecodeFieldRegion::InnerThoughtValue,
+                    relaxed,
+                    draft_token_bytes: Some(br#"","voice":""#),
+                },
+                &mut rng_q,
+            )
+            .unwrap();
+            if !acc {
+                cross_quote_rejects += 1;
+            }
+        }
+        assert!(
+            cross_quote_rejects > 60 && cross_quote_rejects < 140,
+            "cross-quote BPE token must force ~50% strict Leviathan reject, got {cross_quote_rejects}"
+        );
 
         // Out-of-support draft token MUST NEVER be accepted even in inner_thought!
         let (acc_oos, tok_oos) = speculative_accept_or_resample_regional(
@@ -1231,6 +1294,7 @@ mod tests {
                 draft_probs: &[(77, 1.0)],
                 region: DecodeFieldRegion::InnerThoughtValue,
                 relaxed,
+                draft_token_bytes: Some(b"ok"),
             },
             &mut rng_a,
         )
@@ -1248,6 +1312,7 @@ mod tests {
                     draft_probs: &draft,
                     region: DecodeFieldRegion::UserVisibleValue,
                     relaxed,
+                    draft_token_bytes: Some(b"reply"),
                 },
                 &mut rng_b,
             )
@@ -1257,5 +1322,21 @@ mod tests {
             }
         }
         assert!(rejected_count > 60 && rejected_count < 140, "expected ~50% strict reject, got {rejected_count}");
+    }
+
+    #[test]
+    fn adaptive_latb_is_disabled_on_json_keys_and_body_enum_when_region_gated() {
+        let latb = AdaptiveLatbBias::new(vec![1u64 << 2], 5.0, -6.0);
+        let mut ext = EnhancedSamplingConfig::from_base(SamplingConfig::greedy());
+        ext.latb = Some(latb);
+        let logits = [4.0f32, 3.0, 4.8];
+
+        // Inside natural-language text value -> LATB active -> foreign token 2 penalized -> chooses 0.
+        let p_text = distribution_from_logits_enhanced(&logits, &ext.with_latb_active(true), &[], None).unwrap();
+        assert_eq!(p_text[0].0, 0);
+
+        // On JSON key or `"body"` ASCII enum -> LATB inactive -> token 2 preserved untouched!
+        let p_key = distribution_from_logits_enhanced(&logits, &ext.with_latb_active(false), &[], None).unwrap();
+        assert_eq!(p_key[0].0, 2);
     }
 }

@@ -927,9 +927,19 @@ pub fn load_expert_slabs_parallel_4t(
         .iter()
         .enumerate()
         .map(|(i, &(l, e))| {
+            if w4m.is_expert_pruned_dead(l as usize, e as usize) {
+                bail!(
+                    "HARD INVARIANT VIOLATION: refusing parallel NVMe load of Tier-0 pruned dead expert ({l}, {e})"
+                );
+            }
             let entry = w4m
                 .expert_entry(l as usize, e as usize)
                 .with_context(|| format!("missing expert ({l}, {e})"))?;
+            if entry.codec == crate::w4m::WeightCodec::PrunedDead as u16 {
+                bail!(
+                    "HARD INVARIANT VIOLATION: refusing parallel NVMe load of PrunedDead slab ({l}, {e})"
+                );
+            }
             let off = entry.file_offset;
             let len = entry.byte_len as u64;
             let end = off
@@ -1082,27 +1092,50 @@ pub enum ProMoEExecutionPhase {
     WaitAndComputeTier2,
 }
 
+/// Concrete staging address of one Tier-2 clean expert inside the 2-bank VRAM staging pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedExpertSlot {
+    pub layer: usize,
+    pub expert_id: u16,
+    pub bank: usize,
+    pub staging_slot: usize,
+}
+
+/// Concrete Top-K slot binding to an exact `(bank, staging_slot)` inside `ProMoECleanOffloadEngine`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedSlotTransfer {
+    pub topk_slot: usize,
+    pub expert_id: u16,
+    pub bank: usize,
+    pub staging_slot: usize,
+}
+
 /// Per-layer out-of-order overlap schedule produced by `ProMoEDoubleBufferPlanner`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProMoELayerSchedule {
     pub layer: usize,
     pub bank: usize,
     pub vram_resident_slots: Vec<(usize, u16)>,
-    pub pinned_dma_slots: Vec<(usize, u16)>,
-    pub prefetched_hit_slots: Vec<(usize, u16)>,
+    pub pinned_dma_slots: Vec<PlannedSlotTransfer>,
+    pub prefetched_hit_slots: Vec<PlannedSlotTransfer>,
+    /// Deduplicated staging banks that ComputeStream MUST wait on (`dma_ready_events`) and mark consumed.
+    pub wait_banks: Vec<usize>,
     pub vram_slot_mask: u32,
     pub offload_slot_mask: u32,
     pub phases: Vec<ProMoEExecutionPhase>,
 }
 
 /// Cross-platform deterministic ProMoE + HOBBIT double-buffer & MTP prefetch state machine.
-/// Enforces hard Tier-0 (`PrunedDead`) isolation on both route scheduling and MTP prefetch.
+/// Enforces hard Tier-0 (`PrunedDead`) isolation on both route scheduling and MTP prefetch,
+/// and guarantees non-colliding `(bank, staging_slot)` addressing across multi-bank hits.
 #[derive(Clone, Debug)]
 pub struct ProMoEDoubleBufferPlanner {
     max_slots_per_bank: usize,
     active_bank: usize,
-    /// Staged `(layer, expert_id)` entries currently resident in each of the 2 VRAM staging banks.
-    bank_contents: [Vec<(usize, u16)>; 2],
+    /// Staged `(layer, expert_id, bank, staging_slot)` entries currently resident in each bank.
+    bank_contents: [Vec<StagedExpertSlot>; 2],
+    /// Monotonic next-free staging slot per bank so repeated MTP prefetches never overwrite slot 0.
+    bank_next_slot: [usize; 2],
     pub stats: ProMoEOverlapStats,
 }
 
@@ -1112,6 +1145,7 @@ impl ProMoEDoubleBufferPlanner {
             max_slots_per_bank: max_slots_per_bank.max(1),
             active_bank: 0,
             bank_contents: [Vec::new(), Vec::new()],
+            bank_next_slot: [0, 0],
             stats: ProMoEOverlapStats::default(),
         }
     }
@@ -1127,13 +1161,22 @@ impl ProMoEDoubleBufferPlanner {
     pub fn clear_banks(&mut self) {
         self.bank_contents[0].clear();
         self.bank_contents[1].clear();
+        self.bank_next_slot = [0, 0];
+    }
+
+    fn find_staged_in_bank(&self, bank: usize, layer: usize, eid: u16) -> Option<StagedExpertSlot> {
+        self.bank_contents[bank]
+            .iter()
+            .copied()
+            .find(|s| s.layer == layer && s.expert_id == eid)
     }
 
     /// Schedule one MoE layer using ProMoE out-of-order overlap:
     /// 1. Rejects any Tier-0 (`PrunedDead`) expert immediately.
-    /// 2. Reuses any Tier-2 expert already staged by `blk.40` MTP lookahead (0 DMA).
-    /// 3. Issues `AsyncTier2Dma` FIRST for remaining Tier-2 misses, overlaps `ComputeTier1AndShared`
-    ///    on the compute stream, and finishes with `WaitAndComputeTier2`.
+    /// 2. Reuses any Tier-2 expert already staged by `blk.40` MTP lookahead (0 DMA) with its exact
+    ///    `(bank, staging_slot)` and records its bank in `wait_banks`.
+    /// 3. Issues `AsyncTier2Dma` FIRST into non-colliding slots of `bank` (never overwriting live hits
+    ///    in `bank`!), overlaps `ComputeTier1AndShared`, and finishes with `WaitAndComputeTier2`.
     pub fn plan_layer_overlap(
         &mut self,
         layer: usize,
@@ -1152,17 +1195,74 @@ impl ProMoEDoubleBufferPlanner {
         let bank = self.active_bank;
         let standby = bank ^ 1;
         let mut prefetched_hit_slots = Vec::new();
-        let mut pinned_dma_slots = Vec::new();
+        let mut raw_misses = Vec::new();
 
-        for &(slot, eid) in &partition.pinned_offload_slots {
-            let hit = self.bank_contents[bank].contains(&(layer, eid))
-                || self.bank_contents[standby].contains(&(layer, eid));
-            if hit {
-                prefetched_hit_slots.push((slot, eid));
+        for &(topk_slot, eid) in &partition.pinned_offload_slots {
+            if let Some(hit) = self
+                .find_staged_in_bank(bank, layer, eid)
+                .or_else(|| self.find_staged_in_bank(standby, layer, eid))
+            {
+                prefetched_hit_slots.push(PlannedSlotTransfer {
+                    topk_slot,
+                    expert_id: eid,
+                    bank: hit.bank,
+                    staging_slot: hit.staging_slot,
+                });
             } else {
-                pinned_dma_slots.push((slot, eid));
+                raw_misses.push((topk_slot, eid));
             }
         }
+
+        // Preserve any live hits residing in `bank`; only allocate misses into free slots of `bank`.
+        let mut reserved_in_bank = vec![false; self.max_slots_per_bank];
+        let mut preserved_entries = Vec::new();
+        for hit in &prefetched_hit_slots {
+            if hit.bank == bank && hit.staging_slot < self.max_slots_per_bank {
+                reserved_in_bank[hit.staging_slot] = true;
+                preserved_entries.push(StagedExpertSlot {
+                    layer,
+                    expert_id: hit.expert_id,
+                    bank,
+                    staging_slot: hit.staging_slot,
+                });
+            }
+        }
+
+        let mut pinned_dma_slots = Vec::with_capacity(raw_misses.len());
+        let mut next_free = 0usize;
+        for (topk_slot, eid) in raw_misses {
+            while next_free < self.max_slots_per_bank && reserved_in_bank[next_free] {
+                next_free += 1;
+            }
+            if next_free >= self.max_slots_per_bank {
+                bail!(
+                    "ProMoEDoubleBufferPlanner bank {bank} staging overflow at layer {layer}: capacity={}",
+                    self.max_slots_per_bank
+                );
+            }
+            reserved_in_bank[next_free] = true;
+            pinned_dma_slots.push(PlannedSlotTransfer {
+                topk_slot,
+                expert_id: eid,
+                bank,
+                staging_slot: next_free,
+            });
+            preserved_entries.push(StagedExpertSlot {
+                layer,
+                expert_id: eid,
+                bank,
+                staging_slot: next_free,
+            });
+            next_free += 1;
+        }
+
+        let mut wait_banks = Vec::with_capacity(2);
+        for item in prefetched_hit_slots.iter().chain(pinned_dma_slots.iter()) {
+            if !wait_banks.contains(&item.bank) {
+                wait_banks.push(item.bank);
+            }
+        }
+        wait_banks.sort_unstable();
 
         let mut phases = Vec::with_capacity(3);
         if !pinned_dma_slots.is_empty() {
@@ -1181,11 +1281,13 @@ impl ProMoEDoubleBufferPlanner {
         self.stats.pinned_dma_fetches += pinned_dma_slots.len() as u64;
         self.stats.dma_bytes += (pinned_dma_slots.len() * slab_bytes_per_expert) as u64;
 
-        // Record newly fetched Tier-2 slabs in `bank` and flip active bank for next layer.
-        self.bank_contents[bank].clear();
-        for &(_, eid) in pinned_dma_slots.iter().take(self.max_slots_per_bank) {
-            self.bank_contents[bank].push((layer, eid));
-        }
+        // Update `bank` to reflect exact live slots and flip active bank to `standby` for next layer.
+        self.bank_contents[bank] = preserved_entries;
+        self.bank_next_slot[bank] = self.bank_contents[bank]
+            .iter()
+            .map(|s| s.staging_slot + 1)
+            .max()
+            .unwrap_or(0);
         self.active_bank = standby;
 
         Ok(ProMoELayerSchedule {
@@ -1194,6 +1296,7 @@ impl ProMoEDoubleBufferPlanner {
             vram_resident_slots: partition.vram_resident_slots,
             pinned_dma_slots,
             prefetched_hit_slots,
+            wait_banks,
             vram_slot_mask: partition.vram_slot_mask,
             offload_slot_mask: partition.offload_slot_mask,
             phases,
@@ -1201,13 +1304,14 @@ impl ProMoEDoubleBufferPlanner {
     }
 
     /// Filter `blk.40` MTP lookahead predictions into Tier-2 clean prefetch candidates
-    /// staged into the standby bank. Tier-0 (`PrunedDead`) experts are NEVER prefetched!
+    /// staged into monotonic free slots of `standby_bank`. Never overwrites existing prefetches,
+    /// and NEVER prefetches or resurrects Tier-0 (`PrunedDead`) experts!
     pub fn enqueue_mtp_lookahead(
         &mut self,
         layer: usize,
         predicted_experts: &[i32],
         plan: &crate::w4m::ThreeTierExpertPlan,
-    ) -> Result<Vec<u16>> {
+    ) -> Result<Vec<StagedExpertSlot>> {
         if layer >= plan.num_layers {
             bail!("MTP prefetch layer {layer} out of bounds");
         }
@@ -1230,13 +1334,19 @@ impl ProMoEDoubleBufferPlanner {
                     // Already resident in VRAM; zero DMA needed.
                 }
                 crate::w4m::ExpertTier::PinnedRamCleanOffload => {
-                    let key = (layer, eid as u16);
-                    if !self.bank_contents[target_bank].contains(&key)
-                        && !self.bank_contents[self.active_bank].contains(&key)
-                        && self.bank_contents[target_bank].len() < self.max_slots_per_bank
-                    {
-                        self.bank_contents[target_bank].push(key);
-                        issued.push(eid as u16);
+                    let already = self.find_staged_in_bank(target_bank, layer, eid as u16).is_some()
+                        || self.find_staged_in_bank(self.active_bank, layer, eid as u16).is_some();
+                    if !already && self.bank_next_slot[target_bank] < self.max_slots_per_bank {
+                        let staging_slot = self.bank_next_slot[target_bank];
+                        self.bank_next_slot[target_bank] += 1;
+                        let entry = StagedExpertSlot {
+                            layer,
+                            expert_id: eid as u16,
+                            bank: target_bank,
+                            staging_slot,
+                        };
+                        self.bank_contents[target_bank].push(entry);
+                        issued.push(entry);
                     }
                 }
             }
@@ -1311,6 +1421,22 @@ impl ProMoECleanOffloadEngine {
 
     pub fn bank_stride(&self) -> usize {
         self.bank_stride
+    }
+
+    /// Exact total VRAM bytes held by the 2 double-buffered staging banks.
+    pub fn staging_vram_bytes(&self) -> usize {
+        2 * self.max_slots_per_bank * self.bank_stride
+    }
+
+    /// Resolve the device pointer of an already-staged Tier-2 slab at `(bank, staging_slot)`.
+    pub fn staged_slot_ptr(&self, bank: usize, staging_slot: usize) -> Result<*const u8> {
+        if bank >= 2 || staging_slot >= self.max_slots_per_bank {
+            bail!(
+                "invalid ProMoE staged slot (bank={bank}, slot={staging_slot}, max={})",
+                self.max_slots_per_bank
+            );
+        }
+        Ok(unsafe { self.staging_banks[bank].as_ptr().add(staging_slot * self.bank_stride) })
     }
 
     /// Issue asynchronous PCIe 4.0 H2D DMA for Tier-2 clean offload experts into `staging_banks[bank]`.
@@ -1917,14 +2043,19 @@ print(json.dumps({"slabs": slabs, "luts": (cb_q4.lut + cb_q5.lut).hex()}))
         };
 
         // Phase 1: Initiate async Tier-2 H2D DMA on independent copy_stream FIRST.
-        let staged = offload
-            .submit_tier2_async_h2d(0, sched.bank, &sched.pinned_dma_slots)
+        let dma_pairs: Vec<(usize, u16)> = sched
+            .pinned_dma_slots
+            .iter()
+            .map(|t| (t.staging_slot, t.expert_id))
+            .collect();
+        let _ = offload
+            .submit_tier2_async_h2d(0, sched.bank, &dma_pairs)
             .unwrap();
         let mut eff_ptrs_host = [0u64; 4];
         eff_ptrs_host[0] = d_fix1.as_ptr() as u64;
         eff_ptrs_host[2] = d_fix2.as_ptr() as u64;
-        for (slot, ptr) in staged {
-            eff_ptrs_host[slot] = ptr as u64;
+        for t in sched.prefetched_hit_slots.iter().chain(sched.pinned_dma_slots.iter()) {
+            eff_ptrs_host[t.topk_slot] = offload.staged_slot_ptr(t.bank, t.staging_slot).unwrap() as u64;
         }
         let d_eff_ptrs = DeviceBuffer::from_slice(&eff_ptrs_host).unwrap();
 
@@ -1958,8 +2089,10 @@ print(json.dumps({"slabs": slabs, "luts": (cb_q4.lut + cb_q5.lut).hex()}))
         )
         .unwrap();
 
-        // Phase 3: Wait for copy_stream event, unpack & accumulate Tier-2 staged HuffQ3 experts.
-        offload.wait_bank_on_compute(sched.bank, &stream).unwrap();
+        // Phase 3: Wait for copy_stream events on ALL referenced banks, unpack & accumulate Tier-2.
+        for &bank in &sched.wait_banks {
+            offload.wait_bank_on_compute(bank, &stream).unwrap();
+        }
         check_rt(
             unsafe {
                 qwen4_promoe_compute_subset_ws(
@@ -1980,7 +2113,9 @@ print(json.dumps({"slabs": slabs, "luts": (cb_q4.lut + cb_q5.lut).hex()}))
             "ProMoE Phase 3 Tier-2 accumulate",
         )
         .unwrap();
-        offload.record_bank_consumed(sched.bank, &stream).unwrap();
+        for &bank in &sched.wait_banks {
+            offload.record_bank_consumed(bank, &stream).unwrap();
+        }
         stream.sync().unwrap();
         let y_overlap = d_y_overlap.to_vec().unwrap();
 
@@ -2053,10 +2188,10 @@ mod promoe_cpu_tests {
     use crate::w4m::{ExpertTier, ThreeTierExpertPlan, WeightCodec};
 
     fn sample_three_tier_plan() -> ThreeTierExpertPlan {
-        // 2 layers x 8 experts:
+        // 2 layers x 9 experts:
         //   0, 1 = Tier-0 PrunedDead (behavioral refusal/drift pruned - NEVER load or fetch!)
         //   2, 3, 4 = Tier-1 VRAM Resident (mixed Q5/Q4/Q3)
-        //   5, 6, 7 = Tier-2 Pinned-RAM Clean Offload (HuffQ3)
+        //   5, 6, 7, 8 = Tier-2 Pinned-RAM Clean Offload (HuffQ3)
         let tiers = vec![
             vec![
                 ExpertTier::PrunedDead,
@@ -2064,6 +2199,7 @@ mod promoe_cpu_tests {
                 ExpertTier::VramResident,
                 ExpertTier::VramResident,
                 ExpertTier::VramResident,
+                ExpertTier::PinnedRamCleanOffload,
                 ExpertTier::PinnedRamCleanOffload,
                 ExpertTier::PinnedRamCleanOffload,
                 ExpertTier::PinnedRamCleanOffload,
@@ -2076,6 +2212,7 @@ mod promoe_cpu_tests {
                 WeightCodec::PrunedDead,
                 WeightCodec::HuffQ5MagSign,
                 WeightCodec::HuffQ4,
+                WeightCodec::HuffQ3,
                 WeightCodec::HuffQ3,
                 WeightCodec::HuffQ3,
                 WeightCodec::HuffQ3,
@@ -2105,25 +2242,88 @@ mod promoe_cpu_tests {
         );
         assert_eq!(s0.vram_slot_mask, 0b0101);
         assert_eq!(s0.offload_slot_mask, 0b1010);
-        assert_eq!(s0.pinned_dma_slots, vec![(1, 5), (3, 6)]);
+        assert_eq!(
+            s0.pinned_dma_slots,
+            vec![
+                PlannedSlotTransfer { topk_slot: 1, expert_id: 5, bank: 0, staging_slot: 0 },
+                PlannedSlotTransfer { topk_slot: 3, expert_id: 6, bank: 0, staging_slot: 1 },
+            ]
+        );
+        assert_eq!(s0.wait_banks, vec![0]);
 
-        // Step 2: blk.40 MTP lookahead predicts Layer 1 experts [0 (Tier-0!), 4 (Tier-1), 7 (Tier-2)].
-        // Hard invariant: Tier-0 expert 0 MUST be rejected, Tier-1 skipped, ONLY Tier-2 expert 7 prefetched!
-        let prefetched = planner.enqueue_mtp_lookahead(1, &[0, 4, 7], &plan).unwrap();
-        assert_eq!(prefetched, vec![7]);
+        // Step 2: Repeated blk.40 MTP lookahead into standby bank 0 allocates monotonic slots (never overwrites slot 0!).
+        // First prefetch expert 7 for layer 1, then prefetch expert 5 for layer 1 -> distinct slots!
+        let prefetched_a = planner.enqueue_mtp_lookahead(1, &[0, 4, 7], &plan).unwrap();
+        assert_eq!(
+            prefetched_a,
+            vec![StagedExpertSlot { layer: 1, expert_id: 7, bank: 0, staging_slot: 2 }]
+        );
+        let prefetched_b = planner.enqueue_mtp_lookahead(1, &[5], &plan).unwrap();
+        assert_eq!(
+            prefetched_b,
+            vec![StagedExpertSlot { layer: 1, expert_id: 5, bank: 0, staging_slot: 3 }]
+        );
         assert_eq!(planner.stats.tier0_rejected, 1);
-        assert_eq!(planner.stats.mtp_prefetch_issued, 1);
+        assert_eq!(planner.stats.mtp_prefetch_issued, 2);
 
-        // Step 3: Layer 1 executes with [4 (Tier-1), 7 (Tier-2 already prefetched by MTP!)].
-        // Expert 7 hits the prefetched staging bank -> 0 DMA needed!
-        let s1 = planner.plan_layer_overlap(1, &[4, 7], &plan, 840_000).unwrap();
+        // Step 3: Layer 1 executes on active bank 1 with [4 (Tier-1), 7 (hit in standby bank 0!), 6 (miss -> bank 1)].
+        // wait_banks MUST include BOTH bank 0 (for prefetched hit 7) AND bank 1 (for new DMA miss 6)!
+        let s1 = planner.plan_layer_overlap(1, &[4, 7, 6], &plan, 840_000).unwrap();
         assert_eq!(s1.bank, 1);
-        assert!(s1.pinned_dma_slots.is_empty());
-        assert_eq!(s1.prefetched_hit_slots, vec![(1, 7)]);
+        assert_eq!(
+            s1.prefetched_hit_slots,
+            vec![PlannedSlotTransfer { topk_slot: 1, expert_id: 7, bank: 0, staging_slot: 2 }]
+        );
+        assert_eq!(
+            s1.pinned_dma_slots,
+            vec![PlannedSlotTransfer { topk_slot: 2, expert_id: 6, bank: 1, staging_slot: 0 }]
+        );
+        assert_eq!(s1.wait_banks, vec![0, 1]);
         assert_eq!(planner.stats.mtp_prefetch_hits, 1);
 
-        // Step 4: Hard Tier-0 never-resurrect invariant: routing to pruned expert 1 MUST fail!
+        // Step 4: Layer 1 runs on active bank 0 where expert 5 is staged at slot 3,
+        // plus true miss expert 8 -> slot 3 MUST be preserved and miss 8 placed at slot 0 (zero collision!).
+        let s2 = planner.plan_layer_overlap(1, &[5, 8], &plan, 840_000).unwrap();
+        assert_eq!(s2.bank, 0);
+        assert_eq!(
+            s2.prefetched_hit_slots,
+            vec![PlannedSlotTransfer { topk_slot: 0, expert_id: 5, bank: 0, staging_slot: 3 }]
+        );
+        assert_eq!(
+            s2.pinned_dma_slots,
+            vec![PlannedSlotTransfer { topk_slot: 1, expert_id: 8, bank: 0, staging_slot: 0 }]
+        );
+        assert_eq!(s2.wait_banks, vec![0]);
+
+        // Step 5: Hard Tier-0 never-resurrect invariant: routing to pruned expert 1 MUST fail!
         assert!(planner.plan_layer_overlap(0, &[2, 1], &plan, 840_000).is_err());
         assert_eq!(planner.stats.tier0_rejected, 2);
+    }
+
+    #[test]
+    fn parallel_4t_nvme_loader_rejects_tier0_pruned_dead_experts() {
+        use crate::w4m::{
+            build_synthetic_three_tier_w4m_bytes, W4mFile,
+        };
+        let bytes = build_synthetic_three_tier_w4m_bytes().unwrap();
+        let tmp = std::env::temp_dir().join("wife_test_tier0_4t_loader.w4m");
+        std::fs::write(&tmp, &bytes).unwrap();
+        let w4m = W4mFile::open(&tmp).unwrap();
+
+        // Expert (0, 0) is Tier-0 PrunedDead -> MUST be rejected!
+        let err = load_expert_slabs_parallel_4t(&tmp, &w4m, &[(0, 0)], DEFAULT_GAP_MERGE_BYTES);
+        assert!(err.is_err(), "Tier-0 PrunedDead expert MUST be rejected by load_expert_slabs_parallel_4t");
+
+        // Mixed request containing Tier-1 (0, 1) and Tier-0 (0, 0) -> MUST be rejected!
+        let err_mix = load_expert_slabs_parallel_4t(&tmp, &w4m, &[(0, 1), (0, 0)], DEFAULT_GAP_MERGE_BYTES);
+        assert!(err_mix.is_err());
+
+        // Tier-1 (0, 1) and Tier-2 (0, 2) clean experts -> MUST succeed!
+        let (slabs, bytes_read) =
+            load_expert_slabs_parallel_4t(&tmp, &w4m, &[(0, 1), (0, 2)], DEFAULT_GAP_MERGE_BYTES).unwrap();
+        assert_eq!(slabs.len(), 2);
+        assert!(!slabs[0].is_empty() && !slabs[1].is_empty());
+        assert!(bytes_read > 0);
+        let _ = std::fs::remove_file(&tmp);
     }
 }
