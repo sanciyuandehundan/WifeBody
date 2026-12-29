@@ -20,9 +20,7 @@ __WIFE_THEME_CSS__
 
   body {
     padding: var(--ctx-pad);
-    display: flex;
-    align-items: flex-start;
-    justify-content: flex-start;
+    display: block;
   }
 
   /* Dedicated opaque warm Dusk-Rose right-click menu surface (zero glass blur smear). */
@@ -30,6 +28,7 @@ __WIFE_THEME_CSS__
     width: max-content;
     min-width: 214px;
     max-width: 340px;
+    flex-shrink: 0;
     padding: 6px;
     border-radius: 16px;
     background: var(--modal-bg);

@@ -1101,7 +1101,33 @@ fn detect_hardware_igpu_luid() -> Option<GpuAdapterLuid> {
     None
 }
 
-fn monitor_work_area_logical(mon: &tao::monitor::MonitorHandle) -> Rect2 {
+/// Physical virtual-screen monitor work area (`rcWork` in device pixels) paired with its scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorWorkArea {
+    pub phys: Rect2,
+    pub scale: f64,
+}
+
+impl MonitorWorkArea {
+    /// Projects this monitor's physical work area into logical coordinates at `target_scale`.
+    /// Projecting all monitors at a single uniform `target_scale` preserves strict disjointness
+    /// across mixed-DPI multi-monitor layouts.
+    pub fn logical_at_scale(self, target_scale: f64) -> Rect2 {
+        let s = if target_scale.is_finite() {
+            target_scale.max(0.5)
+        } else {
+            1.0
+        };
+        Rect2::new(
+            (self.phys.x as f64 / s) as f32,
+            (self.phys.y as f64 / s) as f32,
+            (self.phys.w as f64 / s) as f32,
+            (self.phys.h as f64 / s) as f32,
+        )
+    }
+}
+
+fn monitor_work_area_phys(mon: &tao::monitor::MonitorHandle) -> MonitorWorkArea {
     let scale = mon.scale_factor().max(0.5);
     #[cfg(windows)]
     {
@@ -1113,43 +1139,87 @@ fn monitor_work_area_logical(mon: &tao::monitor::MonitorHandle) -> Rect2 {
             info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             if unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
                 let rc = info.rcWork;
-                let w = (rc.right - rc.left).max(1) as f64;
-                let h = (rc.bottom - rc.top).max(1) as f64;
-                return Rect2::new(
-                    (rc.left as f64 / scale) as f32,
-                    (rc.top as f64 / scale) as f32,
-                    (w / scale) as f32,
-                    (h / scale) as f32,
-                );
+                let w = (rc.right - rc.left).max(1) as f32;
+                let h = (rc.bottom - rc.top).max(1) as f32;
+                return MonitorWorkArea {
+                    phys: Rect2::new(rc.left as f32, rc.top as f32, w, h),
+                    scale,
+                };
             }
         }
     }
     let pos = mon.position();
     let sz = mon.size();
-    Rect2::new(
-        (pos.x as f64 / scale) as f32,
-        (pos.y as f64 / scale) as f32,
-        (sz.width as f64 / scale) as f32,
-        (sz.height as f64 / scale) as f32,
-    )
+    MonitorWorkArea {
+        phys: Rect2::new(
+            pos.x as f32,
+            pos.y as f32,
+            sz.width.max(1) as f32,
+            sz.height.max(1) as f32,
+        ),
+        scale,
+    }
 }
 
-fn available_monitor_work_areas(window: &Window) -> Vec<Rect2> {
-    let mut areas: Vec<Rect2> = window
+fn monitor_work_area_logical(mon: &tao::monitor::MonitorHandle) -> Rect2 {
+    let m = monitor_work_area_phys(mon);
+    m.logical_at_scale(m.scale)
+}
+
+fn available_monitor_work_areas_phys(window: &Window) -> Vec<MonitorWorkArea> {
+    let mut areas: Vec<MonitorWorkArea> = window
         .available_monitors()
-        .map(|m| monitor_work_area_logical(&m))
+        .map(|m| monitor_work_area_phys(&m))
         .collect();
     if areas.is_empty() {
         if let Some(m) = window.current_monitor().or_else(|| window.primary_monitor()) {
-            areas.push(monitor_work_area_logical(&m));
+            areas.push(monitor_work_area_phys(&m));
         }
     }
     areas
 }
 
+fn available_monitor_work_areas_at_scale(window: &Window, target_scale: f64) -> Vec<Rect2> {
+    available_monitor_work_areas_phys(window)
+        .into_iter()
+        .map(|m| m.logical_at_scale(target_scale))
+        .collect()
+}
+
 fn monitor_logical_bounds(window: &Window) -> Option<Rect2> {
     let mon = window.current_monitor().or_else(|| window.primary_monitor())?;
     Some(monitor_work_area_logical(&mon))
+}
+
+fn monitor_logical_bounds_at_scale(window: &Window, target_scale: f64) -> Option<Rect2> {
+    let mon = window.current_monitor().or_else(|| window.primary_monitor())?;
+    Some(monitor_work_area_phys(&mon).logical_at_scale(target_scale))
+}
+
+/// Resolves the target monitor work area for `logical_rect` (expressed in `target_scale`
+/// logical coordinates) by hit-testing its physical center against disjoint physical monitor
+/// `rcWork` rects, then projecting the matched monitor into `target_scale` logical space.
+pub fn resolve_monitor_logical_for_rect(
+    logical_rect: Rect2,
+    target_scale: f64,
+    monitors: &[MonitorWorkArea],
+) -> Option<Rect2> {
+    let s = if target_scale.is_finite() {
+        target_scale.max(0.5)
+    } else {
+        1.0
+    };
+    let phys_monitors: Vec<Rect2> = monitors.iter().map(|m| m.phys).collect();
+    let center = logical_rect.center();
+    let phys_pt = Point2::new((center.x as f64 * s) as f32, (center.y as f64 * s) as f32);
+    let matched_phys = monitor_containing_point(phys_pt, &phys_monitors)?;
+    Some(
+        MonitorWorkArea {
+            phys: matched_phys,
+            scale: s,
+        }
+        .logical_at_scale(s),
+    )
 }
 
 /// Selects the monitor work-area rect in `monitors` containing `point` (or the nearest valid
@@ -1502,7 +1572,12 @@ impl CapsuleWindowController {
         wv: &Option<wry::WebView>,
         dpi_transition: Option<(f32, f32)>,
     ) {
-        let monitors = available_monitor_work_areas(cw);
+        let scale = cw.scale_factor().max(0.5);
+        let phys_monitors = available_monitor_work_areas_phys(cw);
+        let monitors: Vec<Rect2> = phys_monitors
+            .iter()
+            .map(|m| m.logical_at_scale(scale))
+            .collect();
         let (anchor, idle_side) = {
             let mut st = state.lock();
             let idle_sz = st.spotlight.idle_core_size();
@@ -1521,10 +1596,10 @@ impl CapsuleWindowController {
             (st.spotlight.anchor_pos, idle_sz.w)
         };
         sync_request_for_idle_side(&mut self.req, idle_side);
-        let target_mon =
-            monitor_containing_point(anchor, &monitors).or_else(|| monitor_logical_bounds(cw));
+        let core_rect = Rect2::new(anchor.x, anchor.y, idle_side, idle_side);
+        let target_mon = resolve_monitor_logical_for_rect(core_rect, scale, &phys_monitors)
+            .or_else(|| monitor_logical_bounds_at_scale(cw, scale));
         let next_layout = compute_capsule_layout(anchor, self.req, target_mon);
-        let scale = cw.scale_factor().max(0.5);
         set_native_window_bounds(cw, next_layout.window_rect, scale, &mut self.applied_phys_bounds);
         self.bounds = next_layout.window_rect;
         self.layout = next_layout;
@@ -1556,7 +1631,7 @@ impl CapsuleWindowController {
         // Only genuine user drags may update the stationary docked corner anchor;
         // programmatic window moves from right-click or expansion NEVER overwrite `anchor_pos`.
         if self.drag_active {
-            let monitors = available_monitor_work_areas(cw);
+            let monitors = available_monitor_work_areas_at_scale(cw, scale);
             let new_core = Point2::new(lx + self.layout.core_local.x, ly + self.layout.core_local.y);
             let mut st = state.lock();
             let idle_sz = st.spotlight.idle_core_size();
@@ -1578,7 +1653,8 @@ impl CapsuleWindowController {
             return;
         }
         self.drag_active = false;
-        let monitors = available_monitor_work_areas(cw);
+        let scale = cw.scale_factor().max(0.5);
+        let monitors = available_monitor_work_areas_at_scale(cw, scale);
         {
             let mut st = state.lock();
             if !monitors.is_empty() {
@@ -2087,22 +2163,27 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                                   popup_win: &Window,
                                   cstate: &mut CtxMenuState| {
             let core_screen = ctrl.layout.core_screen;
-            let monitors = cap_win
-                .as_ref()
-                .map(available_monitor_work_areas)
-                .unwrap_or_default();
-            let target_mon = monitor_containing_point(
-                Point2::new(core_screen.x, core_screen.y),
-                &monitors,
-            )
-            .or_else(|| cap_win.as_ref().and_then(monitor_logical_bounds))
-            .or_else(|| monitor_logical_bounds(popup_win));
             // Use capsule_window's scale (matching core_screen logical space) instead of
             // hidden popup_win.scale_factor(), which may still reflect a different DPI monitor.
             let target_scale = cap_win
                 .as_ref()
                 .map(|cw| cw.scale_factor().max(0.5))
                 .unwrap_or_else(|| popup_win.scale_factor().max(0.5));
+            let phys_monitors = cap_win
+                .as_ref()
+                .map(available_monitor_work_areas_phys)
+                .unwrap_or_default();
+            let target_mon = resolve_monitor_logical_for_rect(
+                core_screen,
+                target_scale,
+                &phys_monitors,
+            )
+            .or_else(|| {
+                cap_win
+                    .as_ref()
+                    .and_then(|cw| monitor_logical_bounds_at_scale(cw, target_scale))
+            })
+            .or_else(|| monitor_logical_bounds_at_scale(popup_win, target_scale));
             let popup_rect = compute_ctx_menu_popup_rect(
                 core_screen,
                 cstate.menu_size,
@@ -2786,7 +2867,8 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
                     // Re-clamp stationary dock anchor if active monitor topology or taskbar work areas changed
                     // (e.g. fullscreen game exit, monitor disconnect, display resolution change).
                     if let Some(ref cw) = capsule_window {
-                        let cur_areas = available_monitor_work_areas(cw);
+                        let scale = cw.scale_factor().max(0.5);
+                        let cur_areas = available_monitor_work_areas_at_scale(cw, scale);
                         if !cur_areas.is_empty() && cur_areas != cap_ctrl.monitor_areas {
                             close_ctx_popup(&ctx_window, &mut ctx_state);
                             cap_ctrl.recompute_and_apply(&state, cw, &capsule_webview, None);
@@ -2950,12 +3032,32 @@ mod tests {
         assert!(!cap.contains("modal.ctx_type"), "one-way typing label key must be removed");
         assert!(cap.contains("__wifePush"));
 
-        // Dedicated ctx_menu.html assertions: zero backdrop-filter, warm opaque var(--modal-bg), exact 5 items + i18n keys
+        // Dedicated ctx_menu.html assertions: zero backdrop-filter, warm opaque var(--modal-bg),
+        // zero flex-shrink clipping on wider locales/hotkeys, exact 5 items + i18n keys.
         assert!(
             !CTX_MENU_HTML_TPL.contains("backdrop-filter"),
             "ctx_menu.html must have zero backdrop-filter blur smear"
         );
         assert!(CTX_MENU_HTML_TPL.contains("var(--modal-bg)"));
+        let ctx_body_block = CTX_MENU_HTML_TPL
+            .split("\n  body {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("ctx_menu body css block");
+        assert!(
+            ctx_body_block.contains("display: block;") && !ctx_body_block.contains("display: flex"),
+            "ctx_menu body must use display: block so flex shrink never clips wider locales/hotkeys"
+        );
+        let ctx_card_block = CTX_MENU_HTML_TPL
+            .split(".ctx-menu {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("ctx-menu css block");
+        assert!(
+            ctx_card_block.contains("flex-shrink: 0;")
+                && ctx_card_block.contains("width: max-content;"),
+            ".ctx-menu must lock width: max-content and flex-shrink: 0"
+        );
         for act in ["data-act=\"type\"", "data-act=\"recap\"", "data-act=\"thought\"", "data-act=\"wake\"", "data-act=\"settings\""] {
             assert!(ctx_menu.contains(act), "ctx_menu bundle missing {act}");
         }
@@ -3724,6 +3826,64 @@ mod tests {
             CTX_MENU_JS.contains("ctx_menu_blur"),
             "ctx_menu.js must emit ctx_menu_blur on external WebView2 blur"
         );
+    }
+
+    #[test]
+    fn mixed_dpi_physical_monitor_resolution_prevents_logical_overlap_jump() {
+        // Reproduces Primary 1920x1080 @ 1.0x + Right 4K 3840x2160 @ 1.5x:
+        // In per-monitor logical space, Monitor 1 is [0, 1920) and Monitor 2 is [1280, 3840),
+        // overlapping across logical x in [1280, 1920).
+        let mon1 = MonitorWorkArea {
+            phys: Rect2::new(0.0, 0.0, 1920.0, 1040.0),
+            scale: 1.0,
+        };
+        let mon2 = MonitorWorkArea {
+            phys: Rect2::new(1920.0, 0.0, 3840.0, 2100.0),
+            scale: 1.5,
+        };
+        let monitors = [mon1, mon2];
+
+        // Orb docked at Monitor 2 top-left: physical (1926, 6) -> logical @ 1.5x is (1284, 4, 70, 70).
+        let core_logical = Rect2::new(1284.0, 4.0, 70.0, 70.0);
+        let target_mon =
+            resolve_monitor_logical_for_rect(core_logical, 1.5, &monitors).expect("matched mon2");
+        assert_eq!(
+            target_mon,
+            Rect2::new(1280.0, 0.0, 2560.0, 1400.0),
+            "must match Monitor 2 in physical virtual-screen space without falling back to Monitor 1"
+        );
+
+        let menu_sz = Size2::new(232.0, 228.0);
+        let pad = CTX_MENU_SHADOW_PAD;
+        let popup_logical = compute_ctx_menu_popup_rect(core_logical, menu_sz, pad, Some(target_mon));
+        let popup_phys = compute_physical_window_bounds(popup_logical, 1.5);
+        let vis_phys_x = popup_phys.x + (pad as f64 * 1.5).round() as i32;
+        let vis_phys_right = vis_phys_x + (menu_sz.w as f64 * 1.5).round() as i32;
+
+        // Visible menu MUST open rightward on Monitor 2 (strictly >= 1920 and <= 5760), NEVER jumping onto Monitor 1!
+        assert!(
+            vis_phys_x >= 1920 && vis_phys_right <= 5760,
+            "popup jumped off Monitor 2: vis_phys_x={vis_phys_x}, vis_phys_right={vis_phys_right}"
+        );
+        assert!(
+            vis_phys_x > 1926 + (70.0 * 1.5) as i32,
+            "popup must open rightward of Monitor 2 top-left orb"
+        );
+
+        // Capsule layout on Monitor 2 top-left also stays strictly expand_left=false, expand_up=false.
+        let cap_layout = compute_capsule_layout(
+            Point2::new(1284.0, 4.0),
+            CapsuleLayoutRequest {
+                idle_core_side: 70.0,
+                capsule_w: 380.0,
+                capsule_h: 160.0,
+                expanded: true,
+            },
+            Some(target_mon),
+        );
+        assert!(!cap_layout.direction.expand_left);
+        assert!(!cap_layout.direction.expand_up);
+        assert!((cap_layout.core_screen.x - 1284.0).abs() < 0.01);
     }
 
     #[cfg(windows)]
