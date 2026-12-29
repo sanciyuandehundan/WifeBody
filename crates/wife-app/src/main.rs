@@ -179,6 +179,112 @@ enum Transition {
     Idle,
     Waking,
     Stopping { wake: bool },
+    Committing { wake: bool },
+}
+
+/// Holds `Transition::Committing` until released or dropped so concurrent Wake/Rest
+/// clicks cannot race with voice-extraction VRAM release and shutdown always sees
+/// `Transition::Idle` on every exit path.
+struct CommitTransitionGuard {
+    waking: Arc<Mutex<Transition>>,
+    released: bool,
+}
+
+impl CommitTransitionGuard {
+    fn acquire(
+        waking: &Arc<Mutex<Transition>>,
+        timeout: std::time::Duration,
+        poll_interval: std::time::Duration,
+        mut should_abort: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if should_abort() {
+                return None;
+            }
+            {
+                let mut phase = waking.lock();
+                if matches!(*phase, Transition::Idle) {
+                    *phase = Transition::Committing { wake: false };
+                    return Some(Self {
+                        waking: Arc::clone(waking),
+                        released: false,
+                    });
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(poll_interval);
+        }
+    }
+
+    fn release(mut self) -> bool {
+        self.released = true;
+        let prev = std::mem::take(&mut *self.waking.lock());
+        matches!(prev, Transition::Committing { wake: true })
+    }
+}
+
+impl Drop for CommitTransitionGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let mut phase = self.waking.lock();
+            if matches!(*phase, Transition::Committing { .. }) {
+                *phase = Transition::Idle;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceCommitTtsWait {
+    Ready,
+    Cancelled,
+    WakeFailed,
+    TimedOut,
+}
+
+struct VoiceCommitWaitConfig {
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+}
+
+fn wait_for_voice_commit_tts_ready<T, FGetClient, FCheckReady, FStillValid>(
+    waking: &Mutex<Transition>,
+    config: VoiceCommitWaitConfig,
+    mut get_client: FGetClient,
+    mut is_ready: FCheckReady,
+    mut is_still_valid: FStillValid,
+) -> VoiceCommitTtsWait
+where
+    FGetClient: FnMut() -> Option<T>,
+    FCheckReady: FnMut(&T) -> bool,
+    FStillValid: FnMut() -> bool,
+{
+    let deadline = Instant::now() + config.timeout;
+    loop {
+        if !is_still_valid() {
+            return VoiceCommitTtsWait::Cancelled;
+        }
+        if let Some(client) = get_client() {
+            if is_ready(&client) {
+                return VoiceCommitTtsWait::Ready;
+            }
+        } else if matches!(*waking.lock(), Transition::Idle) {
+            // Re-check client after observing Idle because spawn_wake_runtime installs
+            // runtime_slot right before resetting Transition to Idle.
+            match get_client() {
+                Some(client) if is_ready(&client) => return VoiceCommitTtsWait::Ready,
+                Some(_) => {}
+                None => return VoiceCommitTtsWait::WakeFailed,
+            }
+        }
+        if Instant::now() >= deadline {
+            return VoiceCommitTtsWait::TimedOut;
+        }
+        std::thread::sleep(config.poll_interval);
+    }
 }
 
 fn spawn_wake_runtime(
@@ -193,7 +299,10 @@ fn spawn_wake_runtime(
     }
     let mut phase = waking.lock();
     match &mut *phase {
-        Transition::Stopping { wake } => { *wake = true; return; }
+        Transition::Stopping { wake } | Transition::Committing { wake } => {
+            *wake = true;
+            return;
+        }
         Transition::Waking => return,
         Transition::Idle => {}
     }
@@ -274,15 +383,16 @@ fn spawn_wake_runtime(
                         Ok(())
                     }));
                     rt.coordinator.set_tool_context(tools);
-                    wife_ui::voice::register_tts_client(rt.tts_manager.client.clone());
                     {
                         let mut slot = runtime_slot.lock();
                         if spec.shutdown_requested.load(Ordering::SeqCst) {
                             drop(slot);
+                            wife_ui::voice::clear_tts_client();
                             rt.stop();
                             *waking.lock() = Transition::Idle;
                             return;
                         }
+                        wife_ui::voice::register_tts_client(rt.tts_manager.client.clone());
                         *slot = Some(rt);
                     }
                     {
@@ -354,19 +464,22 @@ impl DesktopShutdown {
                         .spawn(move || m.stop())
                         .ok()
                 });
+                wife_ui::voice::clear_tts_client();
                 if let Some(rt) = rt_to_stop {
                     rt.stop();
                     drop(rt);
                 }
-                // Wait for any in-flight `wife-wake-runtime` / `wife-rest-runtime` transition to
-                // settle back to `Transition::Idle` and stop any late-installed runtime.
+                // Wait for any in-flight `wife-wake-runtime` / `wife-rest-runtime` / `wife-voice-commit`
+                // transition to settle back to `Transition::Idle` and stop any late-installed runtime.
                 loop {
                     if let Some(late_rt) = runtime_slot.lock().take() {
+                        wife_ui::voice::clear_tts_client();
                         late_rt.stop();
                         drop(late_rt);
                     }
                     if matches!(*waking.lock(), Transition::Idle) {
                         if let Some(final_rt) = runtime_slot.lock().take() {
+                            wife_ui::voice::clear_tts_client();
                             final_rt.stop();
                             drop(final_rt);
                         }
@@ -374,6 +487,7 @@ impl DesktopShutdown {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
+                wife_ui::voice::clear_tts_client();
                 if let Some(h) = mobile_handle {
                     let _ = h.join();
                 }
@@ -489,14 +603,24 @@ fn send_desktop_message(
     Ok(())
 }
 
-fn wire_ui_callbacks(
-    runtime_slot: &Arc<Mutex<Option<Arc<WifeRuntime>>>>,
-    waking: &Arc<Mutex<Transition>>,
-    pending_first_meet_greet: &Arc<AtomicBool>,
+struct UiCallbackContext<'a> {
+    runtime_slot: &'a Arc<Mutex<Option<Arc<WifeRuntime>>>>,
+    waking: &'a Arc<Mutex<Transition>>,
+    pending_first_meet_greet: &'a Arc<AtomicBool>,
     wake_spec: DesktopWakeSpec,
-    ui_state: &Arc<Mutex<WifeUiState>>,
+    ui_state: &'a Arc<Mutex<WifeUiState>>,
     shutdown: Arc<DesktopShutdown>,
-) -> UiCallbacks {
+}
+
+fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
+    let UiCallbackContext {
+        runtime_slot,
+        waking,
+        pending_first_meet_greet,
+        wake_spec,
+        ui_state,
+        shutdown,
+    } = ctx;
     let rt_policy = Arc::clone(runtime_slot);
     let rt_lang = Arc::clone(runtime_slot);
     let rt_char = Arc::clone(runtime_slot);
@@ -622,7 +746,9 @@ fn wire_ui_callbacks(
                     if let Err(e) =
                         std::thread::Builder::new().name("wife-rest-runtime".into()).spawn(move || {
                             let _ = rt.coordinator.interrupt_active_turn(None);
+                            wife_ui::voice::clear_tts_client();
                             rt.stop();
+                            drop(rt);
                             let transition = std::mem::take(&mut *lifecycle.lock());
                             if matches!(transition, Transition::Stopping { wake: true })
                                 && !spec.shutdown_requested.load(Ordering::SeqCst)
@@ -812,7 +938,6 @@ fn wire_ui_callbacks(
                 st.voice_work.revision
             };
             if let Err(err) = std::thread::Builder::new().name("wife-voice-commit".into()).spawn(move || {
-                let was_awake = rt_slot.lock().is_some() || st_commit.lock().awake;
                 let lang = {
                     let st = st_commit.lock();
                     if st.voice_work.revision != revision {
@@ -821,33 +946,49 @@ fn wire_ui_callbacks(
                     wife_services::characters::language_code(&st.character.profile).to_string()
                 };
 
-                // Wait for ongoing wake to settle before pausing to release VRAM.
-                if was_awake {
-                    let deadline = Instant::now() + std::time::Duration::from_secs(30);
-                    while !matches!(*wake_flag.lock(), Transition::Idle) && Instant::now() < deadline {
-                        if wake_spec_run.shutdown_requested.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(200));
+                // Claim Transition::Committing before pausing runtime or writing voice assets so a
+                // concurrent Wake/Rest click cannot race with VRAM release or spawn a second runtime.
+                let Some(commit_guard) = CommitTransitionGuard::acquire(
+                    &wake_flag,
+                    std::time::Duration::from_secs(30),
+                    std::time::Duration::from_millis(200),
+                    || {
+                        wake_spec_run.shutdown_requested.load(Ordering::SeqCst)
+                            || st_commit.lock().voice_work.revision != revision
+                    },
+                ) else {
+                    let mut st = st_commit.lock();
+                    if st.voice_work.revision == revision {
+                        st.voice_work.committing = false;
+                        st.voice_work.progress = None;
                     }
-                    if wake_spec_run.shutdown_requested.load(Ordering::SeqCst)
-                        || st_commit.lock().voice_work.revision != revision
+                    return;
+                };
+
+                if wake_spec_run.shutdown_requested.load(Ordering::SeqCst)
+                    || st_commit.lock().voice_work.revision != revision
+                {
+                    return;
+                }
+
+                let mut paused_runtime = false;
+                if let Some(rt) = rt_slot.lock().take() {
+                    paused_runtime = true;
                     {
-                        return;
+                        let mut st = st_commit.lock();
+                        st.awake = false;
+                        st.voice_work.message = his().text(UiKey::VoiceUiCommitPausing).into_string();
                     }
-                    if let Some(rt) = rt_slot.lock().take() {
-                        {
-                            let mut st = st_commit.lock();
-                            st.awake = false;
-                            st.voice_work.message = his().text(UiKey::VoiceUiCommitPausing).into_string();
-                        }
-                        let _ = rt.coordinator.interrupt_active_turn(None);
-                        rt.stop();
-                        std::thread::sleep(std::time::Duration::from_millis(600));
-                    }
+                    let _ = rt.coordinator.interrupt_active_turn(None);
+                    wife_ui::voice::clear_tts_client();
+                    rt.stop();
+                    drop(rt);
+                    std::thread::sleep(std::time::Duration::from_millis(600));
                 }
 
                 let commit_res = wife_ui::voice::run_commit_blocking(&st_commit, &voice_dir);
+                let wake_queued_during_commit = commit_guard.release();
+                let should_wake = paused_runtime || wake_queued_during_commit;
                 // If character switched away, only resume services paused for enrollment.
                 let previews = {
                     let mut st = st_commit.lock();
@@ -861,7 +1002,7 @@ fn wire_ui_callbacks(
                                 st.voice_work.clear_draft();
                                 st.refresh_voice_assets();
                                 st.voice_work.message = his()
-                                    .text(if was_awake {
+                                    .text(if should_wake {
                                         UiKey::VoiceUiCommitDoneWaking
                                     } else {
                                         UiKey::VoiceUiCommitDoneSleep
@@ -876,7 +1017,7 @@ fn wire_ui_callbacks(
                         }
                     }
                 };
-                if !was_awake || wake_spec_run.shutdown_requested.load(Ordering::SeqCst) {
+                if !should_wake || wake_spec_run.shutdown_requested.load(Ordering::SeqCst) {
                     return;
                 }
                 spawn_wake_runtime(
@@ -887,35 +1028,35 @@ fn wire_ui_callbacks(
                     Arc::clone(&st_commit),
                 );
                 let Some((committed, owner)) = previews else { return };
-                let client = rt_slot
-                    .lock()
-                    .as_ref()
-                    .map(|r| r.tts_manager.client.clone())
-                    .unwrap_or_else(wife_services::tts_client::TTSClient::unavailable);
-                let deadline = Instant::now() + std::time::Duration::from_secs(90);
-                while Instant::now() < deadline {
-                    if wake_spec_run.shutdown_requested.load(Ordering::SeqCst)
-                        || st_commit.lock().voice_work.revision != owner
-                    {
-                        return;
-                    }
-                    if wake_spec_run.rt_handle.block_on(client.is_ready()) {
+                let wait_outcome = wait_for_voice_commit_tts_ready(
+                    &wake_flag,
+                    VoiceCommitWaitConfig {
+                        timeout: std::time::Duration::from_secs(90),
+                        poll_interval: std::time::Duration::from_millis(200),
+                    },
+                    || rt_slot.lock().as_ref().map(|r| r.tts_manager.client.clone()),
+                    |client| wake_spec_run.rt_handle.block_on(client.is_ready()),
+                    || {
+                        !wake_spec_run.shutdown_requested.load(Ordering::SeqCst)
+                            && st_commit.lock().voice_work.revision == owner
+                    },
+                );
+                match wait_outcome {
+                    VoiceCommitTtsWait::Ready => {
                         if wake_spec_run.shutdown_requested.load(Ordering::SeqCst) {
                             return;
                         }
                         wife_ui::voice::generate_synth_previews_silent(
                             &st_commit, &voice_dir, &committed, &lang,
                         );
-                        return;
                     }
-                    if matches!(*wake_flag.lock(), Transition::Idle) && rt_slot.lock().is_none() {
-                        break;
+                    VoiceCommitTtsWait::Cancelled => {}
+                    VoiceCommitTtsWait::WakeFailed | VoiceCommitTtsWait::TimedOut => {
+                        let mut st = st_commit.lock();
+                        if st.voice_work.revision == owner {
+                            st.voice_work.message = his().text(UiKey::VoiceUiCommitDoneWaitTts).into_string();
+                        }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-                let mut st = st_commit.lock();
-                if st.voice_work.revision == owner {
-                    st.voice_work.message = his().text(UiKey::VoiceUiCommitDoneWaitTts).into_string();
                 }
             }) {
                 let mut st = commit_state.lock();
@@ -1062,6 +1203,43 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+struct WindowFocusCandidate<'a> {
+    title: &'a str,
+    visible: bool,
+    owned: bool,
+}
+
+/// Priority rank for matching an existing Wife top-level window when a second
+/// instance starts. Wife's desktop windows are borderless (no `WS_CAPTION`), so
+/// matching relies on unowned top-level ownership plus known window titles.
+fn wife_window_focus_priority(candidate: &WindowFocusCandidate<'_>) -> Option<u8> {
+    if candidate.owned {
+        return None;
+    }
+    if candidate.title == "Wife" {
+        Some(if candidate.visible { 4 } else { 1 })
+    } else if candidate.title == wife_ui::SPOTLIGHT_WINDOW_TITLE {
+        Some(if candidate.visible { 3 } else { 2 })
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn read_window_title(hwnd: windows_sys::Win32::Foundation::HWND) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
 #[cfg(windows)]
 fn focus_existing_wife_window() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
@@ -1070,28 +1248,38 @@ fn focus_existing_wife_window() -> bool {
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId,
-        SetForegroundWindow, ShowWindow, GWL_STYLE, GW_OWNER, SW_RESTORE, SW_SHOW, IsIconic, WS_CAPTION,
+        EnumWindows, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, GW_OWNER, SW_RESTORE, SW_SHOW,
     };
 
     struct SearchCtx {
         self_pid: u32,
         exe_path: PathBuf,
         found: HWND,
+        best_priority: u8,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam as *mut SearchCtx);
-        if !GetWindow(hwnd, GW_OWNER).is_null() {
-            return 1;
-        }
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        if (style & WS_CAPTION) != WS_CAPTION || GetWindowTextLengthW(hwnd) <= 0 {
+        let owned = !GetWindow(hwnd, GW_OWNER).is_null();
+        if owned {
             return 1;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == 0 || pid == ctx.self_pid {
+            return 1;
+        }
+        let title = read_window_title(hwnd);
+        let visible = IsWindowVisible(hwnd) != 0;
+        let Some(priority) = wife_window_focus_priority(&WindowFocusCandidate {
+            title: &title,
+            visible,
+            owned,
+        }) else {
+            return 1;
+        };
+        if priority <= ctx.best_priority {
             return 1;
         }
         let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -1106,7 +1294,10 @@ fn focus_existing_wife_window() -> bool {
             let path = String::from_utf16_lossy(&buf[..len as usize]);
             if path.eq_ignore_ascii_case(&ctx.exe_path.to_string_lossy()) {
                 ctx.found = hwnd;
-                return 0;
+                ctx.best_priority = priority;
+                if priority >= 4 {
+                    return 0;
+                }
             }
         }
         1
@@ -1117,6 +1308,7 @@ fn focus_existing_wife_window() -> bool {
         self_pid: unsafe { GetCurrentProcessId() },
         exe_path,
         found: std::ptr::null_mut(),
+        best_priority: 0,
     };
     unsafe {
         EnumWindows(Some(enum_proc), (&mut ctx as *mut SearchCtx) as LPARAM);
@@ -1313,14 +1505,14 @@ fn main() -> Result<()> {
                     rt_handle,
                     shutdown_requested: shutdown.requested_flag(),
                 };
-                let callbacks = wire_ui_callbacks(
-                    &runtime_slot,
-                    &waking,
-                    &pending_first_meet_greet,
-                    wake_spec.clone(),
-                    &ui_state,
-                    Arc::clone(&shutdown),
-                );
+                let callbacks = wire_ui_callbacks(UiCallbackContext {
+                    runtime_slot: &runtime_slot,
+                    waking: &waking,
+                    pending_first_meet_greet: &pending_first_meet_greet,
+                    wake_spec: wake_spec.clone(),
+                    ui_state: &ui_state,
+                    shutdown: Arc::clone(&shutdown),
+                });
                 ui_state.lock().set_callbacks(callbacks);
 
                 if auto_wake {
@@ -1567,11 +1759,11 @@ mod tests {
         let slot = Arc::new(Mutex::new(None));
         let waking = Arc::new(Mutex::new(Transition::Idle));
         let shutdown = DesktopShutdown::new(slot.clone(), waking.clone(), None, bus.clone());
-        let callbacks = wire_ui_callbacks(
-            &slot,
-            &waking,
-            &Arc::new(AtomicBool::new(false)),
-            DesktopWakeSpec {
+        let callbacks = wire_ui_callbacks(UiCallbackContext {
+            runtime_slot: &slot,
+            waking: &waking,
+            pending_first_meet_greet: &Arc::new(AtomicBool::new(false)),
+            wake_spec: DesktopWakeSpec {
                 project_root: root,
                 engine_flags: EngineFlags::default(),
                 no_tts: true,
@@ -1580,9 +1772,9 @@ mod tests {
                 rt_handle: rt.handle().clone(),
                 shutdown_requested: shutdown.requested_flag(),
             },
-            &window,
+            ui_state: &window,
             shutdown,
-        );
+        });
         let send = callbacks.on_send_text.clone().unwrap();
         window.lock().set_callbacks(callbacks);
         wife_ui::attach_bus_listeners(&window);
@@ -1755,5 +1947,179 @@ mod tests {
         );
         assert!(slow.run_once());
         assert!(!slow.drained_cleanly());
+    }
+
+    #[test]
+    fn voice_commit_polling_discovers_late_populated_slot_and_detects_wake_failure() {
+        // 1. Late-populated runtime slot: polling starts while slot is None (Waking),
+        //    then picks up the newly installed client and waits until it becomes ready.
+        let slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        let waking = Arc::new(Mutex::new(Transition::Waking));
+        let slot_bg = Arc::clone(&slot);
+        let waking_bg = Arc::clone(&waking);
+        let ready_flag = Arc::new(AtomicBool::new(false));
+        let ready_bg = Arc::clone(&ready_flag);
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            *slot_bg.lock() = Some(Arc::clone(&ready_bg));
+            *waking_bg.lock() = Transition::Idle;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            ready_bg.store(true, Ordering::SeqCst);
+        });
+
+        let outcome = wait_for_voice_commit_tts_ready(
+            &waking,
+            VoiceCommitWaitConfig {
+                timeout: std::time::Duration::from_secs(2),
+                poll_interval: std::time::Duration::from_millis(5),
+            },
+            || slot.lock().clone(),
+            |flag| flag.load(Ordering::SeqCst),
+            || true,
+        );
+        producer.join().unwrap();
+        assert_eq!(
+            outcome,
+            VoiceCommitTtsWait::Ready,
+            "polling must re-fetch the runtime slot inside the loop instead of snapshotting unavailable"
+        );
+
+        // 2. Wake failure: Transition returns to Idle while slot remains None -> immediate WakeFailed.
+        let empty_slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        let failed_waking = Arc::new(Mutex::new(Transition::Waking));
+        let fw_bg = Arc::clone(&failed_waking);
+        let fail_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            *fw_bg.lock() = Transition::Idle;
+        });
+        let started = Instant::now();
+        let failed_outcome = wait_for_voice_commit_tts_ready(
+            &failed_waking,
+            VoiceCommitWaitConfig {
+                timeout: std::time::Duration::from_secs(5),
+                poll_interval: std::time::Duration::from_millis(5),
+            },
+            || empty_slot.lock().clone(),
+            |flag| flag.load(Ordering::SeqCst),
+            || true,
+        );
+        fail_thread.join().unwrap();
+        assert_eq!(failed_outcome, VoiceCommitTtsWait::WakeFailed);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "wake failure must exit promptly without spinning for the full timeout"
+        );
+
+        // 3. Cancellation / revision mismatch exits immediately.
+        let cancelled = wait_for_voice_commit_tts_ready(
+            &failed_waking,
+            VoiceCommitWaitConfig {
+                timeout: std::time::Duration::from_secs(5),
+                poll_interval: std::time::Duration::from_millis(5),
+            },
+            || empty_slot.lock().clone(),
+            |flag| flag.load(Ordering::SeqCst),
+            || false,
+        );
+        assert_eq!(cancelled, VoiceCommitTtsWait::Cancelled);
+    }
+
+    #[test]
+    fn commit_transition_guard_serializes_concurrent_wake_and_restores_idle_on_drop() {
+        let waking = Arc::new(Mutex::new(Transition::Idle));
+        let guard = CommitTransitionGuard::acquire(
+            &waking,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(5),
+            || false,
+        )
+        .expect("must acquire Committing from Idle");
+
+        assert!(matches!(*waking.lock(), Transition::Committing { wake: false }));
+        // Simulate a concurrent Wake click queueing itself onto Transition::Committing.
+        if let Transition::Committing { wake } = &mut *waking.lock() {
+            *wake = true;
+        }
+        assert!(guard.release(), "release must report queued wake request");
+        assert!(matches!(*waking.lock(), Transition::Idle));
+
+        // Early return / drop must still restore Idle so shutdown never hangs.
+        {
+            let _scoped = CommitTransitionGuard::acquire(
+                &waking,
+                std::time::Duration::from_millis(100),
+                std::time::Duration::from_millis(5),
+                || false,
+            )
+            .expect("must re-acquire Committing");
+            assert!(matches!(*waking.lock(), Transition::Committing { wake: false }));
+        }
+        assert!(matches!(*waking.lock(), Transition::Idle));
+    }
+
+    #[test]
+    fn window_focus_priority_matches_borderless_wife_windows_without_ws_caption() {
+        let visible_modal = wife_window_focus_priority(&WindowFocusCandidate {
+            title: "Wife",
+            visible: true,
+            owned: false,
+        });
+        let visible_capsule = wife_window_focus_priority(&WindowFocusCandidate {
+            title: wife_ui::SPOTLIGHT_WINDOW_TITLE,
+            visible: true,
+            owned: false,
+        });
+        let hidden_capsule = wife_window_focus_priority(&WindowFocusCandidate {
+            title: wife_ui::SPOTLIGHT_WINDOW_TITLE,
+            visible: false,
+            owned: false,
+        });
+        let hidden_modal = wife_window_focus_priority(&WindowFocusCandidate {
+            title: "Wife",
+            visible: false,
+            owned: false,
+        });
+
+        assert!(visible_modal.is_some());
+        assert!(visible_capsule.is_some());
+        assert!(hidden_capsule.is_some());
+        assert!(hidden_modal.is_some());
+        assert!(visible_modal > visible_capsule);
+        assert!(visible_capsule > hidden_capsule);
+        assert!(hidden_capsule > hidden_modal);
+
+        // Owned windows, context menu popup, empty titles, and foreign windows must be ignored.
+        assert_eq!(
+            wife_window_focus_priority(&WindowFocusCandidate {
+                title: "Wife",
+                visible: true,
+                owned: true,
+            }),
+            None
+        );
+        assert_eq!(
+            wife_window_focus_priority(&WindowFocusCandidate {
+                title: wife_ui::spotlight::CTX_MENU_WINDOW_TITLE,
+                visible: false,
+                owned: false,
+            }),
+            None
+        );
+        assert_eq!(
+            wife_window_focus_priority(&WindowFocusCandidate {
+                title: "",
+                visible: true,
+                owned: false,
+            }),
+            None
+        );
+        assert_eq!(
+            wife_window_focus_priority(&WindowFocusCandidate {
+                title: "Default IME",
+                visible: false,
+                owned: false,
+            }),
+            None
+        );
     }
 }
