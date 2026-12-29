@@ -94,7 +94,15 @@ pub struct Qwen4StepParams {
     pub use_vision_embed: i32,
     pub router_temp_ptr: u64,
     pub routed_scale_ptr: u64,
-    pub _pad: [i32; 14],
+    pub qsa_pin_blocks: i32,
+    pub deltas_enabled: i32,
+    pub deltas_weight_cap: f32,
+    pub deltas_inv_scale: f32,
+    pub cvec_v2_mode: i32,
+    pub cvec_v2_num_channels: i32,
+    pub cvec_v2_global_max_rad: f32,
+    pub cvec_v2_total_l1_cap: f32,
+    pub _pad: [i32; 6],
 }
 
 impl Default for Qwen4StepParams {
@@ -115,7 +123,15 @@ impl Default for Qwen4StepParams {
             use_vision_embed: 0,
             router_temp_ptr: 0,
             routed_scale_ptr: 0,
-            _pad: [0; 14],
+            qsa_pin_blocks: 0,
+            deltas_enabled: 0,
+            deltas_weight_cap: 0.0,
+            deltas_inv_scale: 1.0,
+            cvec_v2_mode: 0,
+            cvec_v2_num_channels: 0,
+            cvec_v2_global_max_rad: 0.0,
+            cvec_v2_total_l1_cap: 0.0,
+            _pad: [0; 6],
         }
     }
 }
@@ -158,6 +174,120 @@ pub struct Qwen4Projection {
     pub scratch: *mut f32,
     pub scratch_bytes: usize,
     pub panels: *const u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Qwen4Arch7QsaOpts {
+    pub seka_u_pos: *const f32,
+    pub seka_u_neg: *const f32,
+    pub seka_gain_pos: *const f32,
+    pub seka_gain_neg: *const f32,
+    pub seka_rank_pos: i32,
+    pub seka_rank_neg: i32,
+    pub seka_prefix_tokens: i32,
+    pub pin_prefix_blocks: i32,
+    pub gdn_block_drift: *const f32,
+    pub deltas_weight_cap: f32,
+    pub deltas_inv_scale: f32,
+    pub mem_k_pre_rope: *const f32,
+    pub mem_k_virt_rot: *const f32,
+    pub mem_v_slots: *const f32,
+    pub mem_k_rot_scratch: *mut f32,
+    pub mem_num_slots: i32,
+    pub mem_near_query: i32,
+    pub mem_attn_scale: f32,
+}
+
+impl Default for Qwen4Arch7QsaOpts {
+    fn default() -> Self {
+        Self {
+            seka_u_pos: ptr::null(),
+            seka_u_neg: ptr::null(),
+            seka_gain_pos: ptr::null(),
+            seka_gain_neg: ptr::null(),
+            seka_rank_pos: 0,
+            seka_rank_neg: 0,
+            seka_prefix_tokens: 0,
+            pin_prefix_blocks: 0,
+            gdn_block_drift: ptr::null(),
+            deltas_weight_cap: 0.0,
+            deltas_inv_scale: 1.0,
+            mem_k_pre_rope: ptr::null(),
+            mem_k_virt_rot: ptr::null(),
+            mem_v_slots: ptr::null(),
+            mem_k_rot_scratch: ptr::null_mut(),
+            mem_num_slots: 0,
+            mem_near_query: 0,
+            mem_attn_scale: 1.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Qwen4GcadAxisParam {
+    pub gate_mode: i32,
+    pub gate_threshold: f32,
+    pub gate_slope: f32,
+    pub max_angle_rad: f32,
+    pub crop_cos_min: f32,
+    pub crop_cos_max: f32,
+    pub max_delta_ratio: f32,
+    pub emo_slot: i32,
+}
+
+const _: () = assert!(std::mem::size_of::<Qwen4GcadAxisParam>() == 32);
+
+unsafe impl bytemuck::Zeroable for Qwen4GcadAxisParam {}
+unsafe impl bytemuck::Pod for Qwen4GcadAxisParam {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Qwen4SekaEditParams {
+    pub layer: i32,
+    pub seq_pos_base: i32,
+    pub m_tokens: i32,
+    pub prefix_tokens: i32,
+    pub n_kv_heads: i32,
+    pub head_dim: i32,
+    pub rank_pos: i32,
+    pub rank_neg: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Qwen4GdnDriftParams {
+    pub m_tokens: i32,
+    pub nk: i32,
+    pub nv: i32,
+    pub head_dim: i32,
+    pub reset_accum: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Qwen4MemInceptionRopeParams {
+    pub n_kv_heads: i32,
+    pub num_slots: i32,
+    pub head_dim: i32,
+    pub rotary_dim: i32,
+    pub sec_h: i32,
+    pub sec_w: i32,
+    pub near_query: i32,
+    pub fixed_anchor: i32,
+    pub step_ti: i32,
+    pub theta: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Qwen4CvecV2SteerParams {
+    pub m_tokens: i32,
+    pub num_channels: i32,
+    pub hidden: i32,
+    pub global_max_angle_rad: f32,
+    pub total_l1_cap: f32,
 }
 
 #[repr(C)]
@@ -1812,6 +1942,255 @@ extern "C" {
         sec_h: i32,
         sec_w: i32,
         eps: f32,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    // Arch-7 kernels: SEKA, GDN DeltaS/DASC, Memory Inception, .w4cv v2 angular+GCAD, QSA Arch-7
+    pub fn qwen4_seka_edit_kv_rows_f16(
+        kv_rows: *const u64,
+        u_pos: *const f32,
+        u_neg: *const f32,
+        gain_pos: *const f32,
+        gain_neg: *const f32,
+        p: Qwen4SekaEditParams,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_seka_edit_tensor_f32(
+        k_inout: *mut f32,
+        u_pos: *const f32,
+        u_neg: *const f32,
+        gain_pos: *const f32,
+        gain_neg: *const f32,
+        p: Qwen4SekaEditParams,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_gdn_state_frob_norm_f32(
+        state: *const f32,
+        init_norms_out: *mut f32,
+        nv: i32,
+        head_dim: i32,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_gdn_accum_drift_f32(
+        conv_out: *const f32,
+        o_raw: *const f32,
+        a: *const f32,
+        b: *const f32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        dasc_weights: *const f32,
+        init_norms: *const f32,
+        token_drift_accum: *mut f32,
+        p: Qwen4GdnDriftParams,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_gdn_pool_block_drift_f32(
+        token_drift_accum: *const f32,
+        drift_tail: *mut f32,
+        snap_drift_tail: *mut f32,
+        block_drift_out: *mut f32,
+        sp: *const Qwen4StepParams,
+        seq_pos_base: i32,
+        m_tokens: i32,
+        compress_ratio: i32,
+        inv_gdn_count: f32,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_mem_inception_rotate_k_f32(
+        k_pre_rope: *const f32,
+        k_rot_out: *mut f32,
+        sp: *const Qwen4StepParams,
+        p: Qwen4MemInceptionRopeParams,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_cvec_v2_angular_steer_f32(
+        hidden_inout: *mut f32,
+        layer_unit_vecs: *const f32,
+        channel_weights: *const f32,
+        axis_cfgs: *const Qwen4GcadAxisParam,
+        sp: *const Qwen4StepParams,
+        p: Qwen4CvecV2SteerParams,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_qsa_select_blocks_arch7_test(
+        base_scores: *const f32,
+        gdn_block_drift: *const f32,
+        deltas_weight_cap: f32,
+        deltas_inv_scale: f32,
+        n_blocks: i32,
+        keep: i32,
+        pin_blocks: i32,
+        out_scores: *mut f32,
+        out_ids: *mut i32,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_qsa_step_kv_f16_fast_arch7(
+        x: *const f32,
+        x_q8: *const c_void,
+        sp: *const Qwen4StepParams,
+        w_q: Qwen4Projection,
+        w_k: Qwen4Projection,
+        w_v: Qwen4Projection,
+        w_o: Qwen4Projection,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        idx_qk_proj_f16: *const u16,
+        idx_q_norm: *const f32,
+        idx_k_norm: *const f32,
+        kv_rows: *const u64,
+        layer: i32,
+        raw_idx_k_tail: *mut f32,
+        pooled_k_cache: *mut u16,
+        y_out: *mut f32,
+        workspace: *mut f32,
+        split_ws: *mut f32,
+        ctx_q8: *mut c_void,
+        m: i32,
+        max_seq: i32,
+        hidden: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        idx_heads: i32,
+        idx_dim: i32,
+        compress_ratio: i32,
+        budget: i32,
+        rotary_dim: i32,
+        theta: f32,
+        sec_h: i32,
+        sec_w: i32,
+        eps: f32,
+        arch7: *const Qwen4Arch7QsaOpts,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_qsa_step_kv_f16_fast_m2_snap_arch7(
+        x: *const f32,
+        x_q8: *const c_void,
+        sp: *const Qwen4StepParams,
+        w_q: Qwen4Projection,
+        w_k: Qwen4Projection,
+        w_v: Qwen4Projection,
+        w_o: Qwen4Projection,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        idx_qk_proj_f16: *const u16,
+        idx_q_norm: *const f32,
+        idx_k_norm: *const f32,
+        kv_rows: *const u64,
+        layer: i32,
+        raw_idx_k_tail: *mut f32,
+        snap_raw_idx_k_tail: *mut f32,
+        pooled_k_cache: *mut u16,
+        y_out: *mut f32,
+        workspace: *mut f32,
+        split_ws: *mut f32,
+        ctx_q8: *mut c_void,
+        max_seq: i32,
+        hidden: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        idx_heads: i32,
+        idx_dim: i32,
+        compress_ratio: i32,
+        budget: i32,
+        rotary_dim: i32,
+        theta: f32,
+        sec_h: i32,
+        sec_w: i32,
+        eps: f32,
+        arch7: *const Qwen4Arch7QsaOpts,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_qsa_prefill_kv_f16_fast_arch7(
+        x: *const f32,
+        sp: *const Qwen4StepParams,
+        seq_pos_base: i32,
+        rope_pos_base: i32,
+        w_q: Qwen4Projection,
+        w_k: Qwen4Projection,
+        w_v: Qwen4Projection,
+        w_o: Qwen4Projection,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        idx_qk_proj_f16: *const u16,
+        idx_q_norm: *const f32,
+        idx_k_norm: *const f32,
+        kv_rows: *const u64,
+        layer: i32,
+        raw_idx_k_tail: *mut f32,
+        pooled_k_cache: *mut u16,
+        y_out: *mut f32,
+        workspace: *mut f32,
+        m: i32,
+        max_seq: i32,
+        hidden: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        idx_heads: i32,
+        idx_dim: i32,
+        compress_ratio: i32,
+        budget: i32,
+        rotary_dim: i32,
+        theta: f32,
+        sec_h: i32,
+        sec_w: i32,
+        eps: f32,
+        arch7: *const Qwen4Arch7QsaOpts,
+        stream: CudaStreamRaw,
+    ) -> i32;
+
+    pub fn qwen4_tc_qsa_prefill_fa2_arch7(
+        tc: Qwen4TcWorkspace,
+        x: *const f32,
+        seq_pos_base: i32,
+        rope_pos_base: i32,
+        w_q: *const c_void,
+        q_q6: i32,
+        w_k: *const c_void,
+        k_q6: i32,
+        w_v: *const c_void,
+        v_q6: i32,
+        w_o: *const c_void,
+        o_q6: i32,
+        q_norm: *const f32,
+        k_norm: *const f32,
+        idx_qk_proj_f16: *const u16,
+        idx_q_norm: *const f32,
+        idx_k_norm: *const f32,
+        kv_rows: *const u64,
+        layer: i32,
+        raw_idx_k_tail: *mut f32,
+        pooled_k_cache: *mut u16,
+        y_out: *mut f32,
+        workspace: *mut f32,
+        m: i32,
+        max_seq: i32,
+        hidden: i32,
+        n_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        idx_heads: i32,
+        idx_dim: i32,
+        compress_ratio: i32,
+        budget: i32,
+        rotary_dim: i32,
+        theta: f32,
+        sec_h: i32,
+        sec_w: i32,
+        eps: f32,
+        arch7: *const Qwen4Arch7QsaOpts,
         stream: CudaStreamRaw,
     ) -> i32;
 }

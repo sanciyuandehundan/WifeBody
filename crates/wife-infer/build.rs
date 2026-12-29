@@ -156,6 +156,8 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/qwen4_dma_kernels.cu");
     println!("cargo:rerun-if-changed=cuda/qwen4_tc_kernels.cuh");
     println!("cargo:rerun-if-changed=cuda/qwen4_tc_kernels.cu");
+    println!("cargo:rerun-if-changed=cuda/qwen4_arch7_kernels.cuh");
+    println!("cargo:rerun-if-changed=cuda/qwen4_arch7_kernels.cu");
 
     let forced_cpu = cfg!(feature = "cpu_only")
         || env::var("CARGO_FEATURE_CPU_ONLY").is_ok()
@@ -182,6 +184,7 @@ fn main() {
         ("cuda/qwen4_vision_kernels.cu", "qwen4_vision_kernels.obj"),
         ("cuda/qwen4_dma_kernels.cu", "qwen4_dma_kernels.obj"),
         ("cuda/qwen4_tc_kernels.cu", "qwen4_tc_kernels.obj"),
+        ("cuda/qwen4_arch7_kernels.cu", "qwen4_arch7_kernels.obj"),
     ];
 
     // NVCC emits absolute paths in generated C++ line directives. Compile
