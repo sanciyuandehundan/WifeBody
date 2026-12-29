@@ -64,7 +64,7 @@ Qwen4 maintains 4 parallel residual streams `res_hc: [T, 4, 2048]` (flattened `8
 
 - **`HuffQ4` (`L4–L33`, ~3.17–3.75 bpp)**: Package-Merge bounded 7-bit canonical Huffman + 128B SMEM LUT branchless decode + `uint4` streaming reads.
 - **`HuffQ5MagSign` (`L0–L3`, `L34–L40`, ~4.26–4.45 bpp)**: 7-bit Huffman stream for 4-bit magnitude `|q| in [0..15]` + parallel 32-bit sign stream consumed only when `|q| != 0` (`val = sign ? -mag : mag`), fused directly into `fma.rn.f32` with FP16 group-128 scales—zero intermediate FP16 materialized in global VRAM.
-- **Prefill Marlin Tensor Core (`M >= 16`)**: Double-buffered SMEM producer warps unpack `K = 64` tiles into Marlin `m16n8k16` fragments consumed by `mma.sync.aligned.m16n8k16`.
+- **GPU Batch Unpack & Fixed-Width Fused MoE (`FixedQ4` / `BitplaneQ5`)**: `qwen4_unpack_huff_to_fixed_batch` unpacks VRAM-resident Huffman slabs on-GPU into fixed-width `FixedQ4`/`BitplaneQ5` layouts consumed by `qwen4_fixed_moe_fused_ws` and the `M = 2` union-dedup `qwen4_fixed_moe_fused_m2_union_ws` kernel (retired Marlin W4/W5 kernels are permanently removed).
 
 ---
 

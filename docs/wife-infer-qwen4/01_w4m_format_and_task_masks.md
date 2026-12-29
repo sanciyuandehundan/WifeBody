@@ -108,10 +108,13 @@ pub enum WeightCodec {
     Fp32 = 3,
     Q8_0 = 10,          // PLE lookup rows / sensitive projections
     Q6K = 11,           // lm_head / DeltaNet / QSA / Shared / HC / ViT
-    MarlinW4 = 20,      // Uncompressed 4-bit + FP16 group-128 scale (parity reference)
-    MarlinW5 = 21,      // Uncompressed symmetric 5-bit (zero 3-bit degradation)
+    // Reserved retired codec IDs (20, 21); rejected at load time, do not reuse.
     HuffQ4 = 30,        // Bounded 7-bit Huffman 4-bit (L4-L33)
     HuffQ5MagSign = 31, // Magnitude(7-bit Huff) + NonZero-Sign 5-bit (L0-3, L34-40)
+    HuffQ3 = 32,        // Bounded 7-bit Huffman 3-bit (cold/offload tier)
+    FixedQ4 = 40,       // Unpacked GPU-resident 4-bit fixed-width slab
+    FixedQ5 = 41,       // Unpacked GPU-resident 5-bit bitplane slab
+    FixedQ3 = 42,       // Unpacked GPU-resident 3-bit fixed-width slab
 }
 
 #[repr(C)]

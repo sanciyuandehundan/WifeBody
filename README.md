@@ -16,7 +16,7 @@ Character profiles, memories, lived attitudes, and relationship state live in `d
 
 | Action | Entry & Behavior |
 |---|---|
-| Zero-UI Floating Presence | Clean-room native Rust `tao` + `wry` (Windows WebView2) shell ([window.rs](crates/wife-ui/src/window.rs)) renders `WifeSpotlightBar`—a borderless, transparent, always-on-top, capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) living-core capsule with mouse-invisible click-through Ghost Mode enabled by default. Automatically pins WebView2 to a distinct hardware iGPU via `--use-adapter-luid=<HighPart>,<LowPart>` so UI never steals discrete GPU VRAM or compute. |
+| Zero-UI Floating Presence | Clean-room native Rust `tao` + `wry` (Windows WebView2) shell ([window/mod.rs](crates/wife-ui/src/window/mod.rs)) renders `WifeSpotlightBar`—a borderless, transparent, always-on-top, capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) living-core capsule with mouse-invisible click-through Ghost Mode enabled by default. Automatically pins WebView2 to a distinct hardware iGPU via `--use-adapter-luid=<HighPart>,<LowPart>` so UI never steals discrete GPU VRAM or compute. |
 | Type to her | Press the configured typing hotkey (`hotkey_type_focus`, default `Alt+Space`) to summon and auto-focus the floating input bar; Esc hides it. Toggle the floating capsule with `hotkey_toggle_window` (default `Right Ctrl`). Mic toggle, push-to-talk, recap toggle, and hotkeys are configured in the on-demand Settings modal. |
 | Interrupt mid-speech | Barge in by voice or click **Interrupt** while she is speaking. Delivered words stay committed in shared history; undelivered tokens and follow-beats roll back cleanly. |
 | Text-only / mute typing | Disable voice replies globally or mute voice for typed turns without affecting voice input. |
