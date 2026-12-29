@@ -30,6 +30,8 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
 use wife_core::bus::Bus;
+use wife_core::config::WifeConfig;
+use wife_core::home::AppHome;
 use wife_i18n::{Lang, LocaleContext};
 use wife_mind::acting::{self, ActRenderRequest};
 use wife_mind::brain::{
@@ -76,6 +78,10 @@ use crate::engines::traits::{CapabilityHealth, ServicesSpec};
 use crate::mind_loop::continuous_bridge::{
     AtomicMindPhase, ContinuousEventDirective, ContinuousMindBridge, MindPhase,
 };
+use crate::mind_loop::continuous_runtime::{
+    bootstrap_continuous_dirs, ContinuousRuntimeConfig, ContinuousTickerSlot, TickerLiveHandles,
+};
+use crate::mind_loop::continuous_ticker::{ContinuousTelemetrySnapshot, ContinuousTickerMode};
 use crate::mind_loop::external_attention::{
     AttentionSelectRequest, AttentionSelection, ExternalAttention,
 };
@@ -1034,6 +1040,7 @@ pub struct ContinuousMind {
     busy: Arc<AtomicBool>,
     mind_phase: Arc<AtomicMindPhase>,
     continuous_bridge: Arc<ContinuousMindBridge>,
+    continuous_ticker: ContinuousTickerSlot,
     cvec_table: RwLock<Vec<ControlVectorEntry>>,
     total_l1_cap: RwLock<Option<f64>>,
     sleep_runner: RwLock<Option<Arc<SleepAmbienceRunner>>>,
@@ -1079,6 +1086,7 @@ impl ContinuousMind {
             busy: Arc::new(AtomicBool::new(false)),
             mind_phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
             continuous_bridge: Arc::new(ContinuousMindBridge::new_default(init_epoch)),
+            continuous_ticker: ContinuousTickerSlot::new(),
             cvec_table: RwLock::new(default_control_vector_table()),
             total_l1_cap: RwLock::new(Some(steering::default_total_l1_cap())),
             sleep_runner: RwLock::new(None),
@@ -1169,6 +1177,65 @@ impl ContinuousMind {
 
     pub fn continuous_bridge(&self) -> &Arc<ContinuousMindBridge> {
         &self.continuous_bridge
+    }
+
+    fn ticker_live_handles(&self) -> TickerLiveHandles {
+        TickerLiveHandles {
+            world: Arc::clone(self.world.spatiotemporal()),
+            brain: self.brain(),
+            phase: Arc::clone(&self.mind_phase),
+            bus: self.bus.clone(),
+            initial_speaking: self.voice_out.is_speaking(),
+            initial_epoch: self.activation().character_activation_epoch.max(1),
+        }
+    }
+
+    pub fn start_continuous_ticker_for_home(
+        &self,
+        home: &AppHome,
+        wife_cfg: &WifeConfig,
+    ) -> Result<bool> {
+        bootstrap_continuous_dirs(home)?;
+        let cfg = ContinuousRuntimeConfig::from_home_and_config(home, wife_cfg);
+        self.continuous_ticker
+            .start_with_config(cfg, self.ticker_live_handles())
+    }
+
+    pub fn reconfigure_continuous_ticker_for_home(
+        &self,
+        home: &AppHome,
+        wife_cfg: &WifeConfig,
+    ) -> Result<bool> {
+        self.continuous_ticker
+            .reconfigure_for_home(home, wife_cfg, self.ticker_live_handles())
+    }
+
+    pub fn start_continuous_ticker_with_config(
+        &self,
+        runtime_cfg: ContinuousRuntimeConfig,
+    ) -> Result<bool> {
+        self.continuous_ticker
+            .start_with_config(runtime_cfg, self.ticker_live_handles())
+    }
+
+    pub fn stop_continuous_ticker(&self) {
+        self.continuous_ticker.stop();
+    }
+
+    pub fn flush_continuous_timeline(&self, timeout: Duration) -> bool {
+        self.continuous_ticker.flush(timeout)
+    }
+
+    pub fn is_continuous_ticker_running(&self) -> bool {
+        self.continuous_ticker.is_running()
+    }
+
+    pub fn continuous_ticker_mode(&self) -> Option<ContinuousTickerMode> {
+        self.continuous_ticker.mode()
+    }
+
+    pub fn continuous_ticker_telemetry(&self) -> Option<ContinuousTelemetrySnapshot> {
+        self.continuous_ticker.telemetry()
     }
 
     /// Apply a P4 continuous expression directive (`Slow / Pause / Revise / Stop / Replan`)
@@ -1382,6 +1449,7 @@ impl ContinuousMind {
         let owner = self.world.activate(&new_mind.character.id);
         let next_epoch = owner.character_activation_epoch;
         self.continuous_bridge.reset_for_epoch(next_epoch);
+        self.continuous_ticker.reset_for_epoch(next_epoch);
         let next = MindLoopState::new(new_mind, n_ctx, owner);
         let prev_mind = {
             let mut st = self.state.lock();
@@ -2177,6 +2245,8 @@ impl ContinuousMind {
                 tracing::warn!("character card compilation before user turn failed: {err}");
             }
             let now = unix_now();
+            self.continuous_ticker
+                .notify_user_event(self.world.spatiotemporal(), now);
             match self.prepare_user_turn(&owner, text, opts.clone(), content_id, now)? {
                 PrepareUserResult::Replayed(outcome) => Ok(outcome),
                 PrepareUserResult::Ready(prepared) => self.execute_turn_stream(prepared),
@@ -4205,6 +4275,12 @@ impl ContinuousMind {
 
     pub fn tz(&self) -> FixedOffset {
         self.state.lock().mind.tz
+    }
+}
+
+impl Drop for ContinuousMind {
+    fn drop(&mut self) {
+        self.stop_continuous_ticker();
     }
 }
 
@@ -6287,7 +6363,7 @@ mod tests {
         let tz_offset = mind.tz.local_minus_utc();
         let care_eid = mind
             .db
-            .add_event("user", "My head hurts today.", "master", Some(now - 3600.0), serde_json::Map::new())
+            .add_event("user", "My head hurts today.", "master", Some(now), serde_json::Map::new())
             .unwrap();
         daily_slices::record_user(&mind.db, Some(&mind.memory), care_eid, "Headache", tz_offset);
         daily_slices::apply_attention(&mind.db, care_eid, true, &[], tz_offset);
