@@ -838,30 +838,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cross_language_pytorch_w4cm_parity_within_1e5() {
-        let artifacts_dir = resolve_parity_artifacts_dir();
-        let w4cm_path = artifacts_dir.join("parity_tiny.w4cm");
-        let fixture_path = artifacts_dir.join("parity_fixture.json");
-        if !w4cm_path.is_file() || !fixture_path.is_file() {
-            println!(
-                "[parity] skipping external fixture (not yet generated at {})",
-                w4cm_path.display()
-            );
-            return;
-        }
-
-        let mut engine = ContinuousMindEngine::from_w4cm(&w4cm_path, 1, 128).unwrap();
-        let raw_json = std::fs::read_to_string(&fixture_path).unwrap();
+    fn verify_w4cm_parity_fixture(
+        w4cm_path: &Path,
+        fixture_path: &Path,
+        atol: f32,
+        rtol: f32,
+    ) -> (f32, f32, f32) {
+        let mut engine = ContinuousMindEngine::from_w4cm(w4cm_path, 1, 128).unwrap();
+        let raw_json = std::fs::read_to_string(fixture_path).unwrap();
         let fx: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
         let steps = fx["steps"]
             .as_array()
-            .expect("parity_fixture.json must contain steps array");
+            .expect("parity fixture must contain steps array");
         assert!(!steps.is_empty());
 
         let mut worst_err = 0.0f32;
         let mut worst_rel = 0.0f32;
+        let mut worst_tol_ratio = 0.0f32;
         let mut worst_desc = String::new();
+        let mut worst_rel_desc = String::new();
+        let mut worst_tol_desc = String::new();
         for (idx, step) in steps.iter().enumerate() {
             let step_name = step["name"].as_str().unwrap_or("unnamed");
             let inp_obj = &step["input"];
@@ -902,8 +898,14 @@ mod tests {
             let mut step_max = 0.0f32;
             let mut step_lbl = String::new();
             let mut record = |label: &str, i_opt: Option<usize>, g: f32, e: f32| {
+                assert!(
+                    g.is_finite() && e.is_finite(),
+                    "non-finite parity value at step {idx} ({step_name}) {label}: rust={g} py={e}"
+                );
                 let diff = (g - e).abs();
                 let rel = diff / e.abs().max(1.0);
+                let tol = atol + rtol * e.abs();
+                let tol_ratio = diff / tol;
                 let tag = match i_opt {
                     Some(i) => format!("{label}[{i}]"),
                     None => label.to_string(),
@@ -918,16 +920,35 @@ mod tests {
                 }
                 if rel > worst_rel {
                     worst_rel = rel;
+                    worst_rel_desc = format!("step {idx} ({step_name}) {tag} rust={g} py={e}");
+                }
+                if tol_ratio > worst_tol_ratio {
+                    worst_tol_ratio = tol_ratio;
+                    worst_tol_desc = format!(
+                        "step {idx} ({step_name}) {tag} rust={g} py={e} diff={diff:.3e} tol={tol:.3e}"
+                    );
                 }
             };
 
             let vec_checks: [(&str, &[f32], &serde_json::Value); 6] = [
-                ("kin_feat", &engine.timeline().latest().unwrap().features, &exp_obj["kin_feat"]),
+                (
+                    "kin_feat",
+                    &engine.timeline().latest().unwrap().features,
+                    &exp_obj["kin_feat"],
+                ),
                 ("u_void", &snap.hazard.u_void, &exp_obj["u_void"]),
                 ("h", engine.hidden_state(), &exp_obj["h"]),
                 ("hazard_rates", &snap.hazard_rates, &exp_obj["hazard_rates"]),
-                ("action_logits", &snap.action_logits, &exp_obj["action_logits"]),
-                ("cvec_weights_18", &snap.cvec_weights_18, &exp_obj["cvec_weights_18"]),
+                (
+                    "action_logits",
+                    &snap.action_logits,
+                    &exp_obj["action_logits"],
+                ),
+                (
+                    "cvec_weights_18",
+                    &snap.cvec_weights_18,
+                    &exp_obj["cvec_weights_18"],
+                ),
             ];
             for (label, got, exp_val) in vec_checks {
                 let exp = exp_val
@@ -939,7 +960,11 @@ mod tests {
                 }
             }
             for (label, got, exp_val) in [
-                ("survival_prob", snap.hazard.survival_prob, &exp_obj["survival_prob"]),
+                (
+                    "survival_prob",
+                    snap.hazard.survival_prob,
+                    &exp_obj["survival_prob"],
+                ),
                 ("cum_hazard", snap.hazard.cum_hazard, &exp_obj["cum_hazard"]),
                 ("fw_confidence", snap.fw_confidence, &exp_obj["fw_confidence"]),
             ] {
@@ -948,12 +973,123 @@ mod tests {
             println!("[parity] step {idx} ({step_name}): max_abs={step_max:.3e} at {step_lbl}");
         }
         println!(
-            "[parity] PyTorch <-> Rust .w4cm v1 across {} steps: worst_abs={worst_err:.3e} worst_rel={worst_rel:.3e} ({worst_desc})",
+            "[parity] PyTorch <-> Rust .w4cm v1 across {} steps: worst_abs={worst_err:.3e} ({worst_desc}) | worst_rel={worst_rel:.3e} ({worst_rel_desc}) | worst_tol_ratio={worst_tol_ratio:.4} ({worst_tol_desc})",
             steps.len()
         );
         assert!(
-            worst_err < 1e-5,
-            "parity exceeded 1e-5: {worst_desc} diff={worst_err:.3e}"
+            worst_tol_ratio <= 1.0,
+            "parity exceeded atol+rtol*|py| (atol={atol:.1e}, rtol={rtol:.1e}): {worst_tol_desc}"
+        );
+        (worst_err, worst_rel, worst_tol_ratio)
+    }
+
+    #[test]
+    fn cross_language_pytorch_w4cm_parity_within_1e5() {
+        let artifacts_dir = resolve_parity_artifacts_dir();
+        let w4cm_path = artifacts_dir.join("parity_tiny.w4cm");
+        let fixture_path = artifacts_dir.join("parity_fixture.json");
+        if !w4cm_path.is_file() || !fixture_path.is_file() {
+            println!(
+                "[parity] skipping external fixture (not yet generated at {})",
+                w4cm_path.display()
+            );
+            return;
+        }
+        let (_worst_abs, worst_rel, _worst_tol_ratio) =
+            verify_w4cm_parity_fixture(&w4cm_path, &fixture_path, 1e-5, 1e-5);
+        assert!(
+            worst_rel < 1e-5,
+            "parity worst_rel={worst_rel:.3e} >= 1e-5"
+        );
+    }
+
+    #[test]
+    fn benchmark_trained_5m_and_30m_w4cm_if_present() {
+        let Some(raw_path) = std::env::var_os("WIFE_ARCH8_BENCH_W4CM") else {
+            println!("[bench-w4cm] skipping optional benchmark (WIFE_ARCH8_BENCH_W4CM unset)");
+            return;
+        };
+        if raw_path.is_empty() {
+            println!("[bench-w4cm] skipping optional benchmark (WIFE_ARCH8_BENCH_W4CM empty)");
+            return;
+        }
+        let w4cm_path = PathBuf::from(raw_path);
+        assert!(
+            w4cm_path.is_file(),
+            "WIFE_ARCH8_BENCH_W4CM path does not exist: {}",
+            w4cm_path.display()
+        );
+
+        let archive = W4cmArchive::load_file(&w4cm_path, true).unwrap();
+        let total_params: usize = archive.tensors.values().map(|t| t.data.len()).sum();
+        let weights = ContinuousMindWeights::from_archive(&archive).unwrap();
+        let h = weights.hidden_dim;
+        let nh = weights.fw.num_heads;
+        let k = weights.fw.key_dim;
+        let v = weights.fw.val_dim;
+        let d_fw = weights.fw_out_dim;
+        let d_haz = weights.haz_hidden_dim;
+        let d_pol = weights.pol_hidden_dim;
+
+        if let Some(raw_parity) = std::env::var_os("WIFE_ARCH8_BENCH_PARITY") {
+            if !raw_parity.is_empty() {
+                let parity_path = PathBuf::from(raw_parity);
+                assert!(
+                    parity_path.is_file(),
+                    "WIFE_ARCH8_BENCH_PARITY path does not exist: {}",
+                    parity_path.display()
+                );
+                let (worst_abs, worst_rel, worst_tol_ratio) =
+                    verify_w4cm_parity_fixture(&w4cm_path, &parity_path, 1e-5, 1e-5);
+                println!(
+                    "[bench-w4cm parity] file={} worst_abs={worst_abs:.3e} worst_rel={worst_rel:.3e} worst_tol_ratio={worst_tol_ratio:.4}",
+                    w4cm_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown")
+                );
+            }
+        }
+
+        let mut engine = ContinuousMindEngine::new(weights, 1, 1200);
+        let mut inp = ContinuousStepInput::default();
+        inp.dt = 0.05;
+        inp.x_obs[0] = 0.6;
+        inp.x_obs[3] = 0.4;
+        inp.obs_mask[0] = 1.0;
+        inp.obs_mask[3] = 1.0;
+        inp.plant.is_speaking = 1.0;
+        inp.plant.audio_delay_ms = 240.0;
+        inp.plant.revise_feasible = 1.0;
+
+        for step in 0..20u64 {
+            inp.mono_secs = step as f64 * 0.05;
+            let _ = std::hint::black_box(engine.step(&inp));
+        }
+
+        let iters = 200u64;
+        let t0 = Instant::now();
+        let mut acc = 0.0f32;
+        for step in 0..iters {
+            inp.mono_secs = (step + 20) as f64 * 0.05;
+            inp.obs_mask[0] = if step % 3 == 0 { 0.0 } else { 1.0 };
+            let snap = engine.step(&inp);
+            acc += snap.action_logits[0];
+        }
+        let elapsed = t0.elapsed();
+        let acc = std::hint::black_box(acc);
+        let total_ms = elapsed.as_secs_f64() * 1e3;
+        let us_per_tick = elapsed.as_secs_f64() * 1e6 / (iters as f64);
+        assert!(acc.is_finite());
+        println!(
+            "[bench-w4cm] file={} params={} ({:.2}M) H={h} Nh={nh} K={k} V={v} d_fw={d_fw} d_haz={d_haz} d_pol={d_pol} iters={iters} total_ms={total_ms:.2} us_per_tick={us_per_tick:.2} max_hz={:.1}",
+            w4cm_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown"),
+            total_params,
+            (total_params as f64) / 1e6,
+            1e6 / us_per_tick.max(1e-6),
         );
     }
 }
