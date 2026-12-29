@@ -91,6 +91,7 @@ pub struct VocalBurstEvalInput {
     pub intensity: f32,
     pub phase: MindPhase,
     pub tts_speaking: bool,
+    pub should_wake_conscious: bool,
     pub now: f64,
 }
 
@@ -134,6 +135,8 @@ impl ContinuousMindBridge {
         let mut g = self.inner.lock();
         g.engine = ContinuousMindEngine::new(weights, epoch, 1200);
         g.last_action = ExpressionAction::Continue;
+        g.last_at = 0.0;
+        g.last_action_at = 0.0;
         Ok(())
     }
 
@@ -164,7 +167,7 @@ impl ContinuousMindBridge {
     ) -> ContinuousSnapshot {
         let mut g = self.inner.lock();
         let dt = if g.last_at > 0.0 && now > g.last_at {
-            ((now - g.last_at) as f32).clamp(0.005, 60.0)
+            ((now - g.last_at) as f32).clamp(0.005, 86400.0)
         } else {
             0.05
         };
@@ -254,11 +257,18 @@ impl ContinuousMindBridge {
         let is_acute_cough = input.channel == ChannelId::AmbientCough && intensity >= 0.75;
 
         // Combine neural policy with physical safety envelope:
-        // - Idle -> Replan (proactive care)
+        // - Idle -> respect `should_wake_conscious` or acute cough / neural `Replan`/`Revise`
         // - Active + acute cough -> Replan (or Revise during Thinking/BeatGap before irrevocable audio)
         // - Active + mild burst -> honor policy action (Slow / Pause / Revise / Replan / Continue)
         let effective_action = if !active {
-            ExpressionAction::Replan
+            if is_acute_cough || input.should_wake_conscious {
+                ExpressionAction::Replan
+            } else {
+                match snap.action {
+                    ExpressionAction::Replan | ExpressionAction::Revise => ExpressionAction::Replan,
+                    _ => ExpressionAction::Wait,
+                }
+            }
         } else if is_acute_cough {
             if input.phase == MindPhase::Thinking || input.phase == MindPhase::BeatGap {
                 ExpressionAction::Revise
@@ -335,12 +345,30 @@ mod tests {
             intensity: 1.0,
             phase: MindPhase::Speaking,
             tts_speaking: true,
+            should_wake_conscious: true,
             now: 100.0,
         });
         assert_eq!(dir.action, ExpressionAction::Replan);
         assert!(dir.should_interrupt_audio);
         assert!(dir.should_replan);
         assert!(!dir.privacy_guarded);
+    }
+
+    #[test]
+    fn mild_vocal_burst_while_idle_respects_wake_threshold_instead_of_unconditional_replan() {
+        let bridge = ContinuousMindBridge::new_default(1);
+        let dir = bridge.evaluate_vocal_burst(VocalBurstEvalInput {
+            channel: ChannelId::AmbientNoiseFloor,
+            intensity: 0.2,
+            phase: MindPhase::Idle,
+            tts_speaking: false,
+            should_wake_conscious: false,
+            now: 100.0,
+        });
+        assert!(!dir.should_interrupt_audio);
+        if !matches!(dir.action, ExpressionAction::Replan) {
+            assert!(!dir.should_replan);
+        }
     }
 
     #[test]

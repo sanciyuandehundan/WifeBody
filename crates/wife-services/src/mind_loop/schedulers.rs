@@ -37,7 +37,7 @@ use crate::mind_loop::continuous_mind::{
 };
 use crate::mind_loop::subconscious::SubconsciousAttention;
 use crate::senses::spatiotemporal::SenseDomain;
-use crate::senses::world_state::{Activation, LiveWorld, OwnedPulse, SensoryPulse};
+use crate::senses::world_state::{Activation, FrameSource, LiveWorld, OwnedPulse, SensoryPulse};
 
 fn unix_now() -> f64 {
     SystemTime::now()
@@ -345,8 +345,19 @@ fn handle_pulse_nonblocking(
             third_person_detected: true,
             ..
         } => {
+            if let SensoryPulse::CameraFrame { frame, at, .. } = &owned.pulse {
+                if !cm
+                    .world()
+                    .accepts_frame_pulse(FrameSource::Camera, frame, *at, now)
+                {
+                    return;
+                }
+            }
             let snap = sub.absorb_pulse(&owned.pulse, None, None, now);
-            if owned.owner.is_current() {
+            if snap.privacy_guarded
+                && cm.world().third_person_present(now)
+                && owned.owner.is_current()
+            {
                 let reason = if !snap.third_person_reason.is_empty() {
                     snap.third_person_reason.clone()
                 } else {
@@ -432,6 +443,7 @@ fn absorb_and_maybe_wake(
             intensity,
             phase,
             tts_speaking,
+            should_wake_conscious: snap.should_wake_conscious(),
             now,
         });
         let reason = format!("vocal: {description}");
@@ -965,5 +977,153 @@ impl OfflineMemoryScheduler {
 impl Drop for OfflineMemoryScheduler {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drivers::waveout_sink::NullAudioSink;
+    use crate::engines::rgb_frame::RgbFrame;
+    use crate::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline};
+    use chrono::FixedOffset;
+    use wife_core::bus::Bus;
+    use wife_core::character::Character;
+    use wife_mind::brain::{BrainClient, Mind, TurnRequest};
+    use wife_mind::db::Database;
+    use wife_mind::emotions::{Emotions, Leanings};
+    use wife_mind::memory::Memory;
+    use wife_mind::threads::Threads;
+
+    struct DummyBrain;
+    impl BrainClient for DummyBrain {
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn adapter_call(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+        fn base_call(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    #[test]
+    fn arch8_stale_or_disabled_camera_third_person_frame_never_interrupts_active_tts() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_arch8_stale_cam_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Arc::new(Database::open(&tmp.join("wife.db")).unwrap());
+        let tz = FixedOffset::east_opt(0).unwrap();
+        let mind = Arc::new(Mind {
+            character: Character {
+                id: "char_a".into(),
+                name: "Aoi".into(),
+                address: "you".into(),
+                initial_address: "you".into(),
+                intimate_address: "you".into(),
+                profile: serde_json::json!({}),
+                profile_path: tmp.join("character_profile.json"),
+                state_dir: tmp.clone(),
+                voice_dir: tmp.join("voice"),
+                primary_language: "ja".into(),
+            },
+            db: Arc::clone(&db),
+            memory: Arc::new(Memory::new(Arc::clone(&db), None, true)),
+            emotions: Arc::new(Emotions::new(
+                Arc::clone(&db),
+                Arc::new(|| false),
+                Arc::new(Leanings::default),
+            )),
+            threads: Arc::new(Threads::new(db, 0)),
+            tz,
+        });
+        let bus = Bus::new();
+        let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            bus: bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: String::new(),
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let brain: Arc<dyn BrainClient> = Arc::new(DummyBrain);
+        let cm = Arc::new(ContinuousMind::with_client(
+            mind,
+            brain,
+            Arc::clone(&voice_out),
+            bus.clone(),
+            rt.handle().clone(),
+        ));
+        let owner = cm.activation();
+        let sub = cm.subconscious();
+        let proactive_slot = CoalescedProactiveSlot::default();
+        let (absorb_tx, _absorb_rx) = mpsc::channel::<OwnedPulse>(8);
+
+        // Disable camera source and publish a CameraFrame with third_person_detected=true.
+        cm.world().set_source_enabled(FrameSource::Camera, false);
+        let frame = Arc::new(RgbFrame::from_solid(16, 16, [120, 120, 120]));
+        let now = unix_now();
+        let owned_disabled = OwnedPulse {
+            owner: Arc::clone(&owner),
+            pulse: SensoryPulse::CameraFrame {
+                frame: Arc::clone(&frame),
+                description: "stale third person".into(),
+                third_person_detected: true,
+                at: now,
+            },
+        };
+        handle_pulse_nonblocking(sub, &cm, owned_disabled, &proactive_slot, &absorb_tx);
+        assert!(
+            proactive_slot.take().is_none(),
+            "disabled camera third-person frame must not trigger interrupt or replan"
+        );
+        assert!(!sub.snapshot().privacy_guarded);
+        assert!(!cm.world().third_person_present(now));
+
+        // Re-enable camera, store frame, then send a stale frame timestamp -> must also be rejected!
+        cm.world().set_source_enabled(FrameSource::Camera, true);
+        let stamp = cm.world().start_capture(FrameSource::Camera);
+        cm.world().store_frame(stamp, Arc::clone(&frame), now - 999.0);
+        let owned_stale = OwnedPulse {
+            owner: Arc::clone(&owner),
+            pulse: SensoryPulse::CameraFrame {
+                frame,
+                description: "ancient third person".into(),
+                third_person_detected: true,
+                at: now - 999.0,
+            },
+        };
+        handle_pulse_nonblocking(sub, &cm, owned_stale, &proactive_slot, &absorb_tx);
+        assert!(
+            proactive_slot.take().is_none(),
+            "stale camera third-person frame must not trigger interrupt or replan"
+        );
+        assert!(!sub.snapshot().privacy_guarded);
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

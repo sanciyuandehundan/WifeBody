@@ -81,12 +81,48 @@ impl Default for KinematicFilterBank {
     }
 }
 
+impl KinematicConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.tau_v_sec.is_finite() && self.tau_v_sec > 0.0,
+            "kinematic tau_v_sec must be finite positive"
+        );
+        ensure!(
+            self.tau_a_sec.is_finite() && self.tau_a_sec > 0.0,
+            "kinematic tau_a_sec must be finite positive"
+        );
+        ensure!(
+            (self.tau_v_sec - self.tau_a_sec).abs() > 1e-6,
+            "kinematic tau_v_sec and tau_a_sec must be distinct"
+        );
+        ensure!(
+            self.tau_stale_sec.is_finite()
+                && self.tau_stale_sec > 0.0
+                && self.tau_obs_sec.is_finite()
+                && self.tau_obs_sec > 0.0
+                && self.dt_min_sec.is_finite()
+                && self.dt_min_sec > 0.0
+                && self.v_clip.is_finite()
+                && self.v_clip > 0.0
+                && self.a_clip.is_finite()
+                && self.a_clip > 0.0,
+            "kinematic time constants and clips must be finite positive"
+        );
+        Ok(())
+    }
+}
+
 impl KinematicFilterBank {
-    pub fn new(cfg: KinematicConfig) -> Self {
-        Self {
+    pub fn try_new(cfg: KinematicConfig) -> Result<Self> {
+        cfg.validate()?;
+        Ok(Self {
             cfg,
             state: KinematicState::default(),
-        }
+        })
+    }
+
+    pub fn new(cfg: KinematicConfig) -> Self {
+        Self::try_new(cfg).expect("valid KinematicConfig required")
     }
 
     pub fn reset(&mut self) {
@@ -343,13 +379,22 @@ impl ContinuousTimelineBuffer {
 }
 
 /// Compact binary timeline serializer (`.w4tl` v1) for offline training & deterministic replay.
-pub fn encode_timeline_bytes(frames: &[TimelineFrame], manifest_fnv64: u64) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(W4TL_HEADER_BYTES + frames.len() * W4TL_FRAME_BYTES + W4TL_FOOTER_BYTES);
+pub fn encode_timeline_bytes(frames: &[TimelineFrame], manifest_fnv64: u64) -> Result<Vec<u8>> {
+    let frame_count_u32 = u32::try_from(frames.len())
+        .context("w4tl frame count exceeds u32 range")?;
+    let payload_bytes = frames
+        .len()
+        .checked_mul(W4TL_FRAME_BYTES)
+        .context("w4tl payload size overflow")?;
+    let total_bytes = W4TL_HEADER_BYTES
+        .checked_add(payload_bytes)
+        .and_then(|n| n.checked_add(W4TL_FOOTER_BYTES))
+        .context("w4tl total size overflow")?;
+    let mut out = Vec::with_capacity(total_bytes);
     out.extend_from_slice(&W4TL_MAGIC);
     out.extend_from_slice(&W4TL_VERSION.to_le_bytes());
     out.extend_from_slice(&(NUM_CHANNELS as u32).to_le_bytes());
-    out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    out.extend_from_slice(&frame_count_u32.to_le_bytes());
     out.extend_from_slice(&manifest_fnv64.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes());
     for f in frames {
@@ -357,7 +402,7 @@ pub fn encode_timeline_bytes(frames: &[TimelineFrame], manifest_fnv64: u64) -> V
     }
     let checksum = fnv1a64(&out);
     out.extend_from_slice(&checksum.to_le_bytes());
-    out
+    Ok(out)
 }
 
 /// Strict binary timeline decoder with checksum and manifest verification.
@@ -389,7 +434,10 @@ pub fn decode_timeline_bytes(
             "w4tl manifest hash mismatch: file={manifest_fnv64:#018x}, expected={exp:#018x}"
         );
     }
-    let expected_body = W4TL_HEADER_BYTES + frame_count * W4TL_FRAME_BYTES;
+    let expected_body = frame_count
+        .checked_mul(W4TL_FRAME_BYTES)
+        .and_then(|n| W4TL_HEADER_BYTES.checked_add(n))
+        .context("w4tl frame count overflow")?;
     ensure!(
         body_len == expected_body,
         "w4tl body size mismatch ({body_len} != {expected_body})"
@@ -403,7 +451,7 @@ pub fn decode_timeline_bytes(
 }
 
 pub fn save_timeline_file(path: impl AsRef<Path>, frames: &[TimelineFrame]) -> Result<()> {
-    let bytes = encode_timeline_bytes(frames, ChannelManifest::locked_v1().fnv64);
+    let bytes = encode_timeline_bytes(frames, ChannelManifest::locked_v1().fnv64)?;
     std::fs::write(path.as_ref(), bytes)
         .with_context(|| format!("failed to write w4tl file {}", path.as_ref().display()))
 }
@@ -467,8 +515,13 @@ mod tests {
         assert!((snap[3].features[0] - 1.25).abs() < 1e-6);
 
         let manifest_hash = ChannelManifest::locked_v1().fnv64;
-        let encoded = encode_timeline_bytes(&snap, manifest_hash);
+        let encoded = encode_timeline_bytes(&snap, manifest_hash).unwrap();
         let decoded = decode_timeline_bytes(&encoded, Some(manifest_hash)).unwrap();
         assert_eq!(decoded, snap);
+
+        // Equal tau_v and tau_a must be rejected by KinematicFilterBank::try_new.
+        let mut bad_cfg = KinematicConfig::default();
+        bad_cfg.tau_a_sec = bad_cfg.tau_v_sec;
+        assert!(KinematicFilterBank::try_new(bad_cfg).is_err());
     }
 }

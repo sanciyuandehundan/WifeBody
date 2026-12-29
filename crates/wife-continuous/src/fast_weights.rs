@@ -69,6 +69,21 @@ impl FastWeightsWeights {
         let eta_in = h + nh + 4;
         ensure!(self.eta_w.len() == nh * eta_in && self.eta_b.len() == nh, "fw.eta shape mismatch");
         ensure!(self.out_w.len() == d_out * nh * v && self.out_b.len() == d_out, "fw.out shape mismatch");
+        ensure!(
+            self.v_max.is_finite() && self.v_max > 0.0 && self.max_fro.is_finite() && self.max_fro > 0.0,
+            "fw scalar bounds must be finite positive"
+        );
+        let all_finite = self.q_w.iter().all(|x| x.is_finite())
+            && self.q_b.iter().all(|x| x.is_finite())
+            && self.k_w.iter().all(|x| x.is_finite())
+            && self.k_b.iter().all(|x| x.is_finite())
+            && self.v_w.iter().all(|x| x.is_finite())
+            && self.v_b.iter().all(|x| x.is_finite())
+            && self.eta_w.iter().all(|x| x.is_finite())
+            && self.eta_b.iter().all(|x| x.is_finite())
+            && self.out_w.iter().all(|x| x.is_finite())
+            && self.out_b.iter().all(|x| x.is_finite());
+        ensure!(all_finite, "fw weights contain non-finite FP32 value");
         Ok(())
     }
 

@@ -8,6 +8,18 @@ use crate::manifest::{HAZARD_BINS, HAZARD_BIN_EDGES_SECS, HAZARD_EDGE_COUNT};
 
 pub const DEFAULT_MIN_HAZARD_RATE: f32 = 1e-6;
 pub const INITIAL_NEUTRAL_HAZARD_RATE: f32 = 1.0 / 300.0;
+pub const MAX_WAIT_ELAPSED_SECS: f32 = 1e9;
+
+/// Typed parameter bundle for `HazardHeadWeights::new` (strictly `<= 5` non-self params).
+#[derive(Debug, Clone)]
+pub struct HazardHeadParams {
+    pub hidden_dim: usize,
+    pub haz_hidden_dim: usize,
+    pub w1: Vec<f32>,
+    pub b1: Vec<f32>,
+    pub w2: Vec<f32>,
+    pub b2: Vec<f32>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HazardStepOutput {
@@ -49,14 +61,15 @@ pub struct HazardHeadWeights {
 }
 
 impl HazardHeadWeights {
-    pub fn new(
-        hidden_dim: usize,
-        haz_hidden_dim: usize,
-        w1: Vec<f32>,
-        b1: Vec<f32>,
-        w2: Vec<f32>,
-        b2: Vec<f32>,
-    ) -> Result<Self> {
+    pub fn new(params: HazardHeadParams) -> Result<Self> {
+        let HazardHeadParams {
+            hidden_dim,
+            haz_hidden_dim,
+            w1,
+            b1,
+            w2,
+            b2,
+        } = params;
         ensure!(hidden_dim > 0 && haz_hidden_dim > 0, "hazard dims must be positive");
         ensure!(
             w1.len() == haz_hidden_dim * hidden_dim && b1.len() == haz_hidden_dim,
@@ -66,6 +79,11 @@ impl HazardHeadWeights {
             w2.len() == HAZARD_BINS * haz_hidden_dim && b2.len() == HAZARD_BINS,
             "haz.w2/b2 shape mismatch"
         );
+        let all_finite = w1.iter().all(|v| v.is_finite())
+            && b1.iter().all(|v| v.is_finite())
+            && w2.iter().all(|v| v.is_finite())
+            && b2.iter().all(|v| v.is_finite());
+        ensure!(all_finite, "hazard weights contain non-finite FP32 value");
         let edges = HAZARD_BIN_EDGES_SECS;
         let mut widths = [0.0f32; HAZARD_BINS];
         for j in 0..HAZARD_BINS {
@@ -89,27 +107,45 @@ impl HazardHeadWeights {
     #[inline]
     pub fn cumulative_hazard(&self, rates: &[f32; HAZARD_BINS], elapsed_sec: f32) -> f32 {
         let t = if elapsed_sec.is_finite() && elapsed_sec > 0.0 {
-            elapsed_sec
+            elapsed_sec.min(MAX_WAIT_ELAPSED_SECS)
         } else {
             0.0
         };
         let mut sum = 0.0f32;
         for j in 0..(HAZARD_BINS - 1) {
+            let r = if rates[j].is_finite() && rates[j] > 0.0 {
+                rates[j]
+            } else {
+                0.0
+            };
             let ov = (t - self.edges[j]).clamp(0.0, self.widths[j]);
-            sum += rates[j] * ov;
+            sum += r * ov;
         }
         let last = HAZARD_BINS - 1;
+        let r_last = if rates[last].is_finite() && rates[last] > 0.0 {
+            rates[last]
+        } else {
+            0.0
+        };
         let tail_ov = (t - self.edges[last]).max(0.0);
-        sum += rates[last] * tail_ov;
-        sum
+        sum += r_last * tail_ov;
+        if sum.is_finite() { sum } else { MAX_WAIT_ELAPSED_SECS }
     }
 
     /// Advance elapsed wait timer by `dt` and emit 4D void-drive vector `u_void(t)`:
     /// `[tanh(Lambda/4), 1 - S(t), tanh(dLambda), ln(1 + wait_now) * 0.1]`.
     pub fn compute_void_drive(&self, state: &HazardState, dt: f32) -> HazardStepOutput {
-        let dt_c = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
-        let wait_prev = state.wait_elapsed_secs;
-        let wait_now = wait_prev + dt_c;
+        let dt_c = if dt.is_finite() && dt > 0.0 {
+            dt.min(MAX_WAIT_ELAPSED_SECS)
+        } else {
+            0.0
+        };
+        let wait_prev = if state.wait_elapsed_secs.is_finite() && state.wait_elapsed_secs >= 0.0 {
+            state.wait_elapsed_secs.min(MAX_WAIT_ELAPSED_SECS)
+        } else {
+            0.0
+        };
+        let wait_now = (wait_prev + dt_c).min(MAX_WAIT_ELAPSED_SECS);
         let lam_prev = self.cumulative_hazard(&state.hazard_rates, wait_prev);
         let lam_now = self.cumulative_hazard(&state.hazard_rates, wait_now);
         let d_lam = (lam_now - lam_prev).max(0.0);
@@ -172,22 +208,21 @@ mod tests {
 
     #[test]
     fn zero_input_hazard_rises_under_expectation_and_stays_calm_under_farewell() {
-        let hw = HazardHeadWeights::new(
-            16,
-            8,
-            vec![0.0; 8 * 16],
-            vec![0.0; 8],
-            vec![0.0; HAZARD_BINS * 8],
-            vec![0.0; HAZARD_BINS],
-        )
+        let hw = HazardHeadWeights::new(HazardHeadParams {
+            hidden_dim: 16,
+            haz_hidden_dim: 8,
+            w1: vec![0.0; 8 * 16],
+            b1: vec![0.0; 8],
+            w2: vec![0.0; HAZARD_BINS * 8],
+            b2: vec![0.0; HAZARD_BINS],
+        })
         .unwrap();
 
-        // Expected reply within seconds (high rate) vs farewell/sleep (tiny rate).
-        let mut active_state = HazardState {
+        let active_state = HazardState {
             wait_elapsed_secs: 0.0,
             hazard_rates: [0.25; HAZARD_BINS],
         };
-        let mut farewell_state = HazardState {
+        let farewell_state = HazardState {
             wait_elapsed_secs: 0.0,
             hazard_rates: [1e-4; HAZARD_BINS],
         };
@@ -205,13 +240,38 @@ mod tests {
             out_farewell.u_void[1]
         );
 
-        // Cumulative hazard is strictly additive across irregular splits.
         let mut split_state = active_state;
         let s1 = hw.compute_void_drive(&split_state, 3.2);
         split_state.wait_elapsed_secs = s1.wait_elapsed_secs;
         let s2 = hw.compute_void_drive(&split_state, 6.8);
         assert!((s2.cum_hazard - out_active.cum_hazard).abs() < 1e-5);
-        let _ = &mut active_state;
-        let _ = &mut farewell_state;
+    }
+
+    #[test]
+    fn hazard_stays_finite_and_monotone_under_nan_inf_negative_and_1e38_double_step_dt() {
+        let hw = HazardHeadWeights::new(HazardHeadParams {
+            hidden_dim: 16,
+            haz_hidden_dim: 8,
+            w1: vec![0.0; 8 * 16],
+            b1: vec![0.0; 8],
+            w2: vec![0.0; HAZARD_BINS * 8],
+            b2: vec![0.0; HAZARD_BINS],
+        })
+        .unwrap();
+
+        let mut st = HazardState::default();
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -50.0] {
+            let out = hw.compute_void_drive(&st, bad_dt);
+            assert!(out.u_void.iter().all(|v| v.is_finite()), "u_void NaN on dt={bad_dt}");
+            assert!(out.cum_hazard.is_finite() && out.survival_prob.is_finite());
+        }
+
+        // Double 1e38 step must never overflow wait_now to +Inf or drop cum_hazard!
+        let o1 = hw.compute_void_drive(&st, 1e38);
+        st.wait_elapsed_secs = o1.wait_elapsed_secs;
+        let o2 = hw.compute_void_drive(&st, 1e38);
+        assert!(o1.wait_elapsed_secs.is_finite() && o2.wait_elapsed_secs.is_finite());
+        assert!(o2.cum_hazard >= o1.cum_hazard);
+        assert!(o2.u_void.iter().all(|v| v.is_finite()));
     }
 }

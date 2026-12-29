@@ -67,6 +67,11 @@ impl W4cmHeader {
             W4CM_VERSION
         );
         ensure!(
+            self.flags == 0,
+            "unsupported non-zero w4cm flags: {:#010x}",
+            self.flags
+        );
+        ensure!(
             self.num_channels as usize == NUM_CHANNELS,
             "w4cm num_channels {} != {}",
             self.num_channels,
@@ -274,6 +279,23 @@ impl W4cmArchive {
                 "invalid tensor ndim for '{}'",
                 tensor.name
             );
+            let expected_elems = tensor.shape.iter().try_fold(1usize, |acc, &d| {
+                if d == 0 {
+                    None
+                } else {
+                    acc.checked_mul(d)
+                }
+            });
+            let Some(n_elems) = expected_elems else {
+                bail!("invalid shape {:?} for tensor '{}'", tensor.shape, tensor.name);
+            };
+            ensure!(
+                tensor.data.len() == n_elems,
+                "tensor '{}' data len {} != shape product {}",
+                tensor.name,
+                tensor.data.len(),
+                n_elems
+            );
             ensure!(
                 tensor.data.iter().all(|v| v.is_finite()),
                 "non-finite FP32 value in tensor '{}'",
@@ -352,6 +374,8 @@ impl W4cmArchive {
         let payload = &raw[payload_start..body_len];
 
         let mut tensors = BTreeMap::new();
+        let mut ranges: Vec<(usize, usize, String)> =
+            Vec::with_capacity(header.num_tensors as usize);
         for idx in 0..(header.num_tensors as usize) {
             let off = W4CM_HEADER_BYTES + idx * W4CM_DIR_ENTRY_BYTES;
             let entry = &raw[off..off + W4CM_DIR_ENTRY_BYTES];
@@ -415,7 +439,21 @@ impl W4cmArchive {
                 !tensors.contains_key(&name),
                 "duplicate tensor name '{name}' in w4cm archive"
             );
+            ranges.push((byte_offset, end, name.clone()));
             tensors.insert(name.clone(), W4cmTensor { name, shape, data });
+        }
+        ranges.sort_by_key(|(start, _, _)| *start);
+        for win in ranges.windows(2) {
+            ensure!(
+                win[0].1 <= win[1].0,
+                "overlapping w4cm tensor payload ranges: '{}' [{}..{}) vs '{}' [{}..{})",
+                win[0].2,
+                win[0].0,
+                win[0].1,
+                win[1].2,
+                win[1].0,
+                win[1].1
+            );
         }
 
         Ok(Self { header, tensors })

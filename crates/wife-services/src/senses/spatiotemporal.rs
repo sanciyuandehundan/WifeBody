@@ -1184,6 +1184,9 @@ impl SpatiotemporalWorld {
     /// Resets `DesktopContinuousDwell` and `ScreenStagnation` when the desktop OS detects
     /// the user stepped away / went idle, preventing ghost alerts in an empty room.
     pub fn note_desktop_away(&self) {
+        self.scalars.publish(ChannelId::UserPresence, 0.0, 0.0);
+        self.scalars.clear_channel(ChannelId::ScreenActivity);
+        self.scalars.clear_channel(ChannelId::DesktopHidRate);
         let mut st = self.inner.write();
         st.behavioral.desktop_session_start = None;
         st.behavioral.desktop_dwell_emitted = false;

@@ -960,7 +960,7 @@ pub fn consolidate_fast_weight_summaries(
     db: &Database,
     summaries: &[FastWeightConsolidationSummary],
     now: f64,
-) -> FastWeightConsolidationReport {
+) -> anyhow::Result<FastWeightConsolidationReport> {
     let eff_now = if now.is_finite() && now > 0.0 {
         now
     } else {
@@ -1014,7 +1014,7 @@ pub fn consolidate_fast_weight_summaries(
         } else {
             eff_now
         };
-        let updated = record_scoped_exposure(
+        let _ = record_scoped_exposure(
             db,
             &ScopedExposureInput {
                 exposure: ExposureInput {
@@ -1030,11 +1030,9 @@ pub fn consolidate_fast_weight_summaries(
                 scope,
                 state_shift: surprise,
             },
-        );
-        if updated.is_ok() {
-            report.attitudes_updated += 1;
-        }
+        )?;
+        report.attitudes_updated += 1;
     }
 
-    report
+    Ok(report)
 }

@@ -373,7 +373,7 @@ pub fn run_idle_sleep_compute_with_fast_weights(
         now_secs()
     };
     let fast_weight_consolidation =
-        consolidate_fast_weight_summaries(&memory.db, fast_weight_summaries, eff_now);
+        consolidate_fast_weight_summaries(&memory.db, fast_weight_summaries, eff_now)?;
     let (mut maintenance, associations_decayed) =
         apply_deterministic_maintenance_inner(&memory.db, eff_now);
     maintenance.attitudes_evolved += fast_weight_consolidation.attitudes_updated;

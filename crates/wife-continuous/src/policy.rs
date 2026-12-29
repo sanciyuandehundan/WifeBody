@@ -36,24 +36,33 @@ impl Default for PlantContext {
     }
 }
 
+#[inline]
+fn sanitize_range(v: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
 impl PlantContext {
     /// Pack into canonical 12D vector matching `expression_policy.py::build_plant_context`:
     /// `[is_speaking, ln(1 + audio_delay_ms * 0.01), ln(1 + dwell_ms * 0.01),
     ///   clamp(rem_utt_frac, 0, 1), clamp(barge_in_prob, 0, 1), onehot7(last_action)]`.
     pub fn to_vec12(&self) -> [f32; PLANT_VEC_DIM] {
         let mut v = [0.0f32; PLANT_VEC_DIM];
-        v[0] = self.is_speaking;
-        v[1] = (self.audio_delay_ms.max(0.0) * 0.01).ln_1p();
-        v[2] = (self.dwell_ms.max(0.0) * 0.01).ln_1p();
-        v[3] = self.rem_utt_frac.clamp(0.0, 1.0);
-        v[4] = self.barge_in_prob.clamp(0.0, 1.0);
+        v[0] = sanitize_range(self.is_speaking, 0.0, 1.0);
+        v[1] = (sanitize_range(self.audio_delay_ms, 0.0, 1e6) * 0.01).ln_1p();
+        v[2] = (sanitize_range(self.dwell_ms, 0.0, 1e9) * 0.01).ln_1p();
+        v[3] = sanitize_range(self.rem_utt_frac, 0.0, 1.0);
+        v[4] = sanitize_range(self.barge_in_prob, 0.0, 1.0);
         v[5 + self.last_action.index()] = 1.0;
         v
     }
 
     #[inline]
     pub fn audio_delay_secs(&self) -> f32 {
-        self.audio_delay_ms.max(0.0) * 0.001
+        sanitize_range(self.audio_delay_ms, 0.0, 1e6) * 0.001
     }
 }
 
@@ -187,8 +196,8 @@ impl PolicyHeadWeights {
             logits[last_idx] += self.stay_b[last_idx];
         }
 
-        // Physical irrevocable-horizon feasibility mask on Revise (idx 3).
-        if input.plant.revise_feasible < 0.5 {
+        // Physical irrevocable-horizon feasibility mask on Revise (idx 3): fail-closed on NaN/Inf.
+        if !(input.plant.revise_feasible.is_finite() && input.plant.revise_feasible >= 0.5) {
             logits[ExpressionAction::Revise.index()] += self.infeasible_mask_bias;
         }
 
@@ -196,15 +205,17 @@ impl PolicyHeadWeights {
     }
 
     pub fn select_action(logits: &[f32; NUM_POLICY_ACTIONS]) -> ExpressionAction {
-        let mut best_idx = 0usize;
-        let mut best_val = logits[0];
-        for (idx, &v) in logits.iter().enumerate().skip(1) {
-            if v > best_val {
-                best_val = v;
-                best_idx = idx;
+        let mut best: Option<(usize, f32)> = None;
+        for (idx, &v) in logits.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            if best.is_none_or(|(_, cur)| v > cur) {
+                best = Some((idx, v));
             }
         }
-        ExpressionAction::from_index(best_idx).unwrap_or(ExpressionAction::Continue)
+        best.and_then(|(idx, _)| ExpressionAction::from_index(idx))
+            .unwrap_or(ExpressionAction::Continue)
     }
 }
 
@@ -267,5 +278,36 @@ mod tests {
         );
         assert!(logits_masked[ExpressionAction::Revise.index()] < -9000.0);
         assert_eq!(PolicyHeadWeights::select_action(&logits_masked), ExpressionAction::Replan);
+
+        // NaN/Inf in PlantContext must sanitize cleanly and fail-close Revise (never fail-open).
+        let bad_plant = PlantContext {
+            is_speaking: f32::NAN,
+            audio_delay_ms: f32::INFINITY,
+            dwell_ms: f32::NEG_INFINITY,
+            rem_utt_frac: f32::NAN,
+            barge_in_prob: f32::INFINITY,
+            last_action: ExpressionAction::Continue,
+            revise_feasible: f32::NAN,
+        };
+        assert!(bad_plant.to_vec12().iter().all(|v| v.is_finite()));
+        let logits_bad = pol.forward_logits(
+            &PolicyForwardInput {
+                h_post: &h_post,
+                fw_out: &fw_out,
+                u_void: &u_void,
+                plant: &bad_plant,
+                cfc: &cfc,
+            },
+            &mut sc,
+        );
+        assert!(logits_bad.iter().all(|v| v.is_finite()));
+        assert!(
+            logits_bad[ExpressionAction::Revise.index()] < -9000.0,
+            "NaN revise_feasible must fail-closed"
+        );
+
+        // select_action must ignore NaN logits even when logits[0] is NaN.
+        let nan_logits = [f32::NAN, -2.0, 0.75, f32::NAN, -1.0, 0.2, -3.0];
+        assert_eq!(PolicyHeadWeights::select_action(&nan_logits), ExpressionAction::Pause);
     }
 }

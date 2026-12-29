@@ -83,10 +83,29 @@ impl MsCfcWeights {
         let h = self.hidden_dim;
         let j = self.jump_input_dim;
         ensure!(h > 0 && h % NUM_BANDS == 0, "invalid hidden_dim {h}");
-        ensure!(self.tau_vec.len() == h, "tau_vec len mismatch");
-        ensure!(self.void_w.len() == h * 4 && self.void_b.len() == h, "cfc.void shape mismatch");
-        ensure!(self.gate_w.len() == h * j && self.gate_b.len() == h, "cfc.gate shape mismatch");
-        ensure!(self.cand_w.len() == h * j && self.cand_b.len() == h, "cfc.cand shape mismatch");
+        ensure!(
+            self.tau_vec.len() == h && self.tau_vec.iter().all(|v| v.is_finite() && *v > 0.0),
+            "tau_vec invalid"
+        );
+        ensure!(
+            self.void_w.len() == h * 4 && self.void_b.len() == h,
+            "cfc.void shape mismatch"
+        );
+        ensure!(
+            self.gate_w.len() == h * j && self.gate_b.len() == h,
+            "cfc.gate shape mismatch"
+        );
+        ensure!(
+            self.cand_w.len() == h * j && self.cand_b.len() == h,
+            "cfc.cand shape mismatch"
+        );
+        let all_finite = self.void_w.iter().all(|v| v.is_finite())
+            && self.void_b.iter().all(|v| v.is_finite())
+            && self.gate_w.iter().all(|v| v.is_finite())
+            && self.gate_b.iter().all(|v| v.is_finite())
+            && self.cand_w.iter().all(|v| v.is_finite())
+            && self.cand_b.iter().all(|v| v.is_finite());
+        ensure!(all_finite, "cfc weights contain non-finite FP32 value");
         Ok(())
     }
 
@@ -103,8 +122,8 @@ impl MsCfcWeights {
         }
     }
 
-    /// Zero-allocation bounded convex gated jump (strict identity when `has_obs == 0.0`):
-    /// `h_post = h_pre + (has_obs * sigmoid(gate)) * (tanh(cand) - h_pre)`.
+    /// Zero-allocation bounded convex gated jump (strict identity when `has_obs <= 0.0` or non-finite):
+    /// `h_post = h_pre + (clamp(has_obs, 0, 1) * sigmoid(gate)) * (tanh(cand) - h_pre)`.
     pub fn jump_into(
         &self,
         h_pre: &[f32],
@@ -113,7 +132,12 @@ impl MsCfcWeights {
         scratch_gate: &mut [f32],
         out: &mut [f32],
     ) {
-        if has_obs <= 0.0 {
+        let mask = if has_obs.is_finite() && has_obs > 0.0 {
+            has_obs.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if mask == 0.0 {
             out.copy_from_slice(h_pre);
             return;
         }
@@ -122,7 +146,7 @@ impl MsCfcWeights {
         for i in 0..self.hidden_dim {
             let z = sigmoid(scratch_gate[i]);
             let cand = out[i].tanh();
-            out[i] = h_pre[i] + (has_obs * z) * (cand - h_pre[i]);
+            out[i] = h_pre[i] + (mask * z) * (cand - h_pre[i]);
         }
     }
 
@@ -185,5 +209,15 @@ mod tests {
         let mut out = vec![0.0f32; h_dim];
         w.jump_into(&h_pre, &jump_in, 0.0, &mut gate, &mut out);
         assert_eq!(out, h_pre);
+
+        // NaN, +Inf, -Inf, and >1.0 has_obs must never poison state or break [-1, 1] convexity.
+        for bad in [f32::NAN, f32::NEG_INFINITY, -2.0] {
+            w.jump_into(&h_pre, &jump_in, bad, &mut gate, &mut out);
+            assert_eq!(out, h_pre, "non-positive/NaN has_obs={bad} must be strict identity");
+        }
+        w.jump_into(&h_pre, &jump_in, f32::INFINITY, &mut gate, &mut out);
+        assert_eq!(out, h_pre, "+Inf has_obs must fail closed to identity");
+        w.jump_into(&h_pre, &jump_in, 5.0, &mut gate, &mut out);
+        assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
     }
 }

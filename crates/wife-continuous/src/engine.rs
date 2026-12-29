@@ -11,7 +11,7 @@ use crate::fast_weights::{
     FastWeightWriteInput, FastWeightsScratch, FastWeightsState, FastWeightsWeights,
     DEFAULT_FRO_CLIP_SCALE, DEFAULT_V_MAX,
 };
-use crate::hazard::{HazardHeadWeights, HazardState, HazardStepOutput};
+use crate::hazard::{HazardHeadParams, HazardHeadWeights, HazardState, HazardStepOutput};
 use crate::kinematic::{
     ContinuousTimelineBuffer, KinematicConfig, KinematicFilterBank, TimelineFrame,
 };
@@ -132,14 +132,14 @@ impl ContinuousMindWeights {
         };
         fw.validate()?;
 
-        let haz = HazardHeadWeights::new(
-            h,
-            d_haz,
-            archive.get_tensor("haz.w1", &[d_haz, h])?.to_vec(),
-            archive.get_tensor("haz.b1", &[d_haz])?.to_vec(),
-            archive.get_tensor("haz.w2", &[HAZARD_BINS, d_haz])?.to_vec(),
-            archive.get_tensor("haz.b2", &[HAZARD_BINS])?.to_vec(),
-        )?;
+        let haz = HazardHeadWeights::new(HazardHeadParams {
+            hidden_dim: h,
+            haz_hidden_dim: d_haz,
+            w1: archive.get_tensor("haz.w1", &[d_haz, h])?.to_vec(),
+            b1: archive.get_tensor("haz.b1", &[d_haz])?.to_vec(),
+            w2: archive.get_tensor("haz.w2", &[HAZARD_BINS, d_haz])?.to_vec(),
+            b2: archive.get_tensor("haz.b2", &[HAZARD_BINS])?.to_vec(),
+        })?;
 
         let stay_slice = archive.get_tensor("pol.stay_b", &[NUM_POLICY_ACTIONS])?;
         let mut stay_b = [0.0f32; NUM_POLICY_ACTIONS];
@@ -305,14 +305,14 @@ impl ContinuousMindWeights {
         fw.out_w = fill(d_fw * fw_heads * fw_val_dim, 0.08);
         fw.out_b = fill(d_fw, 0.04);
 
-        let haz = HazardHeadWeights::new(
+        let haz = HazardHeadWeights::new(HazardHeadParams {
             hidden_dim,
-            d_haz,
-            fill(d_haz * hidden_dim, 0.08),
-            fill(d_haz, 0.04),
-            fill(HAZARD_BINS * d_haz, 0.08),
-            fill(HAZARD_BINS, 0.04),
-        )?;
+            haz_hidden_dim: d_haz,
+            w1: fill(d_haz * hidden_dim, 0.08),
+            b1: fill(d_haz, 0.04),
+            w2: fill(HAZARD_BINS * d_haz, 0.08),
+            b2: fill(HAZARD_BINS, 0.04),
+        })?;
         let stay_vec = fill(NUM_POLICY_ACTIONS, 0.15);
         let mut stay_b = [0.0f32; NUM_POLICY_ACTIONS];
         stay_b.copy_from_slice(&stay_vec);
@@ -560,14 +560,29 @@ impl ContinuousMindEngine {
         let h_dim = self.weights.hidden_dim;
         let d_fw = self.weights.fw_out_dim;
 
-        // P0: Irregular-dt damped kinematic filter + ring buffer record.
+        // P0: Irregular-dt damped kinematic filter + ring buffer record (sanitized finite timestamps).
         let (kin_feat, obs_bits) =
             self.kin
                 .step_float_mask(input.dt, &input.x_obs, &input.obs_mask);
+        let safe_dt = if input.dt.is_finite() && input.dt >= 0.0 {
+            input.dt
+        } else {
+            0.0
+        };
+        let safe_mono = if input.mono_secs.is_finite() {
+            input.mono_secs
+        } else {
+            0.0
+        };
+        let safe_wall = if input.wall_unix_secs.is_finite() {
+            input.wall_unix_secs
+        } else {
+            0.0
+        };
         self.timeline.push(TimelineFrame {
-            mono_secs: input.mono_secs,
-            wall_unix_secs: input.wall_unix_secs,
-            dt: input.dt,
+            mono_secs: safe_mono,
+            wall_unix_secs: safe_wall,
+            dt: safe_dt,
             obs_mask: obs_bits,
             features: kin_feat,
         });
@@ -755,6 +770,27 @@ mod tests {
         for ch in 0..NUM_CHANNELS {
             assert_eq!(frame.features[3 * NUM_CHANNELS + ch], 0.0);
         }
+
+        // Adversarial NaN / +Inf / -Inf / negative dt / double 1e38 dt must keep engine & timeline 100% finite.
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 1e38, 1e38] {
+            let mut adv = ContinuousStepInput::default();
+            adv.dt = bad_dt;
+            adv.mono_secs = f64::NAN;
+            adv.wall_unix_secs = f64::INFINITY;
+            adv.x_obs[0] = f32::NAN;
+            adv.obs_mask[0] = f32::INFINITY;
+            adv.plant.revise_feasible = f32::NAN;
+            adv.plant.audio_delay_ms = f32::INFINITY;
+            let s = eng_a.step(&adv);
+            assert!(s.action_logits.iter().all(|v| v.is_finite()));
+            assert!(s.cvec_weights_18.iter().all(|v| v.is_finite()));
+            assert!(s.hazard.u_void.iter().all(|v| v.is_finite()));
+            assert!(eng_a.hidden_state().iter().all(|v| v.is_finite()));
+        }
+        let frames = eng_a.timeline().snapshot_chronological();
+        let bytes = crate::kinematic::encode_timeline_bytes(&frames, ChannelManifest::locked_v1().fnv64).unwrap();
+        let decoded = crate::kinematic::decode_timeline_bytes(&bytes, Some(ChannelManifest::locked_v1().fnv64)).unwrap();
+        assert_eq!(decoded.len(), frames.len());
     }
 
     #[test]
