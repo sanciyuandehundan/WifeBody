@@ -89,6 +89,8 @@
 "chat.take_photo" = "Photo";
 "chat.bubble.open_link" = "Open Link";
 "chat.bubble.unrecognized_voice" = "Your voice was not recognized clearly";
+"chat.delivery.sending" = "Sending...";
+"chat.delivery.delivered" = "Delivered";
 "chat.record.release_cancel" = "Release to cancel";
 "chat.record.mic_failed" = "Could not open the microphone. Please try again.";
 "chat.record.mic_denied" = "Microphone permission is off. Enable Microphone for Wife in iPhone Settings.";

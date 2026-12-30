@@ -67,7 +67,6 @@ enum WifeQuickActionKind: String, CaseIterable, Codable, Sendable {
 }
 
 #if canImport(ActivityKit)
-@available(iOS 16.1, *)
 struct WifeActivityAttributes: ActivityAttributes {
     public struct ContentState: Codable, Hashable {
         var herName: String

@@ -385,7 +385,7 @@ struct WifeStandByWidget: Widget {
 struct WifeLockLeftControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "io.wife.mobile.control.lockLeft") {
-            ControlWidgetButton(action: WifeGentleWakeIntent()) {
+            ControlWidgetButton(action: WifeWakeIntent()) {
                 Label(L("shortcut.action.wake"), systemImage: "waveform")
             }
         }

@@ -192,7 +192,6 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
                   !raw.isEmpty else { continue }
             if raw.hasPrefix("wife://pair?") || raw.hasPrefix("wife://here?") {
                 done = true
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 stopRunning()
                 found(raw)
                 return

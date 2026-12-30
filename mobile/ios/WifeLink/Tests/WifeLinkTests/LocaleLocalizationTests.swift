@@ -3,7 +3,7 @@ import WifeLocale
 import XCTest
 
 final class LocaleLocalizationTests: XCTestCase {
-    private let fullAvailable = ["Base", "en", "zh-Hans", "ja"]
+    private let fullAvailable = ["Base", "en", "zh-Hans", "zh-Hant", "ja"]
     private let onlyZhAvailable = ["Base", "en", "zh", "ja"]
 
     func testHostUiLangResolvesStrictlyWithoutDeviceOrEnglishDrift() {
@@ -86,31 +86,45 @@ final class LocaleLocalizationTests: XCTestCase {
         XCTAssertEqual(LocaleResolver.normalizeHostUiLang("fr-FR"), "")
     }
 
-    func testAllThreeLocalizableStringsAreKeyAlignedAndTraditionalChineseRemoved() throws {
+    func testAllFourLocalizableStringsAreKeyAlignedAndZhHantMatchesZhHans() throws {
         let iosRoot = Self.iosRootURL()
         let sharedDir = iosRoot.appendingPathComponent("Shared")
-        XCTAssertFalse(
-            FileManager.default.fileExists(atPath: sharedDir.appendingPathComponent("zh-Hant.lproj").path),
-            "Shared/zh-Hant.lproj must not exist"
-        )
         try assertStringsAligned(
             directory: sharedDir,
             filename: "Localizable.strings",
-            regions: ["en", "zh-Hans", "ja"]
+            regions: ["en", "zh-Hans", "zh-Hant", "ja"]
+        )
+        let zhHans = try Data(
+            contentsOf: sharedDir.appendingPathComponent("zh-Hans.lproj/Localizable.strings")
+        )
+        let zhHant = try Data(
+            contentsOf: sharedDir.appendingPathComponent("zh-Hant.lproj/Localizable.strings")
+        )
+        XCTAssertEqual(
+            zhHant,
+            zhHans,
+            "Shared/zh-Hant.lproj/Localizable.strings must be byte-identical to zh-Hans (Simplified Chinese only)"
         )
     }
 
-    func testAllThreeInfoPlistStringsAreKeyAlignedAndTraditionalChineseRemoved() throws {
+    func testAllFourInfoPlistStringsAreKeyAlignedAndZhHantMatchesZhHans() throws {
         let iosRoot = Self.iosRootURL()
         let appDir = iosRoot.appendingPathComponent("App")
-        XCTAssertFalse(
-            FileManager.default.fileExists(atPath: appDir.appendingPathComponent("zh-Hant.lproj").path),
-            "App/zh-Hant.lproj must not exist"
-        )
         try assertStringsAligned(
             directory: appDir,
             filename: "InfoPlist.strings",
-            regions: ["en", "zh-Hans", "ja"]
+            regions: ["en", "zh-Hans", "zh-Hant", "ja"]
+        )
+        let zhHans = try Data(
+            contentsOf: appDir.appendingPathComponent("zh-Hans.lproj/InfoPlist.strings")
+        )
+        let zhHant = try Data(
+            contentsOf: appDir.appendingPathComponent("zh-Hant.lproj/InfoPlist.strings")
+        )
+        XCTAssertEqual(
+            zhHant,
+            zhHans,
+            "App/zh-Hant.lproj/InfoPlist.strings must be byte-identical to zh-Hans (Simplified Chinese only)"
         )
     }
 

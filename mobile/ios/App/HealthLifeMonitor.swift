@@ -147,7 +147,7 @@ final class HealthLifeMonitor {
         var types = Set<HKObjectType>()
         if let sleep = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { types.insert(sleep) }
         if let audioEv = HKObjectType.categoryType(forIdentifier: .headphoneAudioExposureEvent) { types.insert(audioEv) }
-        var quantities: [HKQuantityTypeIdentifier] = [
+        let quantities: [HKQuantityTypeIdentifier] = [
             .stepCount,
             .distanceWalkingRunning,
             .activeEnergyBurned,
@@ -155,10 +155,8 @@ final class HealthLifeMonitor {
             .heartRateVariabilitySDNN,
             .restingHeartRate,
             .respiratoryRate,
+            .appleSleepingWristTemperature,
         ]
-        if #available(iOS 16.0, *) {
-            quantities.append(.appleSleepingWristTemperature)
-        }
         for id in quantities {
             if let q = HKObjectType.quantityType(forIdentifier: id) { types.insert(q) }
         }
@@ -528,13 +526,11 @@ final class HealthLifeMonitor {
             }
         }
 
-        if #available(iOS 16.0, *) {
-            group.enter()
-            queryLatestQuantity(identifier: .appleSleepingWristTemperature, unit: .degreeCelsius(), since: since, now: now) { val in
-                DispatchQueue.main.async {
-                    if let val { block["wrist_temp_c"] = (val * 100).rounded() / 100 }
-                    group.leave()
-                }
+        group.enter()
+        queryLatestQuantity(identifier: .appleSleepingWristTemperature, unit: .degreeCelsius(), since: since, now: now) { val in
+            DispatchQueue.main.async {
+                if let val { block["wrist_temp_c"] = (val * 100).rounded() / 100 }
+                group.leave()
             }
         }
 

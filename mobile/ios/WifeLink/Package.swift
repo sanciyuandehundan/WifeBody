@@ -1,10 +1,10 @@
 // swift-tools-version:5.9
 import PackageDescription
 
-// The phone's side of protocol.md, without UIKit: tested on a Mac with `swift test` against pc/tests/vectors.json.
+// The phone's side of protocol.md, without UIKit: tested on a Mac with `swift test` against crates/wife-mobile/tests/fixtures/vectors.json.
 let package = Package(
     name: "WifeLink",
-    platforms: [.iOS(.v16), .macOS(.v13)],
+    platforms: [.iOS("26.0"), .macOS(.v13)],
     products: [.library(name: "WifeLink", targets: ["WifeLink"]),
                .library(name: "WifeLocale", targets: ["WifeLocale"]),
                .library(name: "AudioRing", targets: ["AudioRing"])],

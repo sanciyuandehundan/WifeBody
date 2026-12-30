@@ -89,6 +89,8 @@
 "chat.take_photo" = "拍照";
 "chat.bubble.open_link" = "打开看看";
 "chat.bubble.unrecognized_voice" = "这段声音没太听清";
+"chat.delivery.sending" = "发送中…";
+"chat.delivery.delivered" = "已送达";
 "chat.record.release_cancel" = "松开取消";
 "chat.record.mic_failed" = "麦克风没打开，再试一次";
 "chat.record.mic_denied" = "没有麦克风权限：请在 iPhone 设置里给 Wife 打开麦克风";

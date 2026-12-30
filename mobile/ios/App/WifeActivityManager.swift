@@ -74,7 +74,6 @@ final class WifeActivityManager {
 
     private func syncOnMain(_ snapshot: WifeActivitySnapshot) {
         #if canImport(ActivityKit)
-        guard #available(iOS 16.1, *) else { return }
         if !snapshot.enabled {
             endAllOnMain()
             return
@@ -120,28 +119,15 @@ final class WifeActivityManager {
 
             if let primary = liveActivities.first {
                 guard Self.currentState(of: primary) != state else { return }
-                if #available(iOS 16.2, *) {
-                    await primary.update(ActivityContent(state: state, staleDate: nil))
-                } else {
-                    await primary.update(using: state)
-                }
+                await primary.update(ActivityContent(state: state, staleDate: nil))
             } else {
                 let attrs = WifeActivityAttributes(companionId: safeCompanionId)
                 do {
-                    let created: Activity<WifeActivityAttributes>
-                    if #available(iOS 16.2, *) {
-                        created = try Activity<WifeActivityAttributes>.request(
-                            attributes: attrs,
-                            content: ActivityContent(state: state, staleDate: nil),
-                            pushType: nil
-                        )
-                    } else {
-                        created = try Activity<WifeActivityAttributes>.request(
-                            attributes: attrs,
-                            contentState: state,
-                            pushType: nil
-                        )
-                    }
+                    let created = try Activity<WifeActivityAttributes>.request(
+                        attributes: attrs,
+                        content: ActivityContent(state: state, staleDate: nil),
+                        pushType: nil
+                    )
                     if !self.isDesiredEnabled() {
                         await Self.endActivity(created)
                     }
@@ -155,7 +141,6 @@ final class WifeActivityManager {
 
     private func endAllOnMain() {
         #if canImport(ActivityKit)
-        guard #available(iOS 16.1, *) else { return }
         _ = nextGeneration(enabled: false)
         let previousTask = pendingTask
         pendingTask = Task { [weak self] in
@@ -170,21 +155,12 @@ final class WifeActivityManager {
     }
 
     #if canImport(ActivityKit)
-    @available(iOS 16.1, *)
     private static func currentState(of activity: Activity<WifeActivityAttributes>) -> WifeActivityAttributes.ContentState {
-        if #available(iOS 16.2, *) {
-            return activity.content.state
-        }
-        return activity.contentState
+        activity.content.state
     }
 
-    @available(iOS 16.1, *)
     private static func endActivity(_ activity: Activity<WifeActivityAttributes>) async {
-        if #available(iOS 16.2, *) {
-            await activity.end(nil, dismissalPolicy: .immediate)
-        } else {
-            await activity.end(dismissalPolicy: .immediate)
-        }
+        await activity.end(nil, dismissalPolicy: .immediate)
     }
     #endif
 
