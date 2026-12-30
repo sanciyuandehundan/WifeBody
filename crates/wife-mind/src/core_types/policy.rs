@@ -33,8 +33,6 @@ pub struct PreferenceRow {
 #[derive(Clone, Default)]
 pub struct DesktopPolicy {
     pub senses: serde_json::Value,
-    /// None locally. When a cloud config lacks a partition table, preserve Some(Null) so each entry point filters with zero grants.
-    pub cloud: Option<serde_json::Value>,
     pub local: bool,
     pub disabled_addons: Vec<String>,
 }
@@ -144,7 +142,6 @@ pub struct PreferencePolicy {
     pub screen_private_names: Vec<String>,
     pub process_blacklist: Vec<String>,
     pub mic_recordings_enabled: bool,
-    pub cloud_allowed: bool,
     pub window_title_redacted: bool,
     #[serde(default = "default_true")]
     pub mask_ocr: bool,
@@ -215,7 +212,6 @@ impl Default for PreferencePolicy {
             screen_private_names: Vec::new(),
             process_blacklist: Vec::new(),
             mic_recordings_enabled: true,
-            cloud_allowed: false,
             window_title_redacted: false,
             mask_ocr: true,
             disabled_addons: Vec::new(),
@@ -301,7 +297,6 @@ switches! {
     sees_screen => PolicySwSeesScreen,
     screen_text_enabled => PolicySwScreenTextEnabled,
     mic_recordings_enabled => PolicySwMicRecordingsEnabled,
-    cloud_allowed => PolicySwCloudAllowed,
     window_title_redacted => PolicySwWindowTitleRedacted,
     camera_enabled => PolicySwCameraEnabled,
     ambient_audio_enabled => PolicySwAmbientAudioEnabled,
@@ -412,7 +407,7 @@ impl Settings {
             "her_life_enabled" | "her_pc_enabled" | "his_pc_control_allowed" |
             "her_sandbox_install_allowed" | "phone_messages_enabled" | "addons_acting_allowed" |
             "mic_enabled" | "sees_screen" | "screen_text_enabled" | "mic_recordings_enabled" |
-            "cloud_allowed" | "camera_enabled" | "ambient_audio_enabled" |
+            "camera_enabled" | "ambient_audio_enabled" |
             "heart_rate_enabled" | "rhythm_sense_enabled" | "health_sleep_enabled" |
             "motion_activity_enabled" | "device_state_enabled" | "location_enabled" | "doll_carrier" => value==true,
             "voice_confirm_before_send" | "system_audio_focus_only" | "voiceprint_check" |
@@ -675,11 +670,9 @@ impl PreferencePolicy {
         let desktop = db.desktop_policy_snapshot();
         let gates = &desktop.senses;
         let mut p = Self::default();
-        // Missing a valid partition table must not automatically enable the master switch; legacy explicit permission still applies only to the master switch.
-        p.cloud_allowed = desktop.cloud.as_ref().is_some_and(|g| g.is_object());
         p.system_audio_focus_only =
             gates["system_audio_focus_only"].as_bool().unwrap_or(false);
-        p.mask_ocr = !desktop.local && desktop.cloud.as_ref().is_none_or(|g| g["redact"] != false);
+        p.mask_ocr = !desktop.local;
         p.disabled_addons = desktop.disabled_addons.clone();
         // Settings page supplies initial values, then confirmed deltas are applied in order.
         if let Some(lang) = gates["asr_language"]
@@ -737,9 +730,6 @@ impl PreferencePolicy {
         p.location_enabled &= gates["location_enabled"] != false;
         p.screen_text_enabled &= p.sees_screen;
         p.mic_recordings_enabled &= p.mic_enabled && gates["mic_recordings_enabled"] != false;
-        if desktop.local {
-            p.cloud_allowed = false;
-        }
         p
     }
 
@@ -960,7 +950,6 @@ mod tests {
         assert!(p.sees_screen);
         assert!(p.screen_text_enabled);
         assert!(p.mic_recordings_enabled);
-        assert!(!p.cloud_allowed);
         assert!(!p.window_title_redacted);
         assert!(p.camera_enabled);
         assert!(p.ambient_audio_enabled);

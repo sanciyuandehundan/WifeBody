@@ -157,31 +157,6 @@ fn sound_source(db: &Database, event: &EventRow, policy: &PreferencePolicy) -> S
     "pc".to_string()
 }
 
-const CLOUD_TITLE: u8 = 1;
-const CLOUD_SCREEN: u8 = 2;
-const CLOUD_MEDIA: u8 = 4;
-const CLOUD_AUDIO: u8 = 8;
-const CLOUD_MEMORY: u8 = 16;
-const CLOUD_ALL: u8 = 31;
-
-/// Tags the data categories actually cited by an answer so revoking a grant prevents historical replies from re-injecting it.
-fn source_mask(gates: &Value) -> u8 {
-    [
-        ("title", CLOUD_TITLE),
-        ("screen", CLOUD_SCREEN),
-        ("media", CLOUD_MEDIA),
-        ("audio", CLOUD_AUDIO),
-        ("memory", CLOUD_MEMORY),
-    ]
-    .into_iter()
-    .filter(|(name, _)| gates[*name] == true)
-    .fold(0, |mask, (_, bit)| mask | bit)
-}
-
-fn public_profile_field(key: &str) -> bool {
-    matches!(key, "language" | "capabilities" | "location")
-}
-
 pub fn then_named(db: &Database) -> Arc<dyn Fn(f64) -> String + Send + Sync> {
     let card = db.get_kv("card");
     let earlier = db
@@ -476,13 +451,11 @@ pub struct TurnContractOptions {
     pub allow_follow: bool,
 }
 
-/// Structured, cloud-filterable turn context feeding L3/L5 assembly and auxiliary tasks (`listening`, `acting`).
+/// Structured turn context feeding L3/L5 assembly and auxiliary tasks (`listening`, `acting`).
 #[derive(Default)]
 pub struct TurnContext {
     pub role_id: String,
     pub profile: Vec<(String, String)>,
-    game_note: String,
-    basic_abilities: Option<String>,
     pub preferences: Vec<Value>,
     pub about_him: Vec<(String, String)>,
     pub memories: Vec<Value>,
@@ -536,187 +509,6 @@ pub struct TurnContext {
 }
 
 impl TurnContext {
-    pub fn history_sources(&self) -> u8 {
-        let mut mask = match self.input_type.as_str() {
-            "voice" => CLOUD_AUDIO,
-            "photo" => CLOUD_SCREEN,
-            _ => 0,
-        };
-        if !self.game_note.is_empty() {
-            mask |= CLOUD_TITLE | CLOUD_MEDIA;
-        }
-        for item in &self.timeline {
-            mask |= item.sources;
-            if !item.named.is_empty() {
-                mask |= CLOUD_MEMORY;
-            }
-            if !item.then.is_empty() || !item.source.is_empty() {
-                mask |= CLOUD_TITLE | CLOUD_SCREEN | CLOUD_MEDIA;
-            }
-        }
-        if !self.show_known.is_empty() {
-            mask |= CLOUD_TITLE | CLOUD_SCREEN | CLOUD_MEDIA | CLOUD_AUDIO;
-        }
-        if !self.ambient_sound.is_empty()
-            || !self.computer_voice.is_empty()
-            || !self.audio_mood.is_empty()
-            || !self.asr_alt_hint.is_empty()
-        {
-            mask |= CLOUD_AUDIO;
-        }
-        if !self.about_him.is_empty()
-            || !self.memories.is_empty()
-            || !self.lived_attitudes.is_empty()
-            || !self.preferences.is_empty()
-            || !self.open_threads.is_empty()
-            || !self.relationship_line.is_empty()
-            || !self.superseded_facts.is_empty()
-            || !self.climate_line.is_empty()
-            || !self.back_after.is_empty()
-            || !self.mood_looks.is_empty()
-            || self.profile.iter().any(|(k, _)| !public_profile_field(k))
-        {
-            mask |= CLOUD_MEMORY;
-        }
-        if self
-            .memories
-            .iter()
-            .chain(&self.open_threads)
-            .any(|r| r.get("where").is_some())
-        {
-            mask |= CLOUD_TITLE | CLOUD_SCREEN | CLOUD_MEDIA;
-        }
-        if !self.applications.is_empty()
-            || !self.today_slices.is_empty()
-            || !self.his_state.is_empty()
-            || !self.self_narrative.is_empty()
-            || !self.interrupted_unsaid.is_empty()
-            || !self.why.is_empty()
-            || (!self.situation.is_empty() && self.input_type != "photo")
-            || !self.sleep_companion_line.is_empty()
-            || !self.presence_line.is_empty()
-            || !self.somatic_line.is_empty()
-            || self.experience.is_some()
-            || !self.body_location.is_empty()
-            || !self.note.is_empty()
-            || self.camera_enabled
-            || self.heart_rate_enabled
-            || self.health_sleep_active
-            || self.motion_active
-            || self.device_state_active
-            || self.doll_carrier
-            || self.doll_height_restricted
-            || self.basic_abilities.is_some()
-            || self.audio_intimate_active
-            || self.intimacy_mutual
-        {
-            mask |= CLOUD_ALL;
-        }
-        mask
-    }
-
-    pub fn filter_cloud(&mut self, gates: &Value) {
-        let allow = |k: &str| gates[k] == true;
-        if !allow("title") || !allow("media") {
-            self.game_note.clear();
-        }
-        if !allow("title") || !allow("screen") || !allow("media") {
-            for item in &mut self.timeline {
-                item.then.clear();
-            }
-            for record in self.open_threads.iter_mut().chain(self.memories.iter_mut()) {
-                if let Some(map) = record.as_object_mut() {
-                    map.remove("where");
-                }
-            }
-        }
-        if !allow("memory") {
-            self.back_after.clear();
-            self.profile.retain(|(k, _)| public_profile_field(k));
-            self.role_id.clear();
-            self.about_him.clear();
-            self.preferences.clear();
-            self.memories.clear();
-            self.lived_attitudes.clear();
-            self.self_narrative.clear();
-            self.open_threads.clear();
-            self.superseded_facts.clear();
-            self.today_slices.clear();
-            self.interrupted_unsaid.clear();
-            self.relationship_line.clear();
-            self.climate_line.clear();
-            self.mood_looks.clear();
-        }
-        if !allow("audio") {
-            self.computer_voice.clear();
-            self.audio_mood.clear();
-            self.ambient_sound.clear();
-            self.asr_alt_hint.clear();
-        }
-        if !allow("media") || !allow("audio") || !allow("screen") || !allow("title") {
-            self.show_known.clear();
-        }
-        let granted = source_mask(gates);
-        let all = granted == CLOUD_ALL;
-        if !all {
-            self.situation.clear();
-            self.experience = None;
-            self.why.clear();
-            self.applications.clear();
-            self.his_state.clear();
-            self.somatic_line.clear();
-            self.today_slices.clear();
-            self.body_location.clear();
-            self.note.clear();
-            self.sleep_companion_line.clear();
-            if let Some(basic) = self.basic_abilities.take() {
-                if let Some((_, line)) = self.profile.iter_mut().find(|(k, _)| k == "capabilities") {
-                    *line = basic;
-                }
-            }
-            self.doll_carrier = false;
-            self.doll_height_restricted = false;
-            self.first_meeting = false;
-            self.audio_intimate_active = false;
-            self.intimacy_mutual = false;
-            self.camera_enabled = false;
-            self.heart_rate_enabled = false;
-            self.health_sleep_active = false;
-            self.motion_active = false;
-            self.device_state_active = false;
-            self.interrupted_unsaid.clear();
-            self.self_narrative.clear();
-            self.presence_line.clear();
-        }
-        self.timeline.retain_mut(|item| {
-            if item.kind != "perception" {
-                if !allow("memory") {
-                    item.named.clear();
-                }
-                return all
-                    || (matches!(item.kind.as_str(), "user" | "self")
-                        && item.sources & !granted == 0);
-            }
-            if !allow("media") || !allow("title") || !allow("screen") {
-                item.source.clear();
-            }
-            match item.modality.as_str() {
-                "audio" | "voice" | "ambient" => return allow("audio"),
-                "video" | "media" | "game" => return allow("media"),
-                "vision" | "ocr" | "screen" | "camera" | "photo" => return allow("screen"),
-                "window" => return allow("title"),
-                _ => {}
-            }
-            match item.perception_kind.as_str() {
-                "window" | "foreground" | "window_title" => allow("title"),
-                "screen" | "ocr" | "vision" | "screen_text" | "camera" => allow("screen"),
-                "game" | "media" | "video" => allow("media"),
-                "audio" | "computer_voice" | "ambient" | "paralinguistic" => allow("audio"),
-                _ => all,
-            }
-        });
-    }
-
     pub fn with_senses(mut self, senses: SenseSnapshot) -> Self {
         self.his_state = senses.his_state;
         self.somatic_line = senses.somatic_line;
@@ -911,10 +703,7 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
     let allow_old_scene = !flags.mobile_flag
         && policy.sees_screen
         && flags.sees_screen
-        && !policy.window_title_redacted
-        && db.desktop.read().cloud.as_ref().is_none_or(|g| {
-            g["title"] == true && g["screen"] == true && g["media"] == true
-        });
+        && !policy.window_title_redacted;
     let allowed = |e: &EventRow| {
         if e.at > now || e.text.is_empty() || e.meta["modality"] == "game_session" {
             return false;
@@ -1033,19 +822,7 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
                 String::new()
             };
         entries.push(TimelineItem {
-            sources: if e.kind == "user" {
-                match e.meta["input_type"].as_str() {
-                    Some("text") => 0,
-                    Some("voice") => CLOUD_AUDIO,
-                    Some("photo") => CLOUD_SCREEN,
-                    _ => CLOUD_ALL,
-                }
-            } else {
-                e.meta["context_sources"]
-                    .as_u64()
-                    .filter(|n| *n <= CLOUD_ALL as u64)
-                    .map_or(CLOUD_ALL, |n| n as u8)
-            },
+            sources: 0,
             ts: e.at,
             rank: instant_rank(&e.kind),
             event_id: e.id,
@@ -1099,13 +876,7 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
             String::new()
         };
         entries.push(TimelineItem {
-            sources: match mod_s.as_str() {
-                "window" => CLOUD_TITLE,
-                "media" | "game" | "video" => CLOUD_MEDIA,
-                "vision" | "ocr" | "camera" | "screen" | "photo" => CLOUD_SCREEN,
-                "audio" | "voice" | "ambient" => CLOUD_AUDIO,
-                _ => CLOUD_ALL,
-            },
+            sources: 0,
             ts: e.at,
             rank: instant_rank("perception"),
             event_id: e.id,
@@ -1138,7 +909,7 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
         let music_rows = heard_music(db, now);
         for e in music_rows {
             entries.push(TimelineItem {
-                sources: CLOUD_AUDIO,
+                sources: 0,
                 ts: e.at,
                 rank: instant_rank("perception"),
                 event_id: e.id,
@@ -1170,7 +941,7 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
     }
     for th in thoughts {
         entries.push(TimelineItem {
-            sources: CLOUD_ALL,
+            sources: 0,
             ts: th.at,
             rank: instant_rank("thought"),
             event_id: th.id,
@@ -1220,19 +991,6 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
     });
 
     let mut cut = 0usize;
-    let mut next_line = now;
-    let mut earlier = false;
-    for line in entries
-        .iter_mut()
-        .rev()
-        .filter(|r| matches!(r.kind.as_str(), "user" | "self"))
-    {
-        earlier |= next_line - line.ts >= snap.earlier_gap_secs;
-        if earlier {
-            line.sources |= CLOUD_MEMORY;
-        }
-        next_line = line.ts;
-    }
     let mut times: Vec<f64> = entries.iter().map(|e| e.ts).collect();
     times.push(now);
     for i in (1..=entries.len()).rev() {
@@ -1624,20 +1382,6 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
         req.applications.clone()
     };
 
-    let game_note = if flags.mobile_flag
-        || !flags.sees_screen
-        || db
-            .desktop
-            .read()
-            .cloud
-            .as_ref()
-            .is_some_and(|g| g["media"] != true || g["title"] != true)
-    {
-        String::new()
-    } else {
-        game_addon_note(db, now, &filtered_apps)
-    };
-
     let mut profile: Vec<(String, String)> = Vec::new();
     profile.push(("name".into(), req.character_name.to_string()));
     profile.push(("address".into(), req.character_address.to_string()));
@@ -1655,11 +1399,7 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
     if flags.runs_here {
         profile.push(("location".into(), "local_pc".into()));
     }
-    let cloud = db.desktop.read().cloud.clone();
-    let sends = |key: &str| cloud.as_ref().is_none_or(|g| g[key] == true);
-    let sight = if !sends("screen") {
-        "no_screen"
-    } else if flags.reads_screen_text {
+    let sight = if flags.reads_screen_text {
         if flags.sees_screen {
             "screen_and_text"
         } else {
@@ -1674,23 +1414,18 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
         vec!["voice".into(), "no_physical_body".into()]
     } else {
         let mut v = vec![sight.to_string()];
-        if flags.hears_computer && sends("audio") {
+        if flags.hears_computer {
             v.push("computer_audio".into());
         }
         v.push("voice".into());
         v.push("no_physical_body".into());
         v
     };
-    let full_scene = cloud.as_ref().is_none_or(|g| source_mask(g) == CLOUD_ALL);
-    let basic_abilities = (full_scene && (flags.doll_carrier || !req.abilities.is_empty()))
-        .then(|| avail.join("; "));
-    if flags.doll_carrier && full_scene {
+    if flags.doll_carrier {
         avail.retain(|a| a != "no_physical_body");
         avail.push("doll_carrier".into());
     }
-    if full_scene {
-        avail.extend(req.abilities.iter().cloned());
-    }
+    avail.extend(req.abilities.iter().cloned());
     profile.push(("capabilities".into(), avail.join("; ")));
 
     let input_type = ev
@@ -1803,8 +1538,6 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
     TurnContext {
         role_id: req.character_id.to_string(),
         profile,
-        game_note,
-        basic_abilities,
         preferences,
         about_him,
         memories: memories_fmt,
@@ -1998,10 +1731,7 @@ pub fn format_memory_item(
     tz_offset_secs: i32,
     named_fn: &dyn Fn(f64) -> String,
 ) -> Value {
-    let allowed = PreferencePolicy::from_db(db).sees_screen
-        && db.desktop.read().cloud.as_ref().is_none_or(|g| {
-            g["title"] == true && g["screen"] == true && g["media"] == true
-        });
+    let allowed = PreferencePolicy::from_db(db).sees_screen;
     format_memory_with_source(&FormatMemoryRequest {
         db,
         m,
@@ -2303,23 +2033,6 @@ fn show_known(req: &ShowKnownRequest<'_>) -> String {
         result.push_str(", recent_in_timeline");
     }
     result
-}
-
-fn game_addon_note(db: &Database, now: f64, _applications: &[(String, Value)]) -> String {
-    let Some(game) = running_game(db, now) else {
-        return String::new();
-    };
-    let process = game.meta["process"].as_str().unwrap_or_default();
-    let policy = PreferencePolicy::from_db(db);
-    let title = game.meta["title"].as_str().unwrap_or_default();
-    if policy.blocks_window(process, title) || policy.redact_window_title(title) != title {
-        return String::new();
-    }
-    let name = sanitize_untrusted_external_text(&window_label(&game));
-    if name.is_empty() {
-        return String::new();
-    }
-    format!("{name} (no addon attached)")
 }
 
 fn just_said(db: &Database, now: f64) -> Vec<String> {

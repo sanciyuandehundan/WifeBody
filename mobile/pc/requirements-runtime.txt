@@ -1,9 +1,0 @@
-av
-bleak
-cryptography
-numpy
-psutil
-segno
-soxr
-SoundCard==0.4.6; sys_platform == "win32"
-websockets>=16,<17

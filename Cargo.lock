@@ -3713,7 +3713,6 @@ dependencies = [
  "memmap2",
  "parking_lot",
  "rand 0.8.8",
- "reqwest",
  "serde",
  "serde_json",
 ]
@@ -3770,6 +3769,7 @@ name = "wife-services"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "blake3",
  "chrono",
  "futures-util",
@@ -3791,6 +3791,7 @@ dependencies = [
  "wife-i18n",
  "wife-infer",
  "wife-mind",
+ "wife-mobile",
  "windows-sys 0.59.0",
 ]
 
@@ -3803,7 +3804,6 @@ dependencies = [
  "chrono",
  "image",
  "parking_lot",
- "rusqlite",
  "serde",
  "serde_json",
  "tao",
@@ -3812,6 +3812,7 @@ dependencies = [
  "wife-core",
  "wife-i18n",
  "wife-mind",
+ "wife-mobile",
  "wife-services",
  "windows-sys 0.59.0",
  "wry",

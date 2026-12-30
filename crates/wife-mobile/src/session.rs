@@ -645,7 +645,7 @@ mod tests {
             addr,
             SessionCallbacks::default(),
         );
-        // Fixture `say_hi` UTF-8 bytes from `mobile/pc/tests/fixtures/vectors.json`.
+        // Fixture `say_hi` UTF-8 bytes from `crates/wife-mobile/tests/fixtures/vectors_inputs.json`.
         let say_hi = String::from_utf8(hex_decode("e4bda0e5a5bd")).unwrap();
         session
             .send_json(&SayHi {

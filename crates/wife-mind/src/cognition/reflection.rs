@@ -129,8 +129,6 @@ pub struct TalkEvent {
 
 pub fn talks(db: &Database, after: i64, now: f64) -> Vec<Vec<TalkEvent>> {
     let policy = PreferencePolicy::from_db(db);
-    let cloud = db.desktop.read().cloud.clone();
-    let allow = |gate: &str| cloud.as_ref().is_none_or(|g| g[gate] == true);
     let rows: Vec<TalkEvent> = db
         .list_reflection_talk_events(after, now)
         .into_iter()
@@ -143,26 +141,22 @@ pub fn talks(db: &Database, after: i64, now: f64) -> Vec<Vec<TalkEvent>> {
                 let title = ev.meta["title"].as_str().unwrap_or_default();
                 let allowed = match ev.meta["modality"].as_str() {
                     Some("vision") => {
-                        allow("screen")
-                            && !policy.blocks_window(process, title)
+                        !policy.blocks_window(process, title)
                             && (policy.screen_text_enabled
                                 || (ev.meta["perception_kind"] != "ocr"
                                     && ev.meta["used_ocr"] != true))
                     }
                     Some("window") => {
-                        allow("title")
-                            && !policy.blocks_window(process, title)
+                        !policy.blocks_window(process, title)
                             && ev.meta["active"] == true
                             && policy.redact_window_title(title) == title
                     }
                     Some("media") => {
-                        allow("media")
-                            && allow("title")
-                            && !policy.blocks_window(process, title)
+                        !policy.blocks_window(process, title)
                             && policy.redact_window_title(title) == title
                     }
-                    Some("audio") => allow("audio") && policy.ambient_audio_enabled,
-                    Some("addon") => cloud.is_none(),
+                    Some("audio") => policy.ambient_audio_enabled,
+                    Some("addon") => true,
                     _ => false,
                 };
                 if !allowed {

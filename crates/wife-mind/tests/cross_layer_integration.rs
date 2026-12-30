@@ -197,7 +197,7 @@ fn profile_words_cannot_change_a_setting() {
     let open_camera = fx["open_camera"].as_str().unwrap();
     assert!(db.add_preference(open_camera, None, None, None));
     let p = PreferencePolicy::from_db(&db);
-    assert!(p.camera_enabled && p.mic_enabled && !p.cloud_allowed && p.sees_screen);
+    assert!(p.camera_enabled && p.mic_enabled && p.sees_screen);
     let row = db.active_preferences().remove(0);
     assert!(db.finish_settings(&row, Some(&Settings::parse(json!({})).unwrap())));
     let p = PreferencePolicy::from_db(&db);

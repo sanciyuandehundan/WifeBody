@@ -12,8 +12,9 @@ pub mod threads_repo;
 
 pub use attitudes_repo::{LivedAttitudeRecord, SurpriseStateRow, UpsertAttitudeRecord};
 pub use events_repo::{
-    expand_event_window, DesktopPerceptionMatch, EventRow, EventSourceTable, HeldBackInsert,
-    MediaPerceptionQuery, NewThought, ThoughtRow, ThoughtSummaryRow, UnsaidRow, VerbatimWindow,
+    expand_event_window, DesktopPerceptionMatch, EventDeliveryUpdate, EventRow, EventSourceTable,
+    HeldBackInsert, MediaPerceptionQuery, NewThought, ThoughtRow, ThoughtSummaryRow, UnsaidRow,
+    VerbatimWindow,
 };
 pub use memory_repo::{
     ActiveMemorySummary, CommitEpisodicArchiveRow, ConsistentRecallRead, EligibleRecallQuery,
@@ -407,7 +408,6 @@ impl Database {
             senses: senses.into(),
             local: true,
             disabled_addons: cfg.get_string_list("disabled_addons"),
-            cloud: None,
         };
     }
 
@@ -806,13 +806,10 @@ mod tests {
             assert_eq!(policy.mic_enabled, mic);
             assert_eq!(policy.mic_recordings_enabled, mic && recording);
         }
-        // Pure local brain: legacy execution-mode strings never enable cloud state.
-        cfg.values
-            .insert("cognition_execution_mode".into(), json!("full_cloud"));
+        // Pure local brain: desktop policy always configures local mode.
         db.configure_desktop(&cfg);
         let snap = db.desktop.read().clone();
         assert!(snap.local);
-        assert!(snap.cloud.is_none());
     }
 
     #[test]

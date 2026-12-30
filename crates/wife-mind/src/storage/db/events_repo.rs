@@ -114,6 +114,17 @@ pub struct MediaPerceptionQuery {
     pub hears_computer: bool,
 }
 
+/// Typed delivery-state update for an existing `output`/`self` event row.
+#[derive(Debug, Clone, Copy)]
+pub struct EventDeliveryUpdate<'a> {
+    pub id: i64,
+    pub kind: &'a str,
+    pub text: Option<&'a str>,
+    pub played_status: &'a str,
+    pub audio_status: &'a str,
+    pub text_delivered: bool,
+}
+
 /// Typed insert parameters for idempotent `held_back` interruption logging.
 #[derive(Debug, Clone)]
 pub struct HeldBackInsert<'a> {
@@ -1269,6 +1280,60 @@ impl Database {
         }
         changed
     }
+
+    /// Loads up to `limit` most recent non-empty `narrative` entries, trimmed and returned
+    /// oldest-first (`SELECT text FROM narrative ORDER BY at DESC, id DESC LIMIT ?`).
+    pub fn recent_narrative_texts(&self, limit: usize) -> Vec<String> {
+        let lim = limit.max(1) as i64;
+        self.with_conn(|conn| {
+            let Ok(mut stmt) =
+                conn.prepare("SELECT text FROM narrative ORDER BY at DESC, id DESC LIMIT ?")
+            else {
+                return Vec::new();
+            };
+            let mut rows: Vec<String> = stmt
+                .query_map([lim], |r| r.get::<_, String>(0))
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            rows.reverse();
+            rows
+        })
+    }
+
+    /// Updates playback and text delivery metadata for an existing `output`/`self` event.
+    /// Uses `with_conn` directly (never `Database::execute` / policy reload) to avoid output-lock
+    /// re-entrancy on the voice delivery hot path.
+    pub fn update_event_delivery_state(
+        &self,
+        update: EventDeliveryUpdate<'_>,
+    ) -> anyhow::Result<usize> {
+        let shown = if update.text_delivered {
+            "true"
+        } else {
+            "false"
+        };
+        let updated = self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE events SET kind=?, text=coalesce(?,text), \
+                 meta=json_set(meta,'$.played',?,'$.audio_status',?,'$.text_delivered',json(?)) \
+                 WHERE id=? AND kind IN ('output','self')",
+                params![
+                    update.kind,
+                    update.text,
+                    update.played_status,
+                    update.audio_status,
+                    shown,
+                    update.id,
+                ],
+            )
+        })?;
+        Ok(updated)
+    }
 }
 
 #[cfg(test)]
@@ -1322,5 +1387,109 @@ mod tests {
         let updated = db.event(e1).unwrap();
         assert_eq!(updated.meta["emotion_peak"].as_f64(), Some(0.72));
         assert_eq!(updated.meta["emotion_name"].as_str(), Some("happy"));
+    }
+
+    #[test]
+    fn recent_narrative_texts_returns_trimmed_non_empty_oldest_first() {
+        let db = Database::open(":memory:").unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO narrative(at, text) VALUES(100.0, '  first chapter  ')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO narrative(at, text) VALUES(200.0, '   ')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO narrative(at, text) VALUES(200.0, 'second chapter')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO narrative(at, text) VALUES(300.0, 'third chapter')",
+                [],
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            db.recent_narrative_texts(2),
+            vec!["second chapter".to_string(), "third chapter".to_string()]
+        );
+        assert_eq!(
+            db.recent_narrative_texts(10),
+            vec![
+                "first chapter".to_string(),
+                "second chapter".to_string(),
+                "third chapter".to_string(),
+            ]
+        );
+        assert_eq!(
+            db.recent_narrative_texts(0),
+            vec!["third chapter".to_string()]
+        );
+    }
+
+    #[test]
+    fn update_event_delivery_state_updates_output_and_skips_user_events() {
+        let db = Database::open(":memory:").unwrap();
+        let out_id = db
+            .add_event("output", "draft line", "self", Some(100.0), Map::new())
+            .unwrap();
+        let user_id = db
+            .add_event("user", "his line", "master", Some(101.0), Map::new())
+            .unwrap();
+
+        let n = db
+            .update_event_delivery_state(EventDeliveryUpdate {
+                id: out_id,
+                kind: "self",
+                text: Some("delivered line"),
+                played_status: "full",
+                audio_status: "full",
+                text_delivered: true,
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+        let ev = db.event(out_id).unwrap();
+        assert_eq!(ev.kind, "self");
+        assert_eq!(ev.text, "delivered line");
+        assert_eq!(ev.meta["played"], json!("full"));
+        assert_eq!(ev.meta["audio_status"], json!("full"));
+        assert_eq!(ev.meta["text_delivered"], json!(true));
+
+        // Passing text: None preserves existing text while updating delivery flags.
+        let n2 = db
+            .update_event_delivery_state(EventDeliveryUpdate {
+                id: out_id,
+                kind: "self",
+                text: None,
+                played_status: "text",
+                audio_status: "cancelled",
+                text_delivered: false,
+            })
+            .unwrap();
+        assert_eq!(n2, 1);
+        let ev2 = db.event(out_id).unwrap();
+        assert_eq!(ev2.text, "delivered line");
+        assert_eq!(ev2.meta["played"], json!("text"));
+        assert_eq!(ev2.meta["audio_status"], json!("cancelled"));
+        assert_eq!(ev2.meta["text_delivered"], json!(false));
+
+        // Must never mutate `user` rows.
+        let n_user = db
+            .update_event_delivery_state(EventDeliveryUpdate {
+                id: user_id,
+                kind: "self",
+                text: Some("overwrite"),
+                played_status: "full",
+                audio_status: "full",
+                text_delivered: true,
+            })
+            .unwrap();
+        assert_eq!(n_user, 0);
+        assert_eq!(db.event(user_id).unwrap().text, "his line");
     }
 }

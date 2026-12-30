@@ -1,4 +1,3 @@
-use crate::privacy::PrivacyMode;
 use anyhow::Context;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -153,12 +152,11 @@ pub fn detect_os_ui_language() -> wife_i18n::Lang {
     wife_i18n::Lang::En
 }
 
-/// Cloud/API secret keys that MUST live only in `.env`, never in `wife_config.json`.
+/// API secret keys that MUST live only in `.env`, never in `wife_config.json`.
 pub const SECRET_CONFIG_KEYS: &[&str] = &[
     "xai_api_key",
     "deepseek_api_key",
     "local_cognition_api_key",
-    "cloud_cognition_api_key",
     "openai_api_key",
     "anthropic_api_key",
     "gemini_api_key",
@@ -208,8 +206,7 @@ pub const CLASS_B_KEYS: &[&str] = &[
     "her_pc_search_base",
     "her_sandbox_enabled",
     "her_sandbox_memory_mb",
-    "igpu_offload_programs", "vram_mode", "cognition_execution_mode",
-    "cloud_provider","cloud_base_url","cloud_model","cloud_key_env","cloud_permissions",
+    "igpu_offload_programs", "vram_mode",
     "microphone_enabled","voiceprint_check","system_audio_enabled","camera",
     "heart_rate","health_sleep","motion_activity","device_state","location_enabled","disabled_addons","registered_addons",
     "mobile_enabled",
@@ -292,7 +289,6 @@ pub fn default_config_map() -> Map<String, Value> {
         ("user_height_cm", Value::Null),
         ("doll_height_cm", Value::Null),
         // Class C: automatic built-in defaults (not exposed in settings UI).
-        ("cognition_execution_mode", json!("local_first")),
         ("speech_system_note", json!("")),
         ("errand_goes_on_after_reply", json!(true)),
         ("brain_think_when_needed", json!(true)),
@@ -354,7 +350,7 @@ pub fn load_dotenv(project_root: &Path) {
 }
 
 /// Atomically upsert `KEY=VALUE` entries into `.env` (preserving comments and unrelated lines).
-/// Used exclusively for cloud API keys; secrets must never be written into `wife_config.json`.
+/// Secrets must never be written into `wife_config.json`.
 pub fn update_dotenv_file(
     env_file: &Path,
     values: &BTreeMap<String, String>,
@@ -674,25 +670,7 @@ impl WifeConfig {
             .unwrap_or_default()
     }
 
-    /// Cloud redaction toggle: applies only in `full_cloud` mode (defaults to true).
-    pub fn privacy_mode(&self) -> PrivacyMode {
-        if self.get_str("cognition_execution_mode") != "full_cloud" {
-            return PrivacyMode::NoPrivacy;
-        }
-        let redact = self
-            .values
-            .get("cloud_permissions")
-            .and_then(|p| p.get("redact"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        if redact {
-            PrivacyMode::ConditionalPrivacy
-        } else {
-            PrivacyMode::NoPrivacy
-        }
-    }
-
-    /// Conditional redaction level is fixed at maximum.
+    /// Deterministic local secret redaction level is fixed at maximum.
     pub fn redaction_level(&self) -> &'static str {
         "maximum"
     }
@@ -752,9 +730,9 @@ impl WifeConfig {
     }
 
     /// Atomically persist `self.values` to `self.config_file`:
-    /// preserves existing non-secret keys already on disk (such as `cognition_execution_mode`,
-    /// `cloud_permissions`, `e4b_*`), updates all `CLASS_B_KEYS` from `self.values`, strips all
-    /// API keys, and refuses to overwrite an existing corrupted JSON file.
+    /// preserves existing non-secret keys already on disk (such as `e4b_*`), updates all
+    /// `CLASS_B_KEYS` from `self.values`, strips all API keys, and refuses to overwrite an
+    /// existing corrupted JSON file.
     pub fn save(&self) -> anyhow::Result<()> {
         let mut sanitized = Map::new();
         if self.config_file.exists() {
@@ -835,24 +813,24 @@ mod tests {
     fn test_dotenv_atomic_roundtrip_and_validation() {
         let dir = temp_dir("dotenv");
         let env_path = dir.join(".env");
-        write_text_atomic(&env_path, "# Cloud keys\nEXISTING_KEY=keep_me\n").unwrap();
+        write_text_atomic(&env_path, "# Local env keys\nEXISTING_KEY=keep_me\n").unwrap();
 
         let mut updates = BTreeMap::new();
-        updates.insert("CLOUD_API_KEY".to_string(), "sk-test-123".to_string());
+        updates.insert("TEST_API_KEY".to_string(), "sk-test-123".to_string());
         update_dotenv_file(&env_path, &updates).unwrap();
 
         let parsed = read_dotenv(&dir);
         assert_eq!(parsed.get("EXISTING_KEY").map(String::as_str), Some("keep_me"));
-        assert_eq!(parsed.get("CLOUD_API_KEY").map(String::as_str), Some("sk-test-123"));
+        assert_eq!(parsed.get("TEST_API_KEY").map(String::as_str), Some("sk-test-123"));
 
         // Overwrite existing key atomically while preserving comments
         let mut updates2 = BTreeMap::new();
-        updates2.insert("CLOUD_API_KEY".to_string(), "sk-updated-456".to_string());
+        updates2.insert("TEST_API_KEY".to_string(), "sk-updated-456".to_string());
         update_dotenv_file(&env_path, &updates2).unwrap();
         let raw = std::fs::read_to_string(&env_path).unwrap();
-        assert!(raw.contains("# Cloud keys"));
+        assert!(raw.contains("# Local env keys"));
         assert_eq!(
-            read_dotenv(&dir).get("CLOUD_API_KEY").map(String::as_str),
+            read_dotenv(&dir).get("TEST_API_KEY").map(String::as_str),
             Some("sk-updated-456")
         );
 
@@ -862,8 +840,8 @@ mod tests {
         assert!(update_dotenv_file(&env_path, &bad).is_err());
 
         // Remove key
-        remove_dotenv_keys(&dir, &["CLOUD_API_KEY"]).unwrap();
-        assert!(!read_dotenv(&dir).contains_key("CLOUD_API_KEY"));
+        remove_dotenv_keys(&dir, &["TEST_API_KEY"]).unwrap();
+        assert!(!read_dotenv(&dir).contains_key("TEST_API_KEY"));
         assert!(read_dotenv(&dir).contains_key("EXISTING_KEY"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -903,13 +881,11 @@ mod tests {
     fn test_save_only_persists_class_b_and_defaults_rctrl() {
         let dir = temp_dir("class_b_only");
         let cfg_path = dir.join("config").join("wife_config.json");
-        // Seed disk config with valid cloud/E4B entries and secrets; save() strips only secrets.
+        // Seed disk config with valid local/E4B entries and secrets; save() strips only secrets.
         std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
         std::fs::write(
             &cfg_path,
             serde_json::to_string_pretty(&json!({
-                "cognition_execution_mode": "full_cloud",
-                "cloud_permissions": {"redact": true},
                 "e4b_audio_frontend": true,
                 "e4b_audio_threads": 6,
                 "xai_api_key": "sk-must-be-stripped",
@@ -927,7 +903,7 @@ mod tests {
         assert!(cfg.get_bool("spotlight_pinned", false));
         assert_eq!(cfg.get_str("bilibili_room_id"), "22637261");
 
-        // Updating Class B hardware keys must not wipe existing cloud/privacy/E4B entries.
+        // Updating Class B hardware keys must not wipe existing local/E4B entries.
         cfg.values.insert("tts_output_volume_percent".into(), json!(75));
         cfg.save().unwrap();
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
@@ -939,8 +915,6 @@ mod tests {
         assert_eq!(obj.get("hotkey_toggle_window"), Some(&json!("rctrl")));
         assert_eq!(obj.get("tts_output_volume_percent"), Some(&json!(75)));
         // Existing non-secret valid config entries must remain intact.
-        assert_eq!(obj.get("cognition_execution_mode"), Some(&json!("full_cloud")));
-        assert_eq!(obj.get("cloud_permissions"), Some(&json!({"redact": true})));
         assert_eq!(obj.get("e4b_audio_frontend"), Some(&json!(true)));
         assert_eq!(obj.get("e4b_audio_threads"), Some(&json!(6)));
         // Secrets and untouched non-B defaults must not be persisted.
@@ -1076,7 +1050,6 @@ mod tests {
         assert!(CLASS_B_KEYS.contains(&"doll_carrier"));
         assert!(CLASS_B_KEYS.contains(&"e4b_audio_frontend"));
         assert!(CLASS_B_KEYS.contains(&"e4b_audio_threads"));
-        assert!(CLASS_B_KEYS.contains(&"cloud_permissions"));
         assert_eq!(default_config_map().get("doll_carrier"), Some(&json!(false)));
 
         let dir = temp_dir("fresh_save_class_b");
@@ -1091,8 +1064,6 @@ mod tests {
         cfg.values.insert("doll_carrier".into(), json!(true));
         cfg.values.insert("e4b_audio_frontend".into(), json!(false));
         cfg.values.insert("e4b_audio_threads".into(), json!(4));
-        cfg.values
-            .insert("cloud_permissions".into(), json!({"redact": false}));
         cfg.save().unwrap();
 
         let mut reloaded = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
@@ -1101,7 +1072,6 @@ mod tests {
         assert!(reloaded.get_bool("doll_carrier", false));
         assert!(!reloaded.get_bool("e4b_audio_frontend", true));
         assert_eq!(reloaded.get_u64("e4b_audio_threads", 8), 4);
-        assert_eq!(reloaded.values.get("cloud_permissions"), Some(&json!({"redact": false})));
         reloaded.values.insert("her_sandbox_enabled".into(), json!(false));
         reloaded.save().unwrap();
         assert!(!WifeConfig::load(&dir, Some(&cfg_path)).unwrap().get_bool("her_sandbox_enabled", true));
@@ -1142,25 +1112,11 @@ mod tests {
     }
 
     #[test]
-    fn test_privacy_mode_follows_cloud_permissions_only() {
-        let dir = temp_dir("privacy_mode");
+    fn test_redaction_level_is_fixed_maximum() {
+        let dir = temp_dir("redaction_level");
         let cfg_path = dir.join("config").join("wife_config.json");
-        let mut cfg = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
-
-        // Non-full_cloud: no redaction.
-        assert_eq!(cfg.privacy_mode(), PrivacyMode::NoPrivacy);
-
-        // full_cloud without partition table: default conditional redaction.
-        cfg.values.insert("cognition_execution_mode".into(), json!("full_cloud"));
-        assert_eq!(cfg.privacy_mode(), PrivacyMode::ConditionalPrivacy);
-
-        // Partition redact flag controls redaction.
-        cfg.values.insert("cloud_permissions".into(), json!({"redact": false}));
-        assert_eq!(cfg.privacy_mode(), PrivacyMode::NoPrivacy);
-        cfg.values.insert("cloud_permissions".into(), json!({"redact": true}));
-        assert_eq!(cfg.privacy_mode(), PrivacyMode::ConditionalPrivacy);
+        let cfg = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
         assert_eq!(cfg.redaction_level(), "maximum");
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 

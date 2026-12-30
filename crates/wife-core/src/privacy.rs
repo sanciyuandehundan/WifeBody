@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-/// Cloud redaction mode driven by `WifeConfig::privacy_mode` / `cloud_permissions`.
+/// Local privacy redaction tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PrivacyMode {
     NoPrivacy,

@@ -20,132 +20,12 @@ pub(crate) struct MobileTickContext {
 
 /// Standard well-known IMAP provider table (TLS port 993).
 pub fn infer_imap_from_known_domain(domain: &str) -> Option<(&'static str, u16)> {
-    match domain.trim().to_ascii_lowercase().as_str() {
-        "gmail.com" | "googlemail.com" => Some(("imap.gmail.com", 993)),
-        "icloud.com" | "me.com" | "mac.com" => Some(("imap.mail.me.com", 993)),
-        "outlook.com" | "hotmail.com" | "live.com" | "msn.com" => {
-            Some(("outlook.office365.com", 993))
-        }
-        "yahoo.com" | "yahoo.co.jp" | "ymail.com" => Some(("imap.mail.yahoo.com", 993)),
-        "fastmail.com" | "fastmail.fm" => Some(("imap.fastmail.com", 993)),
-        "zoho.com" | "zohomail.com" => Some(("imap.zoho.com", 993)),
-        "gmx.com" | "gmx.net" | "gmx.de" => Some(("imap.gmx.com", 993)),
-        "aol.com" => Some(("imap.aol.com", 993)),
-        "mail.com" => Some(("imap.mail.com", 993)),
-        _ => None,
-    }
-}
-
-fn is_non_public_domain(domain: &str) -> bool {
-    let low = domain.trim().to_ascii_lowercase();
-    low.is_empty()
-        || !low.contains('.')
-        || low.ends_with(".internal")
-        || low.ends_with(".local")
-        || low.ends_with(".localhost")
-        || low.ends_with(".invalid")
-        || low.ends_with(".example")
-        || low.ends_with(".test")
-        || low == "example.com"
-        || low == "example.org"
-        || low == "example.net"
+    wife_mobile::infer_imap_from_known_domain(domain)
 }
 
 /// Discovers IMAPS server and port via RFC 6186 DNS SRV (`_imaps._tcp.<domain>`) on Windows.
-#[cfg(windows)]
 pub fn discover_imap_srv(domain: &str) -> Option<(String, u16)> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    if is_non_public_domain(domain) {
-        return None;
-    }
-    #[repr(C)]
-    struct DnsSrvDataW {
-        p_name_target: *const u16,
-        w_priority: u16,
-        w_weight: u16,
-        w_port: u16,
-        pad: u16,
-    }
-    #[repr(C)]
-    struct DnsRecordW {
-        p_next: *mut DnsRecordW,
-        p_name: *const u16,
-        w_type: u16,
-        w_data_length: u16,
-        flags: u32,
-        dw_ttl: u32,
-        dw_reserved: u32,
-        srv: DnsSrvDataW,
-    }
-    #[link(name = "dnsapi")]
-    extern "system" {
-        fn DnsQuery_W(
-            psz_name: *const u16,
-            w_type: u16,
-            options: u32,
-            p_extra: *mut std::ffi::c_void,
-            pp_query_results: *mut *mut DnsRecordW,
-            p_reserved: *mut std::ffi::c_void,
-        ) -> i32;
-        fn DnsRecordListFree(p_record_list: *mut DnsRecordW, free_type: i32);
-    }
-    const DNS_TYPE_SRV: u16 = 0x0021;
-    const DNS_QUERY_STANDARD: u32 = 0;
-    const DNS_FREE_RECORD_LIST: i32 = 1;
-
-    let qname: Vec<u16> = OsStr::new(&format!("_imaps._tcp.{}", domain.trim()))
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let mut list: *mut DnsRecordW = std::ptr::null_mut();
-    let status = unsafe {
-        DnsQuery_W(
-            qname.as_ptr(),
-            DNS_TYPE_SRV,
-            DNS_QUERY_STANDARD,
-            std::ptr::null_mut(),
-            &mut list,
-            std::ptr::null_mut(),
-        )
-    };
-    if status != 0 || list.is_null() {
-        return None;
-    }
-    let mut best: Option<(u16, String, u16)> = None;
-    unsafe {
-        let mut cur = list;
-        while !cur.is_null() {
-            let rec = &*cur;
-            if rec.w_type == DNS_TYPE_SRV && !rec.srv.p_name_target.is_null() && rec.srv.w_port > 0
-            {
-                let mut len = 0usize;
-                while *rec.srv.p_name_target.add(len) != 0 {
-                    len += 1;
-                }
-                let target = String::from_utf16_lossy(std::slice::from_raw_parts(
-                    rec.srv.p_name_target,
-                    len,
-                ))
-                .trim_end_matches('.')
-                .to_string();
-                if !target.is_empty() && target != "." {
-                    let prio = rec.srv.w_priority;
-                    if best.as_ref().is_none_or(|b| prio < b.0) {
-                        best = Some((prio, target, rec.srv.w_port));
-                    }
-                }
-            }
-            cur = rec.p_next;
-        }
-        DnsRecordListFree(list, DNS_FREE_RECORD_LIST);
-    }
-    best.map(|(_, host, port)| (host, port))
-}
-
-#[cfg(not(windows))]
-pub fn discover_imap_srv(_domain: &str) -> Option<(String, u16)> {
-    None
+    wife_mobile::discover_imap_srv(domain)
 }
 
 /// Infers the IMAP server and TLS port from an email address via standard providers or RFC 6186
@@ -411,9 +291,11 @@ impl MobilePanel {
             self.error = his().fmt_error_config_save(&e.to_string()).into_string();
         } else if let Some(client) = self.client.clone() {
             let wake = self.wake_cb.clone();
+            let rt_handle = self.rt_handle.clone();
             client.set_enabled(enabled);
             *self = Self {
                 client: Some(client),
+                rt_handle,
                 wake_cb: wake,
                 ..Default::default()
             };
@@ -615,6 +497,12 @@ mod tests {
                 .recv_timeout(Duration::from_secs(3))
                 .expect("MobilePanel::send task must complete on explicit runtime handle");
             assert!(st.mobile.receive());
+            assert!(
+                st.mobile.offline.is_empty(),
+                "pure-Rust in-process status must succeed without Python/ctrl.json: {}",
+                st.mobile.offline
+            );
+            assert!(st.mobile.status.get("devices").is_some());
             service.stop();
         });
         join.join()

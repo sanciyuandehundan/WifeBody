@@ -2,8 +2,7 @@
 //!
 //! Scans EVERY `.rs`, `.cu`, `.cuh`, `.c`, `.h`, `.m`, `.swift`, `.kt`, `.java`,
 //! `.py`, `.ps1`, `.js`, `.ts`, `.sh`, `.bat`, and iOS `.yml` file across:
-//! - all 7 Rust crates (`src/`, `tests/`, `build.rs`, `cuda/`)
-//! - `mobile/pc/`
+//! - all Rust crates (`src/`, `tests/`, `build.rs`, `cuda/`)
 //! - `mobile/android/`
 //! - `mobile/ios/`
 //! - `scripts/`
@@ -135,6 +134,8 @@ fn entire_codebase_has_zero_cjk_or_escaped_cjk_anywhere() {
         "wife-i18n",
         "wife-core",
         "wife-infer",
+        "wife-continuous",
+        "wife-mobile",
         "wife-mind",
         "wife-services",
         "wife-ui",
@@ -158,7 +159,6 @@ fn entire_codebase_has_zero_cjk_or_escaped_cjk_anywhere() {
             files.push(build_rs);
         }
     }
-    collect_files(&repo_root.join("mobile/pc"), &["py", "ps1", "js", "ts"], &mut files);
     collect_files(&repo_root.join("mobile/android"), &["kt", "java"], &mut files);
     collect_files(
         &repo_root.join("mobile/ios"),

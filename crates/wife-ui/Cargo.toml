@@ -19,6 +19,7 @@ tracing.workspace = true
 wife-core = { path = "../wife-core" }
 wife-i18n = { path = "../wife-i18n" }
 wife-mind = { path = "../wife-mind" }
+wife-mobile = { path = "../wife-mobile" }
 wife-services = { path = "../wife-services" }
 
 [target.'cfg(windows)'.dependencies]

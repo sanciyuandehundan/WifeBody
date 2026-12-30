@@ -57,7 +57,7 @@ Wife.exe.backup-*
 *voiceprint*
 
 # Model weights and experiment outputs (large local assets)
-models/
+/models/
 output/
 
 # AppHome portable runtime directories (never commit personal voiceprints or caches)

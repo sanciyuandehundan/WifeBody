@@ -63,13 +63,20 @@ mod vectors_file_tests {
     }
 
     #[test]
-    fn matches_mobile_pc_vectors_json_byte_for_byte() {
-        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../mobile/pc/tests");
+    fn matches_golden_vectors_json_byte_for_byte() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let vectors_path = base.join("vectors.json");
-        let fixtures_path = base.join("fixtures/vectors.json");
-        if !vectors_path.is_file() || !fixtures_path.is_file() {
-            return;
-        }
+        let fixtures_path = base.join("vectors_inputs.json");
+        assert!(
+            vectors_path.is_file(),
+            "missing in-crate golden vector fixture: {}",
+            vectors_path.display()
+        );
+        assert!(
+            fixtures_path.is_file(),
+            "missing in-crate golden string fixture: {}",
+            fixtures_path.display()
+        );
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&vectors_path).unwrap()).unwrap();
         let fx: Value = serde_json::from_str(&std::fs::read_to_string(&fixtures_path).unwrap()).unwrap();
 

@@ -1,4 +1,0 @@
--r requirements-runtime.txt
--e ../../../AddonSDKWife
-pytest
-pytest-asyncio

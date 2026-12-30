@@ -668,66 +668,6 @@ pub async fn fetch_weather_by_coords(
         .await
 }
 
-/// Parses OpenAI-compatible (`/v1/models` `data[].id`) or Gemini-style (`models[].name`) model lists.
-pub fn parse_discovered_models(payload: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(arr) = payload.get("data").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim) {
-                if !id.is_empty() {
-                    out.push(id.to_string());
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        if let Some(arr) = payload.get("models").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(name) = item
-                    .get("id")
-                    .or_else(|| item.get("name"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                {
-                    let clean = name.strip_prefix("models/").unwrap_or(name);
-                    if !clean.is_empty() {
-                        out.push(clean.to_string());
-                    }
-                }
-            }
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Discovers live available model IDs from an OpenAI-compatible `/v1/models` endpoint.
-pub async fn discover_cloud_models(
-    base_url: &str,
-    api_key: Option<&str>,
-) -> Result<Vec<String>> {
-    let base = base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        bail!("cloud base_url is empty");
-    }
-    let url = if base.ends_with("/models") {
-        base.to_string()
-    } else {
-        format!("{base}/models")
-    };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    let mut req = client.get(&url);
-    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(key);
-        req = req.header("x-api-key", key);
-    }
-    let val: Value = req.send().await?.error_for_status()?.json().await?;
-    Ok(parse_discovered_models(&val))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -615,7 +615,7 @@ mod tests {
         }
         let link = pc.link_key_pc(&phone.public_bytes(), &secret).unwrap();
         let dev = [0, 1, 2, 3, 4, 5, 6, 7];
-        // Fixture `place_name` UTF-8 bytes from `mobile/pc/tests/fixtures/vectors.json`.
+        // Fixture `place_name` UTF-8 bytes from `crates/wife-mobile/tests/fixtures/vectors_inputs.json`.
         let place_name = String::from_utf8(hex_decode("e5aeb6")).unwrap();
         let here = BeaconHere {
             name: place_name,

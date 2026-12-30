@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
 blake3 = "1.8.9"
 chrono.workspace = true
 image = { workspace = true, features = ["webp"] }
@@ -27,6 +28,7 @@ wife-core = { path = "../wife-core" }
 wife-i18n = { path = "../wife-i18n" }
 wife-infer = { path = "../wife-infer" }
 wife-mind = { path = "../wife-mind" }
+wife-mobile = { path = "../wife-mobile" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
