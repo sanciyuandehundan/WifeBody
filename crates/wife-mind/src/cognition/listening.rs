@@ -1,11 +1,15 @@
 use serde_json::{json, Value};
-use wife_i18n::{Lang, LocaleContext, PromptKey};
+use std::collections::HashMap;
+use wife_i18n::{HerLocale, Lang, LocaleContext, PromptKey};
 
 use crate::cognition::reflection::recheck_portrait_source;
-use crate::cognition::snapshot::{memory_note_line, notes, TurnContext};
-use crate::core_types::clock::now_secs;
+use crate::cognition::sense_assembler::{SenseAssembleRequest, SenseAssembler};
+use crate::cognition::snapshot::memory_note_line;
+use crate::core_types::clock::{now_secs, TimelineItem};
 use crate::core_types::protocol::{task_object, RUNAWAY_MAX_CHARS};
+use crate::core_types::provenance::VerifiedOwnerUtterance;
 use crate::core_types::sanitize::{input_label, sanitize_untrusted_external_text};
+use crate::core_types::slots::SenseSlotStore;
 use crate::core_types::spec::MindSpec;
 use crate::domain::daily_slices;
 use crate::domain::emotions::Emotions;
@@ -14,6 +18,124 @@ use crate::domain::threads::{planned_time, Threads};
 use crate::storage::db::Database;
 
 pub use crate::core_types::protocol::TurnSignals;
+
+/// Synchronous tool query intent extracted online before reply generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncToolIntent {
+    Calculate,
+    Search,
+    Operate,
+    Screen,
+}
+
+/// Asynchronous errand / note intent extracted online for post-turn or background handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsyncErrandIntent {
+    Fact,
+    Request,
+    Plan,
+    Promise,
+    Resolve,
+}
+
+/// Lightweight online turn signals parsed from Listen output:
+/// `STOP` / correction / immediate emotion / `sync_tool_intent` / `async_errand_intent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlineTurnSignals {
+    pub stop_requested: bool,
+    pub correction: Option<Correction>,
+    pub immediate_emotion: Option<String>,
+    pub sync_tool_intent: Option<SyncToolIntent>,
+    pub async_errand_intent: Option<AsyncErrandIntent>,
+    pub turn_signals: TurnSignals,
+}
+
+/// Extracts typed online turn signals from a validated Listen JSON payload.
+pub fn extract_online_turn_signals(got: &Value) -> OnlineTurnSignals {
+    let leave = got["leave"].as_str().unwrap_or("no");
+    let turn_signals = TurnSignals {
+        quiet: got["quiet"] == "always" || got["agreed_quiet"] == true,
+        resume_voice: got["resume_voice"] == true,
+        left: leave != "no" && LEAVE.contains(&leave),
+        he_sleeps: leave == "sleep",
+        she_sleeps: got["she_sleeps"] == true,
+        intervention: match got["intervention"].as_str() {
+            Some("allow") => Some(true),
+            Some("deny") => Some(false),
+            _ => None,
+        },
+    };
+    let intimate_fb = got["intimate_feedback"].as_str().unwrap_or("");
+    let stop_requested = intimate_fb == "leave"
+        || turn_signals.quiet
+        || turn_signals.left
+        || turn_signals.intervention == Some(false);
+
+    let correction = if got["dispute"] == true {
+        match got.get("misheard_id").and_then(Value::as_str) {
+            None | Some("") => Some(Correction::LastReply),
+            Some(key) => key
+                .strip_prefix('E')
+                .and_then(|v| v.parse::<i64>().ok())
+                .map(Correction::Transcript),
+        }
+    } else {
+        None
+    };
+
+    let immediate_emotion = got
+        .get("feeling_impact")
+        .and_then(Value::as_str)
+        .filter(|&f| f != "none" && FEELINGS.contains(&f))
+        .map(str::to_string);
+
+    let sync_tool_intent = match (
+        got["intent"].as_str().unwrap_or("other"),
+        got["action_need"].as_str().unwrap_or("none"),
+    ) {
+        ("calculate", _) => Some(SyncToolIntent::Calculate),
+        ("screen", _) => Some(SyncToolIntent::Screen),
+        (_, "search") => Some(SyncToolIntent::Search),
+        (_, "operate") => Some(SyncToolIntent::Operate),
+        _ => None,
+    };
+
+    let async_errand_intent = match got["note_kind"].as_str().unwrap_or("none") {
+        "fact" => Some(AsyncErrandIntent::Fact),
+        "request" => Some(AsyncErrandIntent::Request),
+        "plan" => Some(AsyncErrandIntent::Plan),
+        _ if got["promise"].is_object() => Some(AsyncErrandIntent::Promise),
+        _ if got["resolve"].as_array().is_some_and(|a| !a.is_empty()) => {
+            Some(AsyncErrandIntent::Resolve)
+        }
+        _ => None,
+    };
+
+    OnlineTurnSignals {
+        stop_requested,
+        correction,
+        immediate_emotion,
+        sync_tool_intent,
+        async_errand_intent,
+        turn_signals,
+    }
+}
+
+/// Clean canonical input for online Listen scene rendering: strictly takes
+/// `SenseSlotStore` + `VerifiedOwnerUtterance` (ZERO `TurnContext` or `notes` backdoor!).
+pub struct ListenSceneInput<'a> {
+    pub utterance: &'a VerifiedOwnerUtterance,
+    pub event_id: Option<i64>,
+    pub slots: &'a SenseSlotStore,
+    pub her: &'a HerLocale<'a>,
+    pub now_label: &'a str,
+    pub now: f64,
+    pub timeline: &'a [TimelineItem],
+    pub memories: &'a [Value],
+    pub preferences: &'a [String],
+    pub open_threads: &'a [Value],
+    pub unsure: bool,
+}
 
 /// Corrections accept only structured targets emitted by Listening. Without an explicit correction,
 /// no historical event is marked disputed or misheard.
@@ -309,67 +431,81 @@ pub fn feeling_schema() -> Value {
     })
 }
 
-/// Pure ASCII-keyed projection of the trimmed turn context for Listen.
-pub fn scene(body: &TurnContext) -> Value {
-    let mut timeline = body
+/// Pure ASCII-keyed online Listen scene built strictly from `SenseSlotStore` + `VerifiedOwnerUtterance`.
+pub fn build_scene(input: &ListenSceneInput<'_>) -> Value {
+    let mut timeline = input
         .timeline
         .iter()
         .rev()
         .filter(|r| {
-            matches!(r.kind.as_str(), "user" | "self" | "perception")
+            matches!(r.kind.as_str(), "user" | "self")
                 && !r.unsure
                 && !r.misheard
                 && !r.disputed
         })
         .take(TIMELINE_LINES)
         .map(|item| {
-            let content = if item.kind == "perception" {
-                sanitize_untrusted_external_text(&item.content)
-            } else {
-                item.content.clone()
-            };
             json!({
                 "id": item.source_id,
                 "at": item.at,
                 "source": item.kind,
                 "channel": item.channel,
                 "modality": item.modality,
-                "content": content
+                "content": item.content
             })
         })
         .collect::<Vec<_>>();
     timeline.reverse();
-    let memories = body
+
+    let memories = input
         .memories
         .iter()
         .map(|m| sanitize_untrusted_external_text(&memory_note_line(m)))
         .collect::<Vec<_>>();
-    let (threads, _) = notes(body);
+
+    let empty_revs = HashMap::new();
+    let sense_block = SenseAssembler::assemble(
+        input.slots,
+        input.her,
+        &SenseAssembleRequest::full_epoch_head(input.now, &empty_revs),
+    );
+
+    let open_thread_lines: Vec<String> = input
+        .open_threads
+        .iter()
+        .filter_map(|t| {
+            let tid = t["thread_id"].as_str().unwrap_or("");
+            let summary = t["summary"].as_str().unwrap_or("").trim();
+            if summary.is_empty() {
+                None
+            } else {
+                Some(format!("{tid} {summary}").trim().to_string())
+            }
+        })
+        .collect();
+
+    let event_source_id = input
+        .event_id
+        .map(|id| format!("E{id}"))
+        .unwrap_or_default();
+
     let mut result = json!({
-        "now": body.at,
-        "event_id": body.source_id,
+        "now": input.now_label,
+        "event_id": event_source_id,
         "timeline": timeline,
         "memories": memories,
-        "preferences": body.preferences,
-        "open_threads": threads,
-        "situation": body.situation,
-        "audio_mood": body.audio_mood,
-        "asr_alt_hint": body.asr_alt_hint,
-        "his_state": body.his_state,
-        "today": body.today_slices,
-        "self_narrative": body.self_narrative.iter().filter(|n| n["personal"] == true).collect::<Vec<_>>(),
-        "his_utterance": body.user
+        "preferences": input.preferences,
+        "open_threads": open_thread_lines,
+        "senses": sense_block.lines(),
+        "his_utterance": input.utterance.text()
     });
-    if let Some(calculation) = &body.calculation {
-        result["calculation"] = json!(calculation);
-    }
-    if let Some(label) = input_label(&body.input_type) {
+    if let Some(label) = input_label(input.utterance.input_type_str()) {
         result["input_type"] = json!(label);
     }
-    if body.unsure && !body.user.is_empty() {
+    if input.unsure && !input.utterance.text().is_empty() {
         result["transcript_unsure"] = json!(true);
     }
-    let wakes: Vec<_> = body
+    let wakes: Vec<_> = input
         .open_threads
         .iter()
         .filter(|t| matches!(t["wake"].as_str(), Some("once" | "daily")))

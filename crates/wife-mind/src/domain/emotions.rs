@@ -1121,6 +1121,13 @@ mod somatic_tests {
         assert!(e.state.lock().heard_previews.is_empty());
     }
 
+    fn emotions_fx() -> &'static serde_json::Value {
+        static FX: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+        FX.get_or_init(|| {
+            serde_json::from_str(include_str!("../../tests/fixtures/emotions.json")).unwrap()
+        })
+    }
+
     #[test]
     fn test_mark_peak_writes_emotion_name_and_stage_absence_scaling() {
         let db = Arc::new(Database::open(":memory:").unwrap());

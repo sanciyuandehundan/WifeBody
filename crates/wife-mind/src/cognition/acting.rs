@@ -1,10 +1,60 @@
-use crate::cognition::snapshot::{notes, TurnContext};
-use crate::core_types::clock::render_timeline_line;
+use crate::core_types::clock::{render_timeline_line, TimelineItem};
 use crate::core_types::protocol::task_object;
+use crate::core_types::sanitize::sanitize_untrusted_external_text;
 use crate::storage::db::{Database, NewThought};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wife_core::character::Character;
 use wife_i18n::{HerLocale, Lang, LocaleContext, PromptKey};
+
+/// Execution mode for a registered tool in the unified 2-mode agency model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolMode {
+    /// Grounded synchronously into the live reply before speaking (e.g. calculate, weather, look_up).
+    SyncQuery,
+    /// Executed asynchronously after reply or during autonomous `her_life` ticks (e.g. her_pc, bilibili, her_world, addons).
+    AsyncErrand,
+}
+
+/// Self-owned tool description: either a localized built-in `PromptKey` or a sanitized runtime summary
+/// (for dynamic `her_world_*` or third-party Addon v2 tools).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolDescription {
+    Localized(PromptKey),
+    Summary(String),
+}
+
+impl ToolDescription {
+    pub fn render(&self, her: &HerLocale<'_>) -> String {
+        match self {
+            Self::Localized(key) => her.text(*key).into_string(),
+            Self::Summary(text) => sanitize_untrusted_external_text(text),
+        }
+    }
+}
+
+/// Generic tool metadata descriptor consumed uniformly by `acting` without hardcoded match-arm outages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub description: ToolDescription,
+    pub parameters: Value,
+    pub mode: ToolMode,
+    pub mutates: bool,
+}
+
+impl ToolDescriptor {
+    pub fn to_declared_json(&self, her: &HerLocale<'_>) -> Value {
+        json!({
+            "name": self.name,
+            "reads": !self.mutates,
+            "mode": self.mode,
+            "description": self.description.render(her),
+            "parameters": self.parameters,
+        })
+    }
+}
 
 pub struct ActRenderRequest<'a> {
     pub name: &'a str,
@@ -156,27 +206,108 @@ pub fn schema(declared: &[Value]) -> Value {
     json!({"type": "object", "anyOf": variants})
 }
 
-fn localized_tool_desc(her: &HerLocale<'_>, tool_name: &str) -> anyhow::Result<String> {
+fn localized_tool_desc(her: &HerLocale<'_>, tool_name: &str, declared: &Value) -> anyhow::Result<String> {
     let key = match tool_name {
-        "calculate" => PromptKey::ToolCalculate,
-        "look_up" => PromptKey::ToolLookUp,
-        "bilibili_feed" => PromptKey::SandboxToolsBiliFeedDesc,
-        "bilibili_search" => PromptKey::SandboxToolsBiliSearchDesc,
-        "bilibili_watch" => PromptKey::SandboxToolsBiliWatchDesc,
-        "weather" => PromptKey::ToolWeather,
-        "note_plan" => PromptKey::ToolNote,
-        "note_done" => PromptKey::ToolNoteDone,
-        "tell_him" => PromptKey::ToolTellHim,
-        "message_phone" => PromptKey::ToolMessagePhone,
-        "interest" => PromptKey::SandboxToolsInterestDesc,
-        "presence" => PromptKey::SandboxToolsPresenceDesc,
-        n if n.starts_with("pc_") => PromptKey::ToolHisPc,
-        n if n.starts_with("her_pc_") || n == "show_her_window" => PromptKey::ToolHerPc,
-        n if n.starts_with("her_box_") => PromptKey::ToolHerSandbox,
-        n if n.starts_with("game_") => PromptKey::ToolGame,
-        _ => anyhow::bail!("tool '{tool_name}' has no registered i18n PromptKey"),
+        "calculate" => Some(PromptKey::ToolCalculate),
+        "look_up" => Some(PromptKey::ToolLookUp),
+        "bilibili_feed" => Some(PromptKey::SandboxToolsBiliFeedDesc),
+        "bilibili_search" => Some(PromptKey::SandboxToolsBiliSearchDesc),
+        "bilibili_watch" => Some(PromptKey::SandboxToolsBiliWatchDesc),
+        "weather" => Some(PromptKey::ToolWeather),
+        "note_plan" => Some(PromptKey::ToolNote),
+        "note_done" => Some(PromptKey::ToolNoteDone),
+        "tell_him" => Some(PromptKey::ToolTellHim),
+        "message_phone" => Some(PromptKey::ToolMessagePhone),
+        "interest" => Some(PromptKey::SandboxToolsInterestDesc),
+        "presence" => Some(PromptKey::SandboxToolsPresenceDesc),
+        n if n.starts_with("pc_") => Some(PromptKey::ToolHisPc),
+        n if n.starts_with("her_pc_") || n == "show_her_window" => Some(PromptKey::ToolHerPc),
+        n if n.starts_with("her_box_") => Some(PromptKey::ToolHerSandbox),
+        n if n.starts_with("game_") => Some(PromptKey::ToolGame),
+        _ => None,
     };
-    Ok(her.text(key).into_string())
+    if let Some(k) = key {
+        return Ok(her.text(k).into_string());
+    }
+    if let Some(summary) = declared
+        .get("description")
+        .and_then(Value::as_str)
+        .map(sanitize_untrusted_external_text)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(summary);
+    }
+    anyhow::bail!("tool '{tool_name}' has neither a registered PromptKey nor a non-empty description")
+}
+
+/// Builds strict JSON Schema directly from generic `&[ToolDescriptor]` (built-ins, `her_world_*`, and addons).
+pub fn schema_for_descriptors(descriptors: &[ToolDescriptor]) -> Value {
+    let declared: Vec<Value> = descriptors
+        .iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "parameters": d.parameters,
+            })
+        })
+        .collect();
+    schema(&declared)
+}
+
+/// Projects generic `&[ToolDescriptor]` into prompt tool entries uniformly (zero hardcoded tool-name outages).
+pub fn tools_from_descriptors(her: &HerLocale<'_>, descriptors: &[ToolDescriptor]) -> Vec<Value> {
+    descriptors
+        .iter()
+        .filter(|d| !d.name.trim().is_empty())
+        .map(|d| {
+            let mut param_map = serde_json::Map::new();
+            if let Some(props) = d
+                .parameters
+                .get("properties")
+                .and_then(Value::as_object)
+            {
+                for (k, v) in props {
+                    let type_str = if let Some(arr) = v.get("enum").and_then(|e| e.as_array()) {
+                        let choices = arr
+                            .iter()
+                            .map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string()))
+                            .collect::<Vec<_>>()
+                            .join("|");
+                        format!("enum({choices})")
+                    } else {
+                        v.get("type").and_then(|x| x.as_str()).unwrap_or("string").to_string()
+                    };
+                    param_map.insert(k.clone(), Value::String(type_str));
+                }
+            }
+            let desc = d.description.render(her);
+            json!({
+                "action": d.name,
+                "mutates": d.mutates,
+                "mode": d.mode,
+                "description": desc,
+                "args": Value::Object(param_map),
+            })
+        })
+        .collect()
+}
+
+/// Validates and parses a single-step tool plan directly against generic `&[ToolDescriptor]`.
+pub fn parse_plan_for_descriptors(raw: &str, descriptors: &[ToolDescriptor]) -> Option<Value> {
+    let step = task_object(raw)?;
+    if !wife_infer::grammar::validate_against_schema(&step, &schema_for_descriptors(descriptors)) {
+        return None;
+    }
+    if step["action"].is_null() {
+        return Some(json!({"calls": [], "continue": false, "share": false}));
+    }
+    let name = step["action"].as_str()?;
+    let args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+    Some(json!({
+        "calls": [{"action": name, "args": args}],
+        "continue": step["continue"] == true,
+        "share": step["share"] == true
+    }))
 }
 
 pub fn tools_from(declared: &[Value]) -> anyhow::Result<Vec<Value>> {
@@ -208,7 +339,7 @@ pub fn tools_from_locale(her: &HerLocale<'_>, declared: &[Value]) -> anyhow::Res
                     param_map.insert(k.clone(), Value::String(type_str));
                 }
             }
-            let desc = localized_tool_desc(her, name)?;
+            let desc = localized_tool_desc(her, name, t)?;
             Ok(json!({
                 "action": name,
                 "mutates": !t.get("reads").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -371,9 +502,15 @@ pub fn render(req: &ActRenderRequest<'_>) -> String {
     out.join("\n")
 }
 
-pub fn moment(ctx: &TurnContext, since: f64) -> (Vec<String>, Vec<(String, Vec<String>)>) {
-    let mut lines = ctx
-        .timeline
+/// Builds recent timeline & note sections for tool planning directly from canonical
+/// `TimelineItem`s, open threads, and memory lines (zero `TurnContext` backdoor).
+pub fn moment_from_timeline(
+    timeline: &[TimelineItem],
+    open_threads: Vec<String>,
+    memories: Vec<String>,
+    since: f64,
+) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let mut lines = timeline
         .iter()
         .rev()
         .filter(|item| {
@@ -387,10 +524,12 @@ pub fn moment(ctx: &TurnContext, since: f64) -> (Vec<String>, Vec<(String, Vec<S
         .map(render_timeline_line)
         .collect::<Vec<_>>();
     lines.reverse();
-    let (todos, mems) = notes(ctx);
     (
         lines,
-        vec![("open_threads".into(), todos), ("memories".into(), mems)],
+        vec![
+            ("open_threads".into(), open_threads),
+            ("memories".into(), memories),
+        ],
     )
 }
 
@@ -542,5 +681,66 @@ mod plan_tests {
             let sys = system_prompt(&ctx.for_lang(lang), "TOOL_CATALOG");
             assert!(sys.contains("TOOL_CATALOG") && sys.contains("null") && sys.contains("args"), "{lang:?}");
         }
+    }
+
+    #[test]
+    fn generic_tool_descriptors_support_her_world_and_custom_addons_without_outage() {
+        let ctx = LocaleContext::new(Lang::Zh);
+        let her = ctx.her();
+        let descriptors = vec![
+            ToolDescriptor {
+                name: "calculate".into(),
+                description: ToolDescription::Localized(PromptKey::ToolCalculate),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"expression": {"type": "string", "minLength": 1}},
+                    "required": ["expression"],
+                    "additionalProperties": false
+                }),
+                mode: ToolMode::SyncQuery,
+                mutates: false,
+            },
+            ToolDescriptor {
+                name: "her_world_status".into(),
+                description: ToolDescription::Summary("Check her_world server status".into()),
+                parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                mode: ToolMode::AsyncErrand,
+                mutates: false,
+            },
+            ToolDescriptor {
+                name: "mc_wave".into(),
+                description: ToolDescription::Summary("Wave to player in companion world".into()),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"hand": {"type": "string", "enum": ["left", "right"]}},
+                    "required": ["hand"],
+                    "additionalProperties": false
+                }),
+                mode: ToolMode::AsyncErrand,
+                mutates: true,
+            },
+        ];
+
+        let rendered = tools_from_descriptors(&her, &descriptors);
+        assert_eq!(rendered.len(), 3);
+        let catalog = format_tool_catalog(&her, &rendered);
+        assert!(catalog.contains("her_world_status"));
+        assert!(catalog.contains("mc_wave"));
+        assert!(catalog.contains("calculate"));
+
+        let parsed = parse_plan_for_descriptors(
+            &json!({"action": "mc_wave", "args": {"hand": "right"}, "share": true}).to_string(),
+            &descriptors,
+        )
+        .unwrap();
+        assert_eq!(parsed["calls"][0]["action"], "mc_wave");
+        assert_eq!(parsed["share"], true);
+
+        let parsed_world = parse_plan_for_descriptors(
+            &json!({"action": "her_world_status"}).to_string(),
+            &descriptors,
+        )
+        .unwrap();
+        assert_eq!(parsed_world["calls"][0]["action"], "her_world_status");
     }
 }

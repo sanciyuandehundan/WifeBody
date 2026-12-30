@@ -16,7 +16,7 @@ use super::Memory;
 
 pub(super) struct CompiledHotIndex {
     snapshot: HotIndexSnapshot,
-    db_revision: (i64, i64, u64),
+    db_revision: (i64, u64),
     episode_tokens: Vec<HashSet<String>>,
     episode_vecs: Vec<Option<Vec<f32>>>,
     thread_tokens: Vec<HashSet<String>>,
@@ -29,7 +29,7 @@ pub(super) struct CompiledHotIndex {
 impl CompiledHotIndex {
     fn compile(
         snapshot: HotIndexSnapshot,
-        db_revision: (i64, i64, u64),
+        db_revision: (i64, u64),
         episode_vecs: Vec<Option<Vec<f32>>>,
         anchor_vecs: Vec<Option<Vec<f32>>>,
         attitude_vecs: Vec<Option<Vec<f32>>>,
@@ -313,8 +313,6 @@ impl Memory {
                 core_attitudes,
                 core_profiles,
             };
-            let payload = serde_json::to_string(&snapshot)?;
-            tx_db.save_hot_index(character_epoch, when, &payload)?;
 
             let db_revision = tx_db.hot_index_revision();
             let compiled = Arc::new(CompiledHotIndex::compile(
@@ -329,87 +327,15 @@ impl Memory {
         })
     }
 
-    /// Strict hot-index invalidation: serialized under `in_transaction` (`memory_write -> conn`,
-    /// clearing persisted DB FIRST, then clearing RAM cache) so a concurrent cold loader can never
-    /// resurrect a pre-invalidation snapshot.
+    /// Strict in-RAM hot-index invalidation (zero SQLite hot-index table or triggers).
     pub fn invalidate_hot_index(&self, _next_character_epoch: u64) {
-        let _ = self.db.in_transaction(|tx_db| {
-            let _ = tx_db.clear_hot_index();
-            *self.hot_index.write() = None;
-            Ok(())
-        });
-    }
-
-    /// Read-only cold warm-up from persisted `memory_hot_index` when `character_epoch` matches.
-    /// Executes within a single read-only `conn` acquisition, sampling `pre_rev` before reading
-    /// and verifying `pre_rev == post_rev` before installing into RAM to eliminate TOCTOU races.
-    pub fn load_persisted_hot_index(&self, character_epoch: u64) -> Result<Option<HotIndexSnapshot>> {
-        self.db.load_hot_index_consistent(
-            character_epoch,
-            |payload_json| {
-                let snapshot: HotIndexSnapshot = serde_json::from_str(payload_json)
-                    .map_err(|e| anyhow::anyhow!("corrupt memory_hot_index payload_json: {e}"))?;
-                if snapshot.character_epoch != character_epoch {
-                    return Ok(None);
-                }
-                let mut mem_ids: Vec<i64> = Vec::with_capacity(
-                    snapshot.salient_episodes.len() + snapshot.emotional_anchors.len(),
-                );
-                for ep in &snapshot.salient_episodes {
-                    mem_ids.push(ep.id);
-                }
-                for anc in &snapshot.emotional_anchors {
-                    mem_ids.push(anc.memory_id);
-                }
-                let att_ids: Vec<i64> = snapshot.core_attitudes.iter().map(|a| a.id).collect();
-                Ok(Some((snapshot, mem_ids, att_ids)))
-            },
-            |pre_rev, snapshot, mem_blobs, att_blobs| {
-                let mem_vecs: HashMap<i64, Vec<f32>> = mem_blobs
-                    .into_iter()
-                    .filter_map(|(id, blob)| {
-                        let v = blob_to_f32(&blob).and_then(|raw| normalize_unit_vec(&raw))?;
-                        Some((id, v))
-                    })
-                    .collect();
-                let att_map: HashMap<i64, Vec<f32>> = att_blobs
-                    .into_iter()
-                    .filter_map(|(id, blob)| {
-                        let v = blob_to_f32(&blob).and_then(|raw| normalize_unit_vec(&raw))?;
-                        Some((id, v))
-                    })
-                    .collect();
-                let ep_vecs: Vec<Option<Vec<f32>>> = snapshot
-                    .salient_episodes
-                    .iter()
-                    .map(|e| mem_vecs.get(&e.id).cloned())
-                    .collect();
-                let anc_vecs: Vec<Option<Vec<f32>>> = snapshot
-                    .emotional_anchors
-                    .iter()
-                    .map(|a| mem_vecs.get(&a.memory_id).cloned())
-                    .collect();
-                let att_vecs: Vec<Option<Vec<f32>>> = snapshot
-                    .core_attitudes
-                    .iter()
-                    .map(|a| att_map.get(&a.id).cloned())
-                    .collect();
-                let compiled = Arc::new(CompiledHotIndex::compile(
-                    snapshot.clone(),
-                    pre_rev,
-                    ep_vecs,
-                    anc_vecs,
-                    att_vecs,
-                ));
-                *self.hot_index.write() = Some(compiled);
-            },
-        )
+        *self.hot_index.write() = None;
     }
 
     /// Deterministic, strictly read-only, sub-millisecond speculative hot recall for `arch8a`
     /// speculative prefill:
-    /// - Zero DB write locks and zero side effects.
-    /// - Verifies both `character_epoch` AND live DB mutation revision `(data_version, hot_revision, gen)`.
+    /// - Strictly in-RAM (ZERO SQLite `memory_hot_index` table, ZERO DB write locks, ZERO triggers).
+    /// - Verifies both `character_epoch` AND live `(data_version, hot_generation)` stamp.
     /// - Returns `epoch_matched = false` with empty results on any character epoch or DB mutation invalidation.
     pub fn speculative_hot_recall(
         &self,
@@ -425,62 +351,26 @@ impl Memory {
         }
 
         let live_rev = self.db.hot_index_revision();
-        let (compiled_opt, cache_hit) = {
+        let compiled = {
             let guard = self.hot_index.read();
             match guard.as_ref() {
                 Some(c)
                     if c.snapshot.character_epoch == req.character_epoch
                         && c.db_revision == live_rev =>
                 {
-                    (Some(Arc::clone(c)), true)
+                    Arc::clone(c)
                 }
-                _ => (None, false),
-            }
-        };
-
-        let compiled = match compiled_opt {
-            Some(c) => c,
-            None => {
-                match self.load_persisted_hot_index(req.character_epoch) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        return SpeculativeHotRecallResult {
-                            character_epoch: req.character_epoch,
-                            epoch_matched: false,
-                            cache_hit: false,
-                            ..Default::default()
-                        };
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "corrupt persisted memory_hot_index");
-                        return SpeculativeHotRecallResult {
-                            character_epoch: req.character_epoch,
-                            epoch_matched: false,
-                            cache_hit: false,
-                            ..Default::default()
-                        };
-                    }
-                }
-                let post_rev = self.db.hot_index_revision();
-                let guard = self.hot_index.read();
-                match guard.as_ref() {
-                    Some(c)
-                        if c.snapshot.character_epoch == req.character_epoch
-                            && c.db_revision == post_rev =>
-                    {
-                        Arc::clone(c)
-                    }
-                    _ => {
-                        return SpeculativeHotRecallResult {
-                            character_epoch: req.character_epoch,
-                            epoch_matched: false,
-                            cache_hit: false,
-                            ..Default::default()
-                        };
-                    }
+                _ => {
+                    return SpeculativeHotRecallResult {
+                        character_epoch: req.character_epoch,
+                        epoch_matched: false,
+                        cache_hit: false,
+                        ..Default::default()
+                    };
                 }
             }
         };
+        let cache_hit = true;
 
         let q_trimmed = req.query_text.trim();
         let q_tokens = if q_trimmed.is_empty() {

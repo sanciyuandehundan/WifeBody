@@ -1,7 +1,9 @@
 use crate::core_types::capability::{CapabilityId, CapabilitySet, ClosedChannel};
 use crate::core_types::emotion_constants::FeelingId;
+use crate::core_types::provenance::TrustLevel;
 use crate::core_types::spec::MindSpec;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use wife_i18n::{HerLocale, PromptKey, PromptText};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -273,14 +275,92 @@ pub enum SleepVoiceMode {
     Story,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExternalSourceKind {
-    Addon,
-    HerActivity,
-    DueThread,
-    Calc,
-    Superseded,
+/// Maximum bounded transient events retained in `SenseSlotId::AddonEvents`.
+pub const MAX_ADDON_EVENTS_RING: usize = 8;
+/// Maximum bounded action receipts retained in `SenseSlotId::AddonActionReceipts`.
+pub const MAX_ADDON_RECEIPTS_RING: usize = 8;
+/// Default short TTL (seconds) for transient addon events.
+pub const DEFAULT_ADDON_EVENT_TTL_SECS: f64 = 60.0;
+/// Default TTL (seconds) for addon action receipts.
+pub const DEFAULT_ADDON_RECEIPT_TTL_SECS: f64 = 180.0;
+
+/// Persistent per-addon state entry stored in `SenseSlotId::AddonState`.
+/// Disconnecting one addon removes ONLY its own key without clobbering other addons.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddonStateEntry {
+    pub addon_id: String,
+    pub summary: String,
+    #[serde(default)]
+    pub abilities: Vec<String>,
+    pub updated_at: f64,
+    #[serde(default)]
+    pub ttl_secs: Option<f64>,
+    #[serde(default)]
+    pub trust: TrustLevel,
+}
+
+impl AddonStateEntry {
+    pub fn is_valid(&self, now: f64) -> bool {
+        if self.summary.trim().is_empty() || !now.is_finite() || !self.updated_at.is_finite() {
+            return false;
+        }
+        match self.ttl_secs {
+            None => true,
+            Some(ttl) if ttl.is_finite() && ttl > 0.0 => {
+                now >= self.updated_at && (now - self.updated_at) <= ttl
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+/// Bounded transient event item stored in `SenseSlotId::AddonEvents`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddonEventItem {
+    pub addon_id: String,
+    pub kind: String,
+    pub text: String,
+    pub at: f64,
+    pub ttl_secs: f64,
+    #[serde(default)]
+    pub trust: TrustLevel,
+}
+
+impl AddonEventItem {
+    pub fn is_valid(&self, now: f64) -> bool {
+        !self.text.trim().is_empty()
+            && now.is_finite()
+            && self.at.is_finite()
+            && self.ttl_secs.is_finite()
+            && self.ttl_secs > 0.0
+            && now >= self.at
+            && (now - self.at) <= self.ttl_secs
+    }
+}
+
+/// Bounded action receipt item stored in `SenseSlotId::AddonActionReceipts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddonActionReceipt {
+    pub addon_id: String,
+    pub action: String,
+    pub ok: bool,
+    pub summary: String,
+    pub at: f64,
+    pub ttl_secs: f64,
+    #[serde(default)]
+    pub trust: TrustLevel,
+}
+
+impl AddonActionReceipt {
+    pub fn is_valid(&self, now: f64) -> bool {
+        !self.summary.trim().is_empty()
+            && now.is_finite()
+            && self.at.is_finite()
+            && self.ttl_secs.is_finite()
+            && self.ttl_secs > 0.0
+            && now >= self.at
+            && (now - self.at) <= self.ttl_secs
+    }
 }
 
 /// Structured cross-modal spatiotemporal observation cue rendered strictly via `HerLocale`
@@ -484,10 +564,30 @@ pub enum SlotValue {
     BackAfter {
         secs: u32,
     },
-    ExternalContext {
-        source: ExternalSourceKind,
-        content: String,
+    HerActivity {
+        summary: String,
     },
+    DueThread {
+        summary: String,
+    },
+    TimeAnchor {
+        anchor: String,
+    },
+    ProactiveTrigger {
+        reason: String,
+    },
+    VisualObservation {
+        description: String,
+    },
+    Calculation {
+        result: String,
+    },
+    SupersededFact {
+        summary: String,
+    },
+    AddonState(BTreeMap<String, AddonStateEntry>),
+    AddonEvents(Vec<AddonEventItem>),
+    AddonActionReceipts(Vec<AddonActionReceipt>),
 }
 
 pub fn quantize_steps(steps: u32) -> u32 {
@@ -833,15 +933,95 @@ pub fn render_slot_value(her: &HerLocale<'_>, value: &SlotValue) -> PromptText {
         }
         SlotValue::InterruptedUnsaid { words } => her.fmt_slot_interrupted_unsaid(words),
         SlotValue::BackAfter { secs } => render_back_after(her, *secs),
-        SlotValue::ExternalContext { source, content } => {
-            let k = match source {
-                ExternalSourceKind::Addon => PromptKey::ExternalAddon,
-                ExternalSourceKind::HerActivity => PromptKey::ExternalHerActivity,
-                ExternalSourceKind::DueThread => PromptKey::ExternalDueThread,
-                ExternalSourceKind::Calc => PromptKey::ExternalCalc,
-                ExternalSourceKind::Superseded => PromptKey::ExternalSuperseded,
-            };
-            her.fmt_slot_external_context(content, her.text(k).as_str())
+        SlotValue::HerActivity { summary } => her.fmt_slot_her_activity(summary),
+        SlotValue::DueThread { summary } => her.fmt_slot_due_thread(summary),
+        SlotValue::TimeAnchor { anchor } => her.fmt_slot_time_anchor(anchor),
+        SlotValue::ProactiveTrigger { reason } => her.fmt_slot_proactive_trigger(reason),
+        SlotValue::VisualObservation { description } => {
+            her.fmt_slot_visual_observation(description)
+        }
+        SlotValue::Calculation { result } => her.fmt_slot_calculation(result),
+        SlotValue::SupersededFact { summary } => her.fmt_slot_superseded_fact(summary),
+        SlotValue::AddonState(map) => {
+            let sep = her.text(PromptKey::DetailListSep);
+            let joined = map
+                .values()
+                .filter(|e| !e.summary.trim().is_empty())
+                .map(|e| format!("[{}] {}", e.addon_id, e.summary.trim()))
+                .collect::<Vec<_>>()
+                .join(sep.as_str());
+            her.fmt_slot_addon_state(&joined)
+        }
+        SlotValue::AddonEvents(items) => {
+            let sep = her.text(PromptKey::DetailListSep);
+            let joined = items
+                .iter()
+                .filter(|e| !e.text.trim().is_empty())
+                .map(|e| format!("[{}] {}", e.addon_id, e.text.trim()))
+                .collect::<Vec<_>>()
+                .join(sep.as_str());
+            her.fmt_slot_addon_events(&joined)
+        }
+        SlotValue::AddonActionReceipts(items) => {
+            let sep = her.text(PromptKey::DetailListSep);
+            let joined = items
+                .iter()
+                .filter(|e| !e.summary.trim().is_empty())
+                .map(|e| format!("[{}:{}] {}", e.addon_id, e.action, e.summary.trim()))
+                .collect::<Vec<_>>()
+                .join(sep.as_str());
+            her.fmt_slot_addon_action_receipts(&joined)
+        }
+    }
+}
+
+fn render_slot_value_at(her: &HerLocale<'_>, value: &SlotValue, now: f64) -> Option<String> {
+    match value {
+        SlotValue::AddonState(map) => {
+            let sep = her.text(PromptKey::DetailListSep);
+            let joined = map
+                .values()
+                .filter(|e| e.is_valid(now))
+                .map(|e| format!("[{}] {}", e.addon_id, e.summary.trim()))
+                .collect::<Vec<_>>()
+                .join(sep.as_str());
+            if joined.is_empty() {
+                None
+            } else {
+                Some(her.fmt_slot_addon_state(&joined).into_string())
+            }
+        }
+        SlotValue::AddonEvents(items) => {
+            let sep = her.text(PromptKey::DetailListSep);
+            let joined = items
+                .iter()
+                .filter(|e| e.is_valid(now))
+                .map(|e| format!("[{}] {}", e.addon_id, e.text.trim()))
+                .collect::<Vec<_>>()
+                .join(sep.as_str());
+            if joined.is_empty() {
+                None
+            } else {
+                Some(her.fmt_slot_addon_events(&joined).into_string())
+            }
+        }
+        SlotValue::AddonActionReceipts(items) => {
+            let sep = her.text(PromptKey::DetailListSep);
+            let joined = items
+                .iter()
+                .filter(|e| e.is_valid(now))
+                .map(|e| format!("[{}:{}] {}", e.addon_id, e.action, e.summary.trim()))
+                .collect::<Vec<_>>()
+                .join(sep.as_str());
+            if joined.is_empty() {
+                None
+            } else {
+                Some(her.fmt_slot_addon_action_receipts(&joined).into_string())
+            }
+        }
+        other => {
+            let text = render_slot_value(her, other).into_string();
+            (!text.is_empty()).then_some(text)
         }
     }
 }
@@ -885,7 +1065,7 @@ pub enum SenseDomain {
     Proprioception,
 }
 
-/// Canonical 47-slot identifier in fixed compile-time `SENSE_LIST` order.
+/// Canonical 56-slot identifier in fixed compile-time `SENSE_LIST` order.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -935,12 +1115,21 @@ pub enum SenseSlotId {
     SleepCompanion = 42,
     InterruptedUnsaid = 43,
     BackAfter = 44,
-    ExternalContext = 45,
-    GameWorldTrend = 46,
+    HerActivity = 45,
+    DueThread = 46,
+    TimeAnchor = 47,
+    ProactiveTrigger = 48,
+    VisualObservation = 49,
+    Calculation = 50,
+    SupersededFact = 51,
+    AddonState = 52,
+    AddonEvents = 53,
+    AddonActionReceipts = 54,
+    GameWorldTrend = 55,
 }
 
 impl SenseSlotId {
-    pub const COUNT: usize = 47;
+    pub const COUNT: usize = 56;
 
     pub const fn index(self) -> usize {
         self as usize
@@ -997,7 +1186,16 @@ impl SenseSlotId {
             Self::SleepCompanion => "sleep_companion",
             Self::InterruptedUnsaid => "interrupted_unsaid",
             Self::BackAfter => "back_after",
-            Self::ExternalContext => "external_context",
+            Self::HerActivity => "her_activity",
+            Self::DueThread => "due_thread",
+            Self::TimeAnchor => "time_anchor",
+            Self::ProactiveTrigger => "proactive_trigger",
+            Self::VisualObservation => "visual_observation",
+            Self::Calculation => "calculation",
+            Self::SupersededFact => "superseded_fact",
+            Self::AddonState => "addon_state",
+            Self::AddonEvents => "addon_events",
+            Self::AddonActionReceipts => "addon_action_receipts",
             Self::GameWorldTrend => "game_world_trend",
         }
     }
@@ -1116,7 +1314,7 @@ const fn suppressed_spec(mut spec: SenseSlotSpec, parent: SenseSlotId) -> SenseS
     spec
 }
 
-/// Single fixed canonical ordering of all 47 sense slots.
+/// Single fixed canonical ordering of all 56 sense slots.
 /// `SenseAssembler` iterates strictly over `SENSE_LIST` with zero per-slot branches.
 pub const SENSE_LIST: [SenseSlotSpec; SenseSlotId::COUNT] = [
     slot_spec(
@@ -1471,11 +1669,74 @@ pub const SENSE_LIST: [SenseSlotSpec; SenseSlotId::COUNT] = [
         SlotTtl::Seconds(90.0),
     ),
     slot_spec(
-        SenseSlotId::ExternalContext,
-        SenseDomain::GameWorld,
+        SenseSlotId::HerActivity,
+        SenseDomain::Proprioception,
         None,
         RefreshMode::Event,
         SlotTtl::Seconds(900.0),
+    ),
+    essential_spec(slot_spec(
+        SenseSlotId::DueThread,
+        SenseDomain::Proprioception,
+        None,
+        RefreshMode::Event,
+        SlotTtl::Seconds(300.0),
+    )),
+    essential_spec(slot_spec(
+        SenseSlotId::TimeAnchor,
+        SenseDomain::DesktopOs,
+        None,
+        RefreshMode::Hybrid,
+        SlotTtl::Seconds(600.0),
+    )),
+    essential_spec(slot_spec(
+        SenseSlotId::ProactiveTrigger,
+        SenseDomain::Proprioception,
+        None,
+        RefreshMode::Event,
+        SlotTtl::Seconds(120.0),
+    )),
+    slot_spec(
+        SenseSlotId::VisualObservation,
+        SenseDomain::Screen,
+        Some(CapabilityId::ScreenVision),
+        RefreshMode::Event,
+        SlotTtl::Seconds(120.0),
+    ),
+    essential_spec(slot_spec(
+        SenseSlotId::Calculation,
+        SenseDomain::Proprioception,
+        None,
+        RefreshMode::Event,
+        SlotTtl::Seconds(120.0),
+    )),
+    slot_spec(
+        SenseSlotId::SupersededFact,
+        SenseDomain::Proprioception,
+        None,
+        RefreshMode::Event,
+        SlotTtl::Seconds(300.0),
+    ),
+    slot_spec(
+        SenseSlotId::AddonState,
+        SenseDomain::GameWorld,
+        None,
+        RefreshMode::Hybrid,
+        SlotTtl::Persistent,
+    ),
+    slot_spec(
+        SenseSlotId::AddonEvents,
+        SenseDomain::GameWorld,
+        None,
+        RefreshMode::Event,
+        SlotTtl::Seconds(90.0),
+    ),
+    slot_spec(
+        SenseSlotId::AddonActionReceipts,
+        SenseDomain::GameWorld,
+        None,
+        RefreshMode::Event,
+        SlotTtl::Seconds(180.0),
     ),
     slot_spec(
         SenseSlotId::GameWorldTrend,
@@ -1514,6 +1775,17 @@ pub fn render_sense_payload(her: &HerLocale<'_>, payload: &SensePayload) -> Opti
             (!text.is_empty()).then_some(text)
         }
         SensePayload::GateOpen => None,
+    }
+}
+
+pub fn render_sense_payload_at(
+    her: &HerLocale<'_>,
+    payload: &SensePayload,
+    now: f64,
+) -> Option<String> {
+    match payload {
+        SensePayload::Value(v) => render_slot_value_at(her, v, now),
+        other => render_sense_payload(her, other),
     }
 }
 
@@ -1678,7 +1950,7 @@ impl SenseSlot {
         if query.mode == RenderMode::Delta && self.revision <= query.last_emitted_rev {
             return None;
         }
-        let text = render_sense_payload(her, self.payload.as_ref()?)?;
+        let text = render_sense_payload_at(her, self.payload.as_ref()?, query.now)?;
         Some(RenderedSlot {
             text,
             revision: self.revision,
@@ -1879,6 +2151,113 @@ impl SenseSlotStore {
         }
     }
 
+    /// Upserts persistent state for one addon inside `SenseSlotId::AddonState` without touching
+    /// any other addon's entry, and prunes expired addon entries cleanly.
+    pub fn upsert_addon_state(&mut self, mut entry: AddonStateEntry, now: f64) -> Option<u64> {
+        if entry.addon_id.trim().is_empty() || entry.summary.trim().is_empty() || !now.is_finite() {
+            return None;
+        }
+        // External addons can never claim OwnerDirect trust.
+        if entry.trust == TrustLevel::OwnerDirect {
+            entry.trust = TrustLevel::UntrustedExternal;
+        }
+        entry.updated_at = now;
+        let mut map = match &self.slots[SenseSlotId::AddonState.index()].payload {
+            Some(SensePayload::Value(SlotValue::AddonState(existing))) => existing.clone(),
+            _ => BTreeMap::new(),
+        };
+        map.retain(|_, v| v.is_valid(now));
+        map.insert(entry.addon_id.clone(), entry);
+        self.set_payload(
+            SenseSlotId::AddonState,
+            SensePayload::Value(SlotValue::AddonState(map)),
+            now,
+        )
+    }
+
+    /// Removes ONLY `addon_id` from `SenseSlotId::AddonState` on disconnect (zero cross-addon wipe).
+    pub fn remove_addon_state(&mut self, addon_id: &str, now: f64) -> Option<u64> {
+        let mut map = match &self.slots[SenseSlotId::AddonState.index()].payload {
+            Some(SensePayload::Value(SlotValue::AddonState(existing))) => existing.clone(),
+            _ => return None,
+        };
+        let removed = map.remove(addon_id).is_some();
+        map.retain(|_, v| v.is_valid(now));
+        if !removed && map.is_empty() {
+            return None;
+        }
+        if map.is_empty() {
+            self.clear_payload(SenseSlotId::AddonState);
+            return Some(self.slots[SenseSlotId::AddonState.index()].revision);
+        }
+        self.set_payload(
+            SenseSlotId::AddonState,
+            SensePayload::Value(SlotValue::AddonState(map)),
+            now,
+        )
+    }
+
+    /// Appends a transient addon event into the bounded `SenseSlotId::AddonEvents` ring.
+    pub fn push_addon_event(&mut self, mut event: AddonEventItem, now: f64) -> Option<u64> {
+        if event.addon_id.trim().is_empty() || event.text.trim().is_empty() || !now.is_finite() {
+            return None;
+        }
+        if event.trust == TrustLevel::OwnerDirect {
+            event.trust = TrustLevel::UntrustedExternal;
+        }
+        if !event.ttl_secs.is_finite() || event.ttl_secs <= 0.0 {
+            event.ttl_secs = DEFAULT_ADDON_EVENT_TTL_SECS;
+        }
+        event.at = now;
+        let mut ring = match &self.slots[SenseSlotId::AddonEvents.index()].payload {
+            Some(SensePayload::Value(SlotValue::AddonEvents(existing))) => existing.clone(),
+            _ => Vec::new(),
+        };
+        ring.retain(|e| e.is_valid(now));
+        ring.push(event);
+        if ring.len() > MAX_ADDON_EVENTS_RING {
+            let trim = ring.len() - MAX_ADDON_EVENTS_RING;
+            ring.drain(..trim);
+        }
+        self.set_payload(
+            SenseSlotId::AddonEvents,
+            SensePayload::Value(SlotValue::AddonEvents(ring)),
+            now,
+        )
+    }
+
+    /// Appends an action receipt into the bounded `SenseSlotId::AddonActionReceipts` ring.
+    pub fn push_addon_receipt(&mut self, mut receipt: AddonActionReceipt, now: f64) -> Option<u64> {
+        if receipt.addon_id.trim().is_empty()
+            || receipt.summary.trim().is_empty()
+            || !now.is_finite()
+        {
+            return None;
+        }
+        if receipt.trust == TrustLevel::OwnerDirect {
+            receipt.trust = TrustLevel::UntrustedExternal;
+        }
+        if !receipt.ttl_secs.is_finite() || receipt.ttl_secs <= 0.0 {
+            receipt.ttl_secs = DEFAULT_ADDON_RECEIPT_TTL_SECS;
+        }
+        receipt.at = now;
+        let mut ring = match &self.slots[SenseSlotId::AddonActionReceipts.index()].payload {
+            Some(SensePayload::Value(SlotValue::AddonActionReceipts(existing))) => existing.clone(),
+            _ => Vec::new(),
+        };
+        ring.retain(|r| r.is_valid(now));
+        ring.push(receipt);
+        if ring.len() > MAX_ADDON_RECEIPTS_RING {
+            let trim = ring.len() - MAX_ADDON_RECEIPTS_RING;
+            ring.drain(..trim);
+        }
+        self.set_payload(
+            SenseSlotId::AddonActionReceipts,
+            SensePayload::Value(SlotValue::AddonActionReceipts(ring)),
+            now,
+        )
+    }
+
     pub fn render_slot(
         &self,
         id: SenseSlotId,
@@ -1896,8 +2275,12 @@ mod tests {
     use wife_i18n::{Lang, LocaleContext};
 
     #[test]
-    fn sense_list_has_47_canonical_slots_with_5_anti_hallucination_and_42_empty() {
-        assert_eq!(SENSE_LIST.len(), 47);
+    fn sense_list_has_56_canonical_slots_with_5_anti_hallucination_and_51_empty() {
+        assert_eq!(SENSE_LIST.len(), 56);
+        assert_eq!(
+            SenseSlotId::AudioExposureLoud.spec().gate,
+            Some(CapabilityId::HealthSleep)
+        );
         let mut anti_ids = Vec::new();
         let mut empty_count = 0usize;
         for (idx, spec) in SENSE_LIST.iter().enumerate() {
@@ -1918,7 +2301,111 @@ mod tests {
                 SenseSlotId::PcControlGate,
             ]
         );
-        assert_eq!(empty_count, 42);
+        assert_eq!(empty_count, 51);
+    }
+
+    #[test]
+    fn orthogonal_addon_slots_never_clobber_each_other_and_enforce_ttl_and_trust() {
+        let mut store = SenseSlotStore::new();
+        let ctx = LocaleContext::new(Lang::Zh);
+        let her = ctx.her();
+
+        store
+            .upsert_addon_state(
+                AddonStateEntry {
+                    addon_id: "addon-a".into(),
+                    summary: "village night".into(),
+                    abilities: vec!["follow".into()],
+                    updated_at: 100.0,
+                    ttl_secs: Some(300.0),
+                    trust: TrustLevel::OwnerDirect,
+                },
+                100.0,
+            )
+            .unwrap();
+        store
+            .upsert_addon_state(
+                AddonStateEntry {
+                    addon_id: "addon-b".into(),
+                    summary: "vr room".into(),
+                    abilities: vec![],
+                    updated_at: 100.0,
+                    ttl_secs: None,
+                    trust: TrustLevel::AppFact,
+                },
+                100.0,
+            )
+            .unwrap();
+        store
+            .push_addon_event(
+                AddonEventItem {
+                    addon_id: "addon-a".into(),
+                    kind: "combat".into(),
+                    text: "skeleton spotted".into(),
+                    at: 100.0,
+                    ttl_secs: 30.0,
+                    trust: TrustLevel::AppFact,
+                },
+                100.0,
+            )
+            .unwrap();
+        store
+            .push_addon_receipt(
+                AddonActionReceipt {
+                    addon_id: "addon-a".into(),
+                    action: "wave".into(),
+                    ok: true,
+                    summary: "waved hand".into(),
+                    at: 100.0,
+                    ttl_secs: 120.0,
+                    trust: TrustLevel::AppFact,
+                },
+                100.0,
+            )
+            .unwrap();
+
+        // OwnerDirect request on addon state is clamped to UntrustedExternal.
+        let Some(SensePayload::Value(SlotValue::AddonState(map))) =
+            &store.slot(SenseSlotId::AddonState).payload
+        else {
+            panic!("expected AddonState map");
+        };
+        assert_eq!(map["addon-a"].trust, TrustLevel::UntrustedExternal);
+        assert_eq!(map["addon-b"].trust, TrustLevel::AppFact);
+
+        // Disconnecting addon-a leaves addon-b untouched.
+        store.remove_addon_state("addon-a", 105.0);
+        let q_live = SlotRenderQuery {
+            now: 110.0,
+            mode: RenderMode::FullEpochHead,
+            last_emitted_rev: 0,
+        };
+        let state_text = store
+            .render_slot(SenseSlotId::AddonState, &her, &q_live)
+            .unwrap()
+            .text;
+        assert!(state_text.contains("vr room"));
+        assert!(!state_text.contains("village night"));
+
+        // Transient event expires after 30s while receipt stays alive up to 120s.
+        assert!(store
+            .render_slot(SenseSlotId::AddonEvents, &her, &q_live)
+            .unwrap()
+            .text
+            .contains("skeleton spotted"));
+        let q_after_event = SlotRenderQuery {
+            now: 150.0,
+            mode: RenderMode::FullEpochHead,
+            last_emitted_rev: 0,
+        };
+        assert!(store
+            .render_slot(SenseSlotId::AddonEvents, &her, &q_after_event)
+            .is_none());
+        assert!(store
+            .render_slot(SenseSlotId::AddonActionReceipts, &her, &q_after_event)
+            .unwrap()
+            .text
+            .contains("waved hand"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Typed events, thoughts, unsaid, presence, and timeline repository methods on `Database`.
 
 use super::{now_secs, Database, DELIVERED_WORDS, OWNER_WORDS};
+use crate::core_types::provenance::{DeliveredSelfReply, VerifiedOwnerUtterance};
 use rusqlite::{params, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -184,6 +185,23 @@ impl Database {
         .flatten()
         .filter_map(Result::ok)
         .collect()
+    }
+
+    /// Compile-time sealed write boundary for verified owner utterances (Desktop or paired/voiceprint Mobile).
+    /// Third-party `AddonInteraction` and external senses are compile-time impossible to pass here.
+    pub fn record_owner_utterance(
+        &self,
+        utterance: &VerifiedOwnerUtterance,
+    ) -> anyhow::Result<(i64, bool)> {
+        let meta = utterance.to_event_meta();
+        let msg_id = utterance.msg_id().unwrap_or("");
+        self.add_message_once(msg_id, utterance.text(), utterance.at(), meta)
+    }
+
+    /// Compile-time sealed write boundary for her actually delivered reply text (post-barge-in truncation).
+    pub fn record_delivered_reply(&self, reply: &DeliveredSelfReply) -> anyhow::Result<i64> {
+        let meta = reply.to_event_meta();
+        self.add_event("self", reply.delivered_text(), "self", Some(reply.at()), meta)
     }
 
     pub fn add_event(

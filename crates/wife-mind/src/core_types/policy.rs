@@ -1,7 +1,14 @@
 //! Raw requirement text stays with the brain; the host enforces validated settings and hardware limits.
 
+use crate::core_types::capability::{CapabilitySet, RuntimeHardwareState};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tokio::sync::watch;
+use wife_core::config::WifeConfig;
 use wife_core::privacy::REDACTED;
+use wife_i18n::Lang;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -653,14 +660,6 @@ impl PreferencePolicy {
         p
     }
 
-    /// Load active requirements directly from a `PreferenceStore` (such as SQLite `Database`) and compile into a `PreferencePolicy`.
-    pub fn from_db(db: &impl PreferenceStore) -> Self {
-        let rows = db.active_preferences_list();
-        let mut p = Self::default();
-        p.merge(&rows);
-        p
-    }
-
     /// Whether `hour` (0..24) falls within the configured DND range (supports overnight wrap).
     pub fn is_dnd_at(&self, hour: u8) -> bool {
         let Some((start, end)) = self.dnd_range else {
@@ -765,6 +764,378 @@ fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &st
     }
     out.push_str(&haystack[copied..]);
     out
+}
+
+/// Hardware / desktop master ceilings loaded directly from canonical `WifeConfig` keys.
+/// Zero renamed key translations; every boolean master switch caps the effective runtime policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareMasterPolicy {
+    pub sees_screen: bool,
+    pub screen_text_enabled: bool,
+    pub system_audio_enabled: bool,
+    pub system_audio_focus_only: bool,
+    pub microphone_enabled: bool,
+    pub voiceprint_check: bool,
+    pub camera: bool,
+    pub heart_rate: bool,
+    pub health_sleep: bool,
+    pub motion_activity: bool,
+    pub device_state: bool,
+    pub location_enabled: bool,
+    pub her_life_enabled: bool,
+    pub her_pc: bool,
+    pub his_pc_control: bool,
+    pub her_sandbox_install: bool,
+    pub addons_acting_allowed: bool,
+    pub phone_messages_enabled: bool,
+    pub window_title_redacted: bool,
+    pub reply_subtitles: bool,
+    pub voice_subtitles: bool,
+    pub voice_confirm_before_send: bool,
+    pub backchannels_enabled: bool,
+    pub mic_recordings_enabled: bool,
+    pub doll_carrier: bool,
+    pub mobile_enabled: bool,
+    pub asr_language: String,
+    pub disabled_addons: Vec<String>,
+    pub ui_language: Lang,
+}
+
+impl Default for HardwareMasterPolicy {
+    fn default() -> Self {
+        Self {
+            sees_screen: true,
+            screen_text_enabled: true,
+            system_audio_enabled: true,
+            system_audio_focus_only: false,
+            microphone_enabled: true,
+            voiceprint_check: true,
+            camera: true,
+            heart_rate: true,
+            health_sleep: true,
+            motion_activity: true,
+            device_state: true,
+            location_enabled: true,
+            her_life_enabled: true,
+            her_pc: true,
+            his_pc_control: true,
+            her_sandbox_install: true,
+            addons_acting_allowed: true,
+            phone_messages_enabled: true,
+            window_title_redacted: false,
+            reply_subtitles: true,
+            voice_subtitles: true,
+            voice_confirm_before_send: false,
+            backchannels_enabled: true,
+            mic_recordings_enabled: true,
+            doll_carrier: false,
+            mobile_enabled: true,
+            asr_language: "auto".to_string(),
+            disabled_addons: Vec::new(),
+            ui_language: Lang::En,
+        }
+    }
+}
+
+impl HardwareMasterPolicy {
+    /// Builds `HardwareMasterPolicy` directly from canonical `WifeConfig` keys (zero key aliasing).
+    pub fn from_config(cfg: &WifeConfig) -> Self {
+        let asr_raw = cfg.get_str("asr_language").trim().to_ascii_lowercase();
+        let asr_language = match asr_raw.as_str() {
+            "zh" | "ja" | "en" | "auto" => asr_raw,
+            _ => "auto".to_string(),
+        };
+        Self {
+            sees_screen: cfg.get_bool("sees_screen", true),
+            screen_text_enabled: cfg.get_bool("screen_text_enabled", true),
+            system_audio_enabled: cfg.get_bool("system_audio_enabled", true),
+            system_audio_focus_only: cfg.get_bool("system_audio_focus_only", false),
+            microphone_enabled: cfg.get_bool("microphone_enabled", true),
+            voiceprint_check: cfg.get_bool("voiceprint_check", true),
+            camera: cfg.get_bool("camera", true),
+            heart_rate: cfg.get_bool("heart_rate", true),
+            health_sleep: cfg.get_bool("health_sleep", true),
+            motion_activity: cfg.get_bool("motion_activity", true),
+            device_state: cfg.get_bool("device_state", true),
+            location_enabled: cfg.get_bool("location_enabled", true),
+            her_life_enabled: cfg.get_bool("her_life_enabled", true),
+            her_pc: cfg.get_bool("her_pc", true),
+            his_pc_control: cfg.get_bool("his_pc_control", true),
+            her_sandbox_install: cfg.get_bool("her_sandbox_install", true),
+            addons_acting_allowed: cfg.get_bool("addons_acting_allowed", true),
+            phone_messages_enabled: cfg.get_bool("phone_messages_enabled", true),
+            window_title_redacted: cfg.get_bool("window_title_redacted", false),
+            reply_subtitles: cfg.get_bool("reply_subtitles", true),
+            voice_subtitles: cfg.get_bool("voice_subtitles", true),
+            voice_confirm_before_send: cfg.get_bool("voice_confirm_before_send", false),
+            backchannels_enabled: cfg.get_bool("backchannels_enabled", true),
+            mic_recordings_enabled: cfg.get_bool("mic_recordings_enabled", true),
+            doll_carrier: cfg.get_bool("doll_carrier", false),
+            mobile_enabled: cfg.get_bool("mobile_enabled", true),
+            asr_language,
+            disabled_addons: cfg.get_string_list("disabled_addons"),
+            ui_language: cfg.ui_language(),
+        }
+    }
+}
+
+/// Confirmed per-character owner preference overrides loaded once on session start and pushed on edit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterPolicyOverrides {
+    pub rows: Vec<PreferenceRow>,
+}
+
+impl CharacterPolicyOverrides {
+    pub fn from_rows(rows: Vec<PreferenceRow>) -> Self {
+        Self { rows }
+    }
+
+    pub fn from_store(store: &impl PreferenceStore) -> Self {
+        Self {
+            rows: store.active_preferences_list(),
+        }
+    }
+}
+
+/// Immutable folded runtime policy snapshot published by `PolicyAuthority`.
+/// Hardware ceilings ALWAYS win over permissive character overrides; privacy tightenings combine monotonically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectivePolicy {
+    pub version: u64,
+    pub hardware: HardwareMasterPolicy,
+    pub preferences: PreferencePolicy,
+}
+
+impl Default for EffectivePolicy {
+    fn default() -> Self {
+        Self::fold(
+            1,
+            HardwareMasterPolicy::default(),
+            &CharacterPolicyOverrides::default(),
+        )
+    }
+}
+
+impl EffectivePolicy {
+    /// Pure deterministic fold: `HardwareMasterPolicy` + `CharacterPolicyOverrides` -> immutable `EffectivePolicy`.
+    pub fn fold(
+        version: u64,
+        hardware: HardwareMasterPolicy,
+        overrides: &CharacterPolicyOverrides,
+    ) -> Self {
+        let mut p = PreferencePolicy::from_requirements(&overrides.rows);
+
+        // Hardware master ceilings cap permissive preferences (hardware OFF always wins).
+        p.sees_screen = p.sees_screen && hardware.sees_screen;
+        p.screen_text_enabled = p.screen_text_enabled && hardware.screen_text_enabled && p.sees_screen;
+        p.ambient_audio_enabled = p.ambient_audio_enabled && hardware.system_audio_enabled;
+        p.mic_enabled = p.mic_enabled && hardware.microphone_enabled;
+        p.camera_enabled = p.camera_enabled && hardware.camera;
+        p.heart_rate_enabled = p.heart_rate_enabled && hardware.heart_rate;
+        p.health_sleep_enabled = p.health_sleep_enabled && hardware.health_sleep;
+        p.motion_activity_enabled = p.motion_activity_enabled && hardware.motion_activity;
+        p.device_state_enabled = p.device_state_enabled && hardware.device_state;
+        p.location_enabled = p.location_enabled && hardware.location_enabled;
+        p.her_life_enabled = p.her_life_enabled && hardware.her_life_enabled;
+        p.her_pc_enabled = p.her_pc_enabled && hardware.her_pc;
+        p.his_pc_control_allowed = p.his_pc_control_allowed && hardware.his_pc_control;
+        p.her_sandbox_install_allowed =
+            p.her_sandbox_install_allowed && hardware.her_sandbox_install;
+        p.addons_acting_allowed = p.addons_acting_allowed && hardware.addons_acting_allowed;
+        p.phone_messages_enabled = p.phone_messages_enabled && hardware.phone_messages_enabled;
+        p.reply_subtitles = p.reply_subtitles && hardware.reply_subtitles;
+        p.voice_subtitles = p.voice_subtitles && hardware.voice_subtitles;
+        p.backchannels_enabled = p.backchannels_enabled && hardware.backchannels_enabled;
+        p.mic_recordings_enabled = p.mic_recordings_enabled && hardware.mic_recordings_enabled;
+
+        // Privacy tightenings combine monotonically (strictest setting wins).
+        p.window_title_redacted = p.window_title_redacted || hardware.window_title_redacted;
+        p.voice_confirm_before_send =
+            p.voice_confirm_before_send || hardware.voice_confirm_before_send;
+        p.system_audio_focus_only = p.system_audio_focus_only || hardware.system_audio_focus_only;
+        p.voiceprint_check = p.voiceprint_check || hardware.voiceprint_check;
+
+        // Explicit doll carrier switch: enabled if hardware master enables it OR confirmed override enables it.
+        p.doll_carrier = p.doll_carrier || hardware.doll_carrier;
+
+        // ASR language: preference override wins if non-"auto", else hardware default.
+        if p.asr_language == "auto" && hardware.asr_language != "auto" {
+            p.asr_language = hardware.asr_language.clone();
+        }
+
+        // Union disabled addons without duplicates.
+        for addon in &hardware.disabled_addons {
+            let trimmed = addon.trim();
+            if !trimmed.is_empty()
+                && !p
+                    .disabled_addons
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(trimmed))
+            {
+                p.disabled_addons.push(trimmed.to_string());
+            }
+        }
+
+        Self {
+            version,
+            hardware,
+            preferences: p,
+        }
+    }
+
+    pub fn to_capability_set(&self, hw: &RuntimeHardwareState) -> CapabilitySet {
+        CapabilitySet::from_policy(&self.preferences, hw)
+    }
+
+    /// Canonical map of sensory & action gates broadcast to UI, mobile peers, and Addon v2 clients.
+    /// Always includes `"addons_acting_allowed"` per Addon Wire Protocol v2.
+    pub fn to_sensory_gates_map(&self) -> BTreeMap<String, bool> {
+        let p = &self.preferences;
+        let mut gates = BTreeMap::new();
+        gates.insert("addons_acting_allowed".to_string(), p.addons_acting_allowed);
+        gates.insert("ambient_audio".to_string(), p.ambient_audio_enabled);
+        gates.insert("camera".to_string(), p.camera_enabled);
+        gates.insert("device_state".to_string(), p.device_state_enabled);
+        gates.insert("doll_carrier".to_string(), p.doll_carrier);
+        gates.insert("health_sleep".to_string(), p.health_sleep_enabled);
+        gates.insert("heart_rate".to_string(), p.heart_rate_enabled);
+        gates.insert("her_life".to_string(), p.her_life_enabled);
+        gates.insert("her_pc".to_string(), p.her_pc_enabled);
+        gates.insert("her_sandbox_install".to_string(), p.her_sandbox_install_allowed);
+        gates.insert("his_pc_control".to_string(), p.his_pc_control_allowed);
+        gates.insert("location".to_string(), p.location_enabled);
+        gates.insert("mic".to_string(), p.mic_enabled);
+        gates.insert("mic_recordings".to_string(), p.mic_recordings_enabled);
+        gates.insert("mobile".to_string(), self.hardware.mobile_enabled);
+        gates.insert("motion_activity".to_string(), p.motion_activity_enabled);
+        gates.insert("phone_messages".to_string(), p.phone_messages_enabled);
+        gates.insert("screen".to_string(), p.sees_screen);
+        gates.insert("screen_text".to_string(), p.screen_text_enabled);
+        gates
+    }
+
+    /// JSON projection of `to_sensory_gates_map()` for Addon Wire Protocol v2 (`ready`, `health`,
+    /// and `sensory_gates` change events).
+    pub fn to_sensory_gates_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for (k, v) in self.to_sensory_gates_map() {
+            map.insert(k, serde_json::Value::Bool(v));
+        }
+        serde_json::Value::Object(map)
+    }
+
+    pub fn is_addon_disabled(&self, addon_id: &str) -> bool {
+        self.preferences
+            .disabled_addons
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(addon_id.trim()))
+    }
+
+    pub fn allows_proactive(&self, user_state: &str, hour: u8) -> bool {
+        self.preferences.allows_proactive(user_state, hour)
+    }
+
+    pub fn allows_reply_voice(&self, input_is_text: bool) -> bool {
+        self.preferences.allows_reply_voice(input_is_text)
+    }
+
+    pub fn blocks_window(&self, process: &str, title: &str) -> bool {
+        self.preferences.blocks_window(process, title)
+    }
+
+    pub fn redact_screen_text(&self, text: &str) -> String {
+        self.preferences.redact_screen_text(text)
+    }
+
+    pub fn redact_window_title(&self, title: &str) -> String {
+        self.preferences.redact_window_title(title)
+    }
+}
+
+struct PolicyAuthorityState {
+    version: u64,
+    hardware: HardwareMasterPolicy,
+    overrides: CharacterPolicyOverrides,
+}
+
+/// Single authoritative runtime policy publisher backed by `tokio::sync::watch`.
+/// Every subsystem reads `snapshot() -> Arc<EffectivePolicy>` in O(1) or subscribes via `subscribe()`.
+pub struct PolicyAuthority {
+    state: RwLock<PolicyAuthorityState>,
+    tx: watch::Sender<Arc<EffectivePolicy>>,
+}
+
+impl Default for PolicyAuthority {
+    fn default() -> Self {
+        Self::new(
+            HardwareMasterPolicy::default(),
+            CharacterPolicyOverrides::default(),
+        )
+    }
+}
+
+impl PolicyAuthority {
+    pub fn new(hardware: HardwareMasterPolicy, overrides: CharacterPolicyOverrides) -> Self {
+        let initial = Arc::new(EffectivePolicy::fold(1, hardware.clone(), &overrides));
+        let (tx, _rx) = watch::channel(initial);
+        Self {
+            state: RwLock::new(PolicyAuthorityState {
+                version: 1,
+                hardware,
+                overrides,
+            }),
+            tx,
+        }
+    }
+
+    pub fn from_config(cfg: &WifeConfig, overrides: CharacterPolicyOverrides) -> Self {
+        Self::new(HardwareMasterPolicy::from_config(cfg), overrides)
+    }
+
+    pub fn snapshot(&self) -> Arc<EffectivePolicy> {
+        Arc::clone(&self.tx.borrow())
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Arc<EffectivePolicy>> {
+        self.tx.subscribe()
+    }
+
+    pub fn update_hardware(&self, hardware: HardwareMasterPolicy) -> Arc<EffectivePolicy> {
+        let mut st = self.state.write();
+        st.version = st.version.saturating_add(1);
+        st.hardware = hardware;
+        let next = Arc::new(EffectivePolicy::fold(
+            st.version,
+            st.hardware.clone(),
+            &st.overrides,
+        ));
+        let _ = self.tx.send(Arc::clone(&next));
+        next
+    }
+
+    pub fn update_from_config(&self, cfg: &WifeConfig) -> Arc<EffectivePolicy> {
+        self.update_hardware(HardwareMasterPolicy::from_config(cfg))
+    }
+
+    pub fn update_overrides(&self, overrides: CharacterPolicyOverrides) -> Arc<EffectivePolicy> {
+        let mut st = self.state.write();
+        st.version = st.version.saturating_add(1);
+        st.overrides = overrides;
+        let next = Arc::new(EffectivePolicy::fold(
+            st.version,
+            st.hardware.clone(),
+            &st.overrides,
+        ));
+        let _ = self.tx.send(Arc::clone(&next));
+        next
+    }
+
+    pub fn reload_overrides_from_store(
+        &self,
+        store: &impl PreferenceStore,
+    ) -> Arc<EffectivePolicy> {
+        self.update_overrides(CharacterPolicyOverrides::from_store(store))
+    }
 }
 
 #[cfg(test)]
@@ -903,5 +1274,56 @@ mod tests {
         assert!(policy.blocks_window("other.exe", "Doc-42"));
         policy.sees_screen = false;
         assert!(policy.blocks_window("other.exe", "B"));
+    }
+
+    #[test]
+    fn policy_authority_folds_hardware_ceilings_and_broadcasts_sensory_gates() {
+        let mut hw = HardwareMasterPolicy::default();
+        hw.camera = false;
+        hw.addons_acting_allowed = false;
+        hw.window_title_redacted = true;
+        hw.asr_language = "ja".to_string();
+        hw.disabled_addons = vec!["alpha-addon".to_string()];
+
+        let overrides = CharacterPolicyOverrides::from_rows(vec![row(
+            1,
+            json!({
+                "camera_enabled": true,
+                "addons_acting_allowed": true,
+                "his_pc_control_allowed": false,
+                "window_title_redacted": false
+            }),
+        )]);
+        let auth = PolicyAuthority::new(hw.clone(), overrides);
+        let rx = auth.subscribe();
+        let snap = auth.snapshot();
+        assert_eq!(snap.version, 1);
+        assert!(!snap.preferences.camera_enabled, "hardware ceiling must win");
+        assert!(!snap.preferences.addons_acting_allowed);
+        assert!(!snap.preferences.his_pc_control_allowed);
+        assert!(snap.preferences.window_title_redacted, "privacy tightening must win");
+        assert_eq!(snap.preferences.asr_language, "ja");
+        assert!(snap.is_addon_disabled("ALPHA-ADDON"));
+
+        let gates = snap.to_sensory_gates_json();
+        assert_eq!(gates["addons_acting_allowed"], false);
+        assert_eq!(gates["camera"], false);
+        assert_eq!(gates["his_pc_control"], false);
+
+        // Updating hardware bumps version and updates watch subscribers immediately.
+        let mut hw2 = hw;
+        hw2.addons_acting_allowed = true;
+        let next = auth.update_hardware(hw2);
+        assert_eq!(next.version, 2);
+        assert!(next.preferences.addons_acting_allowed);
+        assert_eq!(rx.borrow().version, 2);
+        assert_eq!(rx.borrow().to_sensory_gates_json()["addons_acting_allowed"], true);
+
+        let caps = next.to_capability_set(&RuntimeHardwareState {
+            game_addon_active: true,
+            ..Default::default()
+        });
+        assert!(caps.is_enabled(crate::core_types::capability::CapabilityId::GameAddon));
+        assert!(!caps.is_enabled(crate::core_types::capability::CapabilityId::Camera));
     }
 }

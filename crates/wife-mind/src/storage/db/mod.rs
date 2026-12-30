@@ -21,8 +21,9 @@ pub use memory_repo::{
     EmotionPeakDecayParams, ExistingMemoryQuery, ExistingMemorySnapshot, HabituatedDupQuery,
     MemoryAssociationRow, MemoryBackfillRow, MemoryEditSnapshot, MemoryEditUpdate,
     MemoryHabituatedUpdate, MemoryInsertRow, MemoryLinkCandidateRow, MemoryLinkWrite,
-    MemoryMergeUpdate, MemoryReviseTx, MemorySupersedeSnapshot, ProfileMemoryCursor, RecallDbRow,
-    ReconsolidationDbStats, ReconsolidationDbUpdate, SurpriseRetentionUpdate,
+    MemoryMergeUpdate, MemoryMetricsRow, MemoryReviseTx, MemorySupersedeSnapshot,
+    ProfileMemoryCursor, RecallDbRow, ReconsolidationDbStats, ReconsolidationDbUpdate,
+    SurpriseRetentionUpdate,
 };
 pub use profile_repo::{
     ActivePreferenceSummary, NarrativeWindowQuery, NewUserUnderstanding, ProfileOp,
@@ -91,33 +92,21 @@ CREATE TABLE IF NOT EXISTS memories(
     entities TEXT NOT NULL DEFAULT '[]', trigger_cues TEXT NOT NULL DEFAULT '',
     salience_boost REAL NOT NULL DEFAULT 0.0, recall_count INTEGER NOT NULL DEFAULT 0,
     last_recalled_at REAL, surprise_score REAL NOT NULL DEFAULT 0.0,
-    retention_factor REAL NOT NULL DEFAULT 1.0);
+    retention_factor REAL NOT NULL DEFAULT 1.0,
+    strength REAL NOT NULL DEFAULT 1.0);
 CREATE INDEX IF NOT EXISTS memories_source ON memories(source_event_id);
 CREATE INDEX IF NOT EXISTS memories_valid ON memories(valid_until, updated_at);
-CREATE TABLE IF NOT EXISTS memory_links(
+CREATE TABLE IF NOT EXISTS memory_edges(
     src_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
     dst_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-    weight REAL NOT NULL,
+    edge_kind TEXT NOT NULL DEFAULT 'link',
     rel_type TEXT NOT NULL DEFAULT 'related',
-    created_at REAL NOT NULL, PRIMARY KEY(src_id, dst_id));
-CREATE INDEX IF NOT EXISTS memory_links_dst ON memory_links(dst_id);
-CREATE TABLE IF NOT EXISTS memory_associations(
-    src_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
-    dst_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
     weight REAL NOT NULL,
     co_recall_count INTEGER NOT NULL DEFAULT 1,
     updated_at REAL NOT NULL,
-    PRIMARY KEY(src_id, dst_id));
-CREATE INDEX IF NOT EXISTS memory_associations_dst ON memory_associations(dst_id);
-CREATE INDEX IF NOT EXISTS memory_associations_src_weight ON memory_associations(src_id, weight DESC);
-CREATE TABLE IF NOT EXISTS surprise_state(
-    scope_key TEXT PRIMARY KEY,
-    momentum REAL NOT NULL DEFAULT 0.0,
-    ema_embedding BLOB,
-    ema_emotion_peak REAL NOT NULL DEFAULT 0.0,
-    ema_valence REAL NOT NULL DEFAULT 0.0,
-    sample_count INTEGER NOT NULL DEFAULT 0,
-    updated_at REAL NOT NULL);
+    PRIMARY KEY(src_id, dst_id, edge_kind));
+CREATE INDEX IF NOT EXISTS memory_edges_dst ON memory_edges(dst_id, edge_kind);
+CREATE INDEX IF NOT EXISTS memory_edges_src_kind_weight ON memory_edges(src_id, edge_kind, weight DESC);
 CREATE TABLE IF NOT EXISTS lived_attitudes(
     id INTEGER PRIMARY KEY,
     target TEXT NOT NULL,
@@ -131,6 +120,11 @@ CREATE TABLE IF NOT EXISTS lived_attitudes(
     embedding BLOB,
     scope TEXT NOT NULL DEFAULT 'daily',
     surprise_momentum REAL NOT NULL DEFAULT 0.0,
+    is_scope_tracker INTEGER NOT NULL DEFAULT 0,
+    ema_embedding BLOB,
+    ema_emotion_peak REAL NOT NULL DEFAULT 0.0,
+    ema_valence REAL NOT NULL DEFAULT 0.0,
+    sample_count INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS lived_attitudes_key ON lived_attitudes(target_key);
@@ -226,6 +220,97 @@ fn ensure_column(
     Ok(())
 }
 
+fn table_exists_conn(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+        [table],
+        |r| r.get::<_, i64>(0),
+    )
+    .is_ok()
+}
+
+fn migrate_legacy_tables(conn: &Connection) -> rusqlite::Result<()> {
+    // 1. Drop obsolete persisted memory_hot_index table and all legacy hot_index_* invalidation triggers.
+    let triggers: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'hot_index_%'",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        rows
+    };
+    for trig in triggers {
+        let quoted = trig.replace('"', "\"\"");
+        let _ = conn.execute(&format!("DROP TRIGGER IF EXISTS \"{quoted}\""), []);
+    }
+    let _ = conn.execute("DROP TABLE IF EXISTS memory_hot_index", []);
+
+    // 2. Consolidate legacy memory_links & memory_associations into unified memory_edges.
+    if table_exists_conn(conn, "memory_links") {
+        let _ = ensure_column(conn, "memory_links", "rel_type", "TEXT NOT NULL DEFAULT 'related'");
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_edges(src_id, dst_id, edge_kind, rel_type, weight, co_recall_count, updated_at) \
+             SELECT src_id, dst_id, 'link', COALESCE(rel_type, 'related'), weight, 1, created_at FROM memory_links",
+            [],
+        )?;
+        conn.execute("DROP TABLE memory_links", [])?;
+    }
+    if table_exists_conn(conn, "memory_associations") {
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_edges(src_id, dst_id, edge_kind, rel_type, weight, co_recall_count, updated_at) \
+             SELECT src_id, dst_id, 'assoc', 'co_recall', weight, co_recall_count, updated_at FROM memory_associations",
+            [],
+        )?;
+        conn.execute("DROP TABLE memory_associations", [])?;
+    }
+
+    // 3. Migrate legacy kv['memory_strength'] JSON map into native memories.strength column.
+    if let Some(raw_strength) = conn
+        .query_row("SELECT value FROM kv WHERE key='memory_strength'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, f64>>(&raw_strength) {
+            for (k, val) in map {
+                if let Ok(mid) = k.parse::<i64>() {
+                    if val.is_finite() {
+                        let clamped = val.clamp(1.0, 16.0);
+                        let _ = conn.execute(
+                            "UPDATE memories SET strength = MAX(strength, ?1) WHERE id = ?2",
+                            params![clamped, mid],
+                        );
+                    }
+                }
+            }
+        }
+        let _ = conn.execute("DELETE FROM kv WHERE key='memory_strength'", []);
+    }
+
+    // 4. Fold legacy surprise_state rows into lived_attitudes (is_scope_tracker = 1) and drop surprise_state.
+    if table_exists_conn(conn, "surprise_state") {
+        conn.execute(
+            "INSERT OR IGNORE INTO lived_attitudes(\
+                target, target_key, exposure_count, arousal_intensity, valence_bias, \
+                dominant_emotion, attitude_summary, source_event_ids, embedding, scope, \
+                surprise_momentum, is_scope_tracker, ema_embedding, ema_emotion_peak, \
+                ema_valence, sample_count, created_at, updated_at) \
+             SELECT scope_key, '__scope__:' || scope_key, MAX(sample_count, 1), 0.0, ema_valence, \
+                '', '', '[]', NULL, scope_key, momentum, 1, ema_embedding, ema_emotion_peak, \
+                ema_valence, sample_count, updated_at, updated_at \
+             FROM surprise_state",
+            [],
+        )?;
+        conn.execute("DROP TABLE surprise_state", [])?;
+    }
+
+    // 5. Remove dead legacy KV keys.
+    let _ = conn.execute("DELETE FROM kv WHERE key='recent_replacements'", []);
+    Ok(())
+}
+
 pub type ChangedCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -249,6 +334,7 @@ pub struct Database {
     tx_notify: Mutex<TxNotifyState>,
     pub(crate) memory_write: ReentrantMutex<()>,
     tx_savepoint_seq: AtomicU64,
+    hot_generation: AtomicU64,
 }
 
 impl KvStore for Database {
@@ -296,9 +382,19 @@ impl Database {
         ensure_column(&conn, "memories", "last_recalled_at", "REAL")?;
         ensure_column(&conn, "memories", "surprise_score", "REAL NOT NULL DEFAULT 0.0")?;
         ensure_column(&conn, "memories", "retention_factor", "REAL NOT NULL DEFAULT 1.0")?;
-        ensure_column(&conn, "memory_links", "rel_type", "TEXT NOT NULL DEFAULT 'related'")?;
+        ensure_column(&conn, "memories", "strength", "REAL NOT NULL DEFAULT 1.0")?;
         ensure_column(&conn, "lived_attitudes", "scope", "TEXT NOT NULL DEFAULT 'daily'")?;
         ensure_column(&conn, "lived_attitudes", "surprise_momentum", "REAL NOT NULL DEFAULT 0.0")?;
+        ensure_column(&conn, "lived_attitudes", "is_scope_tracker", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "lived_attitudes", "ema_embedding", "BLOB")?;
+        ensure_column(&conn, "lived_attitudes", "ema_emotion_peak", "REAL NOT NULL DEFAULT 0.0")?;
+        ensure_column(&conn, "lived_attitudes", "ema_valence", "REAL NOT NULL DEFAULT 0.0")?;
+        ensure_column(&conn, "lived_attitudes", "sample_count", "INTEGER NOT NULL DEFAULT 0")?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS lived_attitudes_scope ON lived_attitudes(is_scope_tracker, scope, updated_at DESC)",
+            [],
+        )?;
+        migrate_legacy_tables(&conn)?;
         conn.execute_batch(MEMORY_REVISIONS)?;
 
         Ok(Self {
@@ -310,6 +406,7 @@ impl Database {
             tx_notify: Mutex::new(TxNotifyState::default()),
             memory_write: ReentrantMutex::new(()),
             tx_savepoint_seq: AtomicU64::new(1),
+            hot_generation: AtomicU64::new(1),
         })
     }
 
@@ -335,6 +432,7 @@ impl Database {
     }
 
     pub fn notify_changed(&self) {
+        self.bump_hot_generation();
         {
             let mut state = self.tx_notify.lock();
             if state.owner == Some(std::thread::current().id()) {
@@ -345,6 +443,38 @@ impl Database {
             }
         }
         self.fire_changed_now();
+    }
+
+    /// Monotonically bumps the in-RAM hot-index generation counter (zero SQLite triggers).
+    pub(super) fn bump_hot_generation(&self) {
+        self.hot_generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Lightweight `(data_version, hot_generation)` stamp for pure in-RAM `HotIndex` coherence.
+    pub fn hot_index_revision(&self) -> (i64, u64) {
+        let external: i64 = self
+            .conn
+            .lock()
+            .query_row("PRAGMA main.data_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        (external, self.hot_generation.load(Ordering::Acquire))
+    }
+
+    pub fn table_exists(&self, table: &str) -> bool {
+        let guard = self.conn.lock();
+        table_exists_conn(&guard, table)
+    }
+
+    pub fn trigger_count_with_prefix(&self, prefix: &str) -> i64 {
+        let pattern = format!("{prefix}%");
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE ?1",
+                [pattern],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
     }
 
     fn fire_changed_now(&self) {
@@ -379,12 +509,23 @@ impl Database {
             tx_notify: Mutex::new(TxNotifyState::default()),
             memory_write: ReentrantMutex::new(()),
             tx_savepoint_seq: AtomicU64::new(1),
+            hot_generation: AtomicU64::new(1),
         })
     }
 
-    /// Temporary visibility kept during Stage 2 caller migration; becomes private once all
-    /// consumers switch to the typed `storage::db` repository methods.
-    pub fn with_conn<F, R>(&self, f: F) -> R
+    /// Restricted to `storage::db` (and unit tests inside `wife-mind`) so raw SQL is
+    /// compiler-impossible everywhere outside the typed repository layer.
+    #[cfg(not(test))]
+    pub(super) fn with_conn<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&Connection) -> R,
+    {
+        let guard = self.conn.lock();
+        f(&guard)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_conn<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&Connection) -> R,
     {
@@ -504,7 +645,21 @@ impl Database {
         Ok(out)
     }
 
-    pub fn execute(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> anyhow::Result<i64> {
+    #[cfg(not(test))]
+    pub(super) fn execute(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> anyhow::Result<i64> {
+        let row_id = {
+            let guard = self.conn.lock();
+            guard.execute(sql, params)?;
+            guard.last_insert_rowid()
+        };
+        if !sql.contains(" INTO kv") {
+            self.notify_changed();
+        }
+        Ok(row_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> anyhow::Result<i64> {
         let row_id = {
             let guard = self.conn.lock();
             guard.execute(sql, params)?;

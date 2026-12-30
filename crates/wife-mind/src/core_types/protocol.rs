@@ -7,7 +7,7 @@ pub use wife_infer::RUNAWAY_MAX_TOKENS;
 pub const GO_ON: &str = "go_on";
 
 /// Temporary per-turn signals produced by Listen. Permanent requirements only write via Settings.
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TurnSignals {
     pub quiet: bool,
     pub resume_voice: bool,

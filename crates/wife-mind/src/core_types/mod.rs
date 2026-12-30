@@ -5,6 +5,7 @@ pub mod continuous;
 pub mod emotion_constants;
 pub mod policy;
 pub mod protocol;
+pub mod provenance;
 pub mod sanitize;
 pub mod slots;
 pub mod spec;

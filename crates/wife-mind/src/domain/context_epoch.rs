@@ -1,5 +1,5 @@
 use crate::core_types::protocol::{task_object, RUNAWAY_MAX_CHARS};
-use crate::core_types::slots::{SenseSlotId, SlotId};
+use crate::core_types::slots::SenseSlotId;
 use crate::core_types::spec::MindSpec;
 use crate::storage::db::{CommitEpisodicArchiveRow, Database};
 use serde::{Deserialize, Serialize};
@@ -146,7 +146,6 @@ pub struct ContextEpochState {
     pub tier: ContextTier,
     pub episodic_bridge: String,
     pub turns: Vec<HistoryTurn>,
-    pub emitted_slot_revisions: Vec<u64>,
     #[serde(default)]
     pub emitted_sense_revisions: Vec<u64>,
     pub injected_memory_ids: HashSet<i64>,
@@ -172,7 +171,6 @@ impl ContextEpochState {
             tier,
             episodic_bridge: String::new(),
             turns: Vec::new(),
-            emitted_slot_revisions: vec![0; SlotId::ALL.len()],
             emitted_sense_revisions: vec![0; SenseSlotId::COUNT],
             injected_memory_ids: HashSet::new(),
             pending_archive: None,
@@ -322,7 +320,6 @@ impl ContextEpochState {
         self.set_tier_for_n_ctx(n_ctx);
         if !self.session.is_empty() && self.session != trimmed {
             self.epoch_id = self.epoch_id.saturating_add(1);
-            self.emitted_slot_revisions.fill(0);
             self.emitted_sense_revisions.fill(0);
             self.needs_full_snapshot = true;
         }
@@ -486,7 +483,6 @@ impl ContextEpochState {
 
     fn perform_bump_reset(&mut self, reason: EpochBumpReason) {
         self.epoch_id = self.epoch_id.saturating_add(1);
-        self.emitted_slot_revisions.fill(0);
         self.emitted_sense_revisions.fill(0);
         self.injected_memory_ids = self.turns.iter()
             .flat_map(|t| t.memory_ids.iter().copied()).collect();
@@ -494,21 +490,12 @@ impl ContextEpochState {
         self.last_bump_reason = Some(reason);
     }
 
-    pub fn last_emitted_rev(&self, slot: SlotId) -> u64 {
-        self.emitted_slot_revisions
-            .get(slot as usize)
-            .copied()
-            .unwrap_or(0)
+    pub fn last_emitted_rev(&self, slot: SenseSlotId) -> u64 {
+        self.last_emitted_sense_rev(slot)
     }
 
-    pub fn record_emitted_rev(&mut self, slot: SlotId, rev: u64) {
-        let idx = slot as usize;
-        if idx >= self.emitted_slot_revisions.len() {
-            self.emitted_slot_revisions.resize(idx + 1, 0);
-        }
-        if rev > self.emitted_slot_revisions[idx] {
-            self.emitted_slot_revisions[idx] = rev;
-        }
+    pub fn record_emitted_rev(&mut self, slot: SenseSlotId, rev: u64) {
+        self.record_emitted_sense_rev(slot, rev);
     }
 
     pub fn last_emitted_sense_rev(&self, slot: SenseSlotId) -> u64 {
@@ -526,6 +513,18 @@ impl ContextEpochState {
         if rev > self.emitted_sense_revisions[idx] {
             self.emitted_sense_revisions[idx] = rev;
         }
+    }
+
+    /// Snapshot map of last emitted `SenseSlotId` revisions for `InputAssembler`.
+    pub fn emitted_sense_revisions_map(&self) -> std::collections::HashMap<SenseSlotId, u64> {
+        let mut map = std::collections::HashMap::new();
+        for spec in crate::core_types::slots::SENSE_LIST {
+            let rev = self.last_emitted_sense_rev(spec.id);
+            if rev > 0 {
+                map.insert(spec.id, rev);
+            }
+        }
+        map
     }
 
     pub fn mark_memories_injected(&mut self, ids: &[i64]) {
@@ -560,7 +559,6 @@ impl ContextEpochState {
             .map_err(|e| anyhow::anyhow!("corrupt context_epoch_state in DB: {e}"))?;
         s.tier = tier;
         // Sensor revisions are process-local. Never compare them across hub lifetimes.
-        s.emitted_slot_revisions = vec![0; SlotId::ALL.len()];
         s.emitted_sense_revisions = vec![0; SenseSlotId::COUNT];
         s.needs_full_snapshot = true;
         s.try_commit_epoch_bump(true, 0);
@@ -648,7 +646,7 @@ mod tests {
         st.append_turn(mk_turn(5, 940.0, vec![105], 3_000, false));
         st.append_turn(mk_turn(6, 960.0, vec![106], 3_000, false));
         st.append_turn(mk_turn(7, 980.0, vec![107], 3_000, false));
-        st.record_emitted_rev(SlotId::FgWindow, 5);
+        st.record_emitted_rev(SenseSlotId::FgWindow, 5);
 
         let total = st.current_prefix_tokens(500, 100);
         assert!(st.should_prepare_archive(total));
@@ -689,7 +687,7 @@ mod tests {
         assert_eq!(st.turns.len(), 5);
         assert_eq!(st.turns[0].event_id, Some(3));
         assert!(st.needs_full_snapshot);
-        assert_eq!(st.last_emitted_rev(SlotId::FgWindow), 0);
+        assert_eq!(st.last_emitted_rev(SenseSlotId::FgWindow), 0);
         // Slid-out memory 101 is immediately recallable again in L5.
         assert_eq!(st.injected_memory_ids, HashSet::from([103, 104, 105, 106, 107]));
         assert_eq!(st.filter_uninjected_memory_ids(&[101, 102, 103]), vec![101, 102]);

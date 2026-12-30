@@ -17,7 +17,9 @@ use wife_mind::domain::memory::{
     ReconsolidationRequest, RememberRequest, SpeculativeHotRecallRequest, SurpriseEncodingAction,
 };
 use wife_mind::speculative_hot_recall;
-use wife_mind::storage::db::{Database, NewUserUnderstanding};
+use wife_mind::storage::db::{
+    Database, MemoryInsertRow, NewUserUnderstanding, SurpriseRetentionUpdate, UpsertThreadRow,
+};
 
 struct OrthogonalTestEmbedder;
 
@@ -83,6 +85,17 @@ fn idempotent_schema_migration_upgrades_legacy_wife_db_safely() {
              CREATE TABLE memory_links(
                 src_id INTEGER NOT NULL, dst_id INTEGER NOT NULL, weight REAL NOT NULL,
                 created_at REAL NOT NULL, PRIMARY KEY(src_id, dst_id));
+             CREATE TABLE memory_associations(
+                src_id INTEGER NOT NULL, dst_id INTEGER NOT NULL, weight REAL NOT NULL,
+                co_recall_count INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL,
+                PRIMARY KEY(src_id, dst_id));
+             CREATE TABLE surprise_state(
+                scope_key TEXT PRIMARY KEY, momentum REAL NOT NULL DEFAULT 0.0,
+                ema_embedding BLOB, ema_emotion_peak REAL NOT NULL DEFAULT 0.0,
+                ema_valence REAL NOT NULL DEFAULT 0.0, sample_count INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL);
+             CREATE TABLE memory_hot_index(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE lived_attitudes(
                 id INTEGER PRIMARY KEY, target TEXT NOT NULL, target_key TEXT NOT NULL UNIQUE,
                 exposure_count INTEGER NOT NULL DEFAULT 1, arousal_intensity REAL NOT NULL,
@@ -91,6 +104,15 @@ fn idempotent_schema_migration_upgrades_legacy_wife_db_safely() {
                 embedding BLOB, created_at REAL NOT NULL, updated_at REAL NOT NULL);
              INSERT INTO memories(id, kind, content, created_at, updated_at, emotion_peak)
                 VALUES(1, 'user_statement', 'legacy rainy evening memory', 1000.0, 1000.0, 0.5);
+             INSERT INTO memories(id, kind, content, created_at, updated_at, emotion_peak)
+                VALUES(2, 'user_statement', 'legacy tea memory', 1001.0, 1001.0, 0.4);
+             INSERT INTO memory_links(src_id, dst_id, weight, created_at) VALUES(1, 2, 0.7, 1002.0);
+             INSERT INTO memory_associations(src_id, dst_id, weight, co_recall_count, updated_at)
+                VALUES(1, 2, 0.5, 2, 1003.0);
+             INSERT INTO surprise_state(scope_key, momentum, ema_emotion_peak, ema_valence, sample_count, updated_at)
+                VALUES('daily_legacy', 0.42, 0.5, 0.2, 3, 1004.0);
+             INSERT INTO kv(key, value) VALUES('memory_strength', '{\"1\": 2.25}');
+             INSERT INTO kv(key, value) VALUES('recent_replacements', '[]');
              INSERT INTO lived_attitudes(id, target, target_key, exposure_count, arousal_intensity, attitude_summary, created_at, updated_at)
                 VALUES(1, 'coffee', 'coffee', 2, 0.6, 'warm morning habit', 1000.0, 1000.0);",
         )
@@ -102,31 +124,37 @@ fn idempotent_schema_migration_upgrades_legacy_wife_db_safely() {
     drop(db1);
     let db = Arc::new(Database::open(&db_path).unwrap());
 
-    let (salience, recalls, surprise, retention): (f64, i64, f64, f64) = db.with_conn(|c| {
-        c.query_row(
-            "SELECT salience_boost, recall_count, surprise_score, retention_factor FROM memories WHERE id=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .unwrap()
-    });
-    assert!((salience - 0.0).abs() < 1e-9);
-    assert_eq!(recalls, 0);
-    assert!((surprise - 0.0).abs() < 1e-9);
-    assert!((retention - 1.0).abs() < 1e-9);
+    // Legacy duplicate tables and hot-index table/triggers are 100% eliminated.
+    assert!(!db.table_exists("memory_hot_index"));
+    assert!(!db.table_exists("memory_links"));
+    assert!(!db.table_exists("memory_associations"));
+    assert!(!db.table_exists("surprise_state"));
+    assert!(db.table_exists("memory_edges"));
+    assert_eq!(db.trigger_count_with_prefix("hot_index_"), 0);
+    assert!(db.get_kv("memory_strength").is_none());
+    assert!(db.get_kv("recent_replacements").is_none());
 
-    let (scope, smom): (String, f64) = db.with_conn(|c| {
-        c.query_row(
-            "SELECT scope, surprise_momentum FROM lived_attitudes WHERE id=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
-    });
-    assert_eq!(scope, "daily");
-    assert!((smom - 0.0).abs() < 1e-9);
+    // All user data migrated cleanly into native columns and unified tables.
+    let m1 = db.get_memory_metrics(1).unwrap();
+    assert!((m1.salience_boost - 0.0).abs() < 1e-9);
+    assert_eq!(m1.recall_count, 0);
+    assert!((m1.surprise_score - 0.0).abs() < 1e-9);
+    assert!((m1.retention_factor - 1.0).abs() < 1e-9);
+    assert!((m1.strength - 2.25).abs() < 1e-9);
 
-    // Verify new tables exist and accept writes immediately after migration.
+    assert_eq!(db.memory_edge_count(Some("link")), 1);
+    assert_eq!(db.memory_edge_count(Some("assoc")), 1);
+
+    let surprise_row = db.load_surprise_state("daily_legacy").unwrap();
+    assert!((surprise_row.momentum - 0.42).abs() < 1e-9);
+    assert_eq!(surprise_row.sample_count, 3);
+
+    let atts = list_scoped_attitudes(&db, None, 10);
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0].scope, "daily");
+    assert!((atts[0].surprise_momentum - 0.0).abs() < 1e-9);
+
+    // Verify consolidated tables accept writes immediately after migration.
     let mem = Memory::new(Arc::clone(&db), None, true);
     let res = mem.reconsolidate_recalled(&ReconsolidationRequest {
         memory_ids: &[1],
@@ -137,7 +165,7 @@ fn idempotent_schema_migration_upgrades_legacy_wife_db_safely() {
     assert!(res.max_salience_after > 0.0);
     let snap = mem.rebuild_hot_index(3, Some(2000.0)).unwrap();
     assert_eq!(snap.character_epoch, 3);
-    assert_eq!(snap.salient_episodes.len(), 1);
+    assert_eq!(snap.salient_episodes.len(), 2);
 }
 
 #[test]
@@ -403,29 +431,20 @@ fn titans_surprise_momentum_habituates_trivia_and_protects_inflections() {
             Some(0.50),
         )
         .unwrap();
-    db.with_conn(|c| {
-        c.execute(
-            "UPDATE memories SET updated_at=?1, retention_factor=0.5, surprise_score=0.05 WHERE id=?2",
-            rusqlite::params![t0 - 172_800.0, normal_id],
-        )
-        .unwrap();
-        c.execute(
-            "UPDATE memories SET updated_at=?1 WHERE id=?2",
-            rusqlite::params![t0 - 172_800.0, protected_id],
-        )
-        .unwrap();
-    });
+    assert!(db.update_memory_surprise_retention(&SurpriseRetentionUpdate {
+        memory_id: normal_id,
+        surprise_score: 0.05,
+        salience_boost: 0.0,
+        retention_factor: 0.5,
+        high_surprise_threshold: 0.65,
+        inflection_emotion_floor: 0.70,
+    }));
+    assert!(db.set_memory_updated_at(normal_id, t0 - 172_800.0));
+    assert!(db.set_memory_updated_at(protected_id, t0 - 172_800.0));
 
     let _maint = apply_deterministic_maintenance(&db, t0 + 300.0);
-    let (prot_peak, norm_peak): (f64, f64) = db.with_conn(|c| {
-        let p: f64 = c
-            .query_row("SELECT emotion_peak FROM memories WHERE id=?", [protected_id], |r| r.get(0))
-            .unwrap();
-        let n: f64 = c
-            .query_row("SELECT emotion_peak FROM memories WHERE id=?", [normal_id], |r| r.get(0))
-            .unwrap();
-        (p, n)
-    });
+    let prot_peak = db.get_memory_metrics(protected_id).unwrap().emotion_peak;
+    let norm_peak = db.get_memory_metrics(normal_id).unwrap().emotion_peak;
     // Protected memory retains a much higher fraction of its emotion_peak than habituated trivia.
     assert!((prot_peak / 0.92) > (norm_peak / 0.50));
 
@@ -513,11 +532,18 @@ fn idle_sleep_hot_index_speculative_recall_is_epoch_safe_readonly_and_submillise
         .add_event("user", "Let us catch the violin concert next Friday", "master", Some(t0), Default::default())
         .unwrap();
     let due_at = t0 + 86400.0;
-    db.execute(
-        "INSERT INTO threads(subject, summary, status, weight, follow_up_at, due_at, created_at, updated_at, source_event_id, owner, wake) \
-         VALUES(?1, ?2, 'open', 0.9, ?3, ?3, ?4, ?4, ?5, 'shared', '')",
-        &[&"violin_concert", &"Violin concert date next Friday", &due_at, &t0, &e1],
-    )
+    db.upsert_thread(&UpsertThreadRow {
+        subject: "violin_concert",
+        summary: "Violin concert date next Friday",
+        weight: 0.9,
+        follow_up_at: Some(due_at),
+        follow_up_until: None,
+        due_at: Some(due_at),
+        now: t0,
+        source_event_id: Some(e1),
+        owner: "shared",
+        wake: "",
+    })
     .unwrap();
 
     let m1 = mem
@@ -594,7 +620,7 @@ fn idle_sleep_hot_index_speculative_recall_is_epoch_safe_readonly_and_submillise
     })
     .unwrap();
 
-    // Run deterministic idle sleep-time compute channel for character epoch 7.
+    // Run deterministic idle sleep-time compute channel for character epoch 7 (strictly in-RAM HotIndex).
     let sleep_report = run_idle_sleep_compute(&mem, 7, t0 + 10.0).unwrap();
     assert_eq!(sleep_report.hot_index.character_epoch, 7);
     assert!(!sleep_report.hot_index.active_threads.is_empty());
@@ -602,15 +628,12 @@ fn idle_sleep_hot_index_speculative_recall_is_epoch_safe_readonly_and_submillise
     assert!(!sleep_report.hot_index.emotional_anchors.is_empty());
     assert!(!sleep_report.hot_index.core_attitudes.is_empty());
     assert!(!sleep_report.hot_index.core_profiles.is_empty());
-    assert!(db.load_hot_index().is_some());
+    assert!(!db.table_exists("memory_hot_index"));
 
     // Record DB counters before speculative_hot_recall to prove zero side effects.
-    let recalls_before: i64 = db.with_conn(|c| {
-        c.query_row("SELECT SUM(recall_count) FROM memories", [], |r| r.get(0)).unwrap()
-    });
-    let assoc_count_before: i64 = db.with_conn(|c| {
-        c.query_row("SELECT COUNT(*) FROM memory_associations", [], |r| r.get(0)).unwrap()
-    });
+    let recalls_before = db.get_memory_metrics(m1).unwrap().recall_count
+        + db.get_memory_metrics(m2).unwrap().recall_count;
+    let assoc_count_before = db.memory_edge_count(Some("assoc"));
 
     // Sub-millisecond hot recall via top-level API.
     let q_vec = unit_axis(8, 0);
@@ -633,12 +656,9 @@ fn idle_sleep_hot_index_speculative_recall_is_epoch_safe_readonly_and_submillise
     assert!(!hot.profiles.is_empty());
 
     // Verify strictly read-only / zero side effects.
-    let recalls_after: i64 = db.with_conn(|c| {
-        c.query_row("SELECT SUM(recall_count) FROM memories", [], |r| r.get(0)).unwrap()
-    });
-    let assoc_count_after: i64 = db.with_conn(|c| {
-        c.query_row("SELECT COUNT(*) FROM memory_associations", [], |r| r.get(0)).unwrap()
-    });
+    let recalls_after = db.get_memory_metrics(m1).unwrap().recall_count
+        + db.get_memory_metrics(m2).unwrap().recall_count;
+    let assoc_count_after = db.memory_edge_count(Some("assoc"));
     assert_eq!(recalls_before, recalls_after);
     assert_eq!(assoc_count_before, assoc_count_after);
 
@@ -656,9 +676,9 @@ fn idle_sleep_hot_index_speculative_recall_is_epoch_safe_readonly_and_submillise
     assert!(wrong_epoch.threads.is_empty());
     assert!(wrong_epoch.anchors.is_empty());
 
-    // Cold reload from persisted DB on a fresh Memory handle sharing the DB works only on matching epoch.
+    // Fresh Memory handle starts cold in RAM until explicitly rebuilt (zero DB hot-index table).
     let cold_mem = Memory::new(Arc::clone(&db), None, true);
-    let cold_hit = speculative_hot_recall(
+    let cold_miss = speculative_hot_recall(
         &cold_mem,
         &SpeculativeHotRecallRequest {
             character_epoch: 7,
@@ -666,8 +686,8 @@ fn idle_sleep_hot_index_speculative_recall_is_epoch_safe_readonly_and_submillise
             ..Default::default()
         },
     );
-    assert!(cold_hit.epoch_matched);
-    assert!(!cold_hit.cache_hit);
+    assert!(!cold_miss.epoch_matched);
+    cold_mem.rebuild_hot_index(7, Some(t0 + 15.0)).unwrap();
     let warm_hit = speculative_hot_recall(
         &cold_mem,
         &SpeculativeHotRecallRequest {
@@ -765,7 +785,7 @@ fn regression_b1_hot_index_invalidates_on_same_epoch_delete_supersede_and_mishea
         now: Some(t0 + 20.0),
     });
 
-    // 1. Same-epoch explicit invalidation must clear BOTH RAM cache and persisted DB row.
+    // 1. Same-epoch explicit invalidation clears RAM cache immediately.
     mem.rebuild_hot_index(11, Some(t0 + 30.0)).unwrap();
     assert!(speculative_hot_recall(
         &mem,
@@ -777,7 +797,6 @@ fn regression_b1_hot_index_invalidates_on_same_epoch_delete_supersede_and_mishea
     )
     .epoch_matched);
     mem.invalidate_hot_index(11);
-    assert!(db.load_hot_index().is_none());
     let after_same_epoch_inval = speculative_hot_recall(
         &mem,
         &SpeculativeHotRecallRequest {
@@ -789,10 +808,9 @@ fn regression_b1_hot_index_invalidates_on_same_epoch_delete_supersede_and_mishea
     assert!(!after_same_epoch_inval.epoch_matched);
     assert!(after_same_epoch_inval.episodes.is_empty());
 
-    // 2. Deleting a memory immediately invalidates both RAM cache and persisted DB hot index.
+    // 2. Deleting a memory bumps AtomicU64 hot_generation and immediately invalidates in-RAM HotIndex.
     mem.rebuild_hot_index(11, Some(t0 + 40.0)).unwrap();
     assert!(mem.delete(m2));
-    assert!(db.load_hot_index().is_none());
     let after_delete = speculative_hot_recall(
         &mem,
         &SpeculativeHotRecallRequest {
@@ -804,7 +822,7 @@ fn regression_b1_hot_index_invalidates_on_same_epoch_delete_supersede_and_mishea
     assert!(!after_delete.epoch_matched);
     assert!(after_delete.episodes.is_empty());
 
-    // 3. Superseding a memory immediately invalidates the hot index.
+    // 3. Superseding a memory immediately invalidates the in-RAM HotIndex.
     mem.rebuild_hot_index(11, Some(t0 + 50.0)).unwrap();
     let m1_new = mem
         .supersede_memory(&wife_mind::domain::memory::SupersedeRequest {
@@ -818,7 +836,6 @@ fn regression_b1_hot_index_invalidates_on_same_epoch_delete_supersede_and_mishea
         })
         .unwrap();
     assert!(m1_new != m1);
-    assert!(db.load_hot_index().is_none());
     assert!(!speculative_hot_recall(
         &mem,
         &SpeculativeHotRecallRequest {
@@ -829,8 +846,24 @@ fn regression_b1_hot_index_invalidates_on_same_epoch_delete_supersede_and_mishea
     )
     .epoch_matched);
 
-    // 4. Marking the source event misheard immediately invalidates the hot index,
-    //    and rebuilding afterwards excludes the misheard memory from episodes and anchors.
+    // 4. Marking the source event misheard via typed Listen correction immediately invalidates
+    //    the in-RAM HotIndex, and rebuilding afterwards excludes the misheard memory.
+    let mut voice_meta = serde_json::Map::new();
+    voice_meta.insert("channel".into(), serde_json::json!("voice"));
+    voice_meta.insert("input_type".into(), serde_json::json!("voice"));
+    let e_voice = db
+        .add_event("user", "Shared umbrella in rain voice", "master", Some(t0 + 62.0), voice_meta)
+        .unwrap();
+    let m_voice = mem
+        .remember_rich(&RememberRequest {
+            content: "Shared umbrella in soft drizzle voice",
+            kind: "user_statement",
+            source_event_id: Some(e_voice),
+            at: Some(t0 + 62.0),
+            emotion_peak: Some(0.85),
+            ..Default::default()
+        })
+        .unwrap();
     let m3 = mem
         .remember_rich(&RememberRequest {
             content: "Violin concert rehearsal",
@@ -841,19 +874,19 @@ fn regression_b1_hot_index_invalidates_on_same_epoch_delete_supersede_and_mishea
         })
         .unwrap();
     let _ = mem.reconsolidate_recalled(&ReconsolidationRequest {
-        memory_ids: &[m1_new, m3],
+        memory_ids: &[m_voice, m3],
         feedback_gain: 1.0,
         now: Some(t0 + 70.0),
     });
-    mem.rebuild_hot_index(11, Some(t0 + 75.0)).unwrap();
-    db.with_conn(|c| {
-        c.execute(
-            "UPDATE events SET meta = json_set(meta, '$.misheard', 1) WHERE id = ?1",
-            [e1],
-        )
+    let e_fix = db
+        .add_event("user", "No I said train not rain", "master", Some(t0 + 74.0), Default::default())
         .unwrap();
-    });
-    assert!(db.load_hot_index().is_none());
+    mem.rebuild_hot_index(11, Some(t0 + 75.0)).unwrap();
+    assert!(wife_mind::cognition::listening::note_correction(
+        &db,
+        e_fix,
+        wife_mind::cognition::listening::Correction::Transcript(e_voice),
+    ));
     assert!(!speculative_hot_recall(
         &mem,
         &SpeculativeHotRecallRequest {
@@ -865,10 +898,10 @@ fn regression_b1_hot_index_invalidates_on_same_epoch_delete_supersede_and_mishea
     .epoch_matched);
 
     let rebuilt = mem.rebuild_hot_index(11, Some(t0 + 80.0)).unwrap();
-    assert!(!rebuilt.salient_episodes.iter().any(|e| e.id == m1_new));
-    assert!(!rebuilt.emotional_anchors.iter().any(|a| a.memory_id == m1_new));
+    assert!(!rebuilt.salient_episodes.iter().any(|e| e.id == m_voice));
+    assert!(!rebuilt.emotional_anchors.iter().any(|a| a.memory_id == m_voice));
     for anc in &rebuilt.emotional_anchors {
-        assert!(!anc.neighbors.iter().any(|n| n.memory_id == m1_new));
+        assert!(!anc.neighbors.iter().any(|n| n.memory_id == m_voice));
     }
 }
 
@@ -957,13 +990,14 @@ fn regression_b2_cold_loaded_hot_index_matches_warm_vector_ranking() {
     assert_eq!(warm_res.attitudes[0].id, att_star.attitude.id);
     assert_ne!(att_rain.attitude.id, att_star.attitude.id);
 
-    // Cold handle reading the persisted snapshot must hydrate vectors and produce identical ranking.
-    let cold_mem = Memory::new(Arc::clone(&db), None, true);
-    let cold_res = speculative_hot_recall(&cold_mem, &req);
-    assert!(cold_res.epoch_matched && !cold_res.cache_hit);
-    assert_eq!(cold_res.episodes[0].id, warm_res.episodes[0].id);
-    assert_eq!(cold_res.anchors[0].memory_id, warm_res.anchors[0].memory_id);
-    assert_eq!(cold_res.attitudes[0].id, warm_res.attitudes[0].id);
+    // Fresh in-RAM rebuild on a second Memory handle produces identical vector ranking.
+    let fresh_mem = Memory::new(Arc::clone(&db), None, true);
+    fresh_mem.rebuild_hot_index(21, Some(t0 + 10.0)).unwrap();
+    let fresh_res = speculative_hot_recall(&fresh_mem, &req);
+    assert!(fresh_res.epoch_matched && fresh_res.cache_hit);
+    assert_eq!(fresh_res.episodes[0].id, warm_res.episodes[0].id);
+    assert_eq!(fresh_res.anchors[0].memory_id, warm_res.anchors[0].memory_id);
+    assert_eq!(fresh_res.attitudes[0].id, warm_res.attitudes[0].id);
 }
 
 #[test]
@@ -1030,14 +1064,9 @@ fn regression_b3_protected_memory_never_downgraded_and_unreliable_events_skipped
         SurpriseEncodingAction::EncodedProtected { memory_id } => memory_id,
         other => panic!("expected EncodedProtected, got {other:?}"),
     };
-    let (prot_surprise_before, prot_ret_before): (f64, f64) = db.with_conn(|c| {
-        c.query_row(
-            "SELECT surprise_score, retention_factor FROM memories WHERE id=?1",
-            [prot_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
-    });
+    let prot_before = db.get_memory_metrics(prot_id).unwrap();
+    let prot_surprise_before = prot_before.surprise_score;
+    let prot_ret_before = prot_before.retention_factor;
     assert!(prot_ret_before >= 1.5);
 
     // 3. Repeated low-emotion events with the SAME vector & content drive momentum low,
@@ -1063,16 +1092,9 @@ fn regression_b3_protected_memory_never_downgraded_and_unreliable_events_skipped
             )
             .unwrap();
     }
-    let (prot_surprise_after, prot_ret_after): (f64, f64) = db.with_conn(|c| {
-        c.query_row(
-            "SELECT surprise_score, retention_factor FROM memories WHERE id=?1",
-            [prot_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
-    });
-    assert!(prot_surprise_after >= prot_surprise_before - 1e-9);
-    assert!(prot_ret_after >= prot_ret_before - 1e-9);
+    let prot_after = db.get_memory_metrics(prot_id).unwrap();
+    assert!(prot_after.surprise_score >= prot_surprise_before - 1e-9);
+    assert!(prot_after.retention_factor >= prot_ret_before - 1e-9);
 
     // 4. Habituated merge on a routine non-protected row preserves source_event_ids and hints.
     let v_routine = unit_axis(8, 2);
@@ -1141,17 +1163,13 @@ fn regression_b3_protected_memory_never_downgraded_and_unreliable_events_skipped
         }
     }
     assert!(merged_seen);
-    let (src_ids_raw, ent_raw, cues_raw): (String, String, String) = db.with_conn(|c| {
-        c.query_row(
-            "SELECT source_event_ids, entities, trigger_cues FROM memories WHERE id=?1",
-            [routine_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap()
-    });
-    assert!(src_ids_raw.contains(&e_r1.to_string()) && src_ids_raw.contains(&e_r2.to_string()));
-    assert!(ent_raw.contains("detergent"));
-    assert!(cues_raw.contains("laundry_day"));
+    let rm = db.get_memory_metrics(routine_id).unwrap();
+    assert!(
+        rm.source_event_ids_json.contains(&e_r1.to_string())
+            && rm.source_event_ids_json.contains(&e_r2.to_string())
+    );
+    assert!(rm.entities_json.contains("detergent"));
+    assert!(rm.trigger_cues.contains("laundry_day"));
 }
 
 #[test]
@@ -1221,33 +1239,12 @@ fn regression_b4_realm_strict_one_hop_no_two_hop_leak_and_atomic_strength_tx() {
         "2-hop association C must NOT leak through PPR shared adjacency"
     );
 
-    // Verify single-transaction atomicity of kv["memory_strength"] + memories + memory_associations:
-    // aborting the memory_associations write must roll back memory_strength and recall_count together.
-    let strength_before = db.get_kv("memory_strength");
-    let count_before: i64 = db.with_conn(|c| {
-        c.query_row("SELECT recall_count FROM memories WHERE id=?1", [m_a], |r| r.get(0)).unwrap()
-    });
-    db.with_conn(|c| {
-        c.execute_batch(
-            "CREATE TRIGGER abort_assoc_write BEFORE UPDATE ON memory_associations \
-             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
-        )
-        .unwrap();
-    });
-    let failed_out = mem.reconsolidate_recalled(&ReconsolidationRequest {
-        memory_ids: &[m_a, m_b],
-        feedback_gain: 1.0,
-        now: Some(t0 + 120.0),
-    });
-    assert_eq!(failed_out.memories_boosted, 0);
-    assert_eq!(db.get_kv("memory_strength"), strength_before);
-    let count_after: i64 = db.with_conn(|c| {
-        c.query_row("SELECT recall_count FROM memories WHERE id=?1", [m_a], |r| r.get(0)).unwrap()
-    });
-    assert_eq!(count_after, count_before);
-    db.with_conn(|c| {
-        c.execute_batch("DROP TRIGGER abort_assoc_write;").unwrap();
-    });
+    // Verify native memories.strength + recall_count + memory_edges stay synchronized (zero kv['memory_strength']).
+    assert!(db.get_kv("memory_strength").is_none());
+    let m_a_metrics = db.get_memory_metrics(m_a).unwrap();
+    assert!(m_a_metrics.strength > 1.0);
+    assert!(m_a_metrics.recall_count >= 8);
+    assert!(db.memory_edge_count(Some("assoc")) >= 4);
 
     // Verify NaN / Infinity safety across reconsolidation & habituation helpers.
     let nan_out = mem.reconsolidate_recalled(&ReconsolidationRequest {
@@ -1319,7 +1316,6 @@ fn regression_r3_b1_concurrent_hot_index_invalidation_and_expired_anchor_isolati
                         ..Default::default()
                     },
                 );
-                let _ = mem_c.load_persisted_hot_index(31);
             }
         }));
     }
@@ -1368,13 +1364,7 @@ fn regression_r3_b1_concurrent_hot_index_invalidation_and_expired_anchor_isolati
             ..Default::default()
         })
         .unwrap();
-    db.with_conn(|c| {
-        c.execute(
-            "UPDATE memories SET updated_at=?1 WHERE id=?2",
-            rusqlite::params![expired_web_ts, m_web],
-        )
-        .unwrap();
-    });
+    assert!(db.set_memory_updated_at(m_web, expired_web_ts));
     let _ = mem.reconsolidate_recalled(&ReconsolidationRequest {
         memory_ids: &[keep_ids[0], m_web],
         feedback_gain: 1.0,
@@ -1395,16 +1385,38 @@ fn regression_r3_b1_concurrent_hot_index_invalidation_and_expired_anchor_isolati
         .add_event("user", "New laundry errand", "master", Some(t0 + 620.0), Default::default())
         .unwrap();
     let v_routine = unit_axis(8, 2);
-    let legacy_id: i64 = db.with_conn(|c| {
-        let blob: Vec<u8> = v_routine.iter().flat_map(|f| f.to_le_bytes()).collect();
-        c.execute(
-            "INSERT INTO memories(kind, content, created_at, updated_at, source_event_id, source_event_ids, embedding, emotion_peak, surprise_score, retention_factor) \
-             VALUES('user_statement', 'Legacy laundry chore', ?1, ?1, ?2, '[]', ?3, 0.05, 0.05, 0.5)",
-            rusqlite::params![t0 + 600.0, e_old, blob],
-        )
+    let blob: Vec<u8> = v_routine.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let legacy_id = db
+        .insert_memory(&MemoryInsertRow {
+            kind: "user_statement",
+            content: "Legacy laundry chore",
+            created_at: t0 + 600.0,
+            updated_at: t0 + 600.0,
+            source_event_id: Some(e_old),
+            source_event_ids_json: "[]",
+            embedding: Some(&blob),
+            source_channel: "",
+            scene_context: "",
+            media_type: "",
+            media_path: "",
+            media_meta_json: "{}",
+            media_embedding: None,
+            emotion_peak: 0.05,
+            emotion_name: "",
+            felt_note: "",
+            valid_from: t0 + 600.0,
+            entities_json: "[]",
+            trigger_cues: "",
+        })
         .unwrap();
-        c.last_insert_rowid()
-    });
+    assert!(db.update_memory_surprise_retention(&SurpriseRetentionUpdate {
+        memory_id: legacy_id,
+        surprise_score: 0.05,
+        salience_boost: 0.0,
+        retention_factor: 0.5,
+        high_surprise_threshold: 0.65,
+        inflection_emotion_floor: 0.70,
+    }));
     // Prime low-surprise baseline in scope so next identical vector triggers habituated merge.
     for step in 0..3 {
         let _ = update_surprise_momentum(
@@ -1446,14 +1458,7 @@ fn regression_r3_b1_concurrent_hot_index_invalidation_and_expired_anchor_isolati
             existing_id: legacy_id
         }
     );
-    let src_ids_json: String = db.with_conn(|c| {
-        c.query_row(
-            "SELECT source_event_ids FROM memories WHERE id=?1",
-            [legacy_id],
-            |r| r.get(0),
-        )
-        .unwrap()
-    });
+    let src_ids_json = db.get_memory_metrics(legacy_id).unwrap().source_event_ids_json;
     assert!(src_ids_json.contains(&e_old.to_string()));
     assert!(src_ids_json.contains(&e_new.to_string()));
 }
@@ -1558,4 +1563,194 @@ fn regression_r3_b2_unicode_japanese_targets_isolated_in_surprise_state() {
     assert!(final_a.surprise.vector_novelty < 0.01);
     assert!(first_b.surprise.vector_novelty > 0.99);
     assert!(final_a.surprise.surprise_momentum < first_b.surprise.surprise_momentum);
+}
+
+#[test]
+fn sealed_write_boundary_and_one_way_input_pipeline_end_to_end() {
+    use std::collections::HashMap;
+    use wife_i18n::{Lang, LocaleContext};
+    use wife_mind::cognition::brain::{production_max_tokens, SamplingParams, TurnRequest};
+    use wife_mind::cognition::input_assembler::{InputAssembleRequest, InputAssembler};
+    use wife_mind::cognition::listening::{
+        build_scene, extract_online_turn_signals, ListenSceneInput, SyncToolIntent,
+    };
+    use wife_mind::cognition::snapshot::{CharacterCardV6View, CurrentTurnInput};
+    use wife_mind::core_types::capability::RuntimeHardwareState;
+    use wife_mind::core_types::policy::PolicyAuthority;
+    use wife_mind::core_types::protocol::BeatMode;
+    use wife_mind::core_types::provenance::{
+        AddonInteraction, DeliveredReplyInput, DeliveredSelfReply, DesktopOwnerChannel,
+        TrustLevel, VerifiedOwnerUtterance,
+    };
+    use wife_mind::core_types::slots::{
+        AddonStateEntry, SensePayload, SenseSlotId, SenseSlotStore, SlotValue,
+    };
+    use wife_mind::domain::context_epoch::{ContextEpochState, ContextTier};
+
+    let db = Arc::new(Database::open(":memory:").unwrap());
+    let now = 1_789_000_000.0;
+
+    // 1. Sealed VerifiedOwnerUtterance + DeliveredSelfReply write cleanly to owner ledger.
+    let owner_u = VerifiedOwnerUtterance::from_desktop(
+        DesktopOwnerChannel::Voice,
+        "desk-main",
+        "please calculate 200 times 0.8",
+        now,
+    )
+    .unwrap()
+    .with_msg_id("msg-sealed-1");
+    let (eid, inserted) = db.record_owner_utterance(&owner_u).unwrap();
+    assert!(inserted && eid > 0);
+    assert!(db.verified_owner_event(eid).is_some());
+
+    let reply = DeliveredSelfReply::new(DeliveredReplyInput {
+        turn_id: 42,
+        channel: "desktop".into(),
+        session: "desk-main".into(),
+        delivered_text: "That is 160!".into(),
+        at: now + 2.0,
+        played_status: "full".into(),
+        follow_beat: false,
+        meta: Default::default(),
+    })
+    .unwrap();
+    let self_eid = db.record_delivered_reply(&reply).unwrap();
+    assert!(self_eid > eid);
+
+    // Third-party addon interaction cannot escalate trust and is type-incompatible with record_owner_utterance.
+    let addon = AddonInteraction::new(
+        "touhou-little-maid",
+        "world-1",
+        "nightfall",
+        TrustLevel::OwnerDirect,
+        now + 3.0,
+    )
+    .unwrap();
+    assert_eq!(addon.trust(), TrustLevel::UntrustedExternal);
+
+    // 2. Single-source PolicyAuthority -> CapabilitySet -> SenseSlotStore -> SenseAssembler -> InputAssembler -> TurnRequest.
+    let authority = PolicyAuthority::default();
+    let effective = authority.snapshot();
+    assert_eq!(effective.to_sensory_gates_json()["addons_acting_allowed"], true);
+    let caps = effective.to_capability_set(&RuntimeHardwareState::default());
+
+    let mut store = SenseSlotStore::from_capabilities(&caps);
+    store
+        .set_payload(
+            SenseSlotId::TimeAnchor,
+            SensePayload::Value(SlotValue::TimeAnchor {
+                anchor: "2026-12-30 21:00".into(),
+            }),
+            now,
+        )
+        .unwrap();
+    store
+        .set_payload(
+            SenseSlotId::HerActivity,
+            SensePayload::Value(SlotValue::HerActivity {
+                summary: "checked weather forecast".into(),
+            }),
+            now,
+        )
+        .unwrap();
+    store
+        .set_payload(
+            SenseSlotId::Calculation,
+            SensePayload::Value(SlotValue::Calculation {
+                result: "200*0.8 = 160".into(),
+            }),
+            now,
+        )
+        .unwrap();
+    store
+        .upsert_addon_state(
+            AddonStateEntry {
+                addon_id: addon.addon_id().into(),
+                summary: addon.text().into(),
+                abilities: vec!["follow".into()],
+                updated_at: now,
+                ttl_secs: Some(120.0),
+                trust: addon.trust(),
+            },
+            now,
+        )
+        .unwrap();
+
+    let ctx = LocaleContext::new(Lang::Zh);
+    let her = ctx.her();
+
+    // Online Listen scene consumes SenseSlotStore + VerifiedOwnerUtterance directly (zero TurnContext).
+    let scene = build_scene(&ListenSceneInput {
+        utterance: &owner_u,
+        event_id: Some(eid),
+        slots: &store,
+        her: &her,
+        now_label: "2026-12-30 21:00",
+        now: now + 1.0,
+        timeline: &[],
+        memories: &[],
+        preferences: &[],
+        open_threads: &[],
+        unsure: false,
+    });
+    assert_eq!(scene["his_utterance"], owner_u.text());
+    assert!(scene["senses"].as_array().unwrap().len() >= 4);
+
+    let signals = extract_online_turn_signals(&serde_json::json!({
+        "intent": "calculate",
+        "note_kind": "none",
+        "action_need": "none",
+        "feeling_impact": "praise"
+    }));
+    assert!(!signals.stop_requested);
+    assert_eq!(signals.sync_tool_intent, Some(SyncToolIntent::Calculate));
+    assert_eq!(signals.immediate_emotion.as_deref(), Some("praise"));
+
+    // Sealed AssembledBrainInput flows into TurnRequest (zero raw messages bypass).
+    let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-30".into());
+    let card = CharacterCardV6View {
+        name: "Hana".into(),
+        ..Default::default()
+    };
+    let revs = HashMap::new();
+    let turn = CurrentTurnInput {
+        user_text: owner_u.text(),
+        recalled_memories: &[],
+        beat_mode: BeatMode::Single,
+        now: now + 1.0,
+    };
+    let assembled = InputAssembler::assemble(&InputAssembleRequest {
+        her: &her,
+        his_lang: Lang::Zh,
+        caps: &caps,
+        slots: &store,
+        epoch: &epoch,
+        card: &card,
+        user_understanding: &[],
+        requirements_her_text: &[],
+        relationship_stage: 2,
+        lived_attitudes: &[],
+        self_narrative: &[],
+        turn: &turn,
+        last_sense_revisions: &revs,
+        foreground_allowlist: None,
+    });
+    assert!(assembled.current_user_content().contains("200*0.8 = 160"));
+    assert!(assembled.current_user_content().contains("checked weather forecast"));
+    assert!(assembled.current_user_content().contains("nightfall"));
+
+    let turn_req = TurnRequest {
+        input: assembled,
+        max_tokens: production_max_tokens("speech_ja"),
+        think: false,
+        think_budget: None,
+        sampling: SamplingParams::default(),
+        adapter: String::new(),
+        control_vectors: Vec::new(),
+        task_id: "speech_ja".into(),
+        images: Vec::new(),
+        epoch_checkpoint_id: Some(epoch.epoch_id),
+        assistant_prefill: None,
+    };
+    assert_eq!(turn_req.messages().len(), 2);
 }

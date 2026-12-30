@@ -1,9 +1,31 @@
 //! `wife-mind`: Strictly acyclic 4-layer living cognitive architecture.
 //!
-//! - Layer 0 (`core_types`): pure value types, policies, slots, clock, sanitize, protocol, `MindSpec`.
+//! - Layer 0 (`core_types`): pure value types, policies, slots, clock, sanitize, protocol, provenance, `MindSpec`.
 //! - Layer 1 (`storage`): pure SQLite CRUD + schema + idempotent migrations (`db`).
 //! - Layer 2 (`domain`): emotions, relationship, memory v2, lived attitudes, threads, epochs, presence, etc.
-//! - Layer 3 (`cognition`): 5-layer prompt assembly (`snapshot`), CLS consolidation, reflection, listening, acting, thinking, brain.
+//! - Layer 3 (`cognition`): 5-layer prompt assembly (`sense_assembler` -> `input_assembler` -> `brain`), CLS consolidation, reflection, listening, acting, thinking.
+//!
+//! Compile-time seal guarantees:
+//! ```compile_fail
+//! use wife_mind::db::Database;
+//! let db = Database::open(":memory:").unwrap();
+//! db.with_conn(|_| ());
+//! ```
+//! ```compile_fail
+//! use wife_mind::sense_assembler::AssembledSenseBlock;
+//! let _ = AssembledSenseBlock { lines: vec![], emitted_revisions: vec![], anchor_pairs: vec![] };
+//! ```
+//! ```compile_fail
+//! use wife_mind::input_assembler::AssembledBrainInput;
+//! let _ = AssembledBrainInput { messages: vec![] };
+//! ```
+//! ```compile_fail
+//! use wife_mind::db::Database;
+//! use wife_mind::provenance::{AddonInteraction, TrustLevel};
+//! let db = Database::open(":memory:").unwrap();
+//! let addon = AddonInteraction::new("ext", "s1", "hello", TrustLevel::AppFact, 1.0).unwrap();
+//! let _ = db.record_owner_utterance(&addon);
+//! ```
 
 pub mod cognition;
 pub mod core_types;
@@ -16,8 +38,8 @@ pub use cognition::{
     sense_assembler, snapshot, thinking,
 };
 pub use core_types::{
-    ambient, capability, clock, continuous, emotion_constants, policy, protocol, sanitize, slots,
-    spec,
+    ambient, capability, clock, continuous, emotion_constants, policy, protocol, provenance,
+    sanitize, slots, spec,
 };
 pub use domain::{
     context_epoch, daily_slices, emotions, held_back, his_works, intuition, lived_attitudes,
@@ -112,6 +134,9 @@ mod tests {
         let bridge_schema = ContextEpochState::bridge_json_schema();
         let bridge_req = required_str_keys(&bridge_schema);
 
+        let cons_schema = crate::consolidation::consolidation_schema();
+        let cons_top_req = required_str_keys(&cons_schema);
+
         let listen_schema = crate::listening::schema();
         let listen_req = required_str_keys(&listen_schema["anyOf"][0]);
 
@@ -148,6 +173,13 @@ mod tests {
                 bridge_prompt.as_str(),
                 &bridge_req,
                 &format!("{lang:?} episodic_bridge"),
+            );
+
+            let cons_prompt = her.text(PromptKey::AuxConsolidation);
+            assert_keys_appear_in_order(
+                cons_prompt.as_str(),
+                &cons_top_req,
+                &format!("{lang:?} consolidation top"),
             );
 
             let listen_prompt = her.text(PromptKey::AuxListen);
@@ -242,24 +274,11 @@ mod tests {
             .unwrap();
         assert_ne!(old_id, new_id);
 
-        let (old_until, new_rev, rel_type): (Option<f64>, Option<i64>, String) = db.with_conn(|c| {
-            let ou: Option<f64> = c
-                .query_row("SELECT valid_until FROM memories WHERE id=?", [old_id], |r| r.get(0))
-                .unwrap();
-            let nr: Option<i64> = c
-                .query_row("SELECT revision_of FROM memories WHERE id=?", [new_id], |r| r.get(0))
-                .unwrap();
-            let rt: String = c
-                .query_row(
-                    "SELECT rel_type FROM memory_links WHERE src_id=? AND dst_id=?",
-                    rusqlite::params![new_id, old_id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            (ou, nr, rt)
-        });
-        assert!(old_until.is_some());
-        assert_eq!(new_rev, Some(old_id));
+        let old_m = db.get_memory_metrics(old_id).unwrap();
+        let new_m = db.get_memory_metrics(new_id).unwrap();
+        let rel_type = db.memory_edge_rel_type(new_id, old_id, "link").unwrap();
+        assert!(old_m.valid_until.is_some());
+        assert_eq!(new_m.revision_of, Some(old_id));
         assert_eq!(rel_type, "supersedes");
 
         // Recall finds the revised memory and excludes the superseded row; also supports 0-recall chitchat silence.

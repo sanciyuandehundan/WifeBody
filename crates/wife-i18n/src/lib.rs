@@ -336,9 +336,9 @@ mod tests {
         for (section, count) in [
             ("prompt_capabilities.toml:capability.", 19),
             ("prompt_capabilities.toml:body.", 12),
-            ("prompt_slots.toml:slot.", 38),
+            ("prompt_slots.toml:slot.", 47),
             ("prompt_aux.toml:feeling.", 15),
-            ("prompt_aux.toml:aux.", 19),
+            ("prompt_aux.toml:aux.", 17),
         ] {
             assert_eq!(
                 DATA.iter().filter(|e| e.path.starts_with(section)).count(),

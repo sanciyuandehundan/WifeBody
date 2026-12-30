@@ -5,13 +5,14 @@ use chrono::{FixedOffset, NaiveTime, TimeZone, Timelike};
 use crate::cognition::snapshot::running_game;
 use crate::core_types::clock::run_started;
 use crate::core_types::emotion_constants::FeelingId;
-use crate::core_types::policy::PreferencePolicy;
+use crate::core_types::policy::EffectivePolicy;
 use crate::domain::presence::HERE_SECONDS;
 use crate::domain::threads::Threads;
 use crate::storage::db::{Database, DesktopPerceptionMatch};
 
 pub struct QuietReasonRequest<'a> {
     pub db: &'a Database,
+    pub policy: &'a EffectivePolicy,
     pub threads: &'a Threads,
     pub now: f64,
     pub tz: FixedOffset,
@@ -143,6 +144,7 @@ fn said_since(db: &Database, at: f64, kinds: &[&str]) -> bool {
 pub fn quiet_reason(req: &QuietReasonRequest<'_>) -> (String, bool) {
     let QuietReasonRequest {
         db,
+        policy,
         threads,
         now,
         tz,
@@ -167,7 +169,7 @@ pub fn quiet_reason(req: &QuietReasonRequest<'_>) -> (String, bool) {
             return (txt, false);
         }
     }
-    if !mobile && activity == "game" && PreferencePolicy::from_db(db).sees_screen {
+    if !mobile && activity == "game" && policy.preferences.sees_screen {
         if let Some(game) = running_game(db, now) {
             if now - game.at >= LONG_GAME && !said_since(db, game.at + LONG_GAME, &["self"]) {
                 return (format!("long_game: {}", game.text), false);

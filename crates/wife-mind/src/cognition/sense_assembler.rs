@@ -64,15 +64,28 @@ impl<'a> SenseAssembleRequest<'a> {
     }
 }
 
-/// Output produced by Assembler 1 for downstream consumption by Assembler 2 (`InputAssembler`).
+/// Sealed output produced ONLY by Assembler 1 (`SenseAssembler`) inside `sense_assembler.rs`.
+/// Private fields prevent any caller outside `sense_assembler.rs` from forging sensory lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SenseBlock {
-    pub lines: Vec<String>,
-    pub emitted_revisions: Vec<(SenseSlotId, u64)>,
-    pub anchor_pairs: Vec<String>,
+pub struct AssembledSenseBlock {
+    lines: Vec<String>,
+    emitted_revisions: Vec<(SenseSlotId, u64)>,
+    anchor_pairs: Vec<String>,
 }
 
-impl SenseBlock {
+impl AssembledSenseBlock {
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    pub fn emitted_revisions(&self) -> &[(SenseSlotId, u64)] {
+        &self.emitted_revisions
+    }
+
+    pub fn anchor_pairs(&self) -> &[String] {
+        &self.anchor_pairs
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
@@ -106,7 +119,7 @@ pub struct SenseAssembler;
 
 impl SenseAssembler {
     /// Collects OFF anti-hallucination lines for L2 in strict `SENSE_LIST` order.
-    /// ON slots and all 42 `OffPolicy::Empty` slots emit nothing.
+    /// ON slots and all 51 `OffPolicy::Empty` slots emit nothing.
     pub fn assemble_l2_off_block(store: &SenseSlotStore, her: &HerLocale<'_>) -> Vec<PromptText> {
         let mut out = Vec::new();
         for spec in SENSE_LIST {
@@ -119,11 +132,21 @@ impl SenseAssembler {
 
     /// Collects L5 active slot payloads, epoch-head/transition OFF anti-hallucination notices,
     /// emitted revision pairs, and ordered trailing `StateAnchor` pairs in strict `SENSE_LIST` order.
+    pub fn assemble(
+        store: &SenseSlotStore,
+        her: &HerLocale<'_>,
+        req: &SenseAssembleRequest<'_>,
+    ) -> AssembledSenseBlock {
+        Self::assemble_l5_sense_block(store, her, req)
+    }
+
+    /// Collects L5 active slot payloads, epoch-head/transition OFF anti-hallucination notices,
+    /// emitted revision pairs, and ordered trailing `StateAnchor` pairs in strict `SENSE_LIST` order.
     pub fn assemble_l5_sense_block(
         store: &SenseSlotStore,
         her: &HerLocale<'_>,
         req: &SenseAssembleRequest<'_>,
-    ) -> SenseBlock {
+    ) -> AssembledSenseBlock {
         let mut lines = Vec::new();
         let mut emitted_revisions = Vec::new();
         let mut ranked_anchors: Vec<(u8, String)> = Vec::new();
@@ -150,7 +173,7 @@ impl SenseAssembler {
         ranked_anchors.sort_by_key(|(rank, _)| *rank);
         let anchor_pairs = ranked_anchors.into_iter().map(|(_, pair)| pair).collect();
 
-        SenseBlock {
+        AssembledSenseBlock {
             lines,
             emitted_revisions,
             anchor_pairs,
@@ -168,7 +191,7 @@ pub fn assemble_l5_sense_block(
     store: &SenseSlotStore,
     her: &HerLocale<'_>,
     req: &SenseAssembleRequest<'_>,
-) -> SenseBlock {
+) -> AssembledSenseBlock {
     SenseAssembler::assemble_l5_sense_block(store, her, req)
 }
 
@@ -177,8 +200,9 @@ mod tests {
     use super::*;
     use crate::core_types::capability::{CapabilitySet, RuntimeHardwareState};
     use crate::core_types::policy::PreferencePolicy;
+    use crate::core_types::provenance::TrustLevel;
     use crate::core_types::slots::{
-        ExternalSourceKind, HrLevel, InputKind, OffReason, PostureKind, ProsodyKind, SensePayload,
+        AddonStateEntry, HrLevel, InputKind, OffReason, PostureKind, ProsodyKind, SensePayload,
         SlotPowerState, SlotValue, SpatiotemporalCue,
     };
     use wife_i18n::{Lang, LocaleContext};
@@ -196,12 +220,15 @@ mod tests {
 
         // Write in reverse order of SENSE_LIST
         store
-            .set_payload(
-                SenseSlotId::ExternalContext,
-                SensePayload::Value(SlotValue::ExternalContext {
-                    source: ExternalSourceKind::Addon,
-                    content: "village night".into(),
-                }),
+            .upsert_addon_state(
+                AddonStateEntry {
+                    addon_id: "mc".into(),
+                    summary: "village night".into(),
+                    abilities: vec![],
+                    updated_at: 100.0,
+                    ttl_secs: None,
+                    trust: TrustLevel::AppFact,
+                },
                 100.0,
             )
             .unwrap();
@@ -237,7 +264,7 @@ mod tests {
         let block = assemble_l5_sense_block(&store, &her, &req);
 
         let emitted_ids: Vec<SenseSlotId> = block
-            .emitted_revisions
+            .emitted_revisions()
             .iter()
             .map(|(id, _)| *id)
             .collect();
@@ -247,13 +274,13 @@ mod tests {
                 SenseSlotId::FgWindow,
                 SenseSlotId::VoiceProsody,
                 SenseSlotId::Hr,
-                SenseSlotId::ExternalContext,
+                SenseSlotId::AddonState,
             ]
         );
         for pair in emitted_ids.windows(2) {
             assert!(pair[0].index() < pair[1].index());
         }
-        assert_eq!(block.lines.len(), 4);
+        assert_eq!(block.lines().len(), 4);
     }
 
     #[test]

@@ -1,10 +1,9 @@
-//! Typed memories, graph links, REALM 1-hop associations, hot index, and episodic bridge
-//! repository methods on `Database`.
+//! Typed memories, unified `memory_edges` (structural links + REALM 1-hop associations),
+//! and episodic bridge repository methods on `Database`.
 
 use super::{normalize_rel_type, now_secs, Database, OWNER_WORDS, VALID_MEMORY_AT};
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -296,6 +295,26 @@ pub enum ConsistentRecallRead {
     Uncommitted(Vec<RecallDbRow>),
 }
 
+/// Typed inspection snapshot for one memory row (replaces raw SQL inspection in tests/diagnostics).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryMetricsRow {
+    pub id: i64,
+    pub kind: String,
+    pub content: String,
+    pub updated_at: f64,
+    pub valid_until: Option<f64>,
+    pub revision_of: Option<i64>,
+    pub salience_boost: f64,
+    pub recall_count: i64,
+    pub surprise_score: f64,
+    pub retention_factor: f64,
+    pub emotion_peak: f64,
+    pub strength: f64,
+    pub source_event_ids_json: String,
+    pub entities_json: String,
+    pub trigger_cues: String,
+}
+
 /// Full recall row decoded directly inside `storage::db::memory_repo` (zero `rusqlite` in `domain/`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecallDbRow {
@@ -324,6 +343,7 @@ pub struct RecallDbRow {
     pub last_recalled_at: Option<f64>,
     pub surprise_score: f64,
     pub retention_factor: f64,
+    pub strength: f64,
 }
 
 fn profile_memory_condition_sql() -> String {
@@ -369,6 +389,7 @@ fn decode_recall_db_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RecallDbRow> 
         last_recalled_at: r.get(22)?,
         surprise_score: r.get(23)?,
         retention_factor: r.get(24)?,
+        strength: r.get(25)?,
     })
 }
 
@@ -539,7 +560,8 @@ impl Database {
     }
 
     pub fn decay_memory_emotion_peaks(&self, p: &EmotionPeakDecayParams) -> usize {
-        self.conn
+        let changed = self
+            .conn
             .lock()
             .execute(
                 "UPDATE memories \
@@ -558,17 +580,132 @@ impl Database {
                     p.stale_before_updated_at
                 ],
             )
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if changed > 0 {
+            self.bump_hot_generation();
+        }
+        changed
+    }
+
+    /// Decays native `memories.strength` back toward 1.0 during offline CLS maintenance.
+    pub fn decay_memory_strengths(&self, decay_rate: f64) -> usize {
+        let rate = decay_rate.clamp(0.0, 0.5);
+        if rate <= 0.0 {
+            return 0;
+        }
+        let changed = self
+            .conn
+            .lock()
+            .execute(
+                "UPDATE memories \
+                 SET strength = ROUND(MAX(1.0, strength - (strength - 1.0) * ?1), 3) \
+                 WHERE strength > 1.0",
+                [rate],
+            )
+            .unwrap_or(0);
+        if changed > 0 {
+            self.bump_hot_generation();
+        }
+        changed
+    }
+
+    pub fn get_memory_metrics(&self, memory_id: i64) -> Option<MemoryMetricsRow> {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT id, kind, content, updated_at, valid_until, revision_of, \
+                 salience_boost, recall_count, surprise_score, retention_factor, \
+                 emotion_peak, strength, source_event_ids, entities, trigger_cues \
+                 FROM memories WHERE id=?1",
+                [memory_id],
+                |r| {
+                    Ok(MemoryMetricsRow {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        content: r.get(2)?,
+                        updated_at: r.get(3)?,
+                        valid_until: r.get(4)?,
+                        revision_of: r.get(5)?,
+                        salience_boost: r.get(6)?,
+                        recall_count: r.get(7)?,
+                        surprise_score: r.get(8)?,
+                        retention_factor: r.get(9)?,
+                        emotion_peak: r.get(10)?,
+                        strength: r.get(11)?,
+                        source_event_ids_json: r.get(12)?,
+                        entities_json: r.get(13)?,
+                        trigger_cues: r.get(14)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn memory_edge_count(&self, edge_kind: Option<&str>) -> i64 {
+        let guard = self.conn.lock();
+        if let Some(kind) = edge_kind {
+            guard
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_edges WHERE edge_kind=?1",
+                    [kind],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+        } else {
+            guard
+                .query_row("SELECT COUNT(*) FROM memory_edges", [], |r| r.get(0))
+                .unwrap_or(0)
+        }
+    }
+
+    pub fn memory_edge_rel_type(
+        &self,
+        src_id: i64,
+        dst_id: i64,
+        edge_kind: &str,
+    ) -> Option<String> {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT rel_type FROM memory_edges WHERE src_id=?1 AND dst_id=?2 AND edge_kind=?3",
+                params![src_id, dst_id, edge_kind],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn set_memory_updated_at(&self, memory_id: i64, updated_at: f64) -> bool {
+        let ok = self
+            .conn
+            .lock()
+            .execute(
+                "UPDATE memories SET updated_at=?1 WHERE id=?2",
+                params![updated_at, memory_id],
+            )
+            .is_ok_and(|n| n == 1);
+        if ok {
+            self.bump_hot_generation();
+        }
+        ok
     }
 
     pub fn prune_memories_by_kind_before(&self, kind: &str, before_updated_at: f64) -> usize {
-        self.conn
+        let changed = self
+            .conn
             .lock()
             .execute(
                 "DELETE FROM memories WHERE kind=?1 AND updated_at < ?2",
                 params![kind, before_updated_at],
             )
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if changed > 0 {
+            self.bump_hot_generation();
+        }
+        changed
     }
 
     pub fn has_new_profile_memories(&self, cursor: &ProfileMemoryCursor) -> bool {
@@ -1332,7 +1469,7 @@ impl Database {
              source_channel, scene_context, media_type, media_path, media_embedding, \
              emotion_peak, emotion_name, felt_note, valid_from, valid_until, entities, \
              trigger_cues, source_event_ids, salience_boost, recall_count, last_recalled_at, \
-             surprise_score, retention_factor \
+             surprise_score, retention_factor, strength \
              FROM memories WHERE (kind<>?1 OR (?2 AND created_at<?3)) \
              AND {VALID_MEMORY_AT} ORDER BY id"
         );
@@ -1464,49 +1601,56 @@ impl Database {
             .filter(|s| !s.trim().is_empty())
     }
 
-    /// Bidirectional typed upsert into `memory_links`, keeping `max(weight, new_weight)`.
+    /// Bidirectional typed upsert into `memory_edges` (`edge_kind='link'`), keeping `max(weight, new_weight)`.
     pub fn upsert_memory_link_typed(&self, edge: &MemoryLinkWrite<'_>) -> rusqlite::Result<()> {
         if edge.src_id == edge.dst_id || !edge.weight.is_finite() || edge.weight <= 0.0 {
             return Ok(());
         }
         let w = edge.weight.clamp(0.0, 1.0);
         let rel = normalize_rel_type(edge.rel_type);
-        self.in_rusqlite_tx(|tx_db| {
+        let res = self.in_rusqlite_tx(|tx_db| {
             tx_db.with_conn(|conn| {
-                let sql = "INSERT INTO memory_links(src_id, dst_id, weight, rel_type, created_at) \
-                           VALUES(?, ?, ?, ?, ?) \
-                           ON CONFLICT(src_id, dst_id) DO UPDATE SET \
+                let sql = "INSERT INTO memory_edges(src_id, dst_id, edge_kind, rel_type, weight, co_recall_count, updated_at) \
+                           VALUES(?, ?, 'link', ?, ?, 1, ?) \
+                           ON CONFLICT(src_id, dst_id, edge_kind) DO UPDATE SET \
                            weight = max(weight, excluded.weight), \
                            rel_type = CASE WHEN excluded.weight >= weight THEN excluded.rel_type ELSE rel_type END, \
-                           created_at = excluded.created_at";
-                conn.execute(sql, params![edge.src_id, edge.dst_id, w, rel, edge.now])?;
-                conn.execute(sql, params![edge.dst_id, edge.src_id, w, rel, edge.now])?;
+                           updated_at = excluded.updated_at";
+                conn.execute(sql, params![edge.src_id, edge.dst_id, rel, w, edge.now])?;
+                conn.execute(sql, params![edge.dst_id, edge.src_id, rel, w, edge.now])?;
                 Ok(())
             })
-        })
+        });
+        if res.is_ok() {
+            self.bump_hot_generation();
+        }
+        res
     }
 
-    /// Directed typed upsert into `memory_links` (used for directed `"supersedes"` revisions).
+    /// Directed typed upsert into `memory_edges` (`edge_kind='link'`, used for directed `"supersedes"` revisions).
     pub fn upsert_directed_memory_link(&self, edge: &MemoryLinkWrite<'_>) -> rusqlite::Result<()> {
         if edge.src_id == edge.dst_id || !edge.weight.is_finite() || edge.weight <= 0.0 {
             return Ok(());
         }
         let w = edge.weight.clamp(0.0, 1.0);
         let rel = normalize_rel_type(edge.rel_type);
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO memory_links(src_id, dst_id, weight, rel_type, created_at) \
-             VALUES(?, ?, ?, ?, ?) \
-             ON CONFLICT(src_id, dst_id) DO UPDATE SET \
-             weight = max(weight, excluded.weight), \
-             rel_type = excluded.rel_type, \
-             created_at = excluded.created_at",
-            params![edge.src_id, edge.dst_id, w, rel, edge.now],
-        )?;
+        {
+            let conn = self.conn.lock();
+            conn.execute(
+                "INSERT INTO memory_edges(src_id, dst_id, edge_kind, rel_type, weight, co_recall_count, updated_at) \
+                 VALUES(?, ?, 'link', ?, ?, 1, ?) \
+                 ON CONFLICT(src_id, dst_id, edge_kind) DO UPDATE SET \
+                 weight = max(weight, excluded.weight), \
+                 rel_type = excluded.rel_type, \
+                 updated_at = excluded.updated_at",
+                params![edge.src_id, edge.dst_id, rel, w, edge.now],
+            )?;
+        }
+        self.bump_hot_generation();
         Ok(())
     }
 
-    /// Bidirectional upsert into `memory_links`, keeping `max(weight, new_weight)`.
+    /// Bidirectional upsert into `memory_edges` (`edge_kind='link'`), keeping `max(weight, new_weight)`.
     pub fn upsert_memory_link(
         &self,
         src_id: i64,
@@ -1523,40 +1667,44 @@ impl Database {
         })
     }
 
-    /// Replaces all outgoing/incoming non-`supersedes` `memory_links` for `memory_id` with typed bidirectional edges.
+    /// Replaces all outgoing/incoming non-`supersedes` link edges in `memory_edges` for `memory_id`.
     pub fn replace_memory_links_typed(
         &self,
         memory_id: i64,
         links: &[(i64, f64, &str)],
         now: f64,
     ) -> rusqlite::Result<()> {
-        self.in_rusqlite_tx(|tx_db| {
+        let res = self.in_rusqlite_tx(|tx_db| {
             tx_db.with_conn(|conn| {
                 conn.execute(
-                    "DELETE FROM memory_links WHERE (src_id=? OR dst_id=?) AND rel_type<>'supersedes'",
+                    "DELETE FROM memory_edges WHERE edge_kind='link' AND (src_id=? OR dst_id=?) AND rel_type<>'supersedes'",
                     params![memory_id, memory_id],
                 )?;
-                let sql = "INSERT INTO memory_links(src_id, dst_id, weight, rel_type, created_at) \
-                           VALUES(?, ?, ?, ?, ?) \
-                           ON CONFLICT(src_id, dst_id) DO UPDATE SET \
+                let sql = "INSERT INTO memory_edges(src_id, dst_id, edge_kind, rel_type, weight, co_recall_count, updated_at) \
+                           VALUES(?, ?, 'link', ?, ?, 1, ?) \
+                           ON CONFLICT(src_id, dst_id, edge_kind) DO UPDATE SET \
                            weight = max(weight, excluded.weight), \
                            rel_type = CASE WHEN rel_type='supersedes' THEN rel_type WHEN excluded.weight >= weight THEN excluded.rel_type ELSE rel_type END, \
-                           created_at = excluded.created_at";
+                           updated_at = excluded.updated_at";
                 for &(other_id, weight, raw_rel) in links {
                     if other_id == memory_id || !weight.is_finite() || weight <= 0.0 {
                         continue;
                     }
                     let w = weight.clamp(0.0, 1.0);
                     let rel = normalize_rel_type(raw_rel);
-                    conn.execute(sql, params![memory_id, other_id, w, rel, now])?;
-                    conn.execute(sql, params![other_id, memory_id, w, rel, now])?;
+                    conn.execute(sql, params![memory_id, other_id, rel, w, now])?;
+                    conn.execute(sql, params![other_id, memory_id, rel, w, now])?;
                 }
                 Ok(())
             })
-        })
+        });
+        if res.is_ok() {
+            self.bump_hot_generation();
+        }
+        res
     }
 
-    /// Replaces all outgoing/incoming `memory_links` for `memory_id` with bidirectional edges.
+    /// Replaces all outgoing/incoming link edges for `memory_id`.
     pub fn replace_memory_links_for(
         &self,
         memory_id: i64,
@@ -1567,7 +1715,7 @@ impl Database {
         self.replace_memory_links_typed(memory_id, &typed, now)
     }
 
-    /// Batch-loads adjacent typed `memory_links` edges `(src_id, dst_id, weight, rel_type)` for a set of seed IDs.
+    /// Batch-loads adjacent typed link edges `(src_id, dst_id, weight, rel_type)` from `memory_edges`.
     pub fn memory_links_typed_for_seeds(&self, seed_ids: &[i64]) -> Vec<(i64, i64, f64, String)> {
         if seed_ids.is_empty() {
             return Vec::new();
@@ -1580,7 +1728,8 @@ impl Database {
         }
         let marks = vec!["?"; uniq.len()].join(",");
         let sql = format!(
-            "SELECT src_id, dst_id, weight, rel_type FROM memory_links WHERE src_id IN ({marks}) OR dst_id IN ({marks})"
+            "SELECT src_id, dst_id, weight, rel_type FROM memory_edges \
+             WHERE edge_kind='link' AND (src_id IN ({marks}) OR dst_id IN ({marks}))"
         );
         let mut param_refs: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(uniq.len() * 2);
         for id in &uniq {
@@ -1694,40 +1843,18 @@ impl Database {
 
         let stats = self.in_transaction(|tx_db| {
             let out = tx_db.with_conn(|conn| -> anyhow::Result<ReconsolidationDbStats> {
-                let prev_kv: Option<String> = conn
-                    .query_row(
-                        "SELECT value FROM kv WHERE key='memory_strength'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let mut strength: HashMap<String, f64> = prev_kv
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok())
-                    .unwrap_or_default();
-                for &id in &uniq {
-                    let entry = strength.entry(id.to_string()).or_insert(1.0);
-                    *entry = ((*entry + str_step).min(str_max) * 1000.0).round() / 1000.0;
-                }
-                let encoded_strength = serde_json::to_string(&strength)?;
-                conn.execute(
-                    "INSERT INTO kv(key, value) VALUES('memory_strength', ?1) \
-                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    params![encoded_strength],
-                )?;
-
                 let mut valid_ids = Vec::with_capacity(uniq.len());
                 let mut out = ReconsolidationDbStats::default();
 
                 for &id in &uniq {
-                    let row: Option<(f64, Option<f64>, f64)> = conn
+                    let row: Option<(f64, Option<f64>, f64, f64)> = conn
                         .query_row(
-                            "SELECT salience_boost, last_recalled_at, updated_at FROM memories WHERE id=?1",
+                            "SELECT salience_boost, last_recalled_at, updated_at, strength FROM memories WHERE id=?1",
                             [id],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                         )
                         .optional()?;
-                    let Some((prev_sal, last_at, updated_at)) = row else {
+                    let Some((prev_sal, last_at, updated_at, prev_str)) = row else {
                         continue;
                     };
                     valid_ids.push(id);
@@ -1739,10 +1866,18 @@ impl Database {
                     };
                     let decayed = prev_clean * 2.0f64.powf(-dt / sal_hl);
                     let delta = sal_step * eff_gain * (1.0 - decayed / max_sal).max(0.0);
-                    let next_sal = (((decayed + delta).clamp(0.0, max_sal)) * 10000.0).round() / 10000.0;
+                    let next_sal =
+                        (((decayed + delta).clamp(0.0, max_sal)) * 10000.0).round() / 10000.0;
+                    let base_str = if prev_str.is_finite() {
+                        prev_str.max(1.0)
+                    } else {
+                        1.0
+                    };
+                    let next_str = (((base_str + str_step).min(str_max)) * 1000.0).round() / 1000.0;
                     conn.execute(
-                        "UPDATE memories SET salience_boost=?1, recall_count=recall_count+1, last_recalled_at=?2 WHERE id=?3",
-                        params![next_sal, now, id],
+                        "UPDATE memories SET salience_boost=?1, recall_count=recall_count+1, \
+                         last_recalled_at=?2, strength=?3 WHERE id=?4",
+                        params![next_sal, now, next_str, id],
                     )?;
                     out.memories_boosted += 1;
                     if next_sal > out.max_salience_after {
@@ -1758,7 +1893,8 @@ impl Database {
                         let b = co_ids[j];
                         let prev: Option<(f64, i64, f64)> = conn
                             .query_row(
-                                "SELECT weight, co_recall_count, updated_at FROM memory_associations WHERE src_id=?1 AND dst_id=?2",
+                                "SELECT weight, co_recall_count, updated_at FROM memory_edges \
+                                 WHERE src_id=?1 AND dst_id=?2 AND edge_kind='assoc'",
                                 params![a, b],
                                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                             )
@@ -1766,17 +1902,23 @@ impl Database {
                         let (decayed_w, next_count) = match prev {
                             Some((w, cnt, prev_at)) => {
                                 let dt = (now - prev_at).max(0.0);
-                                let w_clean = if w.is_finite() { w.clamp(0.0, max_w) } else { 0.0 };
+                                let w_clean = if w.is_finite() {
+                                    w.clamp(0.0, max_w)
+                                } else {
+                                    0.0
+                                };
                                 (w_clean * 2.0f64.powf(-dt / assoc_hl), cnt.saturating_add(1))
                             }
                             None => (0.0, 1),
                         };
                         let delta = assoc_step * eff_gain * (1.0 - decayed_w / max_w).max(0.0);
-                        let next_w = (((decayed_w + delta).clamp(0.0, max_w)) * 10000.0).round() / 10000.0;
-                        let upsert_sql = "INSERT INTO memory_associations(src_id, dst_id, weight, co_recall_count, updated_at) \
-                                          VALUES(?1, ?2, ?3, ?4, ?5) \
-                                          ON CONFLICT(src_id, dst_id) DO UPDATE SET \
-                                          weight=excluded.weight, co_recall_count=excluded.co_recall_count, updated_at=excluded.updated_at";
+                        let next_w =
+                            (((decayed_w + delta).clamp(0.0, max_w)) * 10000.0).round() / 10000.0;
+                        let upsert_sql =
+                            "INSERT INTO memory_edges(src_id, dst_id, edge_kind, rel_type, weight, co_recall_count, updated_at) \
+                             VALUES(?1, ?2, 'assoc', 'co_recall', ?3, ?4, ?5) \
+                             ON CONFLICT(src_id, dst_id, edge_kind) DO UPDATE SET \
+                             weight=excluded.weight, co_recall_count=excluded.co_recall_count, updated_at=excluded.updated_at";
                         conn.execute(upsert_sql, params![a, b, next_w, next_count, now])?;
                         conn.execute(upsert_sql, params![b, a, next_w, next_count, now])?;
                         out.association_pairs_updated += 1;
@@ -1795,7 +1937,7 @@ impl Database {
         Ok(stats)
     }
 
-    /// Batch-loads 1-hop co-retrieval edges from `memory_associations` originating at `seed_ids`.
+    /// Batch-loads 1-hop co-retrieval edges from `memory_edges` (`edge_kind='assoc'`) originating at `seed_ids`.
     pub fn memory_associations_for_seeds(&self, seed_ids: &[i64]) -> Vec<MemoryAssociationRow> {
         if seed_ids.is_empty() {
             return Vec::new();
@@ -1812,7 +1954,7 @@ impl Database {
         let marks = vec!["?"; uniq.len()].join(",");
         let sql = format!(
             "SELECT src_id, dst_id, weight, co_recall_count, updated_at \
-             FROM memory_associations WHERE src_id IN ({marks}) \
+             FROM memory_edges WHERE edge_kind='assoc' AND src_id IN ({marks}) \
              ORDER BY weight DESC, updated_at DESC, dst_id ASC"
         );
         let param_refs: Vec<&dyn rusqlite::ToSql> =
@@ -1845,8 +1987,9 @@ impl Database {
         let guard = self.conn.lock();
         let Ok(mut stmt) = guard.prepare(
             "SELECT a.src_id, a.dst_id, a.weight, a.co_recall_count, a.updated_at \
-             FROM memory_associations a \
+             FROM memory_edges a \
              JOIN memories s ON s.id = a.src_id \
+               AND a.edge_kind = 'assoc' \
                AND s.kind NOT IN ('self', 'felt') \
                AND (s.valid_from IS NULL OR s.valid_from <= ?1) \
                AND (s.valid_until IS NULL OR s.valid_until > ?1) \
@@ -1885,7 +2028,7 @@ impl Database {
         .collect()
     }
 
-    /// Decays stale `memory_associations` weights using half-life and prunes edges below `min_weight`.
+    /// Decays stale `memory_edges` (`edge_kind='assoc'`) weights using half-life and prunes edges below `min_weight`.
     pub fn decay_and_prune_memory_associations(
         &self,
         now: f64,
@@ -1907,7 +2050,8 @@ impl Database {
             let touched = tx_db.with_conn(|conn| -> rusqlite::Result<usize> {
                 let rows: Vec<(i64, i64, f64, f64)> = {
                     let mut stmt = conn.prepare(
-                        "SELECT src_id, dst_id, weight, updated_at FROM memory_associations WHERE updated_at < ?1",
+                        "SELECT src_id, dst_id, weight, updated_at FROM memory_edges \
+                         WHERE edge_kind='assoc' AND updated_at < ?1",
                     )?;
                     let collected = stmt
                         .query_map([eff_now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -1929,12 +2073,13 @@ impl Database {
                     let next_w = ((w_clean * 2.0f64.powf(-dt / hl)) * 10000.0).round() / 10000.0;
                     if next_w < floor {
                         touched += conn.execute(
-                            "DELETE FROM memory_associations WHERE src_id=?1 AND dst_id=?2",
+                            "DELETE FROM memory_edges WHERE src_id=?1 AND dst_id=?2 AND edge_kind='assoc'",
                             params![src_id, dst_id],
                         )?;
                     } else if (next_w - weight).abs() >= 1e-4 {
                         touched += conn.execute(
-                            "UPDATE memory_associations SET weight=?1, updated_at=?2 WHERE src_id=?3 AND dst_id=?4",
+                            "UPDATE memory_edges SET weight=?1, updated_at=?2 \
+                             WHERE src_id=?3 AND dst_id=?4 AND edge_kind='assoc'",
                             params![next_w, eff_now, src_id, dst_id],
                         )?;
                     }

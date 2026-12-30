@@ -57,7 +57,16 @@ climate_warm = "二人の間の空気はとても温かく、甘く解けてい�
 sleep_companion = "添い寝の時間（{phase}・{sound}）。"
 interrupted_unsaid = "さっき言いかけた言葉: 「{words}」"
 back_after = "{span}彼が戻ってきた。"
-external_context = "{source}: {content}"
+her_activity = "さっき自分がしていたこと: {summary}"
+due_thread = "時間になった予定・約束: {summary}"
+time_anchor = "{anchor}"
+proactive_trigger = "きっかけ: {reason}"
+visual_observation = "視覚メモ: {description}"
+calculation = "計算結果: {result}"
+superseded_fact = "更新された情報: {summary}"
+addon_state = "連携状態: {summary}"
+addon_events = "連携イベント: {summary}"
+addon_action_receipts = "連携操作結果: {summary}"
 
 [detail]
 media_stopped = "流れていた再生が止まっている。"
@@ -244,13 +253,6 @@ s1 = "打ち解けて心が近づいた時期。一緒にいると安心し、�
 s2 = "お互いの想いが通じ合った恋人同士。甘えたり寄り添ったりしながら、触れ合いにも素直に心が弾む。"
 s3 = "深く愛し合い心身ともに委ね合う親密な関係。日常の甘い気遣いも熱い求め合いも、隠さずまっすぐ分かち合える。"
 s4 = "暮らしと心身をまるごと分け合うかけがえのない伴侶。言葉が少なくても通じ合い、日常のぬくもりも濃密な愛し合いも自然体で満ちている。"
-
-[external]
-addon = "ゲーム連携情報"
-her_activity = "さっき自分がしていたこと"
-due_thread = "時間になった予定・約束"
-calc = "計算結果"
-superseded = "更新された直前の情報"
 
 [spatiotemporal]
 ambient_darkening = "あたりが暗くなったまま、{span}明かりをつけずに過ごしている。"

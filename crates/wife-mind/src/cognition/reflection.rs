@@ -7,7 +7,7 @@ use wife_i18n::{HerLocale, PromptKey};
 use wife_i18n::LocaleContext;
 
 use crate::core_types::emotion_constants::canonical_emotion_name;
-use crate::core_types::policy::PreferencePolicy;
+use crate::core_types::policy::EffectivePolicy;
 use crate::core_types::protocol::RUNAWAY_MAX_CHARS;
 use crate::core_types::sanitize::{
     sanitize_untrusted_external_text,
@@ -127,8 +127,8 @@ pub struct TalkEvent {
     pub emotion_name: String,
 }
 
-pub fn talks(db: &Database, after: i64, now: f64) -> Vec<Vec<TalkEvent>> {
-    let policy = PreferencePolicy::from_db(db);
+pub fn talks(db: &Database, policy: &EffectivePolicy, after: i64, now: f64) -> Vec<Vec<TalkEvent>> {
+    let pref = &policy.preferences;
     let rows: Vec<TalkEvent> = db
         .list_reflection_talk_events(after, now)
         .into_iter()
@@ -141,21 +141,21 @@ pub fn talks(db: &Database, after: i64, now: f64) -> Vec<Vec<TalkEvent>> {
                 let title = ev.meta["title"].as_str().unwrap_or_default();
                 let allowed = match ev.meta["modality"].as_str() {
                     Some("vision") => {
-                        !policy.blocks_window(process, title)
-                            && (policy.screen_text_enabled
+                        !pref.blocks_window(process, title)
+                            && (pref.screen_text_enabled
                                 || (ev.meta["perception_kind"] != "ocr"
                                     && ev.meta["used_ocr"] != true))
                     }
                     Some("window") => {
-                        !policy.blocks_window(process, title)
+                        !pref.blocks_window(process, title)
                             && ev.meta["active"] == true
-                            && policy.redact_window_title(title) == title
+                            && pref.redact_window_title(title) == title
                     }
                     Some("media") => {
-                        !policy.blocks_window(process, title)
-                            && policy.redact_window_title(title) == title
+                        !pref.blocks_window(process, title)
+                            && pref.redact_window_title(title) == title
                     }
-                    Some("audio") => policy.ambient_audio_enabled,
+                    Some("audio") => pref.ambient_audio_enabled,
                     Some("addon") => true,
                     _ => false,
                 };
@@ -1659,7 +1659,8 @@ mod tests {
             ],
             "impression": "busy day ahead"
         });
-        let all = talks(&db, 0, now + 1.);
+        let policy = EffectivePolicy::default();
+        let all = talks(&db, &policy, 0, now + 1.);
         let batches = parts(&all[0], FixedOffset::east_opt(tz).unwrap());
         let apply = || {
             apply_output(&ApplyReflectionRequest {
@@ -1706,7 +1707,8 @@ mod tests {
         let mem = Memory::new(db.clone(), None, true);
         let threads = Threads::new(db.clone(), 0);
         let id = db.add_event("user", "A1", "master", Some(100.), Default::default()).unwrap();
-        let talk = talks(&db, 0, 110.).pop().unwrap();
+        let policy = EffectivePolicy::default();
+        let talk = talks(&db, &policy, 0, 110.).pop().unwrap();
         let (_, his) = parts(&talk, FixedOffset::east_opt(0).unwrap()).pop().unwrap();
         for invalid in [format!("M{id}"), format!("P{id}"), format!("x{id}"), "E99".into()] {
             let item = json!({"category": "requirement", "evidence": [invalid], "replaces": "", "content": "A1"});
@@ -1755,7 +1757,8 @@ mod tests {
         let memory = Memory::new(db.clone(), None, false);
         let threads = Threads::new(db.clone(), 0);
         let id = db.add_event("user", "U1", "master", Some(100.), Default::default()).unwrap();
-        let talk = talks(&db, 0, 110.).pop().unwrap();
+        let policy = EffectivePolicy::default();
+        let talk = talks(&db, &policy, 0, 110.).pop().unwrap();
         let (_, his) = parts(&talk, FixedOffset::east_opt(0).unwrap()).pop().unwrap();
         let item = json!({"category":"requirement","content":"U1","evidence":[format!("E{id}")],"replaces":""});
         let malformed = json!({"items":[item,{}],"impression":""});

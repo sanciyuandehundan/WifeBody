@@ -224,13 +224,14 @@ fn test_proust_scene_embedding_mood_boost_reinforce_and_felt_note() {
     assert!(got[0]["score"].as_f64().unwrap() > got[1]["score"].as_f64().unwrap());
 
     mem.reinforce_recalled(&[id1, id1, id2]);
-    let s1 = db.get_kv("memory_strength").unwrap();
-    assert!((s1[id1.to_string()].as_f64().unwrap() - 1.25).abs() < 1e-6);
+    let s1 = db.get_memory_metrics(id1).unwrap().strength;
+    assert!((s1 - 1.25).abs() < 1e-6);
     for _ in 0..20 {
         mem.reinforce_recalled(&[id1]);
     }
-    let s2 = db.get_kv("memory_strength").unwrap();
-    assert!((s2[id1.to_string()].as_f64().unwrap() - 4.0).abs() < 1e-6);
+    let s2 = db.get_memory_metrics(id1).unwrap().strength;
+    assert!((s2 - 4.0).abs() < 1e-6);
+    assert!(db.get_kv("memory_strength").is_none());
 
     assert!(!mem.update_felt_note(eid, "worried", "weaker note", 0.1));
     assert!(mem.update_felt_note(eid, "worried", "really afraid he will burn out", 0.95));

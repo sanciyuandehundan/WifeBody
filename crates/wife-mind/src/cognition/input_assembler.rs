@@ -12,7 +12,9 @@
 //! - L5 obtains sensory/trend/OFF notices and `StateAnchor` pairs strictly via
 //!   `SenseAssembler::assemble_l5_sense_block` in fixed `SENSE_LIST` order.
 
-use crate::cognition::sense_assembler::{SenseAssembleRequest, SenseAssembler, SenseBlock};
+use crate::cognition::sense_assembler::{
+    AssembledSenseBlock, SenseAssembleRequest, SenseAssembler,
+};
 use crate::cognition::snapshot::{
     compute_l3_hash, relationship_stage_key, CharacterCardV6View, CurrentTurnInput,
 };
@@ -68,22 +70,82 @@ pub struct InputAssembleRequest<'a> {
     pub foreground_allowlist: Option<&'a HashSet<SenseSlotId>>,
 }
 
-/// Complete 5-layer KV-cache-optimal input ready for `Brain`.
+/// Sealed complete 5-layer KV-cache-optimal input ready for `Brain`.
+/// Private fields + private constructor guarantee ZERO callers outside `input_assembler.rs`
+/// can forge dialogue turns bypassing `SenseSlotStore -> SenseAssembler -> InputAssembler`.
 #[derive(Debug, Clone)]
-pub struct AssembledInput {
-    pub messages: Vec<(String, String)>,
-    pub system_l1: String,
-    pub system_l2: String,
-    pub system_l3: String,
-    pub current_user_content: String,
-    pub sense_block: SenseBlock,
-    pub state_anchor: String,
-    pub emitted_revisions: Vec<(SenseSlotId, u64)>,
-    pub emitted_memory_ids: Vec<i64>,
-    pub is_epoch_head: bool,
-    pub approx_total_tokens: usize,
-    pub capabilities_hash: u64,
-    pub l3_hash: u64,
+pub struct AssembledBrainInput {
+    messages: Vec<(String, String)>,
+    system_l1: String,
+    system_l2: String,
+    system_l3: String,
+    current_user_content: String,
+    sense_block: AssembledSenseBlock,
+    state_anchor: String,
+    emitted_revisions: Vec<(SenseSlotId, u64)>,
+    emitted_memory_ids: Vec<i64>,
+    is_epoch_head: bool,
+    approx_total_tokens: usize,
+    capabilities_hash: u64,
+    l3_hash: u64,
+}
+
+impl AssembledBrainInput {
+    pub fn messages(&self) -> &[(String, String)] {
+        &self.messages
+    }
+
+    pub fn into_messages(self) -> Vec<(String, String)> {
+        self.messages
+    }
+
+    pub fn system_l1(&self) -> &str {
+        &self.system_l1
+    }
+
+    pub fn system_l2(&self) -> &str {
+        &self.system_l2
+    }
+
+    pub fn system_l3(&self) -> &str {
+        &self.system_l3
+    }
+
+    pub fn current_user_content(&self) -> &str {
+        &self.current_user_content
+    }
+
+    pub fn sense_block(&self) -> &AssembledSenseBlock {
+        &self.sense_block
+    }
+
+    pub fn state_anchor(&self) -> &str {
+        &self.state_anchor
+    }
+
+    pub fn emitted_revisions(&self) -> &[(SenseSlotId, u64)] {
+        &self.emitted_revisions
+    }
+
+    pub fn emitted_memory_ids(&self) -> &[i64] {
+        &self.emitted_memory_ids
+    }
+
+    pub const fn is_epoch_head(&self) -> bool {
+        self.is_epoch_head
+    }
+
+    pub const fn approx_total_tokens(&self) -> usize {
+        self.approx_total_tokens
+    }
+
+    pub const fn capabilities_hash(&self) -> u64 {
+        self.capabilities_hash
+    }
+
+    pub const fn l3_hash(&self) -> u64 {
+        self.l3_hash
+    }
 }
 
 /// Inputs for rendering the L5 trailing user message once slot lines and anchor are assembled.
@@ -91,6 +153,7 @@ pub(crate) struct L5UserMessageInput<'a> {
     pub her: &'a HerLocale<'a>,
     pub epoch: &'a ContextEpochState,
     pub turn: &'a CurrentTurnInput<'a>,
+    pub sense_block: &'a AssembledSenseBlock,
     pub is_epoch_head: bool,
     pub state_anchor: &'a str,
 }
@@ -278,6 +341,19 @@ impl InputAssembler {
         let turn = input.turn;
         let mut l5_sections = Vec::new();
 
+        if !input.sense_block.is_empty() {
+            let header_key = if input.is_epoch_head {
+                PromptKey::SectionSnapshot
+            } else {
+                PromptKey::SectionChanges
+            };
+            l5_sections.push(format!(
+                "[{}]\n{}",
+                her.text(header_key).as_str(),
+                input.sense_block.joined_lines()
+            ));
+        }
+
         let mut emitted_memory_ids = Vec::new();
         let mut recalled_lines = Vec::new();
         for (mem_id, text) in turn.recalled_memories {
@@ -323,8 +399,29 @@ impl InputAssembler {
     }
 
     /// Runs the complete 2-stage modular assembly (`SenseAssembler` -> `InputAssembler`)
-    /// directly over the 47-slot `SenseSlotStore`.
-    pub fn assemble(req: &InputAssembleRequest<'_>) -> AssembledInput {
+    /// directly over the 56-slot `SenseSlotStore`.
+    pub fn assemble(req: &InputAssembleRequest<'_>) -> AssembledBrainInput {
+        let is_epoch_head = req.epoch.needs_full_snapshot || req.epoch.turns.is_empty();
+        let mode = if is_epoch_head {
+            RenderMode::FullEpochHead
+        } else {
+            RenderMode::Delta
+        };
+        let sense_req = SenseAssembleRequest {
+            now: req.turn.now,
+            mode,
+            last_revisions: req.last_sense_revisions,
+            foreground_allowlist: req.foreground_allowlist,
+        };
+        let sense_block = SenseAssembler::assemble(req.slots, req.her, &sense_req);
+        Self::assemble_with_sense_block(req, sense_block)
+    }
+
+    /// Runs Assembler 2 given a pre-assembled sealed `AssembledSenseBlock` from Assembler 1.
+    pub fn assemble_with_sense_block(
+        req: &InputAssembleRequest<'_>,
+        sense_block: AssembledSenseBlock,
+    ) -> AssembledBrainInput {
         let _his_lang = req.his_lang;
         let BrainSystemPrompt {
             message: system_msg,
@@ -352,20 +449,7 @@ impl InputAssembler {
             messages.push(("assistant".to_string(), hist.assistant_raw_json.clone()));
         }
 
-        // L5: invoke Assembler 1 (`SenseAssembler`) in strict `SENSE_LIST` order.
         let is_epoch_head = req.epoch.needs_full_snapshot || req.epoch.turns.is_empty();
-        let mode = if is_epoch_head {
-            RenderMode::FullEpochHead
-        } else {
-            RenderMode::Delta
-        };
-        let sense_req = SenseAssembleRequest {
-            now: req.turn.now,
-            mode,
-            last_revisions: req.last_sense_revisions,
-            foreground_allowlist: req.foreground_allowlist,
-        };
-        let sense_block = SenseAssembler::assemble_l5_sense_block(req.slots, req.her, &sense_req);
         let state_anchor = sense_block
             .render_state_anchor(req.her, req.caps.body_gate())
             .into_string();
@@ -374,6 +458,7 @@ impl InputAssembler {
             her: req.her,
             epoch: req.epoch,
             turn: req.turn,
+            sense_block: &sense_block,
             is_epoch_head,
             state_anchor: &state_anchor,
         });
@@ -385,9 +470,9 @@ impl InputAssembler {
             .sum();
         let capabilities_hash = Self::compute_capabilities_hash(req.caps, req.slots);
         let l3_hash = compute_l3_hash(&system_l3);
-        let emitted_revisions = sense_block.emitted_revisions.clone();
+        let emitted_revisions = sense_block.emitted_revisions().to_vec();
 
-        AssembledInput {
+        AssembledBrainInput {
             messages,
             system_l1,
             system_l2,
@@ -412,8 +497,9 @@ mod tests {
     use crate::core_types::capability::{
         BodyCapabilityGate, BodyGateFlags, TurnInputPresence,
     };
+    use crate::core_types::provenance::TrustLevel;
     use crate::core_types::slots::{
-        ExternalSourceKind, HrLevel, OffReason, ProsodyKind, SensePayload, SlotPowerState,
+        AddonStateEntry, HrLevel, OffReason, ProsodyKind, SensePayload, SlotPowerState,
         SlotValue, SomaticKind,
     };
     use crate::domain::context_epoch::{ContextTier, HistoryTurn, HistoryTurnInput};
@@ -513,12 +599,15 @@ mod tests {
 
         // Write in reverse SENSE_LIST order.
         store
-            .set_payload(
-                SenseSlotId::ExternalContext,
-                SensePayload::Value(SlotValue::ExternalContext {
-                    source: ExternalSourceKind::Addon,
-                    content: "nightfall near village".into(),
-                }),
+            .upsert_addon_state(
+                AddonStateEntry {
+                    addon_id: "mc".into(),
+                    summary: "nightfall near village".into(),
+                    abilities: vec![],
+                    updated_at: 100.0,
+                    ttl_secs: None,
+                    trust: TrustLevel::AppFact,
+                },
                 100.0,
             )
             .unwrap();
@@ -573,14 +662,14 @@ mod tests {
             foreground_allowlist: None,
         });
 
-        let ids: Vec<SenseSlotId> = out.emitted_revisions.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<SenseSlotId> = out.emitted_revisions().iter().map(|(id, _)| *id).collect();
         assert_eq!(
             ids,
             vec![
                 SenseSlotId::FgWindow,
                 SenseSlotId::VoiceProsody,
                 SenseSlotId::Hr,
-                SenseSlotId::ExternalContext,
+                SenseSlotId::AddonState,
             ]
         );
         for pair in ids.windows(2) {
@@ -588,8 +677,8 @@ mod tests {
         }
         // Verify exact line order in assembled L5 text.
         let mut cursor = 0usize;
-        for line in &out.sense_block.lines {
-            let pos = out.current_user_content[cursor..]
+        for line in out.sense_block().lines() {
+            let pos = out.current_user_content()[cursor..]
                 .find(line.as_str())
                 .expect("every SenseBlock line must appear in L5 in strict order");
             cursor += pos + line.len();
@@ -597,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn off_anti_hallucination_emits_5_while_42_off_empty_produce_zero_pink_elephant() {
+    fn off_anti_hallucination_emits_5_while_51_off_empty_produce_zero_pink_elephant() {
         let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
         let caps = CapabilitySet::new([false; 19], empty_gate());
@@ -646,8 +735,8 @@ mod tests {
                 "missing {key:?} in L5 epoch head"
             );
         }
-        // Only the 5 anti-hallucination slots emit in L5; the 42 OffPolicy::Empty slots emit 0 lines.
-        assert_eq!(out.sense_block.lines.len(), 5);
+        // Only the 5 anti-hallucination slots emit in L5; the 51 OffPolicy::Empty slots emit 0 lines.
+        assert_eq!(out.sense_block().lines().len(), 5);
         assert_eq!(
             out.emitted_revisions
                 .iter()

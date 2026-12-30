@@ -1,14 +1,15 @@
 //! Layer 3 Offline CLS (Complementary Learning Systems) Sleep/Idle Consolidation (`WifeMemory v2`).
 //!
 //! Evidence-locked (`E<id>` JSON schema) offline consolidation planner and applier for idle/sleep cycles:
-//! 1. Groups same-day `daily_slices` into coherent themed episodic memories (retiring naive 8-line arbitrary concatenation),
-//! 2. Merges duplicate/paraphrase `user_statement` rows via bi-temporal `supersede_memory`,
-//! 3. Evolves `lived_attitudes` from recent lived experiences via biological habituation,
-//! 4. Applies unified `emotion_peak` + `memory_strength` reconsolidation decay across ALL memory kinds,
-//! 5. Prunes expired `web_search` and stale unconfirmed `tentative` profile rows cleanly.
-//!
-//! Imports ONLY Layers 0-2 (zero sibling Layer 3 dependencies).
+//! 1. Unified `SleepConsolidator` over ONE monotonic `consolidated_turn_id` watermark with its OWN
+//!    dedicated `PromptKey::AuxConsolidation` system prompt matching `consolidation_schema()`,
+//! 2. Dedicated `episodic_bridge` builder strictly using `PromptKey::AuxEpisodicBridge`,
+//! 3. Groups same-day `daily_slices` into coherent themed episodic memories,
+//! 4. Merges duplicate/paraphrase `user_statement` rows via bi-temporal `supersede_memory`,
+//! 5. Evolves `lived_attitudes` from recent lived experiences via biological habituation,
+//! 6. Applies unified `emotion_peak` + native `memories.strength` reconsolidation decay & prunes expired rows.
 
+use crate::cognition::brain::{production_max_tokens, AuxRequest, SamplingParams};
 use crate::core_types::clock::now_secs;
 use crate::core_types::continuous::{
     FastWeightConsolidationReport, FastWeightConsolidationSummary,
@@ -17,6 +18,7 @@ use crate::core_types::emotion_constants::canonical_emotion_name;
 use crate::core_types::protocol::{task_object, RUNAWAY_MAX_CHARS};
 use crate::core_types::sanitize::sanitize_untrusted_external_text;
 use crate::core_types::spec::MindSpec;
+use crate::domain::context_epoch::ContextEpochState;
 use crate::domain::daily_slices::{load_state, DailySlice};
 use crate::domain::lived_attitudes::{
     consolidate_fast_weight_summaries, evolve_attitude, ExposureInput,
@@ -28,7 +30,107 @@ use crate::domain::memory::{
 use crate::storage::db::{Database, EmotionPeakDecayParams};
 use chrono::{FixedOffset, TimeZone};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use wife_i18n::{HerLocale, PromptKey};
+
+/// Single monotonic turn watermark persisted in `kv` for unified `SleepConsolidator` passes.
+pub const CONSOLIDATED_TURN_ID_KV_KEY: &str = "consolidated_turn_id";
+
+/// Dedicated system prompt for offline CLS consolidation matching `consolidation_schema()`.
+pub fn system_prompt(her: &HerLocale<'_>) -> String {
+    her.text(PromptKey::AuxConsolidation).into_string()
+}
+
+/// Builds `[system, user]` messages for offline consolidation using `PromptKey::AuxConsolidation`.
+pub fn consolidation_messages(
+    her: &HerLocale<'_>,
+    plan: &ConsolidationPlan,
+) -> Vec<(String, String)> {
+    vec![
+        ("system".to_string(), system_prompt(her)),
+        ("user".to_string(), plan.prompt.clone()),
+    ]
+}
+
+/// Builds a schema-constrained `AuxRequest` for offline CLS consolidation strictly paired with
+/// `PromptKey::AuxConsolidation` and `consolidation_schema()`.
+pub fn consolidation_aux_request(her: &HerLocale<'_>, plan: &ConsolidationPlan) -> AuxRequest {
+    AuxRequest {
+        messages: consolidation_messages(her, plan),
+        schema: Some(consolidation_schema()),
+        max_tokens: production_max_tokens("reflect"),
+        think: false,
+        think_budget: None,
+        sampling: SamplingParams::greedy(),
+        adapter: String::new(),
+        control_vectors: Vec::new(),
+        task_id: "reflect".to_string(),
+        images: Vec::new(),
+    }
+}
+
+/// Builds `[system, user]` messages for `episodic_bridge` strictly using `PromptKey::AuxEpisodicBridge`.
+pub fn episodic_bridge_messages(her: &HerLocale<'_>, turns_text: &str) -> Vec<(String, String)> {
+    vec![
+        (
+            "system".to_string(),
+            her.text(PromptKey::AuxEpisodicBridge).into_string(),
+        ),
+        ("user".to_string(), turns_text.to_string()),
+    ]
+}
+
+/// Builds a schema-constrained `AuxRequest` for `episodic_bridge` strictly paired with
+/// `PromptKey::AuxEpisodicBridge` and `ContextEpochState::bridge_json_schema()`.
+pub fn episodic_bridge_aux_request(her: &HerLocale<'_>, turns_text: &str) -> AuxRequest {
+    AuxRequest {
+        messages: episodic_bridge_messages(her, turns_text),
+        schema: Some(ContextEpochState::bridge_json_schema()),
+        max_tokens: production_max_tokens("episodic_bridge"),
+        think: false,
+        think_budget: None,
+        sampling: SamplingParams::greedy(),
+        adapter: String::new(),
+        control_vectors: Vec::new(),
+        task_id: "episodic_bridge".to_string(),
+        images: Vec::new(),
+    }
+}
+
+/// Unified idle/sleep consolidator advancing ONE monotonic `consolidated_turn_id` watermark
+/// strictly after validated JSON consolidation succeeds.
+pub struct SleepConsolidator;
+
+impl SleepConsolidator {
+    pub fn watermark(db: &Database) -> i64 {
+        db.get_kv(CONSOLIDATED_TURN_ID_KV_KEY)
+            .and_then(|v| v.as_i64())
+            .filter(|&id| id > 0)
+            .unwrap_or(0)
+    }
+
+    pub fn advance_watermark(db: &Database, candidate_turn_id: i64) -> i64 {
+        let current = Self::watermark(db);
+        if candidate_turn_id > current {
+            db.set_kv(CONSOLIDATED_TURN_ID_KV_KEY, &json!(candidate_turn_id));
+            candidate_turn_id
+        } else {
+            current
+        }
+    }
+
+    pub fn build_plan(db: &Database, tz: FixedOffset, now: f64) -> Option<ConsolidationPlan> {
+        build_consolidation_plan(db, tz, now)
+    }
+
+    pub fn apply(req: &ConsolidationApplyRequest<'_>) -> Option<ConsolidationReport> {
+        let report = apply_consolidation_output(req)?;
+        if req.plan.to_turn_id > req.plan.from_turn_id {
+            Self::advance_watermark(req.db, req.plan.to_turn_id);
+        }
+        Some(report)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ConsolidationPlan {
@@ -37,6 +139,8 @@ pub struct ConsolidationPlan {
     pub slice_count: usize,
     pub duplicate_candidate_ids: Vec<i64>,
     pub visible_event_ids: BTreeSet<i64>,
+    pub from_turn_id: i64,
+    pub to_turn_id: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -162,7 +266,18 @@ pub fn build_consolidation_plan(
 
     let user_statements = db.list_valid_user_statements(now, spec.max_duplicate_candidates);
 
-    if slices.len() < spec.min_slices_for_theme && user_statements.len() < 2 {
+    let from_turn_id = SleepConsolidator::watermark(db);
+    let new_turns = db.list_talk_events_after(from_turn_id, now);
+    let to_turn_id = new_turns
+        .iter()
+        .map(|e| e.id)
+        .max()
+        .unwrap_or(from_turn_id);
+
+    if slices.len() < spec.min_slices_for_theme
+        && user_statements.len() < 2
+        && new_turns.is_empty()
+    {
         return None;
     }
 
@@ -177,6 +292,19 @@ pub fn build_consolidation_plan(
         slices_state.day_key
     };
     parts.push(format!("[day] {day_key}"));
+
+    if !new_turns.is_empty() {
+        parts.push(String::new());
+        parts.push("[dialogue_turns]".to_string());
+        for ev in &new_turns {
+            if ev.kind == "user" && db.verified_owner_event(ev.id).is_some() {
+                visible_event_ids.insert(ev.id);
+                parts.push(format!("[E{}] him: {}", ev.id, ev.text));
+            } else if ev.kind == "self" {
+                parts.push(format!("her: {}", ev.text));
+            }
+        }
+    }
 
     if !slices.is_empty() {
         parts.push(String::new());
@@ -217,6 +345,8 @@ pub fn build_consolidation_plan(
         slice_count: slices.len(),
         duplicate_candidate_ids,
         visible_event_ids,
+        from_turn_id,
+        to_turn_id,
     })
 }
 
@@ -239,25 +369,9 @@ fn apply_deterministic_maintenance_inner(db: &Database, now: f64) -> (Consolidat
     let spec = MindSpec::global();
     let mut report = ConsolidationReport::default();
 
-    // 1. Unified memory_strength & emotion_peak reconsolidation decay.
-    let mut strength: HashMap<String, f64> = db
-        .get_kv("memory_strength")
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    // 1. Unified native memories.strength & emotion_peak reconsolidation decay (zero kv blob).
     let decay_s = spec.memory_decay.reconsolidation_decay_rate.clamp(0.0, 0.5);
-    let mut strength_changed = false;
-    for val in strength.values_mut() {
-        if *val > 1.0 {
-            let next = ((*val - (*val - 1.0) * decay_s).max(1.0) * 1000.0).round() / 1000.0;
-            if (next - *val).abs() > 1e-6 {
-                *val = next;
-                strength_changed = true;
-            }
-        }
-    }
-    if strength_changed {
-        db.set_kv("memory_strength", &json!(strength));
-    }
+    let _strength_decayed = db.decay_memory_strengths(decay_s);
 
     let base_rate = spec.memory_decay.emotion_peak_decay_rate.clamp(0.0, 0.5);
     let emo_decay_normal = (1.0 - base_rate).clamp(0.5, 1.0);
@@ -593,5 +707,70 @@ mod fast_weight_consolidation_tests {
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].attitude.target, "sudden_cough_during_story");
         assert!(list_scoped_attitudes(&db, Some("daily"), 8).is_empty());
+    }
+
+    #[test]
+    fn sleep_consolidator_uses_dedicated_prompts_and_advances_watermark_only_on_valid_json() {
+        use wife_i18n::{Lang, LocaleContext};
+        let db = Arc::new(Database::open(":memory:").unwrap());
+        let mem = Memory::new(Arc::clone(&db), None, true);
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = 1_770_000_000.0;
+
+        let e1 = db
+            .add_event("user", "started brewing matcha every morning", "master", Some(now), Default::default())
+            .unwrap();
+        let plan = SleepConsolidator::build_plan(&db, tz, now + 10.0).unwrap();
+        assert_eq!(plan.from_turn_id, 0);
+        assert_eq!(plan.to_turn_id, e1);
+
+        let ctx = LocaleContext::new(Lang::Zh);
+        let her = ctx.her();
+        let req = consolidation_aux_request(&her, &plan);
+        assert_eq!(req.messages[0].1, her.text(PromptKey::AuxConsolidation).as_str());
+        assert_ne!(req.messages[0].1, her.text(PromptKey::AuxReflection).as_str());
+
+        let bridge_req = episodic_bridge_aux_request(&her, "turn log");
+        assert_eq!(
+            bridge_req.messages[0].1,
+            her.text(PromptKey::AuxEpisodicBridge).as_str()
+        );
+        assert_ne!(
+            bridge_req.messages[0].1,
+            her.text(PromptKey::AuxReflection).as_str()
+        );
+
+        // Invalid JSON MUST NOT advance consolidated_turn_id watermark!
+        let bad = json!({"wrong_key": []});
+        assert!(SleepConsolidator::apply(&ConsolidationApplyRequest {
+            db: &db,
+            memory: &mem,
+            plan: &plan,
+            parsed_output: &bad,
+            now: now + 20.0,
+        })
+        .is_none());
+        assert_eq!(SleepConsolidator::watermark(&db), 0);
+
+        // Valid JSON advances watermark monotonically!
+        let good = json!({
+            "themed_episodes": [{
+                "theme": "Morning matcha",
+                "summary": "He started brewing matcha every morning",
+                "evidence_ids": [format!("E{e1}")]
+            }],
+            "duplicate_merges": [],
+            "attitude_updates": []
+        });
+        let report = SleepConsolidator::apply(&ConsolidationApplyRequest {
+            db: &db,
+            memory: &mem,
+            plan: &plan,
+            parsed_output: &good,
+            now: now + 30.0,
+        })
+        .unwrap();
+        assert_eq!(report.themed_episodes_written, 1);
+        assert_eq!(SleepConsolidator::watermark(&db), e1);
     }
 }

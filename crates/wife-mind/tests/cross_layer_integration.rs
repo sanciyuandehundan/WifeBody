@@ -3,11 +3,23 @@ use serde_json::json;
 use std::collections::HashMap;
 use wife_core::privacy::REDACTED;
 use wife_mind::acting;
-use wife_mind::db::{Database, DesktopPolicy, SettingsState};
-use wife_mind::preference_policy::{PreferencePolicy, Settings};
+use wife_mind::db::{Database, SettingsState};
+use wife_mind::policy::{
+    CharacterPolicyOverrides, EffectivePolicy, HardwareMasterPolicy, PolicyAuthority,
+    PreferencePolicy, Settings,
+};
 use wife_mind::reckon::calculate;
 use wife_mind::relationship::RelationshipState;
 use wife_mind::steering::{vectors, ControlVectorEntry, DEFAULT_TOTAL_L1_CAP};
+
+fn effective_from_db(db: &Database) -> PreferencePolicy {
+    EffectivePolicy::fold(
+        1,
+        HardwareMasterPolicy::default(),
+        &CharacterPolicyOverrides::from_store(db),
+    )
+    .preferences
+}
 
 #[test]
 fn proposals_separate_ordinary_preferences_from_access_in_both_directions() {
@@ -27,16 +39,16 @@ fn proposals_separate_ordinary_preferences_from_access_in_both_directions() {
         current.settings.as_ref().unwrap().as_json(),
         &json!({"mic_enabled": false, "wake_hour": 7})
     );
-    assert!(PreferencePolicy::from_db(&db).his_pc_control_allowed);
+    assert!(effective_from_db(&db).his_pc_control_allowed);
     assert!(db.decide_settings(&current, false));
     assert!(!db.decide_settings(&current, true));
-    assert!(PreferencePolicy::from_db(&db).his_pc_control_allowed);
+    assert!(effective_from_db(&db).his_pc_control_allowed);
     assert!(db.update_preference(row.id, "2"));
     let edit = db.active_preferences().remove(0);
     assert!(db.finish_settings(&edit, Some(&Settings::parse(json!({})).unwrap())));
     let stale = db.active_preferences().remove(0);
     assert_eq!(stale.settings_state, SettingsState::Review);
-    assert!(!PreferencePolicy::from_db(&db).mic_enabled);
+    assert!(!effective_from_db(&db).mic_enabled);
     assert!(db.update_preference(row.id, "3"));
     assert!(!db.decide_settings(&stale, true));
     let current = db.active_preferences().remove(0);
@@ -44,7 +56,7 @@ fn proposals_separate_ordinary_preferences_from_access_in_both_directions() {
     let final_row = db.active_preferences().remove(0);
     assert!(db.decide_settings(&final_row, true));
     assert!(!db.decide_settings(&final_row, false));
-    let p = PreferencePolicy::from_db(&db);
+    let p = effective_from_db(&db);
     assert!(!p.mic_enabled && p.his_pc_control_allowed);
     assert_eq!(p.wake_hour, Some(7));
 }
@@ -67,7 +79,7 @@ fn editing_cannot_silently_remove_blocks_or_reverse_privacy_flags() {
     .unwrap();
     let row = db.active_preferences().remove(0);
     assert!(db.finish_settings(&row, Some(&patch)));
-    let p = PreferencePolicy::from_db(&db);
+    let p = effective_from_db(&db);
     assert!(p.window_title_redacted && p.voice_confirm_before_send);
     for token in ["a", "b", "d"] {
         assert!(p.is_process_blocked(token));
@@ -75,7 +87,7 @@ fn editing_cannot_silently_remove_blocks_or_reverse_privacy_flags() {
     assert_eq!(p.redact_screen_text("C"), REDACTED);
     let row = db.active_preferences().remove(0);
     assert!(db.decide_settings(&row, true));
-    let p = PreferencePolicy::from_db(&db);
+    let p = effective_from_db(&db);
     assert!(!p.window_title_redacted && !p.voice_confirm_before_send);
     assert!(!p.is_process_blocked("a") && p.is_process_blocked("d"));
     assert_eq!(p.redact_screen_text("C"), "C");
@@ -90,18 +102,18 @@ fn edit_cannot_reorder_permissions_before_the_new_patch_is_valid() {
     assert!(db.save_requirement("2", None, Some(20.0), None, Some(&forbid)));
     let id = db.active_preferences()[0].id;
     assert!(db.update_preference(id, "3"));
-    assert!(!PreferencePolicy::from_db(&db).his_pc_control_allowed);
+    assert!(!effective_from_db(&db).his_pc_control_allowed);
     let draft = db.active_preferences().into_iter().find(|r| r.id == id).unwrap();
     assert!(db.finish_settings(&draft, None));
-    assert!(!PreferencePolicy::from_db(&db).his_pc_control_allowed);
+    assert!(!effective_from_db(&db).his_pc_control_allowed);
     assert!(db.retry_requirement(id));
     assert!(db.finish_settings(&draft, Some(&permit)));
-    assert!(!PreferencePolicy::from_db(&db).his_pc_control_allowed);
+    assert!(!effective_from_db(&db).his_pc_control_allowed);
     let pending = db.active_preferences().into_iter().find(|r| r.id == id).unwrap();
     assert!(db.decide_settings(&pending, true));
-    assert!(PreferencePolicy::from_db(&db).his_pc_control_allowed);
+    assert!(effective_from_db(&db).his_pc_control_allowed);
     assert!(db.deactivate_preference(id));
-    assert!(!PreferencePolicy::from_db(&db).his_pc_control_allowed);
+    assert!(!effective_from_db(&db).his_pc_control_allowed);
 }
 
 #[test]
@@ -114,17 +126,21 @@ fn explicit_lists_merge_and_revert_without_rescanning_text() {
         Settings::parse(json!({"unblock_processes":["Alpha"],"unhide_names":["abcd"]})).unwrap();
     assert!(db.save_requirement("1", None, Some(1.), None, Some(&mask)));
     assert!(db.save_requirement("2", None, Some(2.), None, Some(&unmask)));
-    let p = PreferencePolicy::from_db(&db);
+    let p = effective_from_db(&db);
     assert!(!p.is_process_blocked("Alpha.exe") && p.is_process_blocked("BETA.exe"));
     assert_eq!(p.redact_screen_text("abcd ef"), format!("abcd {REDACTED}"));
     assert!(db.deactivate_preference(db.active_preferences()[1].id));
-    assert!(PreferencePolicy::from_db(&db).is_process_blocked("Alpha.exe"));
+    assert!(effective_from_db(&db).is_process_blocked("Alpha.exe"));
 }
 
 #[test]
 fn no_privilege_from_text_or_overriding_hardware_and_no_late_writes() {
     let db = Database::open(":memory:").unwrap();
-    db.desktop.write().senses = json!({"camera": false, "microphone_enabled": false});
+    let mut hw = HardwareMasterPolicy::default();
+    hw.camera = false;
+    hw.microphone_enabled = false;
+    let authority = PolicyAuthority::new(hw, CharacterPolicyOverrides::default());
+
     let enable = Settings::parse(json!({
         "camera_enabled": true, "mic_enabled": true,
         "health_sleep_enabled": true, "voiceprint_check": true, "backchannels_enabled": false
@@ -135,17 +151,17 @@ fn no_privilege_from_text_or_overriding_hardware_and_no_late_writes() {
     let open_camera = fx["open_camera"].as_str().unwrap();
     assert!(db.add_preference(open_camera, None, None, None));
     let old = db.active_preferences().remove(0);
-    assert!(!PreferencePolicy::from_db(&db).camera_enabled);
+    assert!(!authority.reload_overrides_from_store(&db).preferences.camera_enabled);
     assert!(db.update_preference(old.id, "2"));
     assert!(!db.finish_settings(&old, Some(&enable)));
     let new = db.active_preferences().remove(0);
     assert!(db.finish_settings(&new, Some(&enable)));
     assert!(!db.finish_settings(&new, None));
-    let p = PreferencePolicy::from_db(&db);
+    let p = &authority.reload_overrides_from_store(&db).preferences;
     assert!(p.health_sleep_enabled && p.voiceprint_check && !p.backchannels_enabled);
     let proposal = db.active_preferences().remove(0);
     assert!(db.decide_settings(&proposal, true));
-    let p = PreferencePolicy::from_db(&db);
+    let p = &authority.reload_overrides_from_store(&db).preferences;
     assert!(!p.camera_enabled && !p.mic_enabled);
     assert!(p.health_sleep_enabled && p.voiceprint_check && !p.backchannels_enabled);
     assert!(db.update_preference(old.id, "3"));
@@ -162,11 +178,16 @@ fn previous_recording_permission_cannot_override_a_disabled_desktop_gate() {
     let db = Database::open(":memory:").unwrap();
     let allow = Settings::parse(json!({"mic_recordings_enabled": true})).unwrap();
     assert!(db.save_requirement("123", None, Some(1.), None, Some(&allow)));
-    db.desktop.write().senses = json!({"microphone_enabled": true, "mic_recordings_enabled": false});
-    let p = PreferencePolicy::from_db(&db);
-    assert!(p.mic_enabled && !p.mic_recordings_enabled);
-    db.desktop.write().senses["mic_recordings_enabled"] = json!(true);
-    assert!(PreferencePolicy::from_db(&db).mic_recordings_enabled);
+    let mut hw = HardwareMasterPolicy::default();
+    hw.microphone_enabled = true;
+    hw.mic_recordings_enabled = false;
+    let authority = PolicyAuthority::new(hw.clone(), CharacterPolicyOverrides::from_store(&db));
+    let snap = authority.snapshot();
+    assert!(snap.preferences.mic_enabled && !snap.preferences.mic_recordings_enabled);
+
+    hw.mic_recordings_enabled = true;
+    let next = authority.update_hardware(hw);
+    assert!(next.preferences.mic_recordings_enabled);
 }
 
 #[test]
@@ -182,9 +203,9 @@ fn desktop_tool_switches_reach_the_active_policy() {
         cfg.values.insert(key.into(), json!(false));
     }
     cfg.save().unwrap();
-    let db = Database::open(":memory:").unwrap();
-    db.configure_desktop(&wife_core::config::WifeConfig::load(&dir.path(), None).unwrap());
-    let p = PreferencePolicy::from_db(&db);
+    let loaded = wife_core::config::WifeConfig::load(&dir.path(), None).unwrap();
+    let authority = PolicyAuthority::from_config(&loaded, CharacterPolicyOverrides::default());
+    let p = &authority.snapshot().preferences;
     assert!(!p.her_pc_enabled && !p.his_pc_control_allowed);
     assert!(!p.her_sandbox_install_allowed && !p.phone_messages_enabled);
 }
@@ -196,11 +217,11 @@ fn profile_words_cannot_change_a_setting() {
         serde_json::from_str(include_str!("fixtures/preference_policy.json")).unwrap();
     let open_camera = fx["open_camera"].as_str().unwrap();
     assert!(db.add_preference(open_camera, None, None, None));
-    let p = PreferencePolicy::from_db(&db);
+    let p = effective_from_db(&db);
     assert!(p.camera_enabled && p.mic_enabled && p.sees_screen);
     let row = db.active_preferences().remove(0);
     assert!(db.finish_settings(&row, Some(&Settings::parse(json!({})).unwrap())));
-    let p = PreferencePolicy::from_db(&db);
+    let p = effective_from_db(&db);
     assert!(p.camera_enabled && p.sees_screen);
     let id = db
         .add_event("perception", "1", "system", None, Default::default())
@@ -210,18 +231,14 @@ fn profile_words_cannot_change_a_setting() {
 
 #[test]
 fn test_config_asr_language_reaches_policy_and_requirements_can_override() {
-    let db = Database::open(":memory:").unwrap();
-    assert_eq!(PreferencePolicy::from_db(&db).asr_language, "auto");
-    *db.desktop.write() = DesktopPolicy {
-        senses: serde_json::json!({"asr_language": "zh", "location_enabled": true}),
-        ..Default::default()
-    };
-    assert_eq!(PreferencePolicy::from_db(&db).asr_language, "zh");
-    *db.desktop.write() = DesktopPolicy {
-        senses: serde_json::json!({"asr_language": "auto"}),
-        ..Default::default()
-    };
-    assert_eq!(PreferencePolicy::from_db(&db).asr_language, "auto");
+    let authority = PolicyAuthority::default();
+    assert_eq!(authority.snapshot().preferences.asr_language, "auto");
+    let mut hw = HardwareMasterPolicy::default();
+    hw.asr_language = "zh".into();
+    hw.location_enabled = true;
+    assert_eq!(authority.update_hardware(hw.clone()).preferences.asr_language, "zh");
+    hw.asr_language = "auto".into();
+    assert_eq!(authority.update_hardware(hw).preferences.asr_language, "auto");
 }
 
 fn fsm_accepts_args(schema: &serde_json::Value, expression: &str) -> bool {

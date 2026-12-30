@@ -251,6 +251,7 @@ pub struct MemoryRow {
     pub last_recalled_at: Option<f64>,
     pub surprise_score: f64,
     pub retention_factor: f64,
+    pub strength: f64,
 }
 
 #[derive(Debug, Clone)]

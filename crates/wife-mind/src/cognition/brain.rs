@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use chrono::FixedOffset;
 use serde_json::{json, Value};
 
-use crate::core_types::policy::PreferencePolicy;
+use crate::cognition::input_assembler::AssembledBrainInput;
+use crate::core_types::policy::{EffectivePolicy, PolicyAuthority};
 use crate::core_types::protocol::{Control, GO_ON};
 use crate::domain::emotions::{voice_of, Emotions, SomaticState};
 use crate::domain::memory::Memory;
@@ -95,8 +96,39 @@ impl BrainImageRef {
     }
 }
 
+/// Compile-time sealed dialogue turn request.
+/// Dialogue turns MUST carry an `AssembledBrainInput` produced by
+/// `SenseSlotStore -> SenseAssembler -> InputAssembler` and run 100% unconstrained (no JSON Schema FSM).
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
+    pub input: AssembledBrainInput,
+    pub max_tokens: usize,
+    pub think: bool,
+    pub think_budget: Option<usize>,
+    pub sampling: SamplingParams,
+    pub adapter: String,
+    pub control_vectors: Vec<ControlVectorScale>,
+    /// Maps to the `ActiveUnionPlan` 256-bit task mask bitmap (e.g. `"speech_ja"` / `"vision"`).
+    pub task_id: String,
+    /// Zero-copy in-memory visual frame references (zero BMP / Base64 encoding/decoding).
+    pub images: Vec<BrainImageRef>,
+    /// Current dialogue epoch anchor ID used by the kernel to validate incremental consciousness-stream consistency.
+    pub epoch_checkpoint_id: Option<u64>,
+    /// Optional structured assistant opening prefix (`I1_prefill4`) prefilled after
+    /// `<|im_start|>assistant\n<think></think>` and emitted verbatim ahead of sampled tokens.
+    pub assistant_prefill: Option<String>,
+}
+
+impl TurnRequest {
+    pub fn messages(&self) -> &[(String, String)] {
+        self.input.messages()
+    }
+}
+
+/// Strictly separate structured Aux / Subtitle request (JSON-Schema-constrained or standalone subtitle).
+/// Cannot be submitted to `BrainClient::stream_turn`.
+#[derive(Debug, Clone)]
+pub struct AuxRequest {
     pub messages: Vec<(String, String)>,
     pub schema: Option<Value>,
     pub max_tokens: usize,
@@ -105,16 +137,10 @@ pub struct TurnRequest {
     pub sampling: SamplingParams,
     pub adapter: String,
     pub control_vectors: Vec<ControlVectorScale>,
-    /// Maps to the `ActiveUnionPlan` 256-bit task mask bitmap (e.g. `"speech_zh"` / `"speech_ja"` / `"listen"` / `"act"` / `"subtitle"`).
+    /// Maps to the `ActiveUnionPlan` 256-bit task mask bitmap (e.g. `"listen"` / `"act"` / `"reflect"` / `"subtitle"`).
     pub task_id: String,
-    /// Zero-copy in-memory visual frame references (zero BMP / Base64 encoding/decoding).
+    /// Zero-copy in-memory visual frame references.
     pub images: Vec<BrainImageRef>,
-    /// Current dialogue epoch anchor ID used by the kernel to validate incremental consciousness-stream consistency.
-    pub epoch_checkpoint_id: Option<u64>,
-    /// Optional structured assistant opening prefix (`I1_prefill4`) prefilled after
-    /// `<|im_start|>assistant\n<think></think>` and emitted verbatim ahead of sampled tokens.
-    /// Honored strictly on unconstrained dialogue channels (`schema.is_none()` && dialogue task).
-    pub assistant_prefill: Option<String>,
 }
 
 /// Speculative GPU work uses the system message and confirmed history.
@@ -258,10 +284,10 @@ pub trait BrainClient: Send + Sync {
         cancel: &AtomicBool,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<(), String>;
-    fn adapter_call(&self, req: &TurnRequest, cancel: &AtomicBool) -> Result<String, String>;
-    fn base_call(&self, req: &TurnRequest, cancel: &AtomicBool) -> Result<String, String>;
+    fn adapter_call(&self, req: &AuxRequest, cancel: &AtomicBool) -> Result<String, String>;
+    fn base_call(&self, req: &AuxRequest, cancel: &AtomicBool) -> Result<String, String>;
     /// Route B standalone lightweight subtitle translation (native kernel hard-routes to prefix-free `preemptible = false` `subtitle` micro-branch).
-    fn subtitle_call(&self, req: &TurnRequest, cancel: &AtomicBool) -> Result<String, String> {
+    fn subtitle_call(&self, req: &AuxRequest, cancel: &AtomicBool) -> Result<String, String> {
         self.base_call(req, cancel)
     }
 }
@@ -368,6 +394,7 @@ impl Turn {
 pub struct Mind {
     pub character: Character,
     pub db: Arc<Database>,
+    pub policy: Arc<PolicyAuthority>,
     pub memory: Arc<Memory>,
     pub emotions: Arc<Emotions>,
     pub threads: Arc<Threads>,
@@ -384,11 +411,16 @@ impl Mind {
         Ok(Self {
             character: self.character.clone(),
             db: Arc::clone(&mem_db),
+            policy: Arc::clone(&self.policy),
             memory: Arc::new(memory),
             emotions,
             threads: Arc::new(Threads::new(Arc::clone(&mem_db), self.threads.tz_offset_secs)),
             tz: self.tz,
         })
+    }
+
+    pub fn effective_policy(&self) -> Arc<EffectivePolicy> {
+        self.policy.snapshot()
     }
 }
 
@@ -396,9 +428,9 @@ pub fn default_control_at(mind: &Mind, follow_up_ids: &[i64], now: f64) -> Contr
     let mut somatic = SomaticState::load(&mind.db);
     somatic.decay_with_tz(now, mind.tz.local_minus_utc());
     let tz = mind.tz.local_minus_utc();
-    let stage = RelationshipState::load(&mind.db).effective_stage(
-        PreferencePolicy::from_db(&mind.db).relationship_stage_override,
-    );
+    let policy = mind.policy.snapshot();
+    let stage = RelationshipState::load(&mind.db)
+        .effective_stage(policy.preferences.relationship_stage_override);
     let vals = mind.emotions.values_for_stage_with_tz(stage, Some(now), tz);
     let mut voice_layers: Vec<(String, f64)> = Vec::new();
     for (feeling, _) in mind.emotions.mood_for_stage_with_tz(stage, Some(now), tz) {
@@ -511,6 +543,7 @@ mod tests {
         Mind {
             character,
             db,
+            policy: Arc::new(PolicyAuthority::default()),
             memory,
             emotions,
             threads,

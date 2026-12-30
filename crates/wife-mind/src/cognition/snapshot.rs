@@ -3,7 +3,7 @@
 
 use crate::core_types::capability::CapabilitySet;
 use crate::core_types::emotion_constants::FeelingId;
-use crate::core_types::policy::PreferencePolicy;
+use crate::core_types::policy::EffectivePolicy;
 use crate::core_types::protocol::RUNAWAY_MAX_TOKENS;
 use crate::core_types::spec::MindSpec;
 use crate::domain::emotions::{leaning, Leanings};
@@ -124,11 +124,10 @@ pub fn then_named(db: &Database) -> Arc<dyn Fn(f64) -> String + Send + Sync> {
     })
 }
 
-fn doing_at(db: &Database, at: f64, since: f64) -> String {
+fn doing_at(db: &Database, policy: &EffectivePolicy, at: f64, since: f64) -> String {
     let w = desktop_event(db, "window", since, at, i64::MAX);
     let m = desktop_event(db, "media", since, at, i64::MAX);
-    let policy = PreferencePolicy::from_db(db);
-    if !policy.sees_screen
+    if !policy.preferences.sees_screen
         || w.iter().chain(m.iter()).any(|event| {
             let app = event.meta["process"]
                 .as_str()
@@ -161,7 +160,12 @@ fn doing_at(db: &Database, at: f64, since: f64) -> String {
         .unwrap_or_default()
 }
 
-pub fn said_where(db: &Database, table: &str, row_id: i64) -> String {
+pub fn said_where(
+    db: &Database,
+    policy: &EffectivePolicy,
+    table: &str,
+    row_id: i64,
+) -> String {
     let src_table = match table {
         "memories" => EventSourceTable::Memories,
         "preferences" => EventSourceTable::Preferences,
@@ -178,37 +182,20 @@ pub fn said_where(db: &Database, table: &str, row_id: i64) -> String {
             }
         }
     }
-    doing_at(db, ev.at, ev.at - snapshot_spec().scene_within_secs)
+    doing_at(db, policy, ev.at, ev.at - snapshot_spec().scene_within_secs)
 }
 
-struct FormatMemoryRequest<'a> {
-    db: &'a Database,
-    m: &'a Value,
-    now: f64,
-    tz_offset_secs: i32,
-    named_fn: &'a dyn Fn(f64) -> String,
-    allow_old_scene: bool,
+pub struct FormatMemoryItemRequest<'a> {
+    pub db: &'a Database,
+    pub policy: &'a EffectivePolicy,
+    pub m: &'a Value,
+    pub now: f64,
+    pub tz_offset_secs: i32,
+    pub named_fn: &'a dyn Fn(f64) -> String,
 }
 
-pub fn format_memory_item(
-    db: &Database,
-    m: &Value,
-    now: f64,
-    tz_offset_secs: i32,
-    named_fn: &dyn Fn(f64) -> String,
-) -> Value {
-    let allowed = PreferencePolicy::from_db(db).sees_screen;
-    format_memory_with_source(&FormatMemoryRequest {
-        db,
-        m,
-        now,
-        tz_offset_secs,
-        named_fn,
-        allow_old_scene: allowed,
-    })
-}
-
-fn format_memory_with_source(req: &FormatMemoryRequest<'_>) -> Value {
+pub fn format_memory_item(req: &FormatMemoryItemRequest<'_>) -> Value {
+    let allow_old_scene = req.policy.preferences.sees_screen;
     let m = req.m;
     let id = m.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let source_id = m
@@ -235,8 +222,8 @@ fn format_memory_with_source(req: &FormatMemoryRequest<'_>) -> Value {
             obj.insert("named".into(), json!(w));
         }
     }
-    let where_s = if req.allow_old_scene {
-        memory_where(req.db, m)
+    let where_s = if allow_old_scene {
+        memory_where(req.db, req.policy, m)
     } else {
         String::new()
     };
@@ -330,7 +317,7 @@ pub fn format_memory_for_l5(m: &Value) -> String {
     format!("{head}{content}{named}{media}{emotion_tail}")
 }
 
-pub fn memory_where(db: &Database, m: &Value) -> String {
+pub fn memory_where(db: &Database, policy: &EffectivePolicy, m: &Value) -> String {
     let kind = m.get("kind").and_then(|v| v.as_str()).unwrap_or("");
     if kind == "self" {
         return String::new();
@@ -370,7 +357,7 @@ pub fn memory_where(db: &Database, m: &Value) -> String {
         return String::new();
     }
     let id = m.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-    said_where(db, "memories", id)
+    said_where(db, policy, "memories", id)
 }
 
 pub fn computer_voice(db: &Database, now: f64) -> String {

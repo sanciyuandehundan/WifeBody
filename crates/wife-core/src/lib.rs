@@ -10,6 +10,7 @@ pub mod output_bus;
 pub mod performance;
 pub mod privacy;
 pub mod proc;
+pub mod projection;
 pub mod text;
 
 /// Created before DB, UI, and runtime and dropped last; for isolated local tests only.

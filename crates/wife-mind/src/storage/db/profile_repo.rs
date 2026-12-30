@@ -2,6 +2,7 @@
 
 use super::{now_secs, Database, PreferenceRow, SettingsState, CURRENT_REQUIREMENT};
 use crate::core_types::policy::Settings;
+use crate::core_types::provenance::VerifiedOwnerUtterance;
 use rusqlite::{params, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 
@@ -111,6 +112,21 @@ impl Database {
         items.push(Value::Object(entry));
         let start = items.len().saturating_sub(6);
         self.set_kv("superseded_facts", &Value::Array(items[start..].to_vec()));
+    }
+
+    /// Type-sealed owner preference write accepting ONLY a `VerifiedOwnerUtterance`.
+    pub fn record_owner_preference(
+        &self,
+        utterance: &VerifiedOwnerUtterance,
+        event_id: i64,
+        replaces: Option<i64>,
+    ) -> bool {
+        self.add_preference(
+            utterance.text(),
+            Some(event_id),
+            Some(utterance.at()),
+            replaces,
+        )
     }
 
     pub fn add_preference(

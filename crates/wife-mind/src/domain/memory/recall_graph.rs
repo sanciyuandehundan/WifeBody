@@ -166,6 +166,7 @@ fn recall_row_from_db(r: RecallDbRow) -> MemoryRow {
         last_recalled_at: r.last_recalled_at,
         surprise_score: r.surprise_score,
         retention_factor: r.retention_factor,
+        strength: r.strength,
     }
 }
 
@@ -607,11 +608,6 @@ impl Memory {
             return Vec::new();
         }
 
-        let strength: HashMap<String, f64> = self
-            .db
-            .get_kv("memory_strength")
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
         let current_dom: Option<String> = dominant_emotion(&(self.emotion_values)())
             .filter(|(_, v)| *v >= 0.15)
             .map(|(k, _)| k);
@@ -627,7 +623,7 @@ impl Memory {
             }
             let age = (when - row.updated_at).max(0.0);
             let initial = 1.0 + 2.5 * row.emotion_peak;
-            let reinforced = (strength.get(&row.id.to_string()).copied().unwrap_or(1.0) - 1.0).max(0.0);
+            let reinforced = (if row.strength.is_finite() { row.strength } else { 1.0 } - 1.0).max(0.0);
             let retention = row.retention_factor.clamp(0.25, 4.0);
             let mut freshness = if row.kind == REFLECTED {
                 let r = (-age / 86400.0 / ((initial + reinforced) * retention * spec.memory_decay.fade_days)).exp();

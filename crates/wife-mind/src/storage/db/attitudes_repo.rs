@@ -1,8 +1,14 @@
-//! Typed `lived_attitudes` and `surprise_state` repository methods on `Database`.
+//! Typed `lived_attitudes` (including folded per-scope surprise momentum trackers) repository methods on `Database`.
 
 use super::Database;
 use rusqlite::{params, OptionalExtension, Row};
 use std::collections::HashMap;
+
+const SCOPE_TRACKER_PREFIX: &str = "__scope__:";
+
+fn scope_tracker_key(scope_key: &str) -> String {
+    format!("{SCOPE_TRACKER_PREFIX}{scope_key}")
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SurpriseStateRow {
@@ -78,7 +84,7 @@ impl Database {
                 "SELECT id, target, target_key, exposure_count, arousal_intensity, valence_bias, \
                  dominant_emotion, attitude_summary, source_event_ids, embedding, scope, \
                  surprise_momentum, created_at, updated_at \
-                 FROM lived_attitudes WHERE target_key=?1",
+                 FROM lived_attitudes WHERE target_key=?1 AND is_scope_tracker=0",
                 [target_key],
                 attitude_from_row,
             )
@@ -95,8 +101,8 @@ impl Database {
             guard.execute(
                 "INSERT INTO lived_attitudes(target, target_key, exposure_count, arousal_intensity, \
                  valence_bias, dominant_emotion, attitude_summary, source_event_ids, embedding, \
-                 scope, surprise_momentum, created_at, updated_at) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12) \
+                 scope, surprise_momentum, is_scope_tracker, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?12) \
                  ON CONFLICT(target_key) DO UPDATE SET \
                  target=excluded.target, \
                  exposure_count=excluded.exposure_count, \
@@ -108,6 +114,7 @@ impl Database {
                  embedding=COALESCE(excluded.embedding, lived_attitudes.embedding), \
                  scope=excluded.scope, \
                  surprise_momentum=excluded.surprise_momentum, \
+                 is_scope_tracker=0, \
                  updated_at=excluded.updated_at",
                 params![
                     record.target,
@@ -146,7 +153,7 @@ impl Database {
                 "SELECT id, target, target_key, exposure_count, arousal_intensity, valence_bias, \
                  dominant_emotion, attitude_summary, source_event_ids, embedding, scope, \
                  surprise_momentum, created_at, updated_at \
-                 FROM lived_attitudes WHERE scope=?1 \
+                 FROM lived_attitudes WHERE is_scope_tracker=0 AND scope=?1 \
                  ORDER BY updated_at DESC, id DESC LIMIT ?2",
             ) else {
                 return Vec::new();
@@ -162,7 +169,7 @@ impl Database {
                 "SELECT id, target, target_key, exposure_count, arousal_intensity, valence_bias, \
                  dominant_emotion, attitude_summary, source_event_ids, embedding, scope, \
                  surprise_momentum, created_at, updated_at \
-                 FROM lived_attitudes \
+                 FROM lived_attitudes WHERE is_scope_tracker=0 \
                  ORDER BY updated_at DESC, id DESC LIMIT ?1",
             ) else {
                 return Vec::new();
@@ -177,12 +184,13 @@ impl Database {
     }
 
     pub fn load_surprise_state(&self, scope_key: &str) -> Option<SurpriseStateRow> {
+        let key = scope_tracker_key(scope_key);
         let guard = self.conn.lock();
         guard
             .query_row(
-                "SELECT scope_key, momentum, ema_embedding, ema_emotion_peak, ema_valence, sample_count, updated_at \
-                 FROM surprise_state WHERE scope_key=?1",
-                [scope_key],
+                "SELECT scope, surprise_momentum, ema_embedding, ema_emotion_peak, ema_valence, sample_count, updated_at \
+                 FROM lived_attitudes WHERE target_key=?1 AND is_scope_tracker=1",
+                [key],
                 |r| {
                     Ok(SurpriseStateRow {
                         scope_key: r.get(0)?,
@@ -201,21 +209,33 @@ impl Database {
     }
 
     pub fn save_surprise_state(&self, row: &SurpriseStateRow) -> anyhow::Result<()> {
+        let key = scope_tracker_key(&row.scope_key);
         let guard = self.conn.lock();
         guard.execute(
-            "INSERT INTO surprise_state(scope_key, momentum, ema_embedding, ema_emotion_peak, ema_valence, sample_count, updated_at) \
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-             ON CONFLICT(scope_key) DO UPDATE SET \
-             momentum=excluded.momentum, ema_embedding=excluded.ema_embedding, \
-             ema_emotion_peak=excluded.ema_emotion_peak, ema_valence=excluded.ema_valence, \
-             sample_count=excluded.sample_count, updated_at=excluded.updated_at",
+            "INSERT INTO lived_attitudes(\
+                target, target_key, exposure_count, arousal_intensity, valence_bias, \
+                dominant_emotion, attitude_summary, source_event_ids, embedding, scope, \
+                surprise_momentum, is_scope_tracker, ema_embedding, ema_emotion_peak, \
+                ema_valence, sample_count, created_at, updated_at) \
+             VALUES(?1, ?2, ?6, 0.0, ?5, '', '', '[]', NULL, ?1, ?3, 1, ?4, ?7, ?5, ?6, ?8, ?8) \
+             ON CONFLICT(target_key) DO UPDATE SET \
+                scope=excluded.scope, \
+                surprise_momentum=excluded.surprise_momentum, \
+                is_scope_tracker=1, \
+                ema_embedding=excluded.ema_embedding, \
+                ema_emotion_peak=excluded.ema_emotion_peak, \
+                ema_valence=excluded.ema_valence, \
+                sample_count=excluded.sample_count, \
+                exposure_count=excluded.sample_count, \
+                updated_at=excluded.updated_at",
             params![
                 row.scope_key,
+                key,
                 row.momentum,
                 row.ema_embedding,
-                row.ema_emotion_peak,
                 row.ema_valence,
                 row.sample_count,
+                row.ema_emotion_peak,
                 row.updated_at,
             ],
         )?;
@@ -234,7 +254,7 @@ impl Database {
         }
         let marks = vec!["?"; uniq.len()].join(",");
         let sql = format!(
-            "SELECT id, embedding FROM lived_attitudes WHERE id IN ({marks}) AND embedding IS NOT NULL"
+            "SELECT id, embedding FROM lived_attitudes WHERE is_scope_tracker=0 AND id IN ({marks}) AND embedding IS NOT NULL"
         );
         let param_refs: Vec<&dyn rusqlite::ToSql> =
             uniq.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
