@@ -20,6 +20,7 @@ pub mod grammar;
 pub mod kv_cache;
 pub mod onnx_simd;
 pub mod qwen4_runner;
+pub mod repeat_breaker;
 pub mod sampler;
 pub mod state;
 pub mod tokenizer;
@@ -84,6 +85,7 @@ pub use onnx_simd::{NativeOnnxSession, OnnxInput, SUPPORTED_ONNX_OPS};
 pub use qwen4_runner::{load_vit_from_w4m, load_w4cv_f16, load_w4lora, Qwen4RuntimeConfig};
 #[cfg(not(cpu_only))]
 pub use qwen4_runner::{GpuStateSnapshot, Qwen4GpuRunner};
+pub use repeat_breaker::RepeatLoopBreaker;
 pub use sampler::{
     apply_min_p, compute_dry_penalties_with_breakers, distribution_from_logits_enhanced,
     sample_token, sample_token_enhanced, speculative_accept_or_resample_regional,
