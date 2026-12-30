@@ -80,10 +80,9 @@ fn build_hotkey_bindings_ex(
             toggle_mic,
             Arc::new(move || {
                 let mut st = st_hk.lock();
-                let enabled = !st.config.get_bool("microphone_enabled", st.policy.mic_enabled);
-                st.config
-                    .values
-                    .insert("microphone_enabled".into(), json!(enabled));
+                let enabled = !st.policy.mic_enabled;
+                st.policy.mic_enabled = enabled;
+                st.emit_config_key("microphone_enabled", json!(enabled), true);
                 drop(st);
                 if let Some(ref r) = notify {
                     r();

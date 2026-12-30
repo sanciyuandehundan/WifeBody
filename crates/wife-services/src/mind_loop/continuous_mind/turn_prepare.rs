@@ -293,7 +293,7 @@ impl ContinuousMind {
         );
         let doll_height_restricted = policy.doll_carrier
             && is_seated
-            && (self.user_height_cm - self.doll_height_cm) >= 8.0;
+            && (self.user_height_cm() - self.doll_height_cm()) >= 8.0;
 
         let hw = RuntimeHardwareState {
             camera_connected,

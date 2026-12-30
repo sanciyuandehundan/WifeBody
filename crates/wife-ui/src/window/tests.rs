@@ -786,7 +786,7 @@ fn test_three_hotkey_bindings_and_version_bump_on_change() {
     let mut saw_mic_patch = false;
     while let Ok(cmd) = cmd_rx.try_recv() {
         if let RuntimeCommand::UpdateConfigPatch { patch, reload_policy: true } = cmd {
-            if patch.get("microphone_enabled") == Some(&json!(!mic)) {
+            if patch.get("microphone_enabled") == Some(&json!(!mic)) && patch.len() == 1 {
                 saw_mic_patch = true;
             }
         }

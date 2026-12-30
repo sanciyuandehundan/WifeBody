@@ -322,7 +322,7 @@ impl DownlinkAudioTransport for DirectMobileDownlinkTransport {
 /// Composite `DownlinkAudioTransport` fanning out cleanly to direct in-process mobile transport
 /// AND Addon v2 WebSocket audio subscribers without any localhost WS hop for mobile.
 pub struct CompositeDownlinkTransport {
-    mobile: Option<Arc<DirectMobileDownlinkTransport>>,
+    mobile: RwLock<Option<Arc<DirectMobileDownlinkTransport>>>,
     addon: Option<Arc<dyn DownlinkAudioTransport>>,
 }
 
@@ -331,14 +331,21 @@ impl CompositeDownlinkTransport {
         mobile: Option<Arc<DirectMobileDownlinkTransport>>,
         addon: Option<Arc<dyn DownlinkAudioTransport>>,
     ) -> Self {
-        Self { mobile, addon }
+        Self {
+            mobile: RwLock::new(mobile),
+            addon,
+        }
+    }
+
+    pub fn set_mobile(&self, mobile: Option<Arc<DirectMobileDownlinkTransport>>) {
+        *self.mobile.write() = mobile;
     }
 }
 
 impl DownlinkAudioTransport for CompositeDownlinkTransport {
     fn forward_turn_pcm(&self, pkt: &DownlinkAudioPacket<'_>) -> (usize, bool) {
-        let (m_sent, m_mute) = self
-            .mobile
+        let mobile = self.mobile.read().clone();
+        let (m_sent, m_mute) = mobile
             .as_ref()
             .map(|m| m.forward_turn_pcm(pkt))
             .unwrap_or((0, false));
@@ -351,7 +358,7 @@ impl DownlinkAudioTransport for CompositeDownlinkTransport {
     }
 
     fn finish_turn(&self, turn_id: Option<i64>, completed: bool) {
-        if let Some(ref m) = self.mobile {
+        if let Some(ref m) = *self.mobile.read() {
             m.finish_turn(turn_id, completed);
         }
         if let Some(ref a) = self.addon {
@@ -363,15 +370,15 @@ impl DownlinkAudioTransport for CompositeDownlinkTransport {
         if let Some(ref a) = self.addon {
             return a.drain_turn(turn_id, cancel);
         }
-        if let Some(ref m) = self.mobile {
+        if let Some(ref m) = *self.mobile.read() {
             return m.drain_turn(turn_id, cancel);
         }
         Delivery::Forwarded
     }
 
     fn forward_sleep_pcm(&self, sample_rate: u32, channels: u16, pcm: &[u8]) -> bool {
-        let m = self
-            .mobile
+        let mobile = self.mobile.read().clone();
+        let m = mobile
             .as_ref()
             .is_some_and(|t| t.forward_sleep_pcm(sample_rate, channels, pcm));
         let a = self
@@ -382,7 +389,7 @@ impl DownlinkAudioTransport for CompositeDownlinkTransport {
     }
 
     fn finish_sleep(&self) {
-        if let Some(ref m) = self.mobile {
+        if let Some(ref m) = *self.mobile.read() {
             m.finish_sleep();
         }
         if let Some(ref a) = self.addon {
@@ -394,28 +401,61 @@ impl DownlinkAudioTransport for CompositeDownlinkTransport {
         if let Some(ref a) = self.addon {
             a.publish_event_json(event, body.clone());
         }
-        if let Some(ref m) = self.mobile {
+        if let Some(ref m) = *self.mobile.read() {
             m.publish_event_json(event, body);
         }
+    }
+}
+
+/// Clean reply-downlink port implemented directly by `wife_mobile::MobileBridgeHandle`.
+pub trait MobileReplyPusher: Send + Sync {
+    fn push_reply_delta(&self, turn: i64, text: String, character: String, follow_beat: bool);
+    fn push_reply_final(&self, turn: i64, text: String, character: String, voiced: bool);
+    fn push_reply_cancel(&self, turn: i64);
+}
+
+impl MobileReplyPusher for MobileBridgeHandle {
+    fn push_reply_delta(&self, turn: i64, text: String, character: String, follow_beat: bool) {
+        MobileBridgeHandle::push_reply_delta(self, turn, text, character, follow_beat);
+    }
+
+    fn push_reply_final(&self, turn: i64, text: String, character: String, voiced: bool) {
+        MobileBridgeHandle::push_reply_final(self, turn, text, character, voiced);
+    }
+
+    fn push_reply_cancel(&self, turn: i64) {
+        MobileBridgeHandle::push_reply_cancel(self, turn);
     }
 }
 
 /// Plug-and-play mobile expression & status downlink `OutputSink`.
 pub struct MobileRelayOutputSink {
     transport: Option<Arc<dyn DownlinkAudioTransport>>,
-    bridge: Option<MobileBridgeHandle>,
-    character_id: RwLock<String>,
+    bridge: RwLock<Option<Arc<dyn MobileReplyPusher>>>,
+    character_id: Arc<RwLock<String>>,
     health: RwLock<BusCapabilityHealth>,
 }
 
 impl MobileRelayOutputSink {
     pub fn new(transport: Option<Arc<dyn DownlinkAudioTransport>>) -> Self {
-        Self::with_bridge(transport, None, String::new())
+        Self::with_pusher(transport, None, String::new())
     }
 
     pub fn with_bridge(
         transport: Option<Arc<dyn DownlinkAudioTransport>>,
         bridge: Option<MobileBridgeHandle>,
+        character_id: String,
+    ) -> Self {
+        Self::with_pusher(
+            transport,
+            bridge.map(|h| Arc::new(h) as Arc<dyn MobileReplyPusher>),
+            character_id,
+        )
+    }
+
+    pub fn with_pusher(
+        transport: Option<Arc<dyn DownlinkAudioTransport>>,
+        bridge: Option<Arc<dyn MobileReplyPusher>>,
         character_id: String,
     ) -> Self {
         let health = if transport.is_some() || bridge.is_some() {
@@ -425,10 +465,32 @@ impl MobileRelayOutputSink {
         };
         Self {
             transport,
-            bridge,
-            character_id: RwLock::new(character_id),
+            bridge: RwLock::new(bridge),
+            character_id: Arc::new(RwLock::new(character_id)),
             health: RwLock::new(health),
         }
+    }
+
+    pub fn set_character_id(&self, id: String) {
+        *self.character_id.write() = id;
+    }
+
+    pub fn character_id(&self) -> String {
+        self.character_id.read().clone()
+    }
+
+    pub fn set_bridge(&self, bridge: Option<MobileBridgeHandle>) {
+        self.set_pusher(bridge.map(|h| Arc::new(h) as Arc<dyn MobileReplyPusher>));
+    }
+
+    pub fn set_pusher(&self, bridge: Option<Arc<dyn MobileReplyPusher>>) {
+        let active = self.transport.is_some() || bridge.is_some();
+        *self.bridge.write() = bridge;
+        *self.health.write() = if active {
+            BusCapabilityHealth::Active
+        } else {
+            BusCapabilityHealth::unavailable("mobile relay transport unavailable")
+        };
     }
 }
 
@@ -442,7 +504,8 @@ impl OutputSink for MobileRelayOutputSink {
     }
 
     fn on_event(&self, event: &OutputEvent) -> Result<()> {
-        if self.transport.is_none() && self.bridge.is_none() {
+        let bridge = self.bridge.read().clone();
+        if self.transport.is_none() && bridge.is_none() {
             anyhow::bail!("mobile relay transport unavailable");
         }
         match event {
@@ -453,7 +516,7 @@ impl OutputSink for MobileRelayOutputSink {
                 follow_beat,
             } => {
                 if kana.is_none() {
-                    if let Some(ref bridge) = self.bridge {
+                    if let Some(ref bridge) = bridge {
                         let cid = self.character_id.read().clone();
                         bridge.push_reply_delta(*turn_id, text.clone(), cid, *follow_beat);
                     }
@@ -465,7 +528,7 @@ impl OutputSink for MobileRelayOutputSink {
                 voiced,
                 is_final,
             } => {
-                if let Some(ref bridge) = self.bridge {
+                if let Some(ref bridge) = bridge {
                     let cid = self.character_id.read().clone();
                     if *is_final {
                         bridge.push_reply_final(*turn_id, text.clone(), cid, *voiced);
@@ -478,15 +541,18 @@ impl OutputSink for MobileRelayOutputSink {
                 turn_id,
                 full_text,
                 voiced,
-                ..
+                subtitle_pending,
             } => {
-                if let Some(ref bridge) = self.bridge {
+                if *subtitle_pending {
+                    return Ok(());
+                }
+                if let Some(ref bridge) = bridge {
                     let cid = self.character_id.read().clone();
                     bridge.push_reply_final(*turn_id, full_text.clone(), cid, *voiced);
                 }
             }
             OutputEvent::TurnAborted { turn_id, .. } => {
-                if let Some(ref bridge) = self.bridge {
+                if let Some(ref bridge) = bridge {
                     bridge.push_reply_cancel(*turn_id);
                 }
                 if let Some(ref transport) = self.transport {
@@ -504,7 +570,7 @@ impl OutputSink for MobileRelayOutputSink {
     }
 
     fn abort_turn(&self, turn_id: i64) {
-        if let Some(ref bridge) = self.bridge {
+        if let Some(ref bridge) = *self.bridge.read() {
             bridge.push_reply_cancel(turn_id);
         }
         if let Some(ref transport) = self.transport {

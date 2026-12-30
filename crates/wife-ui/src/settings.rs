@@ -5,7 +5,7 @@
 use crate::commands::RuntimeCommand;
 use crate::state::WifeUiState;
 use anyhow::{ensure, Result};
-use serde_json::{json, Map, Value};
+use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -248,11 +248,8 @@ pub fn toggle_igpu_app(st: &mut WifeUiState, path: &str, enable: bool) {
 }
 
 pub fn toggle_sandbox(st: &mut WifeUiState, enabled: bool) {
-    st.config
-        .values
-        .insert("her_sandbox_enabled".into(), json!(enabled));
     st.send_command(RuntimeCommand::ToggleSandbox { enabled });
-    save_policy(st);
+    st.emit_config_key("her_sandbox_enabled", json!(enabled), true);
 }
 
 pub fn launch_enable_sandbox(st: &mut WifeUiState) {

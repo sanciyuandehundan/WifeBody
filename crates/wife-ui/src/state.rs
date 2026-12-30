@@ -1382,13 +1382,31 @@ impl WifeUiState {
         Ok(())
     }
 
-    /// Emits current projected `config.values` as an async config-patch command to `LifecycleActor`
-    /// (ZERO direct `WifeConfig::save()` disk writes inside `wife-ui`).
-    pub(crate) fn save_config_logged(&mut self, _context: &'static str) {
+    /// Inserts ONLY the provided changed keys into local projected `config.values` and dispatches
+    /// a minimal delta `RuntimeCommand::UpdateConfigPatch` to `LifecycleActor`
+    /// (ZERO direct `WifeConfig::save()` disk writes and ZERO full-map overwrites inside `wife-ui`).
+    pub(crate) fn emit_config_patch(&mut self, patch: Map<String, Value>, reload_policy: bool) {
+        if patch.is_empty() {
+            return;
+        }
+        for (k, v) in &patch {
+            self.config.values.insert(k.clone(), v.clone());
+        }
         self.send_command(RuntimeCommand::UpdateConfigPatch {
-            patch: self.config.values.clone(),
-            reload_policy: false,
+            patch,
+            reload_policy,
         });
+    }
+
+    pub(crate) fn emit_config_key(
+        &mut self,
+        key: impl Into<String>,
+        value: Value,
+        reload_policy: bool,
+    ) {
+        let mut patch = Map::new();
+        patch.insert(key.into(), value);
+        self.emit_config_patch(patch, reload_policy);
     }
 
     /// Completes the First-Launch modal and reveals the warm liquid-glass floating avatar strip.
@@ -1396,10 +1414,7 @@ impl WifeUiState {
         self.first_launch.open = false;
         self.reset_first_launch_draft();
         self.modal_mode = ModalMode::Closed;
-        self.config
-            .values
-            .insert("first_launch_completed".into(), json!(true));
-        self.save_config_logged("complete_first_launch");
+        self.emit_config_key("first_launch_completed", json!(true), false);
         self.spotlight.visible = true;
         self.spotlight.close_typing();
     }
@@ -1449,10 +1464,7 @@ impl WifeUiState {
 
     pub fn set_theme_preference(&mut self, pref: ThemePreference) {
         self.theme_pref = pref;
-        self.config
-            .values
-            .insert("theme_mode".into(), json!(pref.as_config_str()));
-        self.save_config_logged("set_theme_preference");
+        self.emit_config_key("theme_mode", json!(pref.as_config_str()), false);
     }
 
     pub fn clear_voiceprint(&mut self) -> Result<()> {
@@ -1645,7 +1657,48 @@ impl WifeUiState {
         let old_toggle_mic = self.config.get_str("hotkey_toggle_mic").trim().to_string();
         let old_ptt = self.config.get_str("hotkey_push_to_talk").trim().to_string();
 
+        let old_out_dev = self.config.get_str("audio_output_device").trim().to_string();
+        let old_in_dev = self.config.get_str("audio_input_device").trim().to_string();
+        let old_volume = self
+            .config
+            .get_u64("tts_output_volume_percent", 100)
+            .clamp(0, 150) as u8;
+        let old_bt = self.config.get_bool("bluetooth_always_listen", false);
+        let old_auto_wake = self.config.get_bool("auto_wake", false);
+        let old_pinned = self.config.get_bool("spotlight_pinned", false);
+        let old_thought = self.config.get_bool("show_inner_thought", true);
+        let old_theme = ThemePreference::from_config_str(self.config.get_str("theme_mode"))
+            .as_config_str()
+            .to_string();
+        let old_idle_op = (self.config.get_f64("glass_idle_opacity", 0.46) as f32).clamp(0.15, 1.0);
+        let old_act_op =
+            (self.config.get_f64("glass_active_opacity", 0.94) as f32).clamp(0.50, 1.0);
+        let old_text_op =
+            (self.config.get_f64("her_text_opacity", 1.0) as f32).clamp(0.88, 1.0);
+        let old_blur = self.config.get_u64("glass_blur_px", 24).clamp(8, 36) as u32;
+        let old_collapse = self
+            .config
+            .get_u64("glass_collapse_delay_secs", 10)
+            .min(120) as u32;
+        let old_avatar_sz =
+            (self.config.get_f64("avatar_size_px", 56.0) as f32).clamp(40.0, 84.0);
+        let old_mouse_inv = self.config.get_bool("mouse_invisible", true);
+        let old_anchor_x = self
+            .config
+            .values
+            .get("capsule_anchor_x")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+        let old_anchor_y = self
+            .config
+            .values
+            .get("capsule_anchor_y")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+
         let dp = &mut self.devices;
+        let new_out_dev = dp.selected_output_device.trim().to_string();
+        let new_in_dev = dp.selected_input_device.trim().to_string();
         let new_toggle_win = dp.hotkey_toggle_window.trim().to_string();
         let new_type_focus = dp.hotkey_type_focus.trim().to_string();
         let new_toggle_recap = dp.hotkey_toggle_recap.trim().to_string();
@@ -1657,44 +1710,109 @@ impl WifeUiState {
             || old_toggle_mic != new_toggle_mic
             || old_ptt != new_ptt;
 
-        let v = &mut self.config.values;
-        v.insert("audio_output_device".into(), json!(dp.selected_output_device.trim()));
-        v.insert("audio_input_device".into(), json!(dp.selected_input_device.trim()));
-        v.insert("tts_output_volume_percent".into(), json!(dp.tts_output_volume_percent));
-        v.insert("bluetooth_always_listen".into(), json!(dp.bluetooth_always_listen));
-        v.insert("auto_wake".into(), json!(dp.auto_wake));
-        v.insert("hotkey_toggle_window".into(), json!(new_toggle_win));
-        v.insert("hotkey_type_focus".into(), json!(new_type_focus));
-        v.insert("hotkey_toggle_recap".into(), json!(new_toggle_recap));
-        v.insert("hotkey_toggle_mic".into(), json!(new_toggle_mic));
-        v.insert("hotkey_push_to_talk".into(), json!(new_ptt));
-        v.insert("spotlight_pinned".into(), json!(dp.spotlight_pinned));
-        v.insert(
-            "show_inner_thought".into(),
-            json!(self.spotlight.show_inner_thought),
-        );
-        v.insert("theme_mode".into(), json!(self.theme_pref.as_config_str()));
-        v.insert("glass_idle_opacity".into(), json!(self.spotlight.appearance.idle_opacity));
-        v.insert("glass_active_opacity".into(), json!(self.spotlight.appearance.active_opacity));
-        v.insert("her_text_opacity".into(), json!(self.spotlight.appearance.her_text_opacity));
-        v.insert("glass_blur_px".into(), json!(self.spotlight.appearance.glass_blur));
-        v.insert(
-            "glass_collapse_delay_secs".into(),
-            json!(self.spotlight.appearance.collapse_delay_secs),
-        );
-        v.insert("avatar_size_px".into(), json!(self.spotlight.appearance.avatar_size));
-        v.insert(
-            "mouse_invisible".into(),
-            json!(self.spotlight.appearance.mouse_invisible),
-        );
-        v.insert(
-            "capsule_anchor_x".into(),
-            json!(self.spotlight.anchor_pos.x),
-        );
-        v.insert(
-            "capsule_anchor_y".into(),
-            json!(self.spotlight.anchor_pos.y),
-        );
+        let mut patch = Map::new();
+        if new_out_dev != old_out_dev {
+            patch.insert("audio_output_device".into(), json!(new_out_dev));
+        }
+        if new_in_dev != old_in_dev {
+            patch.insert("audio_input_device".into(), json!(new_in_dev));
+        }
+        if dp.tts_output_volume_percent != old_volume {
+            patch.insert(
+                "tts_output_volume_percent".into(),
+                json!(dp.tts_output_volume_percent),
+            );
+        }
+        if dp.bluetooth_always_listen != old_bt {
+            patch.insert(
+                "bluetooth_always_listen".into(),
+                json!(dp.bluetooth_always_listen),
+            );
+        }
+        if dp.auto_wake != old_auto_wake {
+            patch.insert("auto_wake".into(), json!(dp.auto_wake));
+        }
+        if new_toggle_win != old_toggle_win {
+            patch.insert("hotkey_toggle_window".into(), json!(new_toggle_win));
+        }
+        if new_type_focus != old_type_focus {
+            patch.insert("hotkey_type_focus".into(), json!(new_type_focus));
+        }
+        if new_toggle_recap != old_toggle_recap {
+            patch.insert("hotkey_toggle_recap".into(), json!(new_toggle_recap));
+        }
+        if new_toggle_mic != old_toggle_mic {
+            patch.insert("hotkey_toggle_mic".into(), json!(new_toggle_mic));
+        }
+        if new_ptt != old_ptt {
+            patch.insert("hotkey_push_to_talk".into(), json!(new_ptt));
+        }
+        if dp.spotlight_pinned != old_pinned {
+            patch.insert("spotlight_pinned".into(), json!(dp.spotlight_pinned));
+        }
+        if self.spotlight.show_inner_thought != old_thought {
+            patch.insert(
+                "show_inner_thought".into(),
+                json!(self.spotlight.show_inner_thought),
+            );
+        }
+        if self.theme_pref.as_config_str() != old_theme {
+            patch.insert("theme_mode".into(), json!(self.theme_pref.as_config_str()));
+        }
+        if (self.spotlight.appearance.idle_opacity - old_idle_op).abs() > 1e-4 {
+            patch.insert(
+                "glass_idle_opacity".into(),
+                json!(self.spotlight.appearance.idle_opacity),
+            );
+        }
+        if (self.spotlight.appearance.active_opacity - old_act_op).abs() > 1e-4 {
+            patch.insert(
+                "glass_active_opacity".into(),
+                json!(self.spotlight.appearance.active_opacity),
+            );
+        }
+        if (self.spotlight.appearance.her_text_opacity - old_text_op).abs() > 1e-4 {
+            patch.insert(
+                "her_text_opacity".into(),
+                json!(self.spotlight.appearance.her_text_opacity),
+            );
+        }
+        if self.spotlight.appearance.glass_blur != old_blur {
+            patch.insert(
+                "glass_blur_px".into(),
+                json!(self.spotlight.appearance.glass_blur),
+            );
+        }
+        if self.spotlight.appearance.collapse_delay_secs != old_collapse {
+            patch.insert(
+                "glass_collapse_delay_secs".into(),
+                json!(self.spotlight.appearance.collapse_delay_secs),
+            );
+        }
+        if (self.spotlight.appearance.avatar_size - old_avatar_sz).abs() > 1e-4 {
+            patch.insert(
+                "avatar_size_px".into(),
+                json!(self.spotlight.appearance.avatar_size),
+            );
+        }
+        if self.spotlight.appearance.mouse_invisible != old_mouse_inv {
+            patch.insert(
+                "mouse_invisible".into(),
+                json!(self.spotlight.appearance.mouse_invisible),
+            );
+        }
+        if old_anchor_x.is_some_and(|x| (self.spotlight.anchor_pos.x - x).abs() > 1e-4) {
+            patch.insert(
+                "capsule_anchor_x".into(),
+                json!(self.spotlight.anchor_pos.x),
+            );
+        }
+        if old_anchor_y.is_some_and(|y| (self.spotlight.anchor_pos.y - y).abs() > 1e-4) {
+            patch.insert(
+                "capsule_anchor_y".into(),
+                json!(self.spotlight.anchor_pos.y),
+            );
+        }
 
         self.spotlight.pinned = dp.spotlight_pinned;
         if hotkeys_changed {
@@ -1709,10 +1827,7 @@ impl WifeUiState {
         let auto_start = dp.auto_start;
         let exe_path = self.exe_path.clone();
 
-        self.send_command(RuntimeCommand::UpdateConfigPatch {
-            patch: self.config.values.clone(),
-            reload_policy: true,
-        });
+        self.emit_config_patch(patch, true);
         self.send_command(RuntimeCommand::SetAutoStart {
             enabled: auto_start,
             exe_path,
@@ -1845,13 +1960,16 @@ impl WifeUiState {
 
     /// Persists the current floating core anchor position via `LifecycleActor`.
     pub fn save_capsule_anchor(&mut self) {
-        self.config
-            .values
-            .insert("capsule_anchor_x".into(), json!(self.spotlight.anchor_pos.x));
-        self.config
-            .values
-            .insert("capsule_anchor_y".into(), json!(self.spotlight.anchor_pos.y));
-        self.save_config_logged("save_capsule_anchor");
+        let mut patch = Map::new();
+        patch.insert(
+            "capsule_anchor_x".into(),
+            json!(self.spotlight.anchor_pos.x),
+        );
+        patch.insert(
+            "capsule_anchor_y".into(),
+            json!(self.spotlight.anchor_pos.y),
+        );
+        self.emit_config_patch(patch, false);
     }
 
     /// Handles a system tray command; returns `true` if the main window should be brought to the foreground.
@@ -1899,10 +2017,7 @@ impl WifeUiState {
                     self.spotlight.set_reposition_mode(false);
                     self.save_capsule_anchor();
                 }
-                self.config
-                    .values
-                    .insert("mouse_invisible".into(), json!(enable));
-                self.save_config_logged("tray_toggle_mouse_invisible");
+                self.emit_config_key("mouse_invisible", json!(enable), false);
                 false
             }
             TrayCommand::ToggleRepositionMode => {
@@ -1923,8 +2038,7 @@ impl WifeUiState {
             }
             TrayCommand::ToggleAutoWake(enable) => {
                 self.devices.auto_wake = enable;
-                self.config.values.insert("auto_wake".into(), json!(enable));
-                self.save_config_logged("tray_toggle_auto_wake");
+                self.emit_config_key("auto_wake", json!(enable), false);
                 false
             }
             TrayCommand::Quit => {

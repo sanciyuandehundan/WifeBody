@@ -730,30 +730,30 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
             "igpu_candidates": igpu_candidates,
         },
         "senses": {
-            "sees_screen": st.config.get_bool("sees_screen", st.policy.sees_screen),
-            "screen_text_enabled": st.config.get_bool("screen_text_enabled", st.policy.screen_text_enabled),
-            "microphone_enabled": st.config.get_bool("microphone_enabled", st.policy.mic_enabled),
-            "system_audio_enabled": st.config.get_bool("system_audio_enabled", st.policy.ambient_audio_enabled),
-            "voiceprint_check": st.config.get_bool("voiceprint_check", st.policy.voiceprint_check),
-            "camera": st.config.get_bool("camera", st.policy.camera_enabled),
-            "heart_rate": st.config.get_bool("heart_rate", st.policy.heart_rate_enabled),
-            "health_sleep": st.config.get_bool("health_sleep", st.policy.health_sleep_enabled),
-            "motion_activity": st.config.get_bool("motion_activity", st.policy.motion_activity_enabled),
-            "device_state": st.config.get_bool("device_state", st.policy.device_state_enabled),
-            "location_enabled": st.config.get_bool("location_enabled", st.policy.location_enabled),
-            "window_title_redacted": st.config.get_bool("window_title_redacted", st.policy.window_title_redacted),
+            "sees_screen": st.policy.sees_screen,
+            "screen_text_enabled": st.policy.screen_text_enabled,
+            "microphone_enabled": st.policy.mic_enabled,
+            "system_audio_enabled": st.policy.ambient_audio_enabled,
+            "voiceprint_check": st.policy.voiceprint_check,
+            "camera": st.policy.camera_enabled,
+            "heart_rate": st.policy.heart_rate_enabled,
+            "health_sleep": st.policy.health_sleep_enabled,
+            "motion_activity": st.policy.motion_activity_enabled,
+            "device_state": st.policy.device_state_enabled,
+            "location_enabled": st.policy.location_enabled,
+            "window_title_redacted": st.policy.window_title_redacted,
             "masked_words": st.policy.screen_private_names,
             "blocked_processes": st.policy.blocked_processes,
         },
         "mobile": st.mobile.to_json(&st.config),
         "space": {
-            "her_life_enabled": st.config.get_bool("her_life_enabled", st.policy.her_life_enabled),
-            "her_pc_enabled": st.config.get_bool("her_pc", st.policy.her_pc_enabled),
+            "her_life_enabled": st.policy.her_life_enabled,
+            "her_pc_enabled": st.policy.her_pc_enabled,
             "her_sandbox_enabled": st.config.get_bool("her_sandbox_enabled", false),
             "sandbox_available": st.devices.sandbox_available,
-            "her_sandbox_install_allowed": st.config.get_bool("her_sandbox_install", st.policy.her_sandbox_install_allowed),
-            "his_pc_control_allowed": st.config.get_bool("his_pc_control", st.policy.his_pc_control_allowed),
-            "addons_acting_allowed": st.config.get_bool("addons_acting_allowed", st.policy.addons_acting_allowed),
+            "her_sandbox_install_allowed": st.policy.her_sandbox_install_allowed,
+            "his_pc_control_allowed": st.policy.his_pc_control_allowed,
+            "addons_acting_allowed": st.policy.addons_acting_allowed,
             "addons": addons,
         },
         "models": st.model_catalog.to_json(),
@@ -951,10 +951,7 @@ pub fn handle_ui_command(
             UiCommand::ToggleThought => {
                 let show = !st.spotlight.show_inner_thought;
                 st.spotlight.show_inner_thought = show;
-                st.config
-                    .values
-                    .insert("show_inner_thought".into(), json!(show));
-                st.save_config_logged("toggle_thought");
+                st.emit_config_key("show_inner_thought", json!(show), false);
                 fx.sync_capsule = true;
                 fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
@@ -1048,47 +1045,36 @@ pub fn handle_ui_command(
                 avatar_size,
                 mouse_invisible,
             } => {
+                let mut patch = serde_json::Map::new();
                 if let Some(v) = idle_opacity {
                     let clamped = v.clamp(0.15, 1.0);
                     st.spotlight.appearance.idle_opacity = clamped;
-                    st.config
-                        .values
-                        .insert("glass_idle_opacity".into(), json!(clamped));
+                    patch.insert("glass_idle_opacity".into(), json!(clamped));
                 }
                 if let Some(v) = active_opacity {
                     let clamped = v.clamp(0.50, 1.0);
                     st.spotlight.appearance.active_opacity = clamped;
-                    st.config
-                        .values
-                        .insert("glass_active_opacity".into(), json!(clamped));
+                    patch.insert("glass_active_opacity".into(), json!(clamped));
                 }
                 if let Some(v) = her_text_opacity {
                     let clamped = v.clamp(0.88, 1.0);
                     st.spotlight.appearance.her_text_opacity = clamped;
-                    st.config
-                        .values
-                        .insert("her_text_opacity".into(), json!(clamped));
+                    patch.insert("her_text_opacity".into(), json!(clamped));
                 }
                 if let Some(v) = glass_blur {
                     let clamped = v.clamp(8, 36);
                     st.spotlight.appearance.glass_blur = clamped;
-                    st.config
-                        .values
-                        .insert("glass_blur_px".into(), json!(clamped));
+                    patch.insert("glass_blur_px".into(), json!(clamped));
                 }
                 if let Some(v) = collapse_delay_secs {
                     let clamped = v.min(120);
                     st.spotlight.appearance.collapse_delay_secs = clamped;
-                    st.config
-                        .values
-                        .insert("glass_collapse_delay_secs".into(), json!(clamped));
+                    patch.insert("glass_collapse_delay_secs".into(), json!(clamped));
                 }
                 if let Some(v) = avatar_size {
                     let clamped = v.clamp(40.0, 84.0);
                     st.spotlight.appearance.avatar_size = clamped;
-                    st.config
-                        .values
-                        .insert("avatar_size_px".into(), json!(clamped));
+                    patch.insert("avatar_size_px".into(), json!(clamped));
                 }
                 if let Some(v) = mouse_invisible {
                     st.spotlight.appearance.mouse_invisible = v;
@@ -1096,13 +1082,13 @@ pub fn handle_ui_command(
                         st.spotlight.set_reposition_mode(false);
                         st.save_capsule_anchor();
                     }
-                    st.config.values.insert("mouse_invisible".into(), json!(v));
+                    patch.insert("mouse_invisible".into(), json!(v));
                     fx.click_through_changed = true;
                     if v {
                         fx.close_ctx_menu = true;
                     }
                 }
-                st.save_config_logged("set_glass_appearance");
+                st.emit_config_patch(patch, false);
                 fx.sync_capsule = true;
                 fx.sync_modal = true;
             }
@@ -1111,27 +1097,23 @@ pub fn handle_ui_command(
                 reply_subtitles,
                 voice_subtitles,
             } => {
+                let mut patch = serde_json::Map::new();
                 if let Some(v) = show_thought {
                     st.spotlight.show_inner_thought = v;
-                    st.config
-                        .values
-                        .insert("show_inner_thought".into(), json!(v));
-                    st.save_config_logged("set_subtitles_thought");
+                    patch.insert("show_inner_thought".into(), json!(v));
                 }
                 let mut policy_dirty = false;
                 if let Some(v) = reply_subtitles {
-                    st.config.values.insert("reply_subtitles".into(), json!(v));
                     st.policy.reply_subtitles = v;
+                    patch.insert("reply_subtitles".into(), json!(v));
                     policy_dirty = true;
                 }
                 if let Some(v) = voice_subtitles {
-                    st.config.values.insert("voice_subtitles".into(), json!(v));
                     st.policy.voice_subtitles = v;
+                    patch.insert("voice_subtitles".into(), json!(v));
                     policy_dirty = true;
                 }
-                if policy_dirty {
-                    crate::settings::save_policy(&mut st);
-                }
+                st.emit_config_patch(patch, policy_dirty);
                 fx.sync_capsule = true;
                 fx.sync_ctx_menu = true;
                 fx.sync_modal = true;
@@ -1292,29 +1274,36 @@ pub fn handle_ui_command(
                 voice_confirm,
                 backchannels,
             } => {
+                let mut device_dirty = false;
                 if let Some(v) = input_device {
                     st.devices.selected_input_device = v;
+                    device_dirty = true;
                 }
                 if let Some(v) = output_device {
                     st.devices.selected_output_device = v;
+                    device_dirty = true;
                 }
                 if let Some(v) = volume_percent {
                     st.devices.tts_output_volume_percent = v.min(100);
+                    device_dirty = true;
                 }
                 if let Some(v) = bt_keep_alive {
                     st.devices.bluetooth_always_listen = v;
+                    device_dirty = true;
                 }
+                let mut policy_patch = serde_json::Map::new();
                 if let Some(v) = voice_confirm {
-                    st.config
-                        .values
-                        .insert("voice_confirm_before_send".into(), json!(v));
+                    st.policy.voice_confirm_before_send = v;
+                    policy_patch.insert("voice_confirm_before_send".into(), json!(v));
                 }
                 if let Some(v) = backchannels {
-                    st.config
-                        .values
-                        .insert("backchannels_enabled".into(), json!(v));
+                    st.policy.backchannels_enabled = v;
+                    policy_patch.insert("backchannels_enabled".into(), json!(v));
                 }
-                let _ = st.save_device_settings(autostart);
+                if device_dirty {
+                    let _ = st.save_device_settings(autostart);
+                }
+                st.emit_config_patch(policy_patch, true);
                 fx.sync_modal = true;
             }
             UiCommand::PreviewVoice { emotion } => {
@@ -1381,10 +1370,11 @@ pub fn handle_ui_command(
                 active_brain,
                 vram_mode,
             } => {
+                let mut patch = serde_json::Map::new();
                 if let Some(folder) = active_brain {
                     let trimmed = folder.trim();
                     if trimmed.is_empty() {
-                        st.config.values.insert("active_brain".into(), json!(""));
+                        patch.insert("active_brain".into(), json!(""));
                     } else {
                         let p = std::path::Path::new(trimmed);
                         let invalid = p.is_absolute()
@@ -1398,9 +1388,7 @@ pub fn handle_ui_command(
                                 "invalid active_brain folder name (must be a single relative folder name): {trimmed}"
                             );
                         } else {
-                            st.config
-                                .values
-                                .insert("active_brain".into(), json!(trimmed));
+                            patch.insert("active_brain".into(), json!(trimmed));
                         }
                     }
                 }
@@ -1412,12 +1400,12 @@ pub fn handle_ui_command(
                         _ => None,
                     };
                     if let Some(norm) = norm {
-                        st.config.values.insert("vram_mode".into(), json!(norm));
+                        patch.insert("vram_mode".into(), json!(norm));
                     } else {
                         st.status_message = format!("unsupported vram_mode: {vm}");
                     }
                 }
-                crate::settings::save_policy(&mut st);
+                st.emit_config_patch(patch, true);
                 fx.sync_modal = true;
             }
             UiCommand::ToggleIgpuApp { path, enable } => {
@@ -1440,40 +1428,95 @@ pub fn handle_ui_command(
             }
             UiCommand::SetSenseToggle { key, value } => {
                 let canonical = match key.as_str() {
-                    "sees_screen" => Some("sees_screen"),
-                    "screen_text_enabled" => Some("screen_text_enabled"),
-                    "microphone_enabled" => Some("microphone_enabled"),
-                    "system_audio_enabled" => Some("system_audio_enabled"),
-                    "voiceprint_check" => Some("voiceprint_check"),
-                    "camera" => Some("camera"),
-                    "heart_rate" => Some("heart_rate"),
-                    "health_sleep" => Some("health_sleep"),
-                    "motion_activity" => Some("motion_activity"),
-                    "device_state" => Some("device_state"),
-                    "location_enabled" => Some("location_enabled"),
-                    "window_title_redacted" => Some("window_title_redacted"),
-                    "her_life_enabled" => Some("her_life_enabled"),
-                    "her_pc_enabled" => Some("her_pc"),
-                    "her_sandbox_install_allowed" => Some("her_sandbox_install"),
-                    "his_pc_control_allowed" => Some("his_pc_control"),
-                    "addons_acting_allowed" => Some("addons_acting_allowed"),
+                    "sees_screen" => {
+                        st.policy.sees_screen = value;
+                        Some("sees_screen")
+                    }
+                    "screen_text_enabled" => {
+                        st.policy.screen_text_enabled = value;
+                        Some("screen_text_enabled")
+                    }
+                    "microphone_enabled" => {
+                        st.policy.mic_enabled = value;
+                        Some("microphone_enabled")
+                    }
+                    "system_audio_enabled" => {
+                        st.policy.ambient_audio_enabled = value;
+                        Some("system_audio_enabled")
+                    }
+                    "voiceprint_check" => {
+                        st.policy.voiceprint_check = value;
+                        Some("voiceprint_check")
+                    }
+                    "camera" => {
+                        st.policy.camera_enabled = value;
+                        Some("camera")
+                    }
+                    "heart_rate" => {
+                        st.policy.heart_rate_enabled = value;
+                        Some("heart_rate")
+                    }
+                    "health_sleep" => {
+                        st.policy.health_sleep_enabled = value;
+                        Some("health_sleep")
+                    }
+                    "motion_activity" => {
+                        st.policy.motion_activity_enabled = value;
+                        Some("motion_activity")
+                    }
+                    "device_state" => {
+                        st.policy.device_state_enabled = value;
+                        Some("device_state")
+                    }
+                    "location_enabled" => {
+                        st.policy.location_enabled = value;
+                        Some("location_enabled")
+                    }
+                    "window_title_redacted" => {
+                        st.policy.window_title_redacted = value;
+                        Some("window_title_redacted")
+                    }
+                    "her_life_enabled" => {
+                        st.policy.her_life_enabled = value;
+                        Some("her_life_enabled")
+                    }
+                    "her_pc_enabled" => {
+                        st.policy.her_pc_enabled = value;
+                        Some("her_pc")
+                    }
+                    "her_sandbox_install_allowed" => {
+                        st.policy.her_sandbox_install_allowed = value;
+                        Some("her_sandbox_install")
+                    }
+                    "his_pc_control_allowed" => {
+                        st.policy.his_pc_control_allowed = value;
+                        Some("his_pc_control")
+                    }
+                    "addons_acting_allowed" => {
+                        st.policy.addons_acting_allowed = value;
+                        Some("addons_acting_allowed")
+                    }
                     _ => None,
                 };
                 if let Some(cfg_key) = canonical {
-                    st.config.values.insert(cfg_key.into(), json!(value));
-                    crate::settings::save_policy(&mut st);
+                    st.emit_config_key(cfg_key, json!(value), true);
                 }
                 fx.sync_modal = true;
             }
             UiCommand::SetPrivacyList { kind, items } => {
                 let cfg_key = match kind.as_str() {
-                    "masked_words" => Some("screen_private_names"),
-                    "blocked_processes" => Some("blocked_processes"),
+                    "masked_words" => {
+                        st.policy.screen_private_names = items.clone();
+                        Some("screen_private_names")
+                    }
+                    "blocked_processes" => {
+                        st.policy.blocked_processes = items.clone();
+                        Some("blocked_processes")
+                    }
                     _ => None,
                 };
                 if let Some(key) = cfg_key {
-                    st.config.values.insert(key.into(), json!(items));
-                    crate::settings::save_policy(&mut st);
+                    st.emit_config_key(key, json!(items), true);
                 }
                 fx.sync_modal = true;
             }
@@ -1558,10 +1601,8 @@ pub fn handle_ui_command(
                 if !enabled {
                     disabled.push(addon_id);
                 }
-                st.config
-                    .values
-                    .insert("disabled_addons".into(), json!(disabled));
-                crate::settings::save_policy(&mut st);
+                st.policy.disabled_addons = disabled.clone();
+                st.emit_config_key("disabled_addons", json!(disabled), true);
                 fx.sync_modal = true;
             }
             UiCommand::OpenAddonSettings { addon_id } => {

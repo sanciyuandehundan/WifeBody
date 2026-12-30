@@ -325,6 +325,13 @@ fn device_settings_and_autostart_dispatch_config_patch_commands() {
     assert!(patch_cmd.1);
     assert_eq!(patch_cmd.0["tts_output_volume_percent"], json!(85));
     assert_eq!(patch_cmd.0["hotkey_toggle_window"], json!("ctrl+shift+r"));
+    assert!(
+        !patch_cmd.0.contains_key("ui_language")
+            && !patch_cmd.0.contains_key("her_own_feelings")
+            && !patch_cmd.0.contains_key("sees_screen"),
+        "save_device_settings must emit minimal changed-keys delta, never full config.values: {:?}",
+        patch_cmd.0.keys().collect::<Vec<_>>()
+    );
     assert!(cmds
         .iter()
         .any(|c| matches!(c, RuntimeCommand::SetAutoStart { enabled: true, .. })));

@@ -8,25 +8,34 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use wife_core::config::SharedListenerHeadPose;
+use wife_core::output_bus::{OutputEvent, OutputSink};
 use wife_mind::policy::{CharacterPolicyOverrides, HardwareMasterPolicy, PolicyAuthority};
 use wife_mind::slots::{EarbudStateKind, PhoneStateKind, SenseSlotId, SlotValue};
 use wife_mobile::MobileHostSink;
 use wife_services::models::rgb_frame::RgbFrame;
+use wife_services::outputs::mobile_relay::{MobileRelayOutputSink, MobileReplyPusher};
 use wife_services::senses::camera::{CameraFrameInput, CameraSense, CameraSenseConfig};
-use wife_services::senses::inbound::{ExpressionSnapshot, InboundSenseSink, SpatialAudioMeta};
+use wife_services::senses::inbound::{
+    ExpressionSnapshot, InboundSenseSink, MobileAudioUplinkChunk, SpatialAudioMeta,
+};
 use wife_services::senses::mobile::{
-    DirectMobileHostSink, HostSnapshotMeta, MobileRelayPolicy, MobileSense, MobileTelemetryEvent,
+    peer_id_from_session_hex, DirectMobileHostSink, HostSnapshotMeta, MobileRelayPolicy,
+    MobileSense, MobileTelemetryEvent,
 };
 use wife_services::senses::world_state::{EarbudObservation, FrameSource, LiveWorld};
 
 struct RecordingInboundSink {
     user_messages: Mutex<Vec<(String, Value)>>,
+    uplink_chunks: Mutex<Vec<MobileAudioUplinkChunk>>,
+    disconnected_peers: Mutex<Vec<u64>>,
 }
 
 impl RecordingInboundSink {
     fn new() -> Self {
         Self {
             user_messages: Mutex::new(Vec::new()),
+            uplink_chunks: Mutex::new(Vec::new()),
+            disconnected_peers: Mutex::new(Vec::new()),
         }
     }
 }
@@ -118,6 +127,14 @@ impl InboundSenseSink for RecordingInboundSink {
     fn record_mobile_activity(&self, _activity: &str) {}
 
     fn sync_mobile_sleep(&self, _session: &str, _active: bool) {}
+
+    fn on_mobile_audio_uplink(&self, chunk: MobileAudioUplinkChunk) {
+        self.uplink_chunks.lock().push(chunk);
+    }
+
+    fn on_mobile_peer_disconnected(&self, peer_id: u64) {
+        self.disconnected_peers.lock().push(peer_id);
+    }
 
     fn query_history(&self, _body: &Value) -> Result<Value, (u16, String)> {
         Ok(json!({ "events": [] }))
@@ -326,4 +343,144 @@ fn mobile_relay_policy_honors_wifi_bluetooth_usb_and_metered_without_usb_hardcod
     assert!(usb_only.allows("usb", false));
     assert!(!usb_only.allows("wifi", false));
     assert!(!usb_only.allows("bluetooth", false));
+}
+
+#[derive(Default)]
+struct RecordingReplyPusher {
+    deltas: Mutex<Vec<(i64, String, String, bool)>>,
+    finals: Mutex<Vec<(i64, String, String, bool)>>,
+    cancels: Mutex<Vec<i64>>,
+}
+
+impl MobileReplyPusher for RecordingReplyPusher {
+    fn push_reply_delta(&self, turn: i64, text: String, character: String, follow_beat: bool) {
+        self.deltas.lock().push((turn, text, character, follow_beat));
+    }
+
+    fn push_reply_final(&self, turn: i64, text: String, character: String, voiced: bool) {
+        self.finals.lock().push((turn, text, character, voiced));
+    }
+
+    fn push_reply_cancel(&self, turn: i64) {
+        self.cancels.lock().push(turn);
+    }
+}
+
+#[test]
+fn mobile_relay_sink_tracks_live_character_id_and_emits_single_final_when_subtitle_pending() {
+    let pusher = Arc::new(RecordingReplyPusher::default());
+    let sink = MobileRelayOutputSink::with_pusher(
+        None,
+        Some(Arc::clone(&pusher) as Arc<dyn MobileReplyPusher>),
+        String::new(),
+    );
+
+    // Wake sets real character_id.
+    sink.set_character_id("char_aoi".into());
+    sink.on_event(&OutputEvent::VoiceDelta {
+        turn_id: 10,
+        text: "ohayo".into(),
+        kana: None,
+        follow_beat: false,
+    })
+    .unwrap();
+    // When subtitle_pending is true, TurnStreamEnded MUST NOT emit untranslated raw JA reply.final.
+    sink.on_event(&OutputEvent::TurnStreamEnded {
+        turn_id: 10,
+        full_text: "raw_untranslated_ja".into(),
+        voiced: true,
+        subtitle_pending: true,
+    })
+    .unwrap();
+    assert!(
+        pusher.finals.lock().is_empty(),
+        "TurnStreamEnded with subtitle_pending=true must not emit duplicate untranslated reply.final"
+    );
+
+    // Translated final subtitle emits the single reply.final carrying live character_id.
+    sink.on_event(&OutputEvent::SubtitleDelta {
+        turn_id: 10,
+        text: "Good morning".into(),
+        voiced: true,
+        is_final: true,
+    })
+    .unwrap();
+
+    // Character switch updates character_id immediately for subsequent turns.
+    sink.set_character_id("char_ren".into());
+    sink.on_event(&OutputEvent::TurnStreamEnded {
+        turn_id: 11,
+        full_text: "direct_reply_no_sub".into(),
+        voiced: false,
+        subtitle_pending: false,
+    })
+    .unwrap();
+
+    let deltas = pusher.deltas.lock();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0], (10, "ohayo".into(), "char_aoi".into(), false));
+
+    let finals = pusher.finals.lock();
+    assert_eq!(finals.len(), 2);
+    assert_eq!(finals[0], (10, "Good morning".into(), "char_aoi".into(), true));
+    assert_eq!(
+        finals[1],
+        (11, "direct_reply_no_sub".into(), "char_ren".into(), false)
+    );
+}
+
+#[tokio::test]
+async fn call_uplink_peer_id_matches_disconnect_and_telemetry_bumps_mobile_sense_once() {
+    let world = Arc::new(LiveWorld::new());
+    let mobile_sense = Arc::new(MobileSense::new(Arc::clone(&world), None));
+    let inbound = Arc::new(RecordingInboundSink::new());
+    let sink = Arc::new(DirectMobileHostSink::new());
+    sink.bind_session(
+        Some(Arc::clone(&inbound) as Arc<dyn InboundSenseSink>),
+        Some(Arc::clone(&mobile_sense)),
+        None,
+    );
+
+    let session_hex = "a1b2c3d4e5f60708";
+    let expected_peer = peer_id_from_session_hex(session_hex);
+
+    // 1. Call audio uplink derives peer_id identically to on_peer_disconnected.
+    sink.on_call_audio_uplink(session_hex, 77, vec![1, 2, 3, 4]);
+    sink.on_peer_disconnected(session_hex);
+
+    let chunks = inbound.uplink_chunks.lock();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].peer_id, expected_peer);
+    assert_eq!(chunks[0].session, session_hex);
+    assert_eq!(chunks[0].stream_id, 77);
+
+    let disconnected = inbound.disconnected_peers.lock();
+    assert_eq!(disconnected.as_slice(), &[expected_peer]);
+
+    // 2. Single telemetry ingestion: each on_telemetry call bumps MobileSense slot revision ONCE.
+    let _ = sink
+        .on_telemetry(
+            session_hex.into(),
+            "biometrics",
+            json!({ "bpm": 98.0, "baseline_bpm": 68.0 }),
+        )
+        .await
+        .expect("first on_telemetry succeeds");
+    let rev_first = world.snapshot_sense_slots().slot(SenseSlotId::Hr).revision;
+    assert!(rev_first > 0, "first telemetry write must populate Hr slot");
+
+    let _ = sink
+        .on_telemetry(
+            session_hex.into(),
+            "biometrics",
+            json!({ "bpm": 106.0, "baseline_bpm": 68.0 }),
+        )
+        .await
+        .expect("second on_telemetry succeeds");
+    let rev_second = world.snapshot_sense_slots().slot(SenseSlotId::Hr).revision;
+    assert_eq!(
+        rev_second,
+        rev_first + 1,
+        "on_telemetry must ingest into MobileSense exactly once (no duplicate revision bump)"
+    );
 }

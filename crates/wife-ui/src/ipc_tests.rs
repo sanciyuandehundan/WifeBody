@@ -593,5 +593,124 @@ fn ipc_mobile_set_enabled_and_blocked_processes_route_through_host_policy_patch(
         c,
         RuntimeCommand::UpdateConfigPatch { patch, reload_policy: true }
             if patch.get("blocked_processes") == Some(&json!(["keepass.exe"]))
+                && patch.len() == 1
     )));
+}
+
+#[test]
+fn settings_snapshot_projects_compiled_policy_and_edits_emit_minimal_delta_patches() {
+    let ws = wife_core::TestWorkspace::new("ipc_policy_proj_delta");
+    let root = ws.path();
+    let mut h = open_ipc_harness(&root);
+
+    // Raw config says true, while compiled PreferencePolicy revokes permissions to false.
+    {
+        let mut st = h.state.lock();
+        for key in [
+            "sees_screen",
+            "screen_text_enabled",
+            "microphone_enabled",
+            "camera",
+            "her_life_enabled",
+            "her_pc",
+            "his_pc_control",
+            "addons_acting_allowed",
+        ] {
+            st.config.values.insert(key.into(), json!(true));
+        }
+        st.policy.sees_screen = false;
+        st.policy.screen_text_enabled = false;
+        st.policy.mic_enabled = false;
+        st.policy.camera_enabled = false;
+        st.policy.her_life_enabled = false;
+        st.policy.her_pc_enabled = false;
+        st.policy.his_pc_control_allowed = false;
+        st.policy.addons_acting_allowed = false;
+    }
+
+    let snap = {
+        let st = h.state.lock();
+        build_modal_snapshot(&st, false)
+    };
+    assert_eq!(snap["senses"]["sees_screen"], json!(false));
+    assert_eq!(snap["senses"]["screen_text_enabled"], json!(false));
+    assert_eq!(snap["senses"]["microphone_enabled"], json!(false));
+    assert_eq!(snap["senses"]["camera"], json!(false));
+    assert_eq!(snap["space"]["her_life_enabled"], json!(false));
+    assert_eq!(snap["space"]["her_pc_enabled"], json!(false));
+    assert_eq!(snap["space"]["his_pc_control_allowed"], json!(false));
+    assert_eq!(snap["space"]["addons_acting_allowed"], json!(false));
+
+    // Drain any initial commands and verify single-key edits emit ONLY changed keys (NEVER full map).
+    let _ = drain_cmds(&mut h.cmd_rx);
+
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetSenseToggle {
+            key: "camera".into(),
+            value: true,
+        },
+        false,
+    );
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetBrainConfig {
+            active_brain: None,
+            vram_mode: Some("low".into()),
+        },
+        false,
+    );
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetAudioDevices {
+            input_device: None,
+            output_device: None,
+            volume_percent: Some(77),
+            bt_keep_alive: None,
+            voice_confirm: None,
+            backchannels: None,
+        },
+        false,
+    );
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetGlassAppearance {
+            idle_opacity: None,
+            active_opacity: None,
+            her_text_opacity: None,
+            glass_blur: Some(18),
+            collapse_delay_secs: None,
+            avatar_size: None,
+            mouse_invisible: None,
+        },
+        false,
+    );
+
+    let patches: Vec<(serde_json::Map<String, Value>, bool)> = drain_cmds(&mut h.cmd_rx)
+        .into_iter()
+        .filter_map(|c| match c {
+            RuntimeCommand::UpdateConfigPatch {
+                patch,
+                reload_policy,
+            } => Some((patch, reload_policy)),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(patches.len(), 4);
+    assert_eq!(patches[0].0.len(), 1);
+    assert_eq!(patches[0].0.get("camera"), Some(&json!(true)));
+    assert!(patches[0].1);
+
+    assert_eq!(patches[1].0.len(), 1);
+    assert_eq!(patches[1].0.get("vram_mode"), Some(&json!("low")));
+    assert!(patches[1].1);
+
+    assert_eq!(patches[2].0.len(), 1);
+    assert_eq!(patches[2].0.get("tts_output_volume_percent"), Some(&json!(77)));
+    assert!(patches[2].1);
+
+    assert_eq!(patches[3].0.len(), 1);
+    assert_eq!(patches[3].0.get("glass_blur_px"), Some(&json!(18)));
+    assert!(!patches[3].1);
 }

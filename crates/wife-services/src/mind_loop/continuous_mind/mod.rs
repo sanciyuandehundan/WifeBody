@@ -458,8 +458,8 @@ pub struct ContinuousMind {
     sleep_runner: Option<Arc<SleepAmbienceRunner>>,
     clinging_breath: Option<Arc<ClingingBreathPlayer>>,
     livekit_turn: Option<Arc<LiveKitTurnOrt>>,
-    user_height_cm: f64,
-    doll_height_cm: f64,
+    user_height_cm: AtomicU64,
+    doll_height_cm: AtomicU64,
 }
 
 /// Public alias preserving ergonomic external naming (`wife_services::conversation::ConversationCoordinator`).
@@ -527,8 +527,27 @@ impl ContinuousMind {
             sleep_runner: cfg.extras.sleep_runner,
             clinging_breath: cfg.extras.clinging_breath,
             livekit_turn: cfg.extras.livekit_turn,
-            user_height_cm,
-            doll_height_cm,
+            user_height_cm: AtomicU64::new(user_height_cm.to_bits()),
+            doll_height_cm: AtomicU64::new(doll_height_cm.to_bits()),
+        }
+    }
+
+    pub fn user_height_cm(&self) -> f64 {
+        f64::from_bits(self.user_height_cm.load(Ordering::Acquire))
+    }
+
+    pub fn doll_height_cm(&self) -> f64 {
+        f64::from_bits(self.doll_height_cm.load(Ordering::Acquire))
+    }
+
+    pub fn set_heights_cm(&self, user_height_cm: f64, doll_height_cm: f64) {
+        if user_height_cm.is_finite() && user_height_cm > 0.0 {
+            self.user_height_cm
+                .store(user_height_cm.to_bits(), Ordering::Release);
+        }
+        if doll_height_cm.is_finite() && doll_height_cm > 0.0 {
+            self.doll_height_cm
+                .store(doll_height_cm.to_bits(), Ordering::Release);
         }
     }
 

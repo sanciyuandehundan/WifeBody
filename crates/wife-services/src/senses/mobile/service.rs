@@ -40,7 +40,7 @@ fn service_unix_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn peer_id_from_session_hex(session_hex: &str) -> u64 {
+pub fn peer_id_from_session_hex(session_hex: &str) -> u64 {
     let mut h = DefaultHasher::new();
     session_hex.hash(&mut h);
     h.finish()
@@ -160,6 +160,10 @@ impl DirectMobileHostSink {
 
     pub fn bind_bridge_handle(&self, handle: MobileBridgeHandle) {
         *self.bridge_handle.write() = Some(handle);
+    }
+
+    pub fn clear_bridge_handle(&self) {
+        *self.bridge_handle.write() = None;
     }
 
     pub fn build_host_snapshot(&self, meta: &HostSnapshotMeta) -> HostStateSnapshot {
@@ -360,13 +364,13 @@ impl MobileHostSink for DirectMobileHostSink {
         })
     }
 
-    fn on_call_audio_uplink(&self, stream_id: u32, pcm_16k_mono_le: Vec<u8>) {
+    fn on_call_audio_uplink(&self, session_hex: &str, stream_id: u32, pcm_16k_mono_le: Vec<u8>) {
         if let Some(ref sink) = *self.inbound.read() {
             sink.on_mobile_audio_uplink(MobileAudioUplinkChunk {
-                peer_id: 1,
+                peer_id: peer_id_from_session_hex(session_hex),
                 stream_id: stream_id as u64,
                 addon_id: MOBILE_CHANNEL_NAME.to_owned(),
-                session: "direct".to_owned(),
+                session: session_hex.to_owned(),
                 pcm: pcm_16k_mono_le,
             });
         }

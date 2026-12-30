@@ -237,6 +237,21 @@ fn resolve_ref_audio_in_dir(voice_dir: &Path) -> String {
     }
 }
 
+fn configured_volume_gain(cfg: &WifeConfig) -> f32 {
+    (cfg.get_u64("tts_output_volume_percent", 100).min(100) as f32) / 100.0
+}
+
+fn build_local_audio_sink(
+    enable_tts: bool,
+    device_id: &str,
+) -> (Arc<dyn AudioSink>, Option<Arc<WaveOutPlayer>>) {
+    if !enable_tts {
+        return (Arc::new(NullAudioSink::new()), None);
+    }
+    let player = Arc::new(WaveOutPlayer::with_device(device_id.trim()));
+    (Arc::clone(&player) as Arc<dyn AudioSink>, Some(player))
+}
+
 /// Runtime startup configuration passed from `wife-app`.
 #[derive(Clone)]
 pub struct WifeRuntimeConfig {
@@ -1251,14 +1266,21 @@ pub struct HostHardwareContext {
     pub configured_voice_sink: Arc<ConfiguredAudioSink>,
     pub configured_sleep_sink: Arc<ConfiguredAudioSink>,
     pub breath_local_sink: Arc<dyn AudioSink>,
+    current_audio_output_device: RwLock<String>,
+    voice_wave_player: RwLock<Option<Arc<WaveOutPlayer>>>,
+    breath_wave_player: Option<Arc<WaveOutPlayer>>,
+    downlink_transport: Arc<CompositeDownlinkTransport>,
+    pub mobile_relay_sink: Arc<MobileRelayOutputSink>,
     pub addon: Arc<AddonApiServer>,
     pub bound_addon_addr: SocketAddr,
     pub mobile_direct_sink: Arc<DirectMobileHostSink>,
     mobile_service: Mutex<Option<MobileService>>,
-    pub mobile_client: Option<MobileClient>,
+    mobile_client: RwLock<Option<MobileClient>>,
     pub user_location: Arc<UserLocationStore>,
     vram_watcher: Mutex<Option<VramModeWatcher>>,
+    vram_setting: RwLock<VramModeSetting>,
     silence_keeper: Mutex<Option<SilenceKeeper>>,
+    pub her_own_feelings: Arc<AtomicBool>,
     pub low_vram: Arc<AtomicBool>,
     pub enable_tts: bool,
     pub is_test_injected_brain: bool,
@@ -1302,6 +1324,7 @@ pub struct CharacterSession {
     subconscious_pump: SubconsciousPump,
     policy_revocation_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     addon: Arc<AddonApiServer>,
+    mobile_relay_sink: Arc<MobileRelayOutputSink>,
     output_bus: OutputBus,
     ai_speaking_sub: OutputSubscriptionId,
     cancelled: Arc<AtomicBool>,
@@ -1499,10 +1522,15 @@ impl CharacterSession {
 
         let tz = FixedOffset::east_opt(chrono::Local::now().offset().local_minus_utc())
             .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
+        host.her_own_feelings.store(
+            wife_cfg.get_bool("her_own_feelings", true),
+            Ordering::Release,
+        );
         let init_leanings = wife_mind::emotions::leaning(&character.profile["runtime_persona"]);
+        let her_own_feelings_flag = Arc::clone(&host.her_own_feelings);
         let emotions = Arc::new(Emotions::new(
             Arc::clone(&db),
-            Arc::new(|| false),
+            Arc::new(move || her_own_feelings_flag.load(Ordering::Acquire)),
             Arc::new(move || init_leanings.clone()),
         ));
         let embed_for_mem = host
@@ -1962,6 +1990,7 @@ impl CharacterSession {
             her_lang: character.her_lang().code().to_string(),
             ui_lang: initial_ui_lang.code().to_string(),
         };
+        host.mobile_relay_sink.set_character_id(character.id.clone());
         host.mobile_direct_sink.push_host_state(snapshot_meta);
 
         // Start all senses + SubconsciousPump + bounded schedulers.
@@ -2022,7 +2051,7 @@ impl CharacterSession {
                 desktop_os_rev.on_policy_update(&eff);
                 screen_rev.on_policy_update(&eff);
                 camera_rev.on_policy_update(&eff);
-                *voice_gate_rev.write() = VoiceInputGate::from_policy(&eff.preferences);
+                voice_gate_rev.write().sync_policy(&eff.preferences);
                 voice_out_rev.sync_policy(&eff.preferences);
                 let live_caps = coord_rev.derive_live_capabilities(&eff.preferences, unix_now());
                 world_rev.apply_capabilities(&live_caps);
@@ -2120,6 +2149,7 @@ impl CharacterSession {
             subconscious_pump,
             policy_revocation_task: Mutex::new(Some(policy_revocation_task)),
             addon: Arc::clone(&host.addon),
+            mobile_relay_sink: Arc::clone(&host.mobile_relay_sink),
             output_bus: host.output_bus.clone(),
             ai_speaking_sub,
             cancelled,
@@ -2220,6 +2250,7 @@ impl CharacterSession {
             let _ = hw.stop(2);
         }
         let _ = self.her_sandbox.stop();
+        self.mobile_relay_sink.set_character_id(String::new());
         self.output_bus.unsubscribe(self.ai_speaking_sub);
         self.output_bus.unregister_sink(OutputId::Voice, "session_stop");
         self.output_bus.unregister_sink(OutputId::Tools, "session_stop");
@@ -2317,25 +2348,21 @@ impl WifeRuntime {
         }
         let tts_manager = Arc::new(tts_mgr);
 
-        let local_sink: Arc<dyn AudioSink> = if cfg.enable_tts {
-            Arc::new(WaveOutPlayer::new())
-        } else {
-            Arc::new(NullAudioSink::new())
-        };
-        let sleep_local_sink: Arc<dyn AudioSink> = if cfg.enable_tts {
-            Arc::new(WaveOutPlayer::new())
-        } else {
-            Arc::new(NullAudioSink::new())
-        };
-        let breath_local_sink: Arc<dyn AudioSink> = if cfg.enable_tts {
-            Arc::new(WaveOutPlayer::new())
-        } else {
-            Arc::new(NullAudioSink::new())
-        };
+        let initial_audio_device = wife_cfg.get_str("audio_output_device").trim().to_string();
+        let initial_volume_gain = configured_volume_gain(&wife_cfg);
+        let (local_sink, voice_wave_player) =
+            build_local_audio_sink(cfg.enable_tts, &initial_audio_device);
+        let (sleep_local_sink, _) =
+            build_local_audio_sink(cfg.enable_tts, &initial_audio_device);
+        let (breath_local_sink, breath_wave_player) =
+            build_local_audio_sink(cfg.enable_tts, &initial_audio_device);
 
         let policy = Arc::new(PolicyAuthority::from_config(
             &wife_cfg,
             CharacterPolicyOverrides::default(),
+        ));
+        let her_own_feelings = Arc::new(AtomicBool::new(
+            wife_cfg.get_bool("her_own_feelings", true),
         ));
         let low_vram_flag = Arc::new(AtomicBool::new(initial_low_vram));
 
@@ -2351,12 +2378,13 @@ impl WifeRuntime {
 
         // Direct in-process MobileService + DirectMobileHostSink (ZERO localhost WS hop!).
         let mobile_direct_sink = Arc::new(DirectMobileHostSink::new());
-        let mobile_enabled = wife_cfg.get_bool("mobile_enabled", false) && !is_test_injected_brain;
+        let mobile_enabled = wife_cfg.get_bool("mobile_enabled", false);
+        let mobile_link_port = if is_test_injected_brain { Some(0) } else { None };
         let mobile_data_dir = home.data_dir().join("mobile");
         let mobile_service = if mobile_enabled {
             match MobileService::start_direct(
                 mobile_data_dir,
-                None,
+                mobile_link_port,
                 true,
                 Arc::clone(&mobile_direct_sink),
                 cfg.rt_handle.clone(),
@@ -2375,34 +2403,35 @@ impl WifeRuntime {
             .as_ref()
             .map(|c| Arc::new(DirectMobileDownlinkTransport::new(c.handle().clone())));
 
-        let downlink_transport: Arc<dyn DownlinkAudioTransport> = Arc::new(
-            CompositeDownlinkTransport::new(
-                direct_mobile_downlink,
-                Some(Arc::clone(&addon) as Arc<dyn DownlinkAudioTransport>),
-            ),
-        );
+        let downlink_transport = Arc::new(CompositeDownlinkTransport::new(
+            direct_mobile_downlink,
+            Some(Arc::clone(&addon) as Arc<dyn DownlinkAudioTransport>),
+        ));
+        let downlink_dyn: Arc<dyn DownlinkAudioTransport> =
+            Arc::clone(&downlink_transport) as Arc<dyn DownlinkAudioTransport>;
         let configured_voice_sink = Arc::new(ConfiguredAudioSink::from_config(ConfiguredSinkConfig {
             inner: local_sink,
-            volume_gain: 1.0,
+            volume_gain: initial_volume_gain,
             relay_downlink: true,
             sleep_track: false,
-            transport: Some(Arc::clone(&downlink_transport)),
+            transport: Some(Arc::clone(&downlink_dyn)),
         }));
         let configured_sleep_sink = Arc::new(ConfiguredAudioSink::from_config(ConfiguredSinkConfig {
             inner: sleep_local_sink,
             volume_gain: 0.75,
             relay_downlink: true,
             sleep_track: true,
-            transport: Some(Arc::clone(&downlink_transport)),
+            transport: Some(Arc::clone(&downlink_dyn)),
         }));
 
-        output_bus.register_sink(Arc::new(DesktopUiSink::new(output_bus.clone())));
-        output_bus.register_sink(Arc::new(AddonOutputSink::new(Arc::clone(&addon))));
-        output_bus.register_sink(Arc::new(MobileRelayOutputSink::with_bridge(
-            Some(downlink_transport),
+        let mobile_relay_sink = Arc::new(MobileRelayOutputSink::with_bridge(
+            Some(downlink_dyn),
             mobile_client.as_ref().map(|c| c.handle().clone()),
             String::new(),
-        )));
+        ));
+        output_bus.register_sink(Arc::new(DesktopUiSink::new(output_bus.clone())));
+        output_bus.register_sink(Arc::new(AddonOutputSink::new(Arc::clone(&addon))));
+        output_bus.register_sink(Arc::clone(&mobile_relay_sink) as Arc<dyn wife_core::output_bus::OutputSink>);
 
         let addon_for_start = Arc::clone(&addon);
         let bound_addon_addr = block_on_safe(&cfg.rt_handle, async move {
@@ -2452,14 +2481,21 @@ impl WifeRuntime {
             configured_voice_sink,
             configured_sleep_sink,
             breath_local_sink,
+            current_audio_output_device: RwLock::new(initial_audio_device),
+            voice_wave_player: RwLock::new(voice_wave_player),
+            breath_wave_player,
+            downlink_transport,
+            mobile_relay_sink,
             addon,
             bound_addon_addr,
             mobile_direct_sink,
             mobile_service: Mutex::new(mobile_service),
-            mobile_client,
+            mobile_client: RwLock::new(mobile_client),
             user_location,
             vram_watcher: Mutex::new(None),
+            vram_setting: RwLock::new(vram_setting),
             silence_keeper: Mutex::new(None),
+            her_own_feelings,
             low_vram: Arc::clone(&low_vram_flag),
             enable_tts: cfg.enable_tts,
             is_test_injected_brain,
@@ -2554,7 +2590,79 @@ impl WifeRuntime {
     }
 
     pub fn mobile_client(&self) -> Option<MobileClient> {
-        self.host.mobile_client.clone()
+        self.host.mobile_client.read().clone()
+    }
+
+    pub fn mobile_enabled_active(&self) -> bool {
+        self.host.mobile_service.lock().is_some()
+    }
+
+    pub fn active_audio_output_device(&self) -> String {
+        self.host.current_audio_output_device.read().clone()
+    }
+
+    pub fn active_waveout_device_id(&self) -> Option<String> {
+        self.host
+            .voice_wave_player
+            .read()
+            .as_ref()
+            .and_then(|p| p.device_id())
+    }
+
+    pub fn vram_setting(&self) -> VramModeSetting {
+        *self.host.vram_setting.read()
+    }
+
+    pub fn install_vram_watcher(&self, watcher: VramModeWatcher) {
+        *self.host.vram_watcher.lock() = Some(watcher);
+    }
+
+    pub fn sync_mobile_enabled(&self, enabled: bool) {
+        let mut svc_guard = self.host.mobile_service.lock();
+        if enabled {
+            if let Some(ref svc) = *svc_guard {
+                svc.client().set_enabled(true);
+                return;
+            }
+            let link_port = if self.host.is_test_injected_brain {
+                Some(0)
+            } else {
+                None
+            };
+            match MobileService::start_direct(
+                self.host.home.data_dir().join("mobile"),
+                link_port,
+                true,
+                Arc::clone(&self.host.mobile_direct_sink),
+                self.host.rt_handle.clone(),
+            ) {
+                Ok(svc) => {
+                    let client = svc.client();
+                    let handle = client.handle().clone();
+                    *self.host.mobile_client.write() = Some(client);
+                    self.host
+                        .downlink_transport
+                        .set_mobile(Some(Arc::new(DirectMobileDownlinkTransport::new(
+                            handle.clone(),
+                        ))));
+                    self.host.mobile_relay_sink.set_bridge(Some(handle));
+                    *svc_guard = Some(svc);
+                    drop(svc_guard);
+                    self.host.mobile_direct_sink.notify_policy_changed();
+                }
+                Err(e) => {
+                    tracing::warn!("embedded mobile bridge failed to start on reload: {e:#}");
+                }
+            }
+        } else {
+            if let Some(mut svc) = svc_guard.take() {
+                svc.stop();
+            }
+            *self.host.mobile_client.write() = None;
+            self.host.downlink_transport.set_mobile(None);
+            self.host.mobile_relay_sink.set_bridge(None);
+            self.host.mobile_direct_sink.clear_bridge_handle();
+        }
     }
 
     pub fn ui_projection_rx(&self) -> watch::Receiver<Arc<UiProjection>> {
@@ -2615,6 +2723,71 @@ impl WifeRuntime {
         self.host
             .policy
             .reload_overrides_from_store(active.db.as_ref());
+
+        // Live-propagate runtime hardware/emotion/height/mobile/VRAM settings while awake.
+        self.host.her_own_feelings.store(
+            wife_cfg.get_bool("her_own_feelings", true),
+            Ordering::Release,
+        );
+        self.host
+            .configured_voice_sink
+            .update_volume_gain(configured_volume_gain(&wife_cfg));
+
+        let next_dev = wife_cfg.get_str("audio_output_device").trim().to_string();
+        let dev_changed = {
+            let mut cur = self.host.current_audio_output_device.write();
+            if *cur != next_dev {
+                *cur = next_dev.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if dev_changed && self.host.enable_tts {
+            let (voice_inner, voice_wave) = build_local_audio_sink(true, &next_dev);
+            self.host.configured_voice_sink.swap_local_sink(voice_inner);
+            *self.host.voice_wave_player.write() = voice_wave;
+            let (sleep_inner, _) = build_local_audio_sink(true, &next_dev);
+            self.host.configured_sleep_sink.swap_local_sink(sleep_inner);
+            if let Some(ref bp) = self.host.breath_wave_player {
+                bp.set_device((!next_dev.is_empty()).then(|| next_dev.clone()));
+            }
+        }
+        let bt_enabled = wife_cfg.get_bool("bluetooth_always_listen", false);
+        let keeper_running = self.host.silence_keeper.lock().is_some();
+        if bt_enabled != keeper_running || (bt_enabled && dev_changed) {
+            self.set_bluetooth_keepalive(bt_enabled, &next_dev);
+        }
+
+        if let Ok(vram_setting) = VramModeSetting::from_config(&wife_cfg) {
+            *self.host.vram_setting.write() = vram_setting;
+            if let Some(ref watcher) = *self.host.vram_watcher.lock() {
+                watcher.set_setting(vram_setting);
+                let _ = watcher.poll_once(unix_now());
+            } else {
+                match vram_setting {
+                    VramModeSetting::Full => {
+                        let _ = self.host.brain_client.set_vram_mode(false);
+                        self.host.low_vram.store(false, Ordering::Release);
+                        session.coordinator.apply_context_tier(false);
+                    }
+                    VramModeSetting::Low => {
+                        let _ = self.host.brain_client.set_vram_mode(true);
+                        self.host.low_vram.store(true, Ordering::Release);
+                        session.coordinator.apply_context_tier(true);
+                    }
+                    VramModeSetting::Auto => {}
+                }
+            }
+        }
+
+        self.sync_mobile_enabled(wife_cfg.get_bool("mobile_enabled", false));
+
+        session.coordinator.set_heights_cm(
+            wife_cfg.user_height_cm(),
+            wife_cfg.doll_height_cm(Some(&session.character.profile)),
+        );
+
         let _ = self.refresh_ui_projection();
         Ok(())
     }

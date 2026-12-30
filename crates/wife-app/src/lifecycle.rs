@@ -644,6 +644,13 @@ impl LifecycleActor {
 
     fn handle_config_patch(&mut self, patch: serde_json::Map<String, Value>, reload_policy: bool) {
         let mobile_changed = patch.contains_key("mobile_enabled");
+        let live_runtime_changed = mobile_changed
+            || patch.contains_key("audio_output_device")
+            || patch.contains_key("tts_output_volume_percent")
+            || patch.contains_key("vram_mode")
+            || patch.contains_key("user_height_cm")
+            || patch.contains_key("doll_height_cm")
+            || patch.contains_key("her_own_feelings");
         for (k, v) in patch {
             self.wife_cfg.values.insert(k, v);
         }
@@ -651,7 +658,7 @@ impl LifecycleActor {
         if mobile_changed && self.runtime.is_none() {
             self.restore_mobile_standby();
         }
-        if reload_policy {
+        if reload_policy || (live_runtime_changed && self.runtime.is_some()) {
             self.reload_policy_and_publish(None);
         } else {
             self.publish_projection(None);
@@ -668,6 +675,10 @@ impl LifecycleActor {
                 .reconfigure_continuous_ticker_for_home(&self.cfg.home, &self.wife_cfg)
             {
                 tracing::error!(%err, "failed to reconfigure continuous ticker");
+            }
+            if let Some(ui) = self.ui_state.as_ref().and_then(Weak::upgrade) {
+                ui.lock()
+                    .attach_mobile_client(rt.mobile_client(), self.cfg.rt_handle.clone());
             }
         } else {
             self.offline_policy.update_from_config(&self.wife_cfg);
@@ -1359,9 +1370,10 @@ fn build_desktop_projection(inp: &ProjectionInput<'_>) -> DesktopProjection {
         .collect();
 
     let leanings = leaning(&inp.character.profile["runtime_persona"]);
+    let her_own_feelings = inp.cfg.get_bool("her_own_feelings", true);
     let emotions = Emotions::new(
         Arc::clone(inp.db),
-        Arc::new(|| false),
+        Arc::new(move || her_own_feelings),
         Arc::new({
             let l = leanings.clone();
             move || l.clone()

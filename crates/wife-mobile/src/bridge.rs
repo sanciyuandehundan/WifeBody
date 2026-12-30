@@ -123,7 +123,7 @@ pub trait MobileHostSink: Send + Sync {
     fn on_user_message<'a>(&'a self, input: UserMessageInput) -> RelayBoxFuture<'a, Result<UserMessageReply>>;
     fn on_stt<'a>(&'a self, session_hex: String, character: String, wav_bytes: Vec<u8>) -> RelayBoxFuture<'a, Result<SttResult>>;
     fn on_camera_frame<'a>(&'a self, frame: CameraFrameInput) -> RelayBoxFuture<'a, Result<()>>;
-    fn on_call_audio_uplink(&self, stream_id: u32, pcm_16k_mono_le: Vec<u8>);
+    fn on_call_audio_uplink(&self, session_hex: &str, stream_id: u32, pcm_16k_mono_le: Vec<u8>);
     fn on_telemetry(&self, session_hex: String, kind: &'static str, payload: Value) -> RelayBoxFuture<'_, Result<Value>>;
     fn on_head_pose(&self, session_hex: String, yaw_deg: f32, pitch_deg: f32, roll_deg: f32, ts_ms: u64);
     fn on_sleep_toggle<'a>(&'a self, session_hex: String, on: bool) -> RelayBoxFuture<'a, Result<Value>>;
@@ -1464,11 +1464,16 @@ impl MobileBridgeService {
             if pcm.is_empty() {
                 None
             } else {
-                Some((call.stream_id, pcm))
+                let session_hex = st
+                    .phones
+                    .get(&dev)
+                    .map(|p| p.device.dev_hex())
+                    .unwrap_or_else(|| dev_bytes_hex(dev));
+                Some((session_hex, call.stream_id, pcm))
             }
         };
-        if let Some((stream_id, pcm)) = payload {
-            self.sink.on_call_audio_uplink(stream_id, pcm);
+        if let Some((session_hex, stream_id, pcm)) = payload {
+            self.sink.on_call_audio_uplink(&session_hex, stream_id, pcm);
         }
     }
 
@@ -1530,12 +1535,17 @@ impl MobileBridgeService {
     }
 
     fn finish_call_uplink(&self, call: ActiveCall) {
+        let session_hex = self
+            .phone_hex(&call.dev)
+            .unwrap_or_else(|| dev_bytes_hex(call.dev));
         let tail = call.mic.lock().finish();
         if !tail.is_empty() {
-            self.sink.on_call_audio_uplink(call.stream_id, tail);
+            self.sink
+                .on_call_audio_uplink(&session_hex, call.stream_id, tail);
         }
         // Always emit 0-byte EOF chunk so the host closes the call uplink ASR stream.
-        self.sink.on_call_audio_uplink(call.stream_id, Vec::new());
+        self.sink
+            .on_call_audio_uplink(&session_hex, call.stream_id, Vec::new());
     }
 
     fn drop_bed_locked(st: &mut BridgeState) {
@@ -1836,6 +1846,18 @@ impl MobileBridgeService {
             .get(dev)
             .map(|p| p.device.dev_hex())
     }
+}
+
+fn dev_bytes_hex(dev: [u8; 8]) -> String {
+    let mut out = String::with_capacity(16);
+    for b in dev {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+impl MobileBridgeService {
 
     async fn perform_shutdown(&self) {
         let maybe_link = self.link.lock().take();
@@ -2621,7 +2643,7 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
 
-        fn on_call_audio_uplink(&self, stream_id: u32, pcm: Vec<u8>) {
+        fn on_call_audio_uplink(&self, _session_hex: &str, stream_id: u32, pcm: Vec<u8>) {
             self.call_uplink.lock().push((stream_id, pcm));
         }
 

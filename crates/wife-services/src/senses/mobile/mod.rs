@@ -686,8 +686,8 @@ impl SenseSocket for MobileSense {
 
 pub mod service;
 pub use service::{
-    DirectMobileHostSink, HostSnapshotMeta, MobileClient, MobileRelayPolicy, MobileService,
-    WasapiRelayCaptureFactory,
+    peer_id_from_session_hex, DirectMobileHostSink, HostSnapshotMeta, MobileClient,
+    MobileRelayPolicy, MobileService, WasapiRelayCaptureFactory,
 };
 
 #[cfg(test)]
