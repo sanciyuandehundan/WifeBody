@@ -209,11 +209,14 @@ impl MicVoiceCore {
             &self.desktop_verifier
         };
         let has_templates = !verifier_lock.lock().prototypes.is_empty();
+        if !has_templates {
+            return true;
+        }
         let Ok((emb, voiced_secs)) = req
             .embedding
             .unwrap_or_else(|| self.extract_embedding(req.samples_16k))
         else {
-            return !req.voiceprint_required || !has_templates;
+            return !req.voiceprint_required;
         };
 
         if !is_phone {
@@ -224,10 +227,6 @@ impl MicVoiceCore {
                     at: req.at,
                 });
             }
-        }
-
-        if !has_templates {
-            return true;
         }
 
         let calibrator_lock = if is_phone {

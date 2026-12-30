@@ -150,13 +150,19 @@ impl OnlineSpeakerDiarizer {
         diarizer
     }
 
-    /// Update the master voiceprint template set.
+    /// Update the master voiceprint template set and clear stale roommate clusters.
     pub fn set_master_templates(&mut self, templates: Vec<Vec<f32>>) {
         self.master_templates = templates
             .into_iter()
             .map(|t| l2_normalize(&t))
             .filter(|t| !t.is_empty())
             .collect();
+        self.roommates.clear();
+    }
+
+    /// Return whether at least one valid master voiceprint anchor is enrolled.
+    pub fn has_master_templates(&self) -> bool {
+        !self.master_templates.is_empty()
     }
 
     /// Dynamically sync the master similarity threshold (e.g. from `SpeakerThresholdCalibrator`).
@@ -218,7 +224,16 @@ impl OnlineSpeakerDiarizer {
             };
         }
 
-        if !self.master_templates.is_empty() && master_sim >= self.config.master_threshold {
+        if self.master_templates.is_empty() {
+            return DiarizationSegment {
+                role: SpeakerRole::Unknown,
+                similarity: 0.0,
+                duration_secs,
+                is_master: false,
+            };
+        }
+
+        if master_sim >= self.config.master_threshold {
             return DiarizationSegment {
                 role: SpeakerRole::Master,
                 similarity: master_sim,
@@ -761,25 +776,29 @@ impl AmbientCore {
         origin: AudioOrigin,
         at: f64,
     ) -> SpeakerRole {
-        let obs = self
-            .diarizer
-            .lock()
-            .classify(embedding, origin, voiced_secs);
+        if !self.ambient_allowed() {
+            return SpeakerRole::Unknown;
+        }
+        let (has_templates, obs) = {
+            let mut diarizer = self.diarizer.lock();
+            let has_templates = diarizer.has_master_templates();
+            let obs = diarizer.classify(embedding, origin, voiced_secs);
+            (has_templates, obs)
+        };
+        if !has_templates || matches!(obs.role, SpeakerRole::Unknown) {
+            return SpeakerRole::Unknown;
+        }
         self.world.emit_pulse(SensoryPulse::SpeakerChanged {
             role: obs.role.label(),
             similarity: obs.similarity,
             is_master: obs.is_master,
             at,
         });
-        if matches!(obs.role, SpeakerRole::Roommate(_) | SpeakerRole::Unknown) {
+        if let SpeakerRole::Roommate(id) = obs.role {
             let hold = ServicesSpec::global().ambient.third_person_hold_secs;
-            let cluster = match obs.role {
-                SpeakerRole::Roommate(id) => format!("roommate_{id}"),
-                _ => "unknown".to_string(),
-            };
             self.world.mark_third_person_present(hold, at);
             self.world.emit_pulse(SensoryPulse::ThirdPersonAudio {
-                speaker_cluster: cluster,
+                speaker_cluster: format!("roommate_{id}"),
                 at,
             });
         }
@@ -928,6 +947,13 @@ impl AmbientSense {
     /// Active revocation handler invoked whenever `PolicyAuthority` publishes a new policy.
     pub fn on_policy_update(&self, eff: &EffectivePolicy) {
         self.core.on_policy_update(eff);
+    }
+
+    /// Update live master voiceprint templates and clear stale roommate clusters cleanly.
+    pub fn set_master_templates(&self, templates: Vec<Vec<f32>>) {
+        let mut diarizer = self.core.diarizer.lock();
+        diarizer.set_master_templates(templates);
+        diarizer.reset_clusters();
     }
 
     /// Read-only snapshot of the latest breathing envelope state and timestamp for `BedtimeStateMachine`

@@ -9,7 +9,9 @@ use wife_infer::w4m::RouterStatsAccumulator;
 use wife_mind::brain::BrainClient;
 
 pub trait NativeKernel: BrainClient + TextCondenser + ImageSemantic {
+    fn his_language(&self) -> Lang;
     fn set_his_language(&self, his: Lang) -> Result<(), String>;
+    fn reset_character_session(&self) -> Result<(), String>;
     fn count_messages_tokens(&self, messages: &[(String, String)]) -> usize;
     fn vram_telemetry(&self) -> Result<Option<RunnerVramTelemetry>, String>;
     fn set_router_stats_enabled(&self, _enabled: bool) {}
@@ -24,8 +26,16 @@ pub trait NativeKernel: BrainClient + TextCondenser + ImageSemantic {
 
 #[cfg(not(cpu_only))]
 impl NativeKernel for super::brain_qwen4::WifeBrainKernel {
+    fn his_language(&self) -> Lang {
+        self.his_language()
+    }
+
     fn set_his_language(&self, his: Lang) -> Result<(), String> {
         self.set_his_language(his)
+    }
+
+    fn reset_character_session(&self) -> Result<(), String> {
+        self.reset_character_session()
     }
 
     fn count_messages_tokens(&self, messages: &[(String, String)]) -> usize {

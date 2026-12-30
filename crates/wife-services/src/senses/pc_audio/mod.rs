@@ -26,7 +26,7 @@ use crate::drivers::wasapi_in::{
     aec_monotonic_us, audio_dbfs, global_aec_reference_ring, mix_and_resample_mono, AecRefSource,
     AecReferenceRing, AudioCaptureSource, LoopbackConfig, ProcessLoopbackCapture, VoiceInputGate,
 };
-use crate::drivers::win32_window::foreground_window;
+use crate::drivers::win32_window::{foreground_window, ForegroundSnapshot};
 use crate::models::traits::{
     AsrEngine, AudioTagger, CapabilityHealth, ServicesSpec, TextCondenser, VadEngine,
     ASR_SAMPLE_RATE,
@@ -385,31 +385,57 @@ impl PcAudioCore {
 
     fn loopback_allowed(&self) -> (bool, Option<LoopbackConfig>) {
         let effective = self.policy.as_ref().map(|p| p.snapshot());
+        if effective
+            .as_ref()
+            .is_some_and(|e| !e.hardware.system_audio_enabled)
+        {
+            return (false, None);
+        }
         let policy = effective
             .as_ref()
             .map(|p| p.preferences.clone())
             .unwrap_or_default();
-        if !policy.ambient_audio_enabled {
+        let fg = foreground_window();
+        let gate_guard = self.voice_in_gate.as_ref().map(|g| g.read());
+        loopback_decision_for_window(
+            &policy,
+            gate_guard.as_deref(),
+            &fg,
+            std::process::id(),
+        )
+    }
+}
+
+/// Pure privacy and focus gate for PC loopback capture against a foreground window snapshot.
+/// Enforces `blocked_processes`, `is_private_process`, and `VoiceInputGate` even when
+/// `system_audio_focus_only == false`.
+pub fn loopback_decision_for_window(
+    policy: &wife_mind::policy::PreferencePolicy,
+    voice_in_gate: Option<&VoiceInputGate>,
+    fg: &ForegroundSnapshot,
+    self_pid: u32,
+) -> (bool, Option<LoopbackConfig>) {
+    if !policy.ambient_audio_enabled {
+        return (false, None);
+    }
+    if policy.is_process_blocked(&fg.process)
+        || policy.is_process_blocked(&fg.title)
+        || wife_core::privacy::is_private_process(&fg.process)
+    {
+        return (false, None);
+    }
+    if let Some(gate) = voice_in_gate {
+        if !gate.allows_system_audio_process(policy, &fg.process) {
             return (false, None);
         }
-        let focus_only = policy.system_audio_focus_only;
-        if focus_only {
-            let fg = foreground_window();
-            if fg.pid == 0 || fg.pid == std::process::id() {
-                return (false, None);
-            }
-            if policy.is_process_blocked(&fg.process) || policy.is_process_blocked(&fg.title) {
-                return (false, None);
-            }
-            if let Some(ref gate) = self.voice_in_gate {
-                if !gate.read().allows_system_audio_process(&policy, &fg.process) {
-                    return (false, None);
-                }
-            }
-            return (true, Some(LoopbackConfig::focus_pid(fg.pid)));
-        }
-        (true, Some(LoopbackConfig::exclude_pid(std::process::id())))
     }
+    if policy.system_audio_focus_only {
+        if fg.pid == 0 || fg.pid == self_pid {
+            return (false, None);
+        }
+        return (true, Some(LoopbackConfig::focus_pid(fg.pid)));
+    }
+    (true, Some(LoopbackConfig::exclude_pid(self_pid)))
 }
 
 fn should_emit_loopback_silence(
@@ -581,9 +607,13 @@ impl PcAudioSense {
     }
 
     /// Active revocation handler invoked whenever `PolicyAuthority` publishes a new policy.
-    /// When system/ambient audio is revoked, immediately resets the stream and clears `PcAudio`.
+    /// Wakes the capture worker on every policy change and immediately clears `PcAudio` state
+    /// whenever loopback capture is disallowed by policy or foreground privacy gates.
     pub fn on_policy_update(&self, eff: &EffectivePolicy) {
-        if !eff.hardware.system_audio_enabled || !eff.preferences.ambient_audio_enabled {
+        let revoked = !eff.hardware.system_audio_enabled
+            || !eff.preferences.ambient_audio_enabled
+            || !self.core.loopback_allowed().0;
+        if revoked {
             self.reset_stream();
             self.core
                 .aec_ring
@@ -595,8 +625,8 @@ impl PcAudioSense {
                 .world
                 .spatiotemporal()
                 .clear_domain(SenseDomain::PcAudio);
-            self.wake.1.notify_all();
         }
+        self.wake.1.notify_all();
     }
 
     /// Gate raw 16 kHz loopback PCM via `AudioTagger` (CED-Mini) to classify loopback audio

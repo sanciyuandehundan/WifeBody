@@ -27,7 +27,7 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -121,6 +121,8 @@ struct PeerEntry {
     addon_id: RwLock<String>,
     session: RwLock<String>,
     authenticated: AtomicBool,
+    revoked: AtomicBool,
+    shutdown: Arc<Notify>,
     tx: mpsc::Sender<Message>,
     subs: RwLock<PeerSubscription>,
     pending_uploads: Mutex<HashMap<u64, PendingUpload>>,
@@ -483,8 +485,82 @@ impl AddonApiServer {
         self.policy.snapshot()
     }
 
+    /// Idempotently removes `peer_id` from active peers and runs full disconnect cleanup
+    /// (relay audio settlement, inbound sink notification, action cleanup, listen lease release,
+    /// desktop presentation flags sync, and pending TTS cancellation).
+    fn evict_peer(&self, peer_id: u64) -> Option<Arc<PeerEntry>> {
+        let (removed_peer, disconnected_addon_id) = {
+            let mut peers = self.peers.write();
+            let peer = peers.remove(&peer_id)?;
+            let addon_id = peer.addon_id();
+            let still_online =
+                addon_id.is_empty() || peers.values().any(|p| p.addon_id() == addon_id);
+            let disconnected = (!still_online).then_some(addon_id);
+            (peer, disconnected)
+        };
+        let disconnected_turns = self.relay_playback.disconnect_peer(peer_id);
+        self.stream_turns.lock().retain(|_, (_, pid)| *pid != peer_id);
+        if let Some(sink) = self.inbound_sink.read().clone() {
+            for (tid, samples) in disconnected_turns {
+                let _ = sink.on_audio_result(
+                    "addon",
+                    &json!({
+                        "turn_id": tid,
+                        "played": false,
+                        "samples": samples,
+                        "final": true,
+                        "disconnected": true,
+                    }),
+                );
+            }
+            if let Some(ref addon_id) = disconnected_addon_id {
+                sink.on_addon_disconnected(addon_id);
+            }
+        }
+        self.actions.disconnected(peer_id);
+        self.listen.release(peer_id);
+        self.sync_desktop_presentation_flags();
+        self.tts_pending
+            .lock()
+            .retain(|(pid, _), _| *pid != peer_id);
+        Some(removed_peer)
+    }
+
+    /// Stop every running addon child process whose `addon_id` is disabled by `effective`.
+    pub fn stop_disabled_processes(&self, effective: &EffectivePolicy) -> Vec<String> {
+        let running = self.processes.running_addons();
+        let mut stopped = Vec::new();
+        for addon_id in running {
+            if effective.is_addon_disabled(&addon_id)
+                && self.processes.stop_addon(&addon_id).unwrap_or(false)
+            {
+                stopped.push(addon_id);
+            }
+        }
+        stopped
+    }
+
     /// Called by `PolicyAuthority` watcher whenever effective policy changes.
+    /// Immediately evicts & signals every connected peer disabled by `effective`,
+    /// then broadcasts updated `sensory_gates` to remaining permitted peers.
     pub fn on_policy_update(&self, effective: &EffectivePolicy) {
+        let disabled_peer_ids: Vec<u64> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| effective.is_addon_disabled(&p.addon_id()))
+            .map(|p| p.peer_id)
+            .collect();
+        for peer_id in disabled_peer_ids {
+            if let Some(peer) = self.evict_peer(peer_id) {
+                let _ = peer.tx.try_send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: Cow::Borrowed("add-on is disabled by policy"),
+                })));
+                peer.revoked.store(true, Ordering::Release);
+                peer.shutdown.notify_one();
+            }
+        }
         let new_gates = sensory_gates(effective);
         let mut last = self.last_sensory_gates.lock();
         if *last != new_gates {
@@ -1012,6 +1088,7 @@ impl AddonApiServer {
         let pre_id = pre_authed.read().clone();
         let mut first_pending: Option<String> = None;
         let mut initial_hello_payload: Option<Value> = None;
+        let mut initial_hello_req_id: Option<String> = None;
 
         let initial_addon_id = if let Some(id) = pre_id {
             id
@@ -1083,6 +1160,14 @@ impl AddonApiServer {
                         .await;
                     return Ok(());
                 }
+                initial_hello_req_id = parsed
+                    .get("id")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .or_else(|| (!v.is_null()).then(|| v.to_string()))
+                    })
+                    .filter(|s| !s.is_empty());
                 initial_hello_payload = Some(body.clone());
                 aid.to_string()
             } else if !self.auth.is_auth_required() {
@@ -1099,9 +1184,23 @@ impl AddonApiServer {
             }
         };
 
+        // Strictly enforce addon policy BEFORE sending any `ready` frame or `hello` response.
         if self.effective_policy().is_addon_disabled(&initial_addon_id) {
-            let _ = ws_tx.send(Message::Close(None)).await;
+            let _ = ws_tx
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: Cow::Borrowed("add-on is disabled by policy"),
+                })))
+                .await;
             return Ok(());
+        }
+
+        let ready = self.ready_frame_payload();
+        ws_tx.send(Message::Text(ready.to_string())).await?;
+        if let Some(ref req_id) = initial_hello_req_id {
+            ws_tx
+                .send(Message::Text(encode_addon_response(req_id, true, ready)))
+                .await?;
         }
 
         let (tx, mut rx) = mpsc::channel::<Message>(PEER_OUTBOX_CAP);
@@ -1118,6 +1217,8 @@ impl AddonApiServer {
             addon_id: RwLock::new(initial_addon_id),
             session: RwLock::new(format!("sess-{peer_id}")),
             authenticated: AtomicBool::new(true),
+            revoked: AtomicBool::new(false),
+            shutdown: Arc::new(Notify::new()),
             tx,
             subs: RwLock::new(PeerSubscription {
                 events: default_events,
@@ -1133,7 +1234,8 @@ impl AddonApiServer {
 
         let writer = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
-                if ws_tx.send(msg).await.is_err() {
+                let is_close = matches!(msg, Message::Close(_));
+                if ws_tx.send(msg).await.is_err() || is_close {
                     break;
                 }
             }
@@ -1143,9 +1245,31 @@ impl AddonApiServer {
             self.handle_text_frame(&peer, &txt);
         }
 
-        while let Some(Ok(msg)) = ws_rx.next().await {
+        loop {
+            if peer.revoked.load(Ordering::Acquire)
+                || self.effective_policy().is_addon_disabled(&peer.addon_id())
+            {
+                break;
+            }
+            let next_msg = tokio::select! {
+                biased;
+                _ = peer.shutdown.notified() => {
+                    if peer.revoked.load(Ordering::Acquire)
+                        || self.effective_policy().is_addon_disabled(&peer.addon_id())
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                msg = ws_rx.next() => msg,
+            };
+            let Some(Ok(msg)) = next_msg else {
+                break;
+            };
             let aid = peer.addon_id();
-            if self.effective_policy().is_addon_disabled(&aid) {
+            if peer.revoked.load(Ordering::Acquire)
+                || self.effective_policy().is_addon_disabled(&aid)
+            {
                 break;
             }
             match msg {
@@ -1163,40 +1287,15 @@ impl AddonApiServer {
             }
         }
 
-        let disconnected_addon_id = {
-            let addon_id = peer.addon_id();
-            let mut peers = self.peers.write();
-            peers.remove(&peer_id);
-            let still_online =
-                addon_id.is_empty() || peers.values().any(|p| p.addon_id() == addon_id);
-            (!still_online).then_some(addon_id)
-        };
-        let disconnected_turns = self.relay_playback.disconnect_peer(peer_id);
-        self.stream_turns.lock().retain(|_, (_, pid)| *pid != peer_id);
-        if let Some(sink) = self.inbound_sink.read().clone() {
-            for (tid, samples) in disconnected_turns {
-                let _ = sink.on_audio_result(
-                    "addon",
-                    &json!({
-                        "turn_id": tid,
-                        "played": false,
-                        "samples": samples,
-                        "final": true,
-                        "disconnected": true,
-                    }),
-                );
-            }
-            if let Some(ref addon_id) = disconnected_addon_id {
-                sink.on_addon_disconnected(addon_id);
-            }
+        let _ = self.evict_peer(peer_id);
+        drop(peer);
+        let mut writer = writer;
+        if tokio::time::timeout(Duration::from_millis(50), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
         }
-        self.actions.disconnected(peer_id);
-        self.listen.release(peer_id);
-        self.sync_desktop_presentation_flags();
-        self.tts_pending
-            .lock()
-            .retain(|(pid, _), _| *pid != peer_id);
-        writer.abort();
         Ok(())
     }
 
@@ -1627,6 +1726,8 @@ impl AddonApiServer {
             addon_id: RwLock::new(addon_id.to_string()),
             session: RwLock::new("test".to_string()),
             authenticated: AtomicBool::new(true),
+            revoked: AtomicBool::new(false),
+            shutdown: Arc::new(Notify::new()),
             tx,
             subs: RwLock::new(PeerSubscription::default()),
             pending_uploads: Mutex::new(HashMap::new()),
@@ -1767,6 +1868,9 @@ impl AddonApiServer {
                     .unwrap_or_else(|| current_aid.clone());
                 if !is_valid_addon_id(&requested_aid) {
                     return Err((400, "invalid addon_id".into()));
+                }
+                if self.effective_policy().is_addon_disabled(&requested_aid) {
+                    return Err((403, "add-on is disabled by policy".into()));
                 }
                 if requested_aid != current_aid || !peer.authenticated.load(Ordering::Acquire) {
                     let tok = body.get("token").and_then(Value::as_str).unwrap_or("");

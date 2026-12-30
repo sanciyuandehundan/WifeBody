@@ -202,7 +202,7 @@ pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
 
     // Start standby MobileService when sleeping so pairing/settings work even before Wake;
     // when Wake starts WifeRuntime, runtime owns its own DirectMobileHostSink cleanly.
-    let mobile_standby = start_mobile_standby(&cfg.home, &wife_cfg, &cfg.rt_handle);
+    let mobile_standby = start_mobile_standby(&cfg.home, &policy, &cfg.rt_handle);
     let mobile_client = mobile_standby.as_ref().map(MobileService::client);
 
     let init_policy = policy.snapshot().preferences.clone();
@@ -248,6 +248,7 @@ pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
         ui_state: None,
         ui_forward_task: None,
         her_pc_bus_sub: None,
+        her_pc_preview_cancel: None,
     };
 
     Ok(PreparedLifecycle {
@@ -278,6 +279,7 @@ struct LifecycleActor {
     ui_state: Option<Weak<Mutex<WifeUiState>>>,
     ui_forward_task: Option<tokio::task::JoinHandle<()>>,
     her_pc_bus_sub: Option<OutputSubscriptionId>,
+    her_pc_preview_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl LifecycleActor {
@@ -292,7 +294,19 @@ impl LifecycleActor {
         self.teardown_all();
     }
 
+    fn cancel_her_pc_preview(&mut self) {
+        if let Some(cancel) = self.her_pc_preview_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(ui) = self.ui_state.as_ref().and_then(Weak::upgrade) {
+            let mut st = ui.lock();
+            st.her_pc_preview.open = false;
+            st.her_pc_preview.polling = false;
+        }
+    }
+
     fn teardown_all(&mut self) {
+        self.cancel_her_pc_preview();
         if let Some(id) = self.her_pc_bus_sub.take() {
             self.cfg.bus.unsubscribe(id);
         }
@@ -571,6 +585,7 @@ impl LifecycleActor {
     }
 
     fn handle_rest(&mut self) {
+        self.cancel_her_pc_preview();
         let Some(rt) = self.runtime.take() else {
             self.publish_projection(Some(
                 his().text(UiKey::MainStatusAlreadyResting).into_string(),
@@ -818,6 +833,7 @@ impl LifecycleActor {
                 .unwrap_or("Wife");
             match rt.switch_character(char_id) {
                 Ok(ch) => {
+                    self.cancel_her_pc_preview();
                     self.wife_cfg
                         .values
                         .insert("active_character_profile".into(), json!(rel));
@@ -841,6 +857,7 @@ impl LifecycleActor {
                 .insert("active_character_profile".into(), json!(rel));
             match load_character(&candidate_cfg) {
                 Ok(ch) => {
+                    self.cancel_her_pc_preview();
                     self.wife_cfg = candidate_cfg;
                     let _ = self.wife_cfg.save();
                     self.character = ch;
@@ -1013,6 +1030,9 @@ impl LifecycleActor {
     }
 
     fn handle_open_her_pc(&mut self) {
+        if let Some(prev) = self.her_pc_preview_cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
         let Some(ref rt) = self.runtime else {
             return;
         };
@@ -1020,25 +1040,48 @@ impl LifecycleActor {
         let Some(ui_weak) = self.ui_state.clone() else {
             return;
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.her_pc_preview_cancel = Some(Arc::clone(&cancel));
         let _ = std::thread::Builder::new()
             .name("wife-her-pc-preview".into())
             .spawn(move || {
-                while let Some(ui) = ui_weak.upgrade() {
+                while !cancel.load(Ordering::Acquire) {
+                    let Some(ui) = ui_weak.upgrade() else {
+                        break;
+                    };
                     if !ui.lock().her_pc_preview.open {
                         break;
                     }
+                    drop(ui);
                     let status = her_pc.status();
                     let frame = if status.allowed && status.running {
                         her_pc.screenshot_base64().ok()
                     } else {
                         None
                     };
-                    ui.lock().her_pc_preview.update_frame(&status, frame);
-                    drop(ui);
-                    std::thread::sleep(Duration::from_millis(850));
+                    if cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some(ui) = ui_weak.upgrade() {
+                        let mut st = ui.lock();
+                        if !st.her_pc_preview.open {
+                            break;
+                        }
+                        st.her_pc_preview.update_frame(&status, frame);
+                    } else {
+                        break;
+                    }
+                    for _ in 0..17 {
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.lock().her_pc_preview.polling = false;
+                if !cancel.load(Ordering::Acquire) {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.lock().her_pc_preview.polling = false;
+                    }
                 }
             });
     }
@@ -1201,8 +1244,9 @@ impl LifecycleActor {
         if let Some(mut prev) = self.mobile_standby.take() {
             prev.stop();
         }
+        self.offline_policy.update_from_config(&self.wife_cfg);
         self.mobile_standby =
-            start_mobile_standby(&self.cfg.home, &self.wife_cfg, &self.cfg.rt_handle);
+            start_mobile_standby(&self.cfg.home, &self.offline_policy, &self.cfg.rt_handle);
         let client = self.mobile_standby.as_ref().map(MobileService::client);
         if let Some(ui) = self.ui_state.as_ref().and_then(Weak::upgrade) {
             ui.lock()
@@ -1319,10 +1363,10 @@ fn count_pc_voiceprint_templates(home: &AppHome) -> usize {
 
 fn start_mobile_standby(
     home: &AppHome,
-    wife_cfg: &WifeConfig,
+    policy: &PolicyAuthority,
     rt_handle: &tokio::runtime::Handle,
 ) -> Option<MobileService> {
-    if ! {
+    if !policy.snapshot().hardware.mobile_enabled {
         return None;
     }
     MobileService::start_direct(
@@ -1932,6 +1976,79 @@ mod tests {
         assert!(ui_state.lock().her_pc_preview.open);
 
         assert!(handle.shutdown(Duration::from_secs(3)));
+        rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn rest_and_switch_character_close_her_pc_preview_and_cancel_poller() {
+        let ws = wife_core::TestWorkspace::new("lifecycle_r7_her_pc_cancel");
+        let home = AppHome::from_root(&ws.path());
+        ensure_portable_home(&home).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bus = OutputBus::new();
+
+        let alt_dir = home.characters_dir().join("Mika");
+        std::fs::create_dir_all(&alt_dir).unwrap();
+        let mut alt_profile: Value =
+            serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON).unwrap();
+        alt_profile["runtime_persona"]["character_name"] = json!("Mika");
+        std::fs::write(
+            alt_dir.join("character_profile.json"),
+            serde_json::to_string_pretty(&alt_profile).unwrap(),
+        )
+        .unwrap();
+
+        let mut prepared = prepare_lifecycle(LifecycleConfig {
+            home: home.clone(),
+            manifest: None,
+            enable_tts: false,
+            addon_port: 0,
+            bus: bus.clone(),
+            rt_handle: rt.handle().clone(),
+        })
+        .unwrap();
+        let channels = prepared.channels().unwrap();
+        let ui_state = Arc::new(Mutex::new(WifeUiState::with_channels(
+            home.root().to_path_buf(),
+            home.root().join("wife.exe"),
+            bus,
+            channels,
+            None,
+        )));
+
+        let mut actor = prepared.actor;
+        actor.ui_state = Some(Arc::downgrade(&ui_state));
+
+        // 1. handle_rest closes her_pc_preview and sets its cancel token true.
+        let rest_cancel = Arc::new(AtomicBool::new(false));
+        actor.her_pc_preview_cancel = Some(Arc::clone(&rest_cancel));
+        {
+            let mut st = ui_state.lock();
+            st.her_pc_preview.open = true;
+            st.her_pc_preview.polling = true;
+        }
+        actor.handle_rest();
+        assert!(rest_cancel.load(Ordering::Acquire));
+        assert!(actor.her_pc_preview_cancel.is_none());
+        assert!(!ui_state.lock().her_pc_preview.open);
+        assert!(!ui_state.lock().her_pc_preview.polling);
+
+        // 2. handle_switch_character closes her_pc_preview and sets its cancel token true.
+        let switch_cancel = Arc::new(AtomicBool::new(false));
+        actor.her_pc_preview_cancel = Some(Arc::clone(&switch_cancel));
+        {
+            let mut st = ui_state.lock();
+            st.her_pc_preview.open = true;
+            st.her_pc_preview.polling = true;
+        }
+        actor.handle_switch_character(&alt_dir);
+        assert_eq!(actor.character.id, "Mika");
+        assert!(switch_cancel.load(Ordering::Acquire));
+        assert!(actor.her_pc_preview_cancel.is_none());
+        assert!(!ui_state.lock().her_pc_preview.open);
+        assert!(!ui_state.lock().her_pc_preview.polling);
+
+        actor.teardown_all();
         rt.shutdown_timeout(Duration::from_secs(1));
     }
 }

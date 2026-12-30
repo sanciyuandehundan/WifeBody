@@ -1878,16 +1878,34 @@ fn arch7_passthrough_and_lockfree_gdn_surprise_drift_work_without_gpu_contention
     );
     drop(_contended);
 
-    // Switching character/language MUST bump epoch and purge pending cvec_v2 weights.
+    // Unchanged set_his_language MUST be a strict no-op (zero state/KV/QSA wipe).
+    kernel.set_qsa_pin_override(None).unwrap();
+    assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(512, 1024), 512);
     kernel
         .set_his_language(kernel.his_language())
-        .expect("same-pair character switch");
+        .expect("unchanged language no-op");
+    {
+        let st = kernel.pending_cvec_v2.lock();
+        assert_eq!(st.epoch, active_epoch);
+        assert_eq!(
+            st.weights.as_ref().and_then(|m| m.get("ja_lock")),
+            Some(&0.5)
+        );
+        assert!(st.installed);
+    }
+    assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(512, 1024), 512);
+
+    // Character session reset MUST bump epoch, purge pending cvec_v2 weights, and preserve QSA Auto pin.
+    kernel
+        .reset_character_session()
+        .expect("character session reset");
     {
         let st = kernel.pending_cvec_v2.lock();
         assert!(st.epoch > active_epoch);
         assert!(st.weights.is_none());
         assert!(!st.installed);
     }
+    assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(512, 1024), 512);
 
     // Blocker #2 regression: EVERY Arch-7 setter MUST invalidate prefix caches & delivery
     // while holding `living` (including `set_gdn_deltas_config`!).

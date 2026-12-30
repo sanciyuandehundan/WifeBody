@@ -52,10 +52,7 @@ pub(super) fn is_foreground_dialogue_task(task: &str) -> bool {
 }
 
 impl WifeBrainKernel {
-    pub fn set_his_language(&self, his: Lang) -> Result<(), String> {
-        let her = Lang::Ja;
-        let t0 = Instant::now();
-        // Wait for active foreground turns to drain before atomic state swap.
+    fn drain_foreground_turns(&self) {
         let mut st = self.calls.lock();
         for flag in &st.background {
             flag.store(true, Ordering::Release);
@@ -63,33 +60,61 @@ impl WifeBrainKernel {
         while st.foreground > 0 {
             self.foreground_idle.wait(&mut st);
         }
-        drop(st);
+    }
+
+    /// Resolve effective dialogue QSA L1 prefix pin token budget (`Auto` defaults to
+    /// `system_end.min(limit).min(2048)` unless explicitly overridden).
+    pub fn dialogue_l1_pin_tokens(&self, system_end: usize, limit: usize) -> usize {
+        self.resolve_dialogue_l1_pin_tokens(system_end, limit)
+    }
+
+    /// Reset per-character KV/GDN/cache session state cleanly on character switch while
+    /// preserving automatic QSA L1 prefix pinning (`QSA_PIN_AUTO_SENTINEL`, never `0`).
+    pub fn reset_character_session(&self) -> Result<(), String> {
+        self.drain_foreground_turns();
+        let _lease = self.speech.lock();
+        self.owner.fetch_add(1, Ordering::AcqRel);
+        let mut living = self.brain.lock();
+        if let Some(runner) = living.gpu_runner.as_mut() {
+            runner.reset_state().map_err(|e| e.to_string())?;
+            runner.retire_owner();
+        }
+        living.reset_character_state();
+        let has_v2 = living
+            .gpu_runner
+            .as_ref()
+            .is_some_and(Qwen4GpuRunner::has_cvec_v2);
+        self.reset_cvec_v2_epoch_and_clear_pending(has_v2);
+        self.qsa_pin_override.store(
+            super::arch7_controls::QSA_PIN_AUTO_SENTINEL,
+            Ordering::Release,
+        );
+        *self.anchors.lock() = Anchors::default();
+        *self.prompt_cache.lock() = PromptCache::default();
+        *self.aux_prompt_cache.lock() = AuxPromptCache::default();
+        self.delivery.lock().take();
+        *self.last_prefix_key.lock() = None;
+        Ok(())
+    }
+
+    pub fn set_his_language(&self, his: Lang) -> Result<(), String> {
+        let her = Lang::Ja;
+        if *self.loaded_lang_pair.read() == (her, his) {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        // Wait for active foreground turns to drain before atomic state swap.
+        self.drain_foreground_turns();
 
         let her_code = her.code();
         let his_code = his.code();
         let mask_dir = resolve_mask_dir(&self.manifest_dir, self.manifest.as_ref(), her_code);
         let _lease = self.speech.lock();
-        self.owner.fetch_add(1, Ordering::AcqRel);
         let mut living = self.brain.lock();
         if *self.loaded_lang_pair.read() == (her, his) {
-            if let Some(runner) = living.gpu_runner.as_mut() {
-                runner.reset_state().map_err(|e| e.to_string())?;
-                runner.retire_owner();
-            }
-            living.reset_character_state();
-            let has_v2 = living
-                .gpu_runner
-                .as_ref()
-                .is_some_and(Qwen4GpuRunner::has_cvec_v2);
-            self.reset_cvec_v2_epoch_and_clear_pending(has_v2);
-            *self.anchors.lock() = Anchors::default();
-            *self.prompt_cache.lock() = PromptCache::default();
-            *self.aux_prompt_cache.lock() = AuxPromptCache::default();
-            self.delivery.lock().take();
-            *self.last_prefix_key.lock() = None;
-            *self.last_lang_switch_ms.write() = Some(t0.elapsed().as_secs_f64() * 1000.0);
             return Ok(());
         }
+        self.owner.fetch_add(1, Ordering::AcqRel);
         let file = self
             .w4m_path
             .as_ref()
@@ -127,6 +152,10 @@ impl WifeBrainKernel {
             .as_ref()
             .is_some_and(Qwen4GpuRunner::has_cvec_v2);
         self.reset_cvec_v2_epoch_and_clear_pending(has_v2);
+        self.qsa_pin_override.store(
+            super::arch7_controls::QSA_PIN_AUTO_SENTINEL,
+            Ordering::Release,
+        );
         *self.anchors.lock() = Anchors::default();
         *self.prompt_cache.lock() = PromptCache::default();
         *self.aux_prompt_cache.lock() = AuxPromptCache::default();
@@ -385,4 +414,69 @@ pub(super) fn load_union_plan(
         }
     }
     ActiveUnionPlan::build(&tables, None)
+}
+
+#[cfg(test)]
+mod r7_flaw1_tests {
+    use super::*;
+    use crate::models::brain_qwen4::{BrainCore, Delivery, PrefixCacheKey, DAILY_SLOT_CTX};
+    use wife_infer::types::{ContextLayer, EmotionStateLink, VramMode};
+
+    fn make_kernel_for_his(his: Lang) -> WifeBrainKernel {
+        let plan = load_union_plan(None, "ja", his.code(), None).unwrap();
+        let core = BrainCore::new("ja", VramMode::Daily, plan, EmotionStateLink::new(7.5));
+        let kernel = WifeBrainKernel::from_core(core, DAILY_SLOT_CTX, None, Vec::new());
+        *kernel.his_lang.write() = his;
+        *kernel.loaded_lang_pair.write() = (Lang::Ja, his);
+        kernel
+    }
+
+    #[test]
+    fn set_his_language_unchanged_is_noop_and_reset_preserves_qsa_auto_pin() {
+        let kernel = make_kernel_for_his(Lang::Zh);
+        {
+            let mut core = kernel.brain.lock();
+            core.append_context_segment(ContextLayer::L5Sensory, &[1, 2, 3, 4]);
+        }
+        *kernel.last_prefix_key.lock() = Some(PrefixCacheKey {
+            logical_task: "speech_ja".into(),
+            mask_key: "speech_ja".into(),
+            tier: VramMode::Daily,
+            mask_hash: 7,
+            weight_digest: [0u8; 32],
+            adapter: String::new(),
+            lora_bits: [0; 4],
+            cvec_bits: [0; 16],
+        });
+        *kernel.delivery.lock() = Some(Delivery {
+            uniform: true,
+            task: "speech_ja".into(),
+            lora: [0.0; 4],
+            cvec: [0.0; 16],
+            prompt_len: 4,
+        });
+        let owner_before = kernel.owner.load(Ordering::Acquire);
+        assert_eq!(kernel.dialogue_l1_pin_tokens(512, 1024), 512);
+
+        // Unchanged language MUST be a strict no-op (zero KV/stream/cache wipe, QSA pin intact).
+        kernel.set_his_language(Lang::Zh).unwrap();
+        assert_eq!(kernel.owner.load(Ordering::Acquire), owner_before);
+        assert_eq!(kernel.brain.lock().stream.exact_token_count(), 4);
+        assert!(kernel.last_prefix_key.lock().is_some());
+        assert!(kernel.delivery.lock().is_some());
+        assert_eq!(kernel.dialogue_l1_pin_tokens(512, 1024), 512);
+
+        // Character session reset clears stream/caches while keeping QSA_PIN_AUTO_SENTINEL (512, not 0).
+        kernel.reset_character_session().unwrap();
+        assert_eq!(kernel.owner.load(Ordering::Acquire), owner_before + 1);
+        assert_eq!(kernel.brain.lock().stream.exact_token_count(), 0);
+        assert!(kernel.last_prefix_key.lock().is_none());
+        assert!(kernel.delivery.lock().is_none());
+        assert_eq!(kernel.dialogue_l1_pin_tokens(512, 1024), 512);
+
+        // Real language switch also preserves QSA_PIN_AUTO_SENTINEL (512, not 0).
+        kernel.set_his_language(Lang::En).unwrap();
+        assert_eq!(kernel.his_language(), Lang::En);
+        assert_eq!(kernel.dialogue_l1_pin_tokens(512, 1024), 512);
+    }
 }

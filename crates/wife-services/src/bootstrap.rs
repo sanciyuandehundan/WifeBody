@@ -224,6 +224,12 @@ fn resolve_character_profile_value(home: &AppHome, raw: &str) -> String {
     trimmed.to_string()
 }
 
+fn load_master_voiceprint_templates(speaker_dir: &Path) -> Vec<Vec<f32>> {
+    SpeakerVerifier::load_dir(speaker_dir)
+        .map(|verifier| verifier.prototypes.into_iter().map(|(_, v)| v).collect())
+        .unwrap_or_default()
+}
+
 /// Resolve active voice directory for a character without hidden fallback guessing.
 pub fn resolve_active_voice_dir(voice_dir: &Path, character_id: &str) -> PathBuf {
     crate::outputs::voice::cue_manifest::VoiceVersionIndex::load_or_default(voice_dir, character_id)
@@ -1318,6 +1324,7 @@ pub struct CharacterSession {
     pub coordinator: Arc<ContinuousMind>,
     pub voice_out: Arc<VoiceOutPipeline>,
     pub tool_registry: Arc<ToolRegistry>,
+    pub her_pc_dir: PathBuf,
     pub her_pc: Arc<HerPc>,
     pub pc_control: Arc<PcController>,
     pub her_sandbox: Arc<HerSandbox>,
@@ -1348,6 +1355,7 @@ pub struct CharacterSession {
     mobile_relay_sink: Arc<MobileRelayOutputSink>,
     output_bus: OutputBus,
     ai_speaking_sub: OutputSubscriptionId,
+    voiceprint_enrolled_sub: OutputSubscriptionId,
     cancelled: Arc<AtomicBool>,
     stopped: AtomicBool,
 }
@@ -1660,8 +1668,9 @@ impl CharacterSession {
             input_backend,
             Arc::clone(&host.policy),
         ));
+        let her_pc_dir = character.state_dir.join("her_pc");
         let her_pc = Arc::new(HerPc::new(
-            host.home.data_dir().join("her_pc"),
+            her_pc_dir.clone(),
             Arc::clone(&host.policy),
         ));
         let her_sandbox = Arc::new(
@@ -1864,9 +1873,7 @@ impl CharacterSession {
         ));
 
         // Pure CED-Mini ambient sense (gemma4-e4b-audio archived cleanly to WifeArchive).
-        let master_templates = SpeakerVerifier::load_dir(&host.asr_paths.speaker_dir)
-            .map(|verifier| verifier.prototypes.into_iter().map(|(_, v)| v).collect())
-            .unwrap_or_default();
+        let master_templates = load_master_voiceprint_templates(&host.asr_paths.speaker_dir);
         let ambient_sense = Arc::new(
             AmbientSense::with_config(
                 Arc::clone(&world),
@@ -1880,6 +1887,23 @@ impl CharacterSession {
             .with_policy(Arc::clone(&host.policy)),
         );
         let ambient_tx = ambient_sense.frame_sender();
+        let ambient_for_vp = Arc::clone(&ambient_sense);
+        let speaker_dir_for_vp = host.asr_paths.speaker_dir.clone();
+        let voiceprint_enrolled_sub = host.output_bus.subscribe_kinds(
+            &[OutputEventKind::Notify],
+            Arc::new(move |ev| {
+                if let OutputEvent::Notify { notice, payload } = ev {
+                    let kind = payload
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or(notice.as_str());
+                    if kind == "voiceprint_enrolled" {
+                        let templates = load_master_voiceprint_templates(&speaker_dir_for_vp);
+                        ambient_for_vp.set_master_templates(templates);
+                    }
+                }
+            }),
+        );
 
         let enrollment_handle = Arc::new(VoiceprintEnrollmentHandle::new(
             host.asr_paths.speaker_dir.clone(),
@@ -2185,8 +2209,10 @@ impl CharacterSession {
                     let her_pc_b = Arc::clone(&her_pc_rev);
                     let sandbox_b = Arc::clone(&sandbox_rev);
                     let her_world_b = her_world_rev.clone();
+                    let addon_proc_b = Arc::clone(&addon_rev);
                     let eff_b = Arc::clone(&eff);
                     let _ = tokio::task::spawn_blocking(move || {
+                        addon_proc_b.stop_disabled_processes(&eff_b);
                         her_pc_b.on_policy_update(&eff_b);
                         sandbox_b.on_policy_update(&eff_b);
                         if let Some(ref hw) = her_world_b {
@@ -2284,6 +2310,7 @@ impl CharacterSession {
             coordinator,
             voice_out,
             tool_registry,
+            her_pc_dir,
             her_pc,
             pc_control,
             her_sandbox,
@@ -2314,6 +2341,7 @@ impl CharacterSession {
             mobile_relay_sink: Arc::clone(&host.mobile_relay_sink),
             output_bus: host.output_bus.clone(),
             ai_speaking_sub,
+            voiceprint_enrolled_sub,
             cancelled,
             stopped: AtomicBool::new(false),
         });
@@ -2424,6 +2452,7 @@ impl CharacterSession {
         let _ = self.her_sandbox.stop();
         self.mobile_relay_sink.set_character_id(String::new());
         self.output_bus.unsubscribe(self.ai_speaking_sub);
+        self.output_bus.unsubscribe(self.voiceprint_enrolled_sub);
         self.output_bus.unregister_sink(OutputId::Voice, "session_stop");
         self.output_bus.unregister_sink(OutputId::Tools, "session_stop");
     }
@@ -2550,6 +2579,7 @@ impl WifeRuntime {
 
         // Direct in-process MobileService + DirectMobileHostSink (ZERO localhost WS hop!).
         let mobile_direct_sink = Arc::new(DirectMobileHostSink::new());
+        let mobile_enabled = policy.snapshot().hardware.mobile_enabled;
         let mobile_link_port = if is_test_injected_brain { Some(0) } else { None };
         let mobile_data_dir = home.data_dir().join("mobile");
         let mobile_service = if mobile_enabled {
@@ -2768,6 +2798,17 @@ impl WifeRuntime {
         Arc::clone(&self.session.read().her_pc)
     }
 
+    pub fn her_pc_dir(&self) -> PathBuf {
+        self.session.read().her_pc_dir.clone()
+    }
+
+    pub fn sync_voiceprint_templates(&self) {
+        let templates = load_master_voiceprint_templates(&self.host.asr_paths.speaker_dir);
+        let session = self.session();
+        let _ = session.mic_voice.reload_voiceprints();
+        session.ambient_sense.set_master_templates(templates);
+    }
+
     pub fn audio_input(&self) -> Arc<VoiceInputController> {
         Arc::clone(&self.session.read().audio_input)
     }
@@ -2882,9 +2923,11 @@ impl WifeRuntime {
     pub fn set_ui_language(&self, lang: wife_i18n::Lang) -> Result<()> {
         wife_i18n::global().set_his_lang(lang);
         if let Some(ref kernel) = self.host.brain_kernel {
-            kernel
-                .set_his_language(lang)
-                .map_err(|e| anyhow::anyhow!("brain set_his_language failed: {e}"))?;
+            if kernel.his_language() != lang {
+                kernel
+                    .set_his_language(lang)
+                    .map_err(|e| anyhow::anyhow!("brain set_his_language failed: {e}"))?;
+            }
         }
         let mut hw = self.host.policy.snapshot().hardware.clone();
         if hw.ui_language != lang {
@@ -2971,7 +3014,7 @@ impl WifeRuntime {
             }
         }
 
-        self.sync_mobile_enabled();
+        self.sync_mobile_enabled(self.host.policy.snapshot().hardware.mobile_enabled);
         session
             .her_sandbox
             .set_memory_mb(configured_sandbox_memory_mb(&wife_cfg));
@@ -2993,9 +3036,15 @@ impl WifeRuntime {
         let switch_cfg = prepared.wife_cfg.clone();
         let his_lang = prepared.initial_ui_lang;
         if let Some(ref kernel) = self.host.brain_kernel {
-            kernel
-                .set_his_language(his_lang)
-                .map_err(|e| anyhow::anyhow!("brain switch failed for character {char_id}: {e}"))?;
+            if kernel.his_language() != his_lang {
+                kernel
+                    .set_his_language(his_lang)
+                    .map_err(|e| anyhow::anyhow!("brain switch failed for character {char_id}: {e}"))?;
+            } else {
+                kernel
+                    .reset_character_session()
+                    .map_err(|e| anyhow::anyhow!("brain session reset failed for character {char_id}: {e}"))?;
+            }
         }
         let next_epoch = self.session_epoch_seq.fetch_add(1, Ordering::AcqRel) + 1;
         // Detach inbound RPC sinks BEFORE stopping the old session so no late addon/mobile
@@ -3052,7 +3101,10 @@ impl WifeRuntime {
     }
 
     pub fn clear_voiceprint_templates(&self) -> Result<usize> {
-        self.session.read().audio_input.clear_templates()
+        let session = self.session();
+        let removed = session.audio_input.clear_templates()?;
+        session.ambient_sense.set_master_templates(Vec::new());
+        Ok(removed)
     }
 
     pub fn refine_utterance_high_accuracy(&self, pcm16k: &[f32]) -> Result<Option<Qwen3AsrResult>> {
