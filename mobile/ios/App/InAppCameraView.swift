@@ -255,14 +255,8 @@ final class LiveCameraController: NSObject, ObservableObject, AVCapturePhotoCapt
             }
             let isFront = (self.videoInput?.device.position == .front)
             if let connection = self.photoOutput.connection(with: .video) {
-                if #available(iOS 17.0, *) {
-                    if connection.isVideoRotationAngleSupported(90) {
-                        connection.videoRotationAngle = 90
-                    }
-                } else {
-                    if connection.isVideoOrientationSupported {
-                        connection.videoOrientation = .portrait
-                    }
+                if connection.isVideoRotationAngleSupported(90) {
+                    connection.videoRotationAngle = 90
                 }
                 if connection.isVideoMirroringSupported {
                     connection.automaticallyAdjustsVideoMirroring = false
@@ -383,14 +377,8 @@ private struct LiveCameraPreviewView: UIViewRepresentable {
             uiView.previewLayer.session = session
         }
         if let connection = uiView.previewLayer.connection {
-            if #available(iOS 17.0, *) {
-                if connection.isVideoRotationAngleSupported(90) {
-                    connection.videoRotationAngle = 90
-                }
-            } else {
-                if connection.isVideoOrientationSupported {
-                    connection.videoOrientation = .portrait
-                }
+            if connection.isVideoRotationAngleSupported(90) {
+                connection.videoRotationAngle = 90
             }
         }
     }
@@ -492,15 +480,10 @@ struct InAppCameraSheet: View {
         }
     }
 
-    @ViewBuilder
     private var sheetBackground: some View {
-        ZStack {
-            if !reduceTransparency {
-                Rectangle().fill(.ultraThinMaterial)
-            }
-            T.sheetBackdrop
-        }
-        .ignoresSafeArea()
+        Color.clear
+            .liquidGlass(Rectangle(), strong: true, opaque: reduceTransparency, tint: T.sheetBackdrop)
+            .ignoresSafeArea()
     }
 
     private var viewfinderStage: some View {

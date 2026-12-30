@@ -385,11 +385,7 @@ struct ChatView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
         .frame(maxWidth: 332)
-        .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(T.herBubbleFill)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        )
+        .liquidGlass(RoundedRectangle(cornerRadius: 24, style: .continuous), strong: false, opaque: reduceTransparency, tint: T.herBubbleFill)
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(T.herBubbleRim, lineWidth: 0.6)
@@ -454,8 +450,30 @@ struct ChatView: View {
                 Text(L("chat.bubble.unrecognized_voice"))
                     .font(.system(size: 12))
                     .foregroundStyle(T.textDanger)
+            } else if item.pending {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(T.textTertiary)
+                    Text(L("chat.delivery.sending"))
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(T.textTertiary)
+                }
+                .transition(.opacity)
+                .accessibilityLabel(L("chat.delivery.sending"))
+            } else {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(L("chat.delivery.delivered"))
+                        .font(.system(size: 11, weight: .regular))
+                }
+                .foregroundStyle(T.textTertiary)
+                .transition(.opacity)
+                .accessibilityLabel(L("chat.delivery.delivered"))
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: item.pending)
     }
 
     // MARK: - Subtle Back-to-Latest Pill & Hold-to-Talk Banner
@@ -820,9 +838,8 @@ struct ChatView: View {
 
     // MARK: - Native In-App Live Camera Sheet
 
-    @ViewBuilder
     private var cameraSheetPresentation: some View {
-        let sheet = InAppCameraSheet(
+        InAppCameraSheet(
             onSend: { image in
                 let owner = photoOwner ?? wife.chat.key
                 cameraSheetOpen = false
@@ -838,14 +855,8 @@ struct ChatView: View {
         .environmentObject(wife)
         .presentationDetents([.fraction(0.84), .large])
         .presentationDragIndicator(.hidden)
-
-        if #available(iOS 16.4, *) {
-            sheet
-                .presentationCornerRadius(32)
-                .presentationBackground(.clear)
-        } else {
-            sheet
-        }
+        .presentationCornerRadius(32)
+        .presentationBackground(.clear)
     }
 }
 
@@ -865,23 +876,19 @@ private struct FocusWheelSlot<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
-        if #available(iOS 17.0, *) {
-            content
-                .visualEffect { effect, proxy in
-                    let frame = proxy.frame(in: .named("focusWheel"))
-                    let centerY = frame.midY
-                    let normD = min(1.0, abs(centerY - focalY) / max(1.0, falloffRadius))
-                    let scale = reduceMotion ? 1.0 : (1.0 - 0.16 * pow(normD, 1.32))
-                    let blur = reduceMotion ? 0.0 : (4.5 * pow(normD, 1.55))
-                    let opacity = 1.0 - 0.86 * pow(normD, 1.24)
-                    return effect
-                        .scaleEffect(scale)
-                        .blur(radius: blur < 0.08 ? 0 : blur)
-                        .opacity(opacity)
-                }
-        } else {
-            content
-        }
+        content
+            .visualEffect { effect, proxy in
+                let frame = proxy.frame(in: .named("focusWheel"))
+                let centerY = frame.midY
+                let normD = min(1.0, abs(centerY - focalY) / max(1.0, falloffRadius))
+                let scale = reduceMotion ? 1.0 : (1.0 - 0.16 * pow(normD, 1.32))
+                let blur = reduceMotion ? 0.0 : (4.5 * pow(normD, 1.55))
+                let opacity = 1.0 - 0.86 * pow(normD, 1.24)
+                return effect
+                    .scaleEffect(scale)
+                    .blur(radius: blur < 0.08 ? 0 : blur)
+                    .opacity(opacity)
+            }
     }
 }
 

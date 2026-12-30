@@ -4,12 +4,12 @@ import simd
 import XCTest
 @testable import WifeLink
 
-/// Verify iPhone <-> PC protocol vectors (`pc/tests/vectors.json`), Bencode hardening, and blank-space anchor math.
+/// Verify iPhone <-> PC protocol vectors (`crates/wife-mobile/tests/fixtures/vectors.json`), Bencode hardening, and blank-space anchor math.
 final class VectorsTests: XCTestCase {
     private let v: [String: [String: Any]] = {
         var root = URL(fileURLWithPath: #filePath)
-        for _ in 0..<5 { root.deleteLastPathComponent() }
-        let data = try! Data(contentsOf: root.appendingPathComponent("pc/tests/vectors.json"))
+        for _ in 0..<6 { root.deleteLastPathComponent() }
+        let data = try! Data(contentsOf: root.appendingPathComponent("crates/wife-mobile/tests/fixtures/vectors.json"))
         return try! JSONSerialization.jsonObject(with: data) as! [String: [String: Any]]
     }()
 

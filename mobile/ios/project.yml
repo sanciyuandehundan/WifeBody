@@ -2,9 +2,9 @@
 name: Wife
 options:
   bundleIdPrefix: io.wife
-  developmentLanguage: en
+  developmentLanguage: zh-Hans
   deploymentTarget:
-    iOS: "16.2"
+    iOS: "26.0"
 packages:
   WifeLink:
     path: WifeLink
@@ -35,7 +35,7 @@ targets:
         CFBundleDisplayName: Wife
         CFBundleShortVersionString: "0.1"
         CFBundleVersion: "1"
-        CFBundleLocalizations: [en, zh-Hans, ja]
+        CFBundleLocalizations: [zh-Hans, zh-Hant, ja, en]
         NSSupportsLiveActivities: true
         CFBundleURLTypes:
           - CFBundleURLName: io.wife.mobile
@@ -72,7 +72,7 @@ targets:
   WifeWidgets:
     type: app-extension
     platform: iOS
-    deploymentTarget: "16.2"
+    deploymentTarget: "26.0"
     sources:
       - path: Widgets
       - path: Shared
@@ -85,7 +85,7 @@ targets:
         CFBundleDisplayName: Wife
         CFBundleShortVersionString: "0.1"
         CFBundleVersion: "1"
-        CFBundleLocalizations: [en, zh-Hans, ja]
+        CFBundleLocalizations: [zh-Hans, zh-Hant, ja, en]
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:

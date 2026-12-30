@@ -26,7 +26,7 @@ final class HeartRateMonitor {
     private var active = false
     private var authorizedHRType: HKQuantityType?
     private var query: HKAnchoredObjectQuery?
-    private var workoutDriver: AnyObject?
+    private var workoutDriver: WorkoutDriver?
     private var routeObserver: NSObjectProtocol?
 
     private var baseline: Double?
@@ -116,8 +116,7 @@ final class HeartRateMonitor {
             stopWorkoutDriver()
             return
         }
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *), workoutDriver == nil {
+        if workoutDriver == nil {
             let driver = WorkoutDriver(store: store, hrType: hrType) { [weak self] bpm, tsMs in
                 DispatchQueue.main.async {
                     guard let self, self.active else { return }
@@ -127,15 +126,10 @@ final class HeartRateMonitor {
             driver.start()
             workoutDriver = driver
         }
-        #endif
     }
 
     private func stopWorkoutDriver() {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *), let driver = workoutDriver as? WorkoutDriver {
-            driver.stop()
-        }
-        #endif
+        workoutDriver?.stop()
         workoutDriver = nil
     }
 
@@ -200,8 +194,6 @@ final class HeartRateMonitor {
     }
 }
 
-#if compiler(>=6.2)
-@available(iOS 26.0, *)
 private final class WorkoutDriver: NSObject, HKWorkoutSessionDelegate, HKLiveWorkoutBuilderDelegate {
     private static let bpmUnit = HKUnit.count().unitDivided(by: .minute())
 
@@ -265,4 +257,3 @@ private final class WorkoutDriver: NSObject, HKWorkoutSessionDelegate, HKLiveWor
 
     func workoutBuilderDidCollectEvent(_ workoutBuilder: HKLiveWorkoutBuilder) {}
 }
-#endif

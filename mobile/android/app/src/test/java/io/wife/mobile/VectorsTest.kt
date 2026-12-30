@@ -12,7 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetSocketAddress
 
-/** The phone must produce the same bytes as the computer (pc/tests/vectors.json, made by pc/tests/vectors.py). */
+/** The phone must produce the same bytes as the computer (crates/wife-mobile/tests/fixtures/vectors.json). */
 class VectorsTest {
     private val v = JSONObject(javaClass.classLoader!!.getResource("vectors.json")!!.readText())
     private val samples = javaClass.classLoader!!.getResourceAsStream("test_samples.json")!!

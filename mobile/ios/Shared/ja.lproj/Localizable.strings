@@ -89,6 +89,8 @@
 "chat.take_photo" = "写真";
 "chat.bubble.open_link" = "開いてみる";
 "chat.bubble.unrecognized_voice" = "声をうまく聞き取れませんでした";
+"chat.delivery.sending" = "送信中…";
+"chat.delivery.delivered" = "送信済み";
 "chat.record.release_cancel" = "離してキャンセル";
 "chat.record.mic_failed" = "マイクを開けませんでした。もう一度試してね。";
 "chat.record.mic_denied" = "マイク権限がありません。iPhone の設定で Wife のマイクをオンにしてね。";

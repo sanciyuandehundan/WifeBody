@@ -1,8 +1,7 @@
 import AppIntents
 import Foundation
 
-@available(iOS 16.0, *)
-struct WifeGentleWakeIntent: AppIntent {
+struct WifeWakeIntent: AppIntent {
     static var title: LocalizedStringResource = "intent.wake.title"
     static var description = IntentDescription("intent.wake.description")
     static var openAppWhenRun: Bool = true
@@ -16,7 +15,6 @@ struct WifeGentleWakeIntent: AppIntent {
     }
 }
 
-@available(iOS 16.0, *)
 struct WifeHoldToTalkIntent: AppIntent {
     static var title: LocalizedStringResource = "intent.hold.title"
     static var description = IntentDescription("intent.hold.description")
@@ -31,7 +29,6 @@ struct WifeHoldToTalkIntent: AppIntent {
     }
 }
 
-@available(iOS 16.0, *)
 struct WifeQuickTypeIntent: AppIntent {
     static var title: LocalizedStringResource = "intent.type.title"
     static var description = IntentDescription("intent.type.description")
@@ -46,7 +43,6 @@ struct WifeQuickTypeIntent: AppIntent {
     }
 }
 
-@available(iOS 16.0, *)
 struct WifeQuickPhotoIntent: AppIntent {
     static var title: LocalizedStringResource = "intent.photo.title"
     static var description = IntentDescription("intent.photo.description")
@@ -61,7 +57,6 @@ struct WifeQuickPhotoIntent: AppIntent {
     }
 }
 
-@available(iOS 16.0, *)
 struct WifeMuteIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "intent.mute.title"
     static var description = IntentDescription("intent.mute.description")
@@ -76,7 +71,6 @@ struct WifeMuteIntent: AudioPlaybackIntent {
     }
 }
 
-@available(iOS 16.0, *)
 struct WifeToggleVoiceIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "intent.toggle_voice.title"
     static var description = IntentDescription("intent.toggle_voice.description")
@@ -92,11 +86,10 @@ struct WifeToggleVoiceIntent: AudioPlaybackIntent {
 }
 
 #if !WIFE_WIDGET_EXTENSION
-@available(iOS 17.0, *)
 struct WifeAppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
-            intent: WifeGentleWakeIntent(),
+            intent: WifeWakeIntent(),
             phrases: [
                 "Wake \(.applicationName)",
                 "Talk to \(.applicationName)"

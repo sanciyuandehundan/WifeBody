@@ -83,13 +83,7 @@ final class PhoneAudio {
         guard self.mode == nil else { throw MicEncoder.Problem(errorDescription: L("audio.in_use")) }
         switch mode {
         case .call, .record:
-            var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker]
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) { options.insert(.allowBluetoothHFP) }
-            else { options.insert(.allowBluetooth) }
-            #else
-            options.insert(.allowBluetooth)
-            #endif
+            let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
         case .bedRecord:
             try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])

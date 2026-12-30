@@ -94,10 +94,10 @@ enum T {
 /// Liquid-Glass floating surface using iOS 26 native glassEffect.
 extension View {
     @ViewBuilder
-    func liquidGlass<S: InsettableShape>(_ shape: S, strong: Bool = false, opaque: Bool = false) -> some View {
+    func liquidGlass<S: InsettableShape>(_ shape: S, strong: Bool = false, opaque: Bool = false, tint: Color? = nil) -> some View {
         if opaque {
             self
-                .background(shape.fill(strong ? T.glassStrong : T.glassLiquid))
+                .background(shape.fill(tint ?? (strong ? T.glassStrong : T.glassLiquid)))
                 .overlay(
                     shape.strokeBorder(
                         LinearGradient(
@@ -110,7 +110,7 @@ extension View {
                 )
         } else {
             self
-                .glassEffect(.regular.tint(strong ? T.glassStrongTint : T.glassTint), in: shape)
+                .glassEffect(.regular.tint(tint ?? (strong ? T.glassStrongTint : T.glassTint)), in: shape)
         }
     }
 }

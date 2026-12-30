@@ -32,7 +32,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     // the same fixed inputs and outputs the computer's side is tested with
-    sourceSets["test"].resources.directories += "../../pc/tests"
+    sourceSets["test"].resources.directories += "../../../crates/wife-mobile/tests/fixtures"
 }
 
 dependencies {

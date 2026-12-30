@@ -1,0 +1,268 @@
+/* 外观 */
+"appearance.system" = "跟随系统";
+"appearance.light" = "浅色";
+"appearance.dark" = "深色";
+
+/* 通用 */
+"common.back" = "返回";
+"common.cancel" = "取消";
+"her.default_name" = "她";
+"core.accessibility_label" = "Wife";
+"glyph_seconds" = "″";
+
+/* 语音三态 */
+"voice.mode.always" = "常驻";
+"voice.mode.hold" = "按住听到";
+"voice.mode.off" = "关闭";
+"voice.status.always" = "常驻倾听";
+"voice.status.hold" = "按住听到";
+"voice.status.off" = "静音关闭";
+
+/* 快捷动作 */
+"shortcut.action.wake" = "唤醒";
+"shortcut.action.hold" = "按住说话";
+"shortcut.action.type" = "直接打字";
+"shortcut.action.photo" = "快捷拍照";
+"shortcut.action.mute" = "静音";
+
+/* 配对与扫码 */
+"pair.welcome_title" = "连接电脑";
+"pair.welcome_body" = "手机与电脑连接同一 Wi-Fi，扫描电脑上的配对二维码。";
+"pair.scan_button" = "扫码配对";
+"pair.paste_button" = "粘贴配对暗号";
+"pair.clipboard_missing" = "剪贴板里没有找到配对暗号";
+"pair.unrecognized_qr" = "未识别的二维码，请扫描电脑上的配对或地址二维码。";
+"pair.in_progress" = "正在和电脑配对…";
+"pair.repaired" = "已配对并连接电脑。";
+"pair.unpaired" = "已解除与电脑的配对。";
+"pair.error.not_code" = "这不是配对二维码";
+"pair.error.unreachable" = "电脑没有回话：请确认手机和电脑连着同一个 Wi-Fi，且电脑上的配对码仍开着";
+"pair.error.invalid" = "配对码不对，或者已经作废了";
+
+/* 扫码器 */
+"scanner.hint" = "对准电脑端屏幕上的配对二维码";
+"scanner.camera_denied" = "没有相机权限，请在系统设置里给 Wife 打开相机";
+"scanner.no_camera" = "这台设备没有可用的相机";
+"scanner.init_failed" = "相机初始化失败，请重试";
+"scanner.not_wife_qr" = "这不是可用的配对二维码";
+
+/* 连接与陪伴状态 */
+"conn.connected" = "已连接";
+"conn.connecting" = "正在连接";
+"conn.disconnected" = "未连接";
+"conn.lan_direct" = "家中直连";
+"conn.away_reconnect" = "外出自动重连";
+"conn.manual" = "手动连接";
+"conn.unpaired" = "未配对";
+"conn.check_pc" = "确认家里的电脑开着，再试一次。";
+"via.join" = "与";
+"presence.searching" = "在找电脑上的她…";
+"presence.waiting" = "等她回来";
+"presence.resting" = "电脑上的她在休息";
+"presence.speaking" = "正在说话…";
+"presence.sleeping" = "伴眠中";
+"presence.with_you" = "在陪着你";
+"presence.waking" = "等她醒来";
+
+/* 语音通话 */
+"call.near_pc" = "在电脑旁";
+"call.unmute" = "打开声音";
+"call.mute" = "静音";
+"call.speaker" = "扬声器";
+"call.hang_up" = "挂断";
+"call.need_wifi" = "连上无线网络就能实时语音，现在可以先发语音";
+"call.need_pc" = "还没连上电脑，连上了再说";
+"call.stop_relay_first" = "先把电脑声音从耳机切回来，再开实时语音";
+"call.stop_sleep_first" = "请先结束伴眠，再开启实时语音";
+"call.mic_denied" = "没有麦克风权限就没法语音";
+
+/* 聊天与拍照 */
+"chat.shortcut.settings" = "设置";
+"chat.welcome" = "想聊什么都可以。";
+"chat.composing_voice" = "正在组织语言…";
+"chat.quick.type" = "打字";
+"chat.input_placeholder" = "和她说点什么…";
+"chat.dismiss_keyboard" = "收起键盘";
+"chat.back_to_latest" = "回到最新";
+"chat.hold_listening" = "正在听你说，松开发送…";
+"chat.send" = "发送";
+"chat.take_photo" = "拍照";
+"chat.bubble.open_link" = "打开看看";
+"chat.bubble.unrecognized_voice" = "这段声音没太听清";
+"chat.delivery.sending" = "发送中…";
+"chat.delivery.delivered" = "已送达";
+"chat.record.release_cancel" = "松开取消";
+"chat.record.mic_failed" = "麦克风没打开，再试一次";
+"chat.record.mic_denied" = "没有麦克风权限：请在 iPhone 设置里给 Wife 打开麦克风";
+"chat.record.too_short" = "这段有点短，按住再说一次吧";
+"camera.sheet_title" = "拍给她看";
+"camera.sheet_hint" = "拍一张眼前的画面，或从相册选一张";
+"camera.pick_album" = "从相册选";
+"camera.flip" = "切换镜头";
+"camera.flash" = "闪光灯";
+"camera.shutter" = "拍照";
+"camera.retake" = "重拍";
+"camera.open_settings" = "打开设置";
+"camera.permission_denied" = "请在 iPhone 设置里开启相机权限，或直接从相册选一张。";
+"camera.unavailable" = "当前设备没有可用相机，可以从相册选一张。";
+
+/* 耳机中转与空间声效 */
+"relay.toggle_usb" = "把电脑声音转到耳机（USB）";
+"relay.via.bluetooth" = "蓝牙";
+"relay.via.wireless" = "无线";
+"relay.via.usb" = "有线";
+"relay.activity.sleep" = " · 伴眠";
+"relay.activity.playing" = " · 正在耳机里播放";
+"relay.status.interrupted" = "系统打断，已暂停";
+"relay.status.off" = "暂未开启";
+"relay.status.preparing" = "正在准备 USB 耳机中转";
+"relay.status.turn_head" = "戴好耳机，轻轻转一下头再试";
+"relay.status.room_aligned" = "房间方向已对齐";
+"relay.status.calibrate_first" = "先将当前方向设为正前方";
+"relay.status.move_phone_away" = "把手机拿远一点，再试着对齐";
+"relay.status.recording_paused" = "按住说话，松手恢复耳机";
+"relay.status.paused" = "声音中转已暂停";
+"relay.status.headphone_changed" = "换了耳机，已暂停";
+"relay.status.open_failed" = "耳机声音没能打开";
+"relay.status.ready_preparing" = "耳机就绪，正在准备电脑声音";
+"relay.status.open_failed_reconnect" = "耳机声音没能打开，请重新连接";
+"relay.status.usb_ready" = "已通过 USB 连接，可开启电脑声音转接";
+"relay.status.pc_interrupted" = "电脑声音中断，中转已暂停";
+"relay.wait_headphones" = "连上耳机后会自动开始";
+"relay.headphones_disconnected" = "耳机已断开";
+
+/* 音频与感知 */
+"mic.format_failed" = "麦克风格式暂不支持（%@）";
+"audio.in_use" = "另一项声音正在使用中";
+"audio.builtin_mic_failed" = "没能切到手机内置麦克风";
+"health.unavailable" = "健康数据不可用：请在 iPhone 设置里给 Wife 打开「健康」权限";
+"location.denied" = "未授予系统定位权限，请在 iPhone 设置中开启定位";
+"location.prefix" = "已定位：%@";
+"location.coords" = "已定位：%.4f, %.4f";
+
+/* 手机端薄终端设置（严格 5 组） */
+"settings.title" = "设置";
+"settings.close" = "关闭设置";
+"settings.host_disabled" = "电脑上暂未开启";
+"settings.banner.host_home" = "家里的电脑";
+"settings.banner.host_unpaired" = "尚未配对电脑";
+"settings.banner.pc_owner_note" = "角色资料与记忆在电脑端管理。";
+
+"settings.group.desktop" = "电脑连接";
+"settings.group.audio" = "声音与耳机";
+"settings.group.shortcuts" = "快捷唤起";
+"settings.group.vitals" = "手机感知同步";
+"settings.group.appearance" = "终端外观";
+
+"settings.connection.status" = "当前状态";
+"settings.connection.paired_pc" = "已配对电脑";
+"settings.connection.pc_fallback" = "我的电脑";
+"settings.connection.via" = "连接方式";
+"settings.connection.latency" = "连接延迟";
+"settings.connection.latency_ms" = "%d ms";
+"settings.connection.lan_direct" = "家中直连";
+"settings.connection.away_reconnect" = "外出自动重连";
+"settings.connection.rescan_qr" = "扫码重新配对";
+"settings.connection.unpair" = "解除配对";
+"settings.connection.unpair_confirm_title" = "确定要解除与这台电脑的配对吗？";
+"settings.hotspot.toggle" = "热点防电脑偷跑流量";
+
+"settings.mail.heading" = "外出自动找回地址";
+"settings.mail.synced_label" = "已同步邮箱";
+"settings.mail.checking" = "正在查找…";
+"settings.mail.check_now" = "立即查一次新地址";
+"settings.mail.edit" = "修改邮箱";
+"settings.mail.address_placeholder" = "邮箱地址";
+"settings.mail.password_placeholder" = "授权码 / 应用专用密码";
+"settings.mail.imap_host" = "IMAP 主机";
+"settings.mail.tls_port" = "TLS 端口";
+"settings.mail.save" = "保存邮箱";
+
+"settings.audio.summary_format" = "%@ · %@";
+"settings.audio.output_section" = "输出设备";
+"settings.audio.output_headphones" = "蓝牙 / 有线耳机";
+"settings.audio.output_earpiece" = "手机听筒";
+"settings.audio.output_speaker" = "扬声器";
+"settings.audio.short_headphones" = "耳机";
+"settings.audio.short_earpiece" = "听筒";
+"settings.audio.short_speaker" = "扬声器";
+"settings.audio.listening_section" = "耳机与反馈";
+"settings.audio.head_gestures" = "耳机点头 / 摇头回应";
+"settings.audio.spatial" = "空间音效";
+"settings.appearance.voice_replies" = "她用语音回复";
+"settings.audio.default_voice_section" = "语音按钮默认态";
+
+"settings.shortcuts.action_button" = "操作按钮";
+"settings.shortcuts.lock_buttons" = "锁屏底部快捷按钮";
+"settings.shortcuts.lock_left" = "锁屏左下按钮";
+"settings.shortcuts.lock_right" = "锁屏右下按钮";
+"settings.shortcuts.back_tap" = "轻点背面";
+"settings.shortcuts.dynamic_island" = "灵动岛";
+"settings.shortcuts.lock_live_activity" = "锁屏实时活动";
+"settings.shortcuts.standby" = "横屏待机";
+
+"settings.vitals.count_summary" = "已开启 %d 项";
+"settings.vitals.sleep" = "睡眠与作息";
+"settings.vitals.heart_rate" = "心率";
+"settings.vitals.steps" = "步数与运动";
+"settings.vitals.battery_screen" = "电量与亮屏";
+"settings.vitals.location" = "外出位置共享";
+"settings.vitals.footer" = "仅同步你勾选的项目到家里电脑，随时可关。";
+
+"settings.appearance.theme_section" = "明暗主题";
+"settings.appearance.icon_section" = "2D 桌面图标风格";
+"settings.appearance.icon_auto" = "自动";
+"settings.appearance.icon_dark" = "深色";
+"settings.appearance.icon_light" = "浅色";
+
+/* 提示与收发状态 */
+"note.headphone_sleep_stopped" = "耳机断开，伴眠已停止";
+"note.clear_chat_failed" = "没能清空聊天记录";
+"input.wait_stt" = "电脑还没能识别这段语音，恢复后会自动重试";
+"input.wait_text" = "消息已送达电脑，恢复后会自动重试";
+"input.rejected" = "电脑没有接收这条消息";
+"heard.empty" = "这段没听清，请再说一次";
+"notify.share_link" = "给你看这个：%@";
+"note.message_too_long" = "消息超过 8000 字，请分开发送";
+"note.camera_denied" = "没有相机权限：请在 iPhone 设置里给 Wife 打开相机";
+"note.connect_first_name" = "先连上电脑，等她的名字显示出来再发消息";
+"note.save_failed" = "这条消息没保存下来，请检查手机存储空间";
+"note.connect_first" = "先连上电脑上的她";
+"note.sleep_unavailable" = "暂时无法开启伴眠";
+"note.audio_open_failed" = "声音没能打开，再试一次";
+"mail.save_failed" = "保存失败，请重试。";
+"mail.cleared" = "已清除本机配置。";
+"mail.synced" = "已自动同步电脑邮箱配置。";
+"mail.saved" = "邮箱配置已保存。";
+"mail.checking" = "正在检查邮箱…";
+"mail.not_found" = "未找到可用地址，请检查邮箱配置和电脑同步状态。";
+"address.repairing" = "识别为配对码，正在重新配对…";
+"address.pair_first" = "请先扫电脑上的配对码。";
+"address.invalid" = "这个地址码不属于当前配对或已失效。";
+"address.updated" = "地址已更新。";
+
+/* 快捷指令与小组件 */
+"intent.wake.title" = "唤醒语音";
+"intent.wake.description" = "以常驻倾听模式打开 Wife。";
+"intent.wake.short" = "唤醒";
+"intent.hold.title" = "按住说话";
+"intent.hold.description" = "以按住说话模式打开 Wife。";
+"intent.type.title" = "直接打字";
+"intent.type.description" = "打开 Wife 并直接呼出键盘。";
+"intent.type.short" = "打字";
+"intent.photo.title" = "快捷拍照";
+"intent.photo.description" = "打开相机拍给她看。";
+"intent.photo.short" = "拍照";
+"intent.mute.title" = "静音关闭";
+"intent.mute.description" = "将 Wife 语音切换为静音。";
+"intent.mute.short" = "静音";
+"intent.toggle_voice.title" = "切换语音";
+"intent.toggle_voice.description" = "在常驻倾听与静音之间切换。";
+"widget.standby.title" = "Wife";
+"widget.standby.description" = "横屏待机时的轻柔陪伴画面。";
+"widget.lock_left.title" = "Wife 唤醒";
+"widget.lock_left.description" = "从锁屏或控制中心直接语音唤醒。";
+"widget.lock_right.title" = "Wife 拍照";
+"widget.lock_right.description" = "从锁屏快捷拍照分享给她。";
+"widget.voice.title" = "Wife 打字";
+"widget.voice.description" = "直接打开输入框和她聊天。";
