@@ -20,7 +20,7 @@ use wife_mind::threads::Threads;
 
 fn make_test_mind(dir: &std::path::Path, id: &str, name: &str) -> Arc<Mind> {
     std::fs::create_dir_all(dir).unwrap();
-    let db = Arc::new(Database::open(&dir.join("mind.db")).unwrap());
+    let db = Arc::new(Database::open(&dir.join("wife.db")).unwrap());
     let tz = FixedOffset::east_opt(8 * 3600).unwrap();
     let memory = Arc::new(Memory::new(Arc::clone(&db), None, true));
     let emotions = Arc::new(Emotions::new(
@@ -353,9 +353,9 @@ fn wave_d_p1_4_async_epoch_compaction_guarded_against_switch_character_race() {
     let reloaded_a = ContextEpochState::load_from_db(
         &mind_a.db,
         ContextTier::Daily131K,
-        Lang::En,
         "2026-12-28".into(),
-    );
+    )
+    .unwrap();
     assert_eq!(reloaded_a.epoch_id, char_a_initial_epoch_id);
     assert_eq!(
         reloaded_a.turns.len(),
@@ -724,12 +724,12 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
 }
 
 #[test]
-fn v59_pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_overrides_tts_only() {
-    struct V59ScriptedBrain {
+fn pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_overrides_tts_only() {
+    struct VocalScriptedBrain {
         stream_chunks: Vec<String>,
         seen_subtitles: Mutex<Vec<String>>,
     }
-    impl BrainClient for V59ScriptedBrain {
+    impl BrainClient for VocalScriptedBrain {
         fn stream_turn(
             &self,
             _req: &TurnRequest,
@@ -758,7 +758,7 @@ fn v59_pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_over
         "../../../tests/fixtures/wife_render_cjk.json"
     ))
     .unwrap();
-    let target_raw = render_fx["v59_ja_single_kana_req"]["validate_target"]
+    let target_raw = render_fx["ja_single_kana_req"]["validate_target"]
         .as_str()
         .unwrap()
         .to_string();
@@ -768,15 +768,15 @@ fn v59_pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_over
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let tmp = std::env::temp_dir().join(format!(
-        "wife_cm_v59_vocal_{}",
+        "wife_cm_vocal_contract_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     {
-        let db = Arc::new(wife_mind::db::Database::open(tmp.join("mind.db").to_str().unwrap()).unwrap());
+        let db = Arc::new(wife_mind::db::Database::open(tmp.join("wife.db").to_str().unwrap()).unwrap());
         let ch = wife_core::character::Character {
-            id: "hana_v59".into(),
+            id: "hana_vocal".into(),
             name: "Hana".into(),
             address: "you".into(),
             initial_address: "you".into(),
@@ -830,7 +830,7 @@ fn v59_pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_over
         // Stream chunk-by-chunk across the body -> voice -> voice_kana boundary.
         let split1 = target_raw.find(r#","voice":"#).unwrap();
         let split2 = target_raw.find(r#","voice_kana":"#).unwrap();
-        let brain_rec = Arc::new(V59ScriptedBrain {
+        let brain_rec = Arc::new(VocalScriptedBrain {
             stream_chunks: vec![
                 target_raw[..split1].to_string(),
                 target_raw[split1..split2].to_string(),
@@ -908,7 +908,7 @@ fn v59_pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_over
 }
 
 #[test]
-fn v59_p1_2_p1_4_p1_5_contract_redlines_single_foley_owner_and_error_sfx_cancel() {
+fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
     struct RawJsonBrain {
         raw: Mutex<String>,
     }
@@ -932,13 +932,13 @@ fn v59_p1_2_p1_4_p1_5_contract_redlines_single_foley_owner_and_error_sfx_cancel(
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let tmp = std::env::temp_dir().join(format!(
-        "wife_cm_v59_redline_foley_{}",
+        "wife_cm_redline_foley_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     {
-        let mind = make_test_mind(&tmp, "char_v59_rl", "Aoi");
+        let mind = make_test_mind(&tmp, "char_rl", "Aoi");
         // Seed one prior event so first_meeting == false (testing SpatialCompanion daily redlines).
         let _ = mind.db.add_event("user", "hi", "user", Some(unix_now() - 10.0), serde_json::Map::new());
         let bus = Bus::new();
@@ -1032,7 +1032,7 @@ fn v59_p1_2_p1_4_p1_5_contract_redlines_single_foley_owner_and_error_sfx_cancel(
 
         // 3. P1-5: When decode fails AFTER DecoderEvent::Body enqueued SFX, cancel_body_sfx MUST clear pending SFX!
         cb.cancel_body_sfx();
-        let dummy_plan = cm.state.lock().presence.apply_plan(&BodyPlanInput::default(), true);
+        let dummy_plan = cm.state.lock().presence.apply_plan(&BodyPlanInput::default(), true).unwrap();
         let gen_before = cb.enqueue_body_sfx(dummy_plan.clone(), None, TurnRoute::default());
         *brain_rec.raw.lock() =
             r#"{"inner_thought":"broken","body":{"head":"ear","oral":"kiss_ear"},"voice":"unclosed"#.into();
@@ -1066,7 +1066,7 @@ fn card_compile_reload_preserves_expected_owner_in_handle_input_for() {
         },
     )
     .unwrap();
-    let mut cfg = wife_core::config::WifeConfig::load(&root, None);
+    let mut cfg = wife_core::config::WifeConfig::load(&root, None).unwrap();
     let character =
         crate::mind_loop::characters::switch_character(&mut cfg, &created.dir).unwrap();
     let db = Arc::new(Database::open(character.db_path()).unwrap());

@@ -7,6 +7,9 @@ max_recall_items = 6
 max_lived_recall = 2
 max_web_recall = 2
 max_own_recall = 0
+own_expansion_cap = 16
+web_expansion_cap = 8
+about_him_floor = 0.30
 sensory_at_most = 12
 link_threshold = 0.55
 links_at_most = 24
@@ -117,6 +120,27 @@ long_game_secs = 3600.0
 screen_fresh_secs = 600.0
 seen_for_secs = 3600.0
 go_on_max_added = 2
+
+[snapshot]
+history_lines = 256
+answered_within_secs = 180.0
+thought_window_secs = 21600.0
+corrected_within_secs = 180.0
+correction_shown_secs = 7200.0
+earlier_gap_secs = 3600.0
+earlier_lines = 32
+lived_shown_secs = 172800.0
+lived_at_most = 16
+came_back_secs = 600.0
+told_away_min_secs = 3600.0
+told_away_max_secs = 43200.0
+perception_window_secs = 3600.0
+max_perceptions = 48
+plays_on_secs = 3600.0
+known_earlier_chars = 2048
+talking_secs = 600.0
+greet_after_secs = 21600.0
+scene_within_secs = 10800.0
 
 [senses_screen]
 glance_cooldown_secs = 30.0

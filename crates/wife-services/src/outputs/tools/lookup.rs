@@ -397,51 +397,41 @@ impl UserLocationStore {
     }
 
     /// Master location toggle also governs already-persisted mobile and PC samples.
-    pub async fn resolve_for_weather_async(&self, location_enabled: bool) -> Option<UserLocation> {
-        if !location_enabled { return None; }
+    pub async fn resolve_for_weather_async(&self, location_enabled: bool) -> Result<Option<UserLocation>> {
+        if !location_enabled { return Ok(None); }
         let now = now_unix_secs();
         if let Some(fresh) = self.cached_fresh_at(now) {
-            return Some(fresh);
+            return Ok(Some(fresh));
         }
         if self.try_claim_pc_attempt(now) {
-            match fetch_pc_ip_location_no_proxy().await {
-                Ok(loc) => {
-                    self.update_from_pc_fallback_at(loc.clone(), now);
-                    return self.current().or(Some(loc));
-                }
-                Err(e) => {
-                    tracing::debug!("pc ip location fallback failed: {e}");
-                }
-            }
+            let loc = fetch_pc_ip_location_no_proxy().await?;
+            self.update_from_pc_fallback_at(loc.clone(), now);
+            return Ok(self.current().or(Some(loc)));
         }
-        self.current()
+        Ok(self.current())
     }
 
-    pub fn resolve_for_weather(&self, location_enabled: bool) -> Option<UserLocation> {
-        if !location_enabled { return None; }
+    pub fn resolve_for_weather(&self, location_enabled: bool) -> Result<Option<UserLocation>> {
+        if !location_enabled { return Ok(None); }
         let now = now_unix_secs();
         if let Some(fresh) = self.cached_fresh_at(now) {
-            return Some(fresh);
+            return Ok(Some(fresh));
         }
         if self.try_claim_pc_attempt(now) {
-            let fetched = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let loc = if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 std::thread::spawn(move || handle.block_on(fetch_pc_ip_location_no_proxy()))
                     .join()
-                    .ok()
-                    .and_then(|r| r.ok())
+                    .map_err(|_| anyhow::anyhow!("pc ip location worker thread panicked"))??
             } else {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
-                    .build()
-                    .ok()
-                    .and_then(|rt| rt.block_on(fetch_pc_ip_location_no_proxy()).ok())
+                    .build()?
+                    .block_on(fetch_pc_ip_location_no_proxy())?
             };
-            if let Some(loc) = fetched {
-                self.update_from_pc_fallback_at(loc.clone(), now);
-                return self.current().or(Some(loc));
-            }
+            self.update_from_pc_fallback_at(loc.clone(), now);
+            return Ok(self.current().or(Some(loc)));
         }
-        self.current()
+        Ok(self.current())
     }
 }
 
@@ -470,32 +460,7 @@ fn parse_ip_api_location(v: &Value, now: i64) -> Result<UserLocation> {
     })
 }
 
-fn parse_ipwho_location(v: &Value, now: i64) -> Result<UserLocation> {
-    if v.get("success").and_then(|s| s.as_bool()) == Some(false) {
-        bail!("ipwho.is returned success=false");
-    }
-    let Some(lat) = v.get("latitude").and_then(|x| x.as_f64()) else {
-        bail!("ipwho.is missing latitude");
-    };
-    let Some(lon) = v.get("longitude").and_then(|x| x.as_f64()) else {
-        bail!("ipwho.is missing longitude");
-    };
-    if !UserLocation::is_valid_coords(lat, lon) {
-        bail!("ipwho.is invalid coordinates");
-    }
-    Ok(UserLocation {
-        lat,
-        lon,
-        city: v.get("city").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
-        district: String::new(),
-        admin_area: v.get("region").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
-        country: v.get("country").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
-        source: "pc_ip".to_string(),
-        updated_at: now,
-    })
-}
-
-/// Forces `no_proxy()` to bypass system/Clash proxies for true public IP lookup (primary `ip-api.com`, fallback `ipwho.is`).
+/// Forces `no_proxy()` to bypass system/Clash proxies for true public IP lookup via `ip-api.com`.
 /// Uses the active `her_lang` locale so city/region names never leak Chinese strings into JA/EN prompts.
 pub async fn fetch_pc_ip_location_no_proxy() -> Result<UserLocation> {
     fetch_pc_ip_location_no_proxy_for_lang(wife_i18n::global().her().lang()).await
@@ -509,32 +474,17 @@ pub async fn fetch_pc_ip_location_no_proxy_for_lang(lang: wife_i18n::Lang) -> Re
     let now = now_unix_secs();
     let (ip_lang, _) = geo_codes_for_lang(lang);
     let url = format!("http://ip-api.com/json/?lang={ip_lang}&fields=status,country,regionName,city,lat,lon");
-
-    let primary_err = match client.get(&url).send().await {
-        Ok(resp) => match resp.error_for_status() {
-            Ok(ok_resp) => match ok_resp.json::<Value>().await {
-                Ok(val) => match parse_ip_api_location(&val, now) {
-                    Ok(loc) => return Ok(loc),
-                    Err(e) => e,
-                },
-                Err(e) => e.into(),
-            },
-            Err(e) => e.into(),
-        },
-        Err(e) => e.into(),
-    };
-
-    let fallback_val: Value = client
-        .get("https://ipwho.is/")
+    let val: Value = client
+        .get(&url)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("ip-api failed ({primary_err}); ipwho.is failed ({e})"))?
+        .context("ip-api request failed")?
         .error_for_status()
-        .map_err(|e| anyhow::anyhow!("ip-api failed ({primary_err}); ipwho.is status ({e})"))?
+        .context("ip-api HTTP status error")?
         .json()
         .await
-        .map_err(|e| anyhow::anyhow!("ip-api failed ({primary_err}); ipwho.is json ({e})"))?;
-    parse_ipwho_location(&fallback_val, now)
+        .context("ip-api JSON parse error")?;
+    parse_ip_api_location(&val, now)
 }
 
 pub fn is_local_city_placeholder(city: &str) -> bool {
@@ -946,7 +896,7 @@ mod tests {
 
         // Reload reads persisted value, but weather access is denied when location is disabled.
         let reloaded = UserLocationStore::load_or_new(path.clone());
-        assert!(reloaded.resolve_for_weather(false).is_none());
+        assert!(reloaded.resolve_for_weather(false).unwrap().is_none());
         let cur = reloaded.current().expect("reloaded location");
         assert_eq!(cur.display_place(), s("bj_chaoyang_display"));
         assert_eq!(cur.source, "mobile_gps");
@@ -988,21 +938,6 @@ mod tests {
         assert_eq!(ip_api.source, "pc_ip");
         assert_eq!(ip_api.city, s("hz_city"));
         assert_eq!(ip_api.admin_area, s("zj_admin"));
-
-        let ipwho = parse_ipwho_location(
-            &json!({
-                "success": true,
-                "country": "Japan",
-                "region": "Tokyo",
-                "city": "Tokyo",
-                "latitude": 35.6762,
-                "longitude": 139.6503
-            }),
-            12345,
-        )
-        .unwrap();
-        assert_eq!(ipwho.source, "pc_ip");
-        assert_eq!(ipwho.city, "Tokyo");
 
         assert!(parse_ip_api_location(
             &json!({"status": "success", "lat": 120.0, "lon": 10.0}),

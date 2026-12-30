@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "current_layout": "v44",
+  "current_layout": "native_v2",
   "default_addon_port": 18765,
   "default_total_l1_cap": 7.5,
   "canonical_emotions_16": [

@@ -468,9 +468,8 @@ impl ContinuousMind {
             )
         };
         let now = unix_now();
-        let lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
-        let locale = LocaleContext::new(lang, *self.his_lang.read());
-        let her = locale.for_lang(lang);
+        let locale = LocaleContext::new(*self.his_lang.read());
+        let her = locale.her();
         let policy = PreferencePolicy::from_db(&mind.db);
         let inputs = TurnInputPresence {
             photo_now: false,
@@ -496,7 +495,7 @@ impl ContinuousMind {
         Some(wife_mind::brain::SpeechPrefix {
             system: system.message,
             previous_reply,
-            task: format!("speech_{}", lang.code()),
+            task: "speech_ja".into(),
             control_vectors,
             epoch,
         })

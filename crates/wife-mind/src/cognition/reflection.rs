@@ -10,7 +10,7 @@ use crate::core_types::emotion_constants::canonical_emotion_name;
 use crate::core_types::policy::PreferencePolicy;
 use crate::core_types::protocol::RUNAWAY_MAX_CHARS;
 use crate::core_types::sanitize::{
-    clean_model_text, has_prompt_injection_pattern, sanitize_untrusted_external_text,
+    sanitize_untrusted_external_text,
 };
 use crate::core_types::spec::MindSpec;
 use crate::domain::memory::{
@@ -356,7 +356,7 @@ pub fn keep_item(req: &KeepItemRequest<'_>) -> bool {
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str())
-                .map(clean_model_text)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .collect()
@@ -365,9 +365,8 @@ pub fn keep_item(req: &KeepItemRequest<'_>) -> bool {
     let explicit_cues = item
         .get("trigger_cues")
         .and_then(|v| v.as_str())
-        .map(clean_model_text)
-        .unwrap_or("")
-        .trim();
+        .map(str::trim)
+        .unwrap_or("");
     let hints = HippocampalHints {
         entities: &explicit_entities,
         trigger_cues: explicit_cues,
@@ -411,10 +410,7 @@ pub fn keep_item(req: &KeepItemRequest<'_>) -> bool {
             .join(" / ")
     };
     let refined_raw_orig = item.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if !refined_raw_orig.is_empty() && has_prompt_injection_pattern(refined_raw_orig) {
-        return false;
-    }
-    let refined_clean = sanitize_untrusted_external_text(clean_model_text(refined_raw_orig));
+    let refined_clean = sanitize_untrusted_external_text(refined_raw_orig);
     let refined_raw = refined_clean.as_str();
 
     let last_id = *ids.last().unwrap();
@@ -490,10 +486,7 @@ pub fn keep_impression(
     his: &BTreeMap<i64, TalkEvent>,
     fallback_emotion_name: &str,
 ) -> bool {
-    if has_prompt_injection_pattern(raw) {
-        return false;
-    }
-    let cleaned = sanitize_untrusted_external_text(clean_model_text(raw));
+    let cleaned = sanitize_untrusted_external_text(raw.trim());
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return false;
@@ -687,7 +680,7 @@ pub fn build_reflection_prompt(
 
 /// Persist a milestone sentence into `narrative` without mid-sentence truncation.
 pub fn record_narrative_milestone(db: &Database, text: &str, now: f64) -> bool {
-    let trimmed = clean_model_text(text).trim();
+    let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
@@ -1123,10 +1116,7 @@ fn merge_evidence_ids(
 }
 
 fn sanitize_profile_content(raw: &str) -> Option<String> {
-    if has_prompt_injection_pattern(raw) {
-        return None;
-    }
-    let clean = sanitize_untrusted_external_text(clean_model_text(raw));
+    let clean = sanitize_untrusted_external_text(raw.trim());
     let trimmed = clean.trim();
     if trimmed.is_empty() {
         None
@@ -1332,7 +1322,7 @@ fn apply_profile_ops(
     parsed: &Value,
     now: f64,
 ) -> Option<usize> {
-    let ctx = LocaleContext::new(wife_i18n::Lang::Ja, wife_i18n::Lang::Zh);
+    let ctx = LocaleContext::new(wife_i18n::Lang::Zh);
     let her = ctx.her();
     apply_profile_ops_with_locale(&ProfileApplyRequest {
         db,
@@ -1802,7 +1792,7 @@ mod tests {
                 now: old_at,
             })
             .unwrap();
-        let ctx_ja = LocaleContext::new(wife_i18n::Lang::Ja, wife_i18n::Lang::Zh);
+        let ctx_ja = LocaleContext::new(wife_i18n::Lang::Zh);
         let fx: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/reflection.json")).unwrap();
         let ops = json!({
@@ -1888,7 +1878,7 @@ mod tests {
     fn ja_reflection_and_profile_prompts_have_zero_chinese_leak() {
         let fx: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/reflection.json")).unwrap();
-        let ctx = LocaleContext::new(wife_i18n::Lang::Ja, wife_i18n::Lang::Zh);
+        let ctx = LocaleContext::new(wife_i18n::Lang::Zh);
         let sys = system_prompt(&ctx.her());
         assert!(sys.contains("items"));
         assert!(!sys.contains(fx["zh_to_remember"].as_str().unwrap()));
@@ -2104,7 +2094,7 @@ mod tests {
         let prompt = build_reflection_prompt("Hana", "you", now_zh, &[], &[]);
         assert!(prompt.contains(&format!("[now] {now_zh}")));
         for lang in [wife_i18n::Lang::Zh, wife_i18n::Lang::Ja, wife_i18n::Lang::En] {
-            let ctx = LocaleContext::new(lang, lang);
+            let ctx = LocaleContext::new(lang);
             let text = system_prompt(&ctx.her());
             assert!(text.contains("when(YYYY-MM-DDTHH:MM)"), "{lang:?}");
             assert!(!text.contains("time(YYYY-MM-DDTHH:MM)"), "{lang:?}");

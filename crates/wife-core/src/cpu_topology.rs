@@ -189,10 +189,14 @@ impl CpuTopology {
         Self::from_entries(entries)
     }
 
-    /// Detects and caches the host CPU topology once per process.
-    pub fn detect() -> &'static Self {
-        static TOPOLOGY: OnceLock<CpuTopology> = OnceLock::new();
-        TOPOLOGY.get_or_init(detect_host_topology)
+    /// Detects and caches the host CPU topology once per process; fails closed if OS query fails.
+    pub fn detect() -> anyhow::Result<&'static Self> {
+        static TOPOLOGY: OnceLock<Result<CpuTopology, String>> = OnceLock::new();
+        let res = TOPOLOGY.get_or_init(|| detect_host_topology().map_err(|e| e.to_string()));
+        match res {
+            Ok(topo) => Ok(topo),
+            Err(msg) => Err(anyhow::anyhow!("{msg}")),
+        }
     }
 
     /// Total number of logical processors discovered.
@@ -364,8 +368,8 @@ impl CpuTopology {
 }
 
 /// Applies the cached host topology scheduling policy for `lane` to the current OS thread.
-pub fn apply_current_thread_lane(lane: CpuLane) -> LaneApplyResult {
-    CpuTopology::detect().apply_lane_to_current_thread(lane)
+pub fn apply_current_thread_lane(lane: CpuLane) -> anyhow::Result<LaneApplyResult> {
+    Ok(CpuTopology::detect()?.apply_lane_to_current_thread(lane))
 }
 
 fn group0_bitmask(entries: &[CpuSetEntry]) -> Option<usize> {
@@ -380,16 +384,9 @@ fn group0_bitmask(entries: &[CpuSetEntry]) -> Option<usize> {
 }
 
 #[cfg(windows)]
-fn detect_host_topology() -> CpuTopology {
+fn detect_host_topology() -> anyhow::Result<CpuTopology> {
     use windows_sys::Win32::System::SystemInformation::{
         GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
-    };
-
-    let fallback = || {
-        let count = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        CpuTopology::homogeneous(count)
     };
 
     unsafe {
@@ -402,7 +399,10 @@ fn detect_host_topology() -> CpuTopology {
             0,
         );
         if needed_bytes == 0 || needed_bytes > 4 * 1024 * 1024 {
-            return fallback();
+            anyhow::bail!(
+                "GetSystemCpuSetInformation size probe returned invalid byte count: {}",
+                needed_bytes
+            );
         }
         // Align storage to 8 bytes for SYSTEM_CPU_SET_INFORMATION.
         let words = (needed_bytes as usize).div_ceil(std::mem::size_of::<u64>());
@@ -416,25 +416,28 @@ fn detect_host_topology() -> CpuTopology {
             0,
         );
         if ok == 0 || returned_bytes == 0 {
-            return fallback();
+            anyhow::bail!(
+                "GetSystemCpuSetInformation failed (ok={}, returned_bytes={})",
+                ok,
+                returned_bytes
+            );
         }
         let byte_len = (returned_bytes as usize).min(words * std::mem::size_of::<u64>());
         let bytes = std::slice::from_raw_parts(aligned_buf.as_ptr() as *const u8, byte_len);
         let parsed = CpuTopology::parse_windows_cpu_set_buffer(bytes);
         if parsed.entries.is_empty() {
-            fallback()
-        } else {
-            parsed
+            anyhow::bail!("GetSystemCpuSetInformation returned zero CPU set entries");
         }
+        Ok(parsed)
     }
 }
 
 #[cfg(not(windows))]
-fn detect_host_topology() -> CpuTopology {
+fn detect_host_topology() -> anyhow::Result<CpuTopology> {
     let count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    CpuTopology::homogeneous(count)
+        .map_err(|e| anyhow::anyhow!("available_parallelism failed: {e}"))?
+        .get();
+    Ok(CpuTopology::homogeneous(count))
 }
 
 #[cfg(test)]
@@ -585,7 +588,7 @@ mod tests {
             .entries
             .is_empty());
 
-        let live = CpuTopology::detect();
+        let live = CpuTopology::detect().unwrap();
         assert!(live.total_logical_cores() >= 1);
         assert!(!live.p_cores.is_empty());
         assert!(live.recommended_worker_count(CpuLane::Realtime, None) >= 1);

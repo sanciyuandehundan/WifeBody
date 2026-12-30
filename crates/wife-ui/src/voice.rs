@@ -908,7 +908,7 @@ pub fn analyze(state: &State, dir: &Path, _llm_url: Option<String>) {
             let inputs = collect_audio_inputs(&files, &folders);
             ensure!(!inputs.is_empty(), "{}", his().error(ErrKey::ErrorVoiceNoCandidates));
 
-            let engines = VoiceIngestEngines::load_from_root(&root);
+            let engines = VoiceIngestEngines::load_from_root(&root)?;
             let cfg = VoiceIngestConfig {
                 preprocess,
                 target_emotion,

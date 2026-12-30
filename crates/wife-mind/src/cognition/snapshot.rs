@@ -6,7 +6,7 @@ use crate::core_types::clock::dt_of;
 use crate::core_types::emotion_constants::FeelingId;
 use crate::core_types::policy::PreferencePolicy;
 use crate::core_types::protocol::{
-    normalize_primary_language, BodyLimits, SpeechContract, SpeechContractOptions, RUNAWAY_MAX_TOKENS,
+    BodyLimits, SpeechContract, SpeechContractOptions, RUNAWAY_MAX_TOKENS,
 };
 use crate::core_types::slots::{
     render_back_after, render_slot_value, render_spatiotemporal_cue, IntimacyPhaseKind,
@@ -38,7 +38,7 @@ pub use crate::core_types::clock::{
 };
 pub use crate::core_types::protocol::{BeatMode, GO_ON};
 pub use crate::core_types::sanitize::{
-    addon_name, approx_token_count, field_str, game_addon_for, has_prompt_injection_pattern,
+    addon_name, approx_token_count, field_str,
     input_label, program_label, sanitize_untrusted_external_text,
 };
 
@@ -1474,12 +1474,7 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
     for s in [focus.as_str(), req.why, req.about, sound.as_str()] {
         push_ambient(s);
     }
-    let her_lang_code = req.character_profile["her_lang"].as_str().unwrap_or("");
-    let her_locale_ctx = wife_i18n::LocaleContext::new(
-        wife_i18n::Lang::try_from_code(normalize_primary_language(her_lang_code))
-            .unwrap_or(wife_i18n::Lang::Ja),
-        wife_i18n::global().his().lang(),
-    );
+    let her_locale_ctx = wife_i18n::LocaleContext::new(wife_i18n::global().his().lang());
     if let Some(away_cue) =
         back_after_secs.and_then(|secs| format_away_ambient_cue(&her_locale_ctx.her(), secs))
     {
@@ -2411,16 +2406,11 @@ fn show_known(req: &ShowKnownRequest<'_>) -> String {
     result
 }
 
-fn game_addon_note(db: &Database, now: f64, applications: &[(String, Value)]) -> String {
+fn game_addon_note(db: &Database, now: f64, _applications: &[(String, Value)]) -> String {
     let Some(game) = running_game(db, now) else {
         return String::new();
     };
     let process = game.meta["process"].as_str().unwrap_or_default();
-    if let Some(addon) = game_addon_for(&process.to_ascii_lowercase()) {
-        if applications.iter().any(|(id, _)| id == addon) {
-            return String::new();
-        }
-    }
     let policy = PreferencePolicy::from_db(db);
     let title = game.meta["title"].as_str().unwrap_or_default();
     if policy.blocks_window(process, title) || policy.redact_window_title(title) != title {
@@ -3324,11 +3314,11 @@ mod tests {
 
     #[test]
     fn l1_prefix_stays_byte_identical_across_all_beat_modes() {
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
         let caps = CapabilitySet::new([false; 19], empty_gate());
         let slots = SensorySlotStore::default();
-        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-23".into());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-23".into());
         let card = CharacterCardV6View {
             name: "Hana".into(),
             initial_address: "you".into(),
@@ -3465,11 +3455,11 @@ mod tests {
 
     #[test]
     fn l5_pure_ja_beat_anchor_has_zero_chinese_bridge_and_stays_identical_across_his_lang() {
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
         let caps = CapabilitySet::new([false; 19], empty_gate());
         let slots = SensorySlotStore::default();
-        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-23".into());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-23".into());
         let card = CharacterCardV6View {
             name: "Hana".into(),
             ..Default::default()
@@ -3531,7 +3521,7 @@ mod tests {
 
     #[test]
     fn l5_pins_zero_ascii_symbolic_state_anchor_on_1_turn_and_200_turn_long_context() {
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
         let mut flags = [false; 19];
         flags[CapabilityId::ScreenVision as usize] = true;
@@ -3551,7 +3541,7 @@ mod tests {
         };
 
         let mut epoch =
-            ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-30".into());
+            ContextEpochState::new(ContextTier::Daily131K, "2026-12-30".into());
 
         // Turn 1 (short context)
         let t1 = assemble_5layer_messages(&Assemble5LayerRequest {
@@ -3651,10 +3641,10 @@ mod tests {
         use crate::core_types::slots::{
             AmbientSoundKind, EarbudStateKind, ExpressionKind, InputKind, PostureKind,
         };
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
         let caps = CapabilitySet::new([false; 19], empty_gate());
-        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-30".into());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-30".into());
         let card = CharacterCardV6View {
             name: "Hana".into(),
             ..Default::default()
@@ -3761,7 +3751,7 @@ mod tests {
         assert_eq!(card.name, "Hana");
         assert_eq!(card.summary, "warm partner");
         assert_eq!(card.personality, vec!["gentle"]);
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let rendered = card.render_l3(&ctx.her(), false);
         assert!(rendered.contains("name: Hana"));
         assert!(rendered.contains("address: you"));
@@ -3769,7 +3759,7 @@ mod tests {
 
     #[test]
     fn assemble_5layer_kv_prefix_is_byte_stable_and_ja_has_zero_chinese_leak() {
-        let ctx_ja = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx_ja = LocaleContext::new(Lang::Zh);
         let her_ja = ctx_ja.her();
         let caps = CapabilitySet::new([false; 19], empty_gate());
         let mut slots = SensorySlotStore::default();
@@ -3782,7 +3772,7 @@ mod tests {
             100.0,
         );
         let mut epoch =
-            ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-23".into());
+            ContextEpochState::new(ContextTier::Daily131K, "2026-12-23".into());
         let fx: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/snapshot.json")).unwrap();
         let ja_name = fx["ja_name"].as_str().unwrap();
@@ -3871,16 +3861,16 @@ mod tests {
 
     #[test]
     fn sanitize_normalizes_control_chars_without_regex_word_filtering() {
-        assert!(!has_prompt_injection_pattern("hello\nworld"));
+        assert_eq!(sanitize_untrusted_external_text("hello\nworld"), "hello world");
         let cleaned = sanitize_untrusted_external_text("hello\n\t  world\r\nagain");
         assert_eq!(cleaned, "hello world again");
     }
 
     #[test]
     fn l1_never_carries_a_host_stop_entry_for_any_carrier() {
-        let ctx = LocaleContext::new(Lang::En, Lang::En);
+        let ctx = LocaleContext::new(Lang::En);
         let slots = SensorySlotStore::default();
-        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::En, "2026-12-23".into());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-23".into());
         let card = CharacterCardV6View {
             name: "Kai".into(),
             ..Default::default()
@@ -3979,10 +3969,10 @@ mod tests {
 
     #[test]
     fn intimate_address_activates_at_stage_2_matching_relationship_ssot() {
-        let ctx = LocaleContext::new(Lang::En, Lang::En);
+        let ctx = LocaleContext::new(Lang::En);
         let caps = CapabilitySet::new([false; 19], empty_gate());
         let slots = SensorySlotStore::default();
-        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::En, "2026-12-23".into());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-23".into());
         let card = CharacterCardV6View {
             name: "Kai".into(),
             initial_address: "INIT_ADDR".into(),
@@ -4040,9 +4030,10 @@ mod tests {
             let hour = case[0].as_u64().unwrap() as u32;
             let dt = tz.with_ymd_and_hms(2026, 12, 23, hour, 15, 0).unwrap();
             for lang in [Lang::Zh, Lang::Ja, Lang::En] {
-                let ctx = LocaleContext::new(lang, lang);
-                let expected = ctx.her().text(day_period_key(hour)).into_string();
-                let out = format_clock_anchor(&ctx.her(), &dt);
+                let ctx = LocaleContext::new(lang);
+                let view = ctx.for_lang(lang);
+                let expected = view.text(day_period_key(hour)).into_string();
+                let out = format_clock_anchor(&view, &dt);
                 assert!(out.contains(&format!("{hour:02}:15")));
                 assert!(!expected.is_empty());
                 assert!(out.contains(&expected));
@@ -4052,10 +4043,10 @@ mod tests {
 
     #[test]
     fn intimacy_mutual_slot_renders_only_when_active_without_duplication() {
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
         let caps = CapabilitySet::new([false; 19], empty_gate());
-        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-23".into());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-23".into());
         let fx: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/snapshot.json")).unwrap();
         let card = CharacterCardV6View {
@@ -4193,11 +4184,10 @@ mod tests {
         for lang in Lang::ALL {
             let epoch = ContextEpochState::new(
                 crate::domain::context_epoch::ContextTier::Daily131K,
-                lang,
                 "2026-12-28".into(),
             );
-            let ctx = LocaleContext::new(lang, lang);
-            let her = ctx.her();
+            let ctx = LocaleContext::new(lang);
+            let her = ctx.for_lang(lang);
             let att_line = format_lived_attitude(&her, &att);
             assert!(
                 !att_line.contains("arousal=") && !att_line.contains("count="),
@@ -4243,10 +4233,10 @@ mod tests {
     #[test]
     fn l5_dynamic_attention_focus_prunes_background_slots_and_preserves_l1_bytes() {
         use crate::core_types::slots::{EarbudStateKind, InputKind, StepsActivity};
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
         let caps = CapabilitySet::new([false; 19], empty_gate());
-        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-28".into());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-28".into());
         let card = CharacterCardV6View {
             name: "Yuki".into(),
             ..Default::default()
@@ -4332,10 +4322,10 @@ mod tests {
         use crate::core_types::slots::{
             PostureKind, SleepPhaseKind, SleepVoiceMode, StepsActivity, WorkoutKind,
         };
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
         let caps = CapabilitySet::new([false; 19], empty_gate());
-        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-30".into());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-30".into());
         let card = CharacterCardV6View {
             name: "Hana".into(),
             ..Default::default()

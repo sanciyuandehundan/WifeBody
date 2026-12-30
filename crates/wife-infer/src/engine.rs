@@ -306,8 +306,6 @@ pub struct LivingBrain {
     pub anchors: AnchorPool,
     pub mtp_replay: MtpPendingReplay,
     pub union_plan: ActiveUnionPlan,
-    inactive_union_plan: Option<ActiveUnionPlan>,
-    nested_game_masks: bool,
     pub emotions: EmotionStateLink,
     /// Shared lock-free latest bounded GDN `DeltaS` surprise drift scalar in `[0.0, 1.0]`.
     pub gdn_surprise_drift_bits: Arc<AtomicU32>,
@@ -316,8 +314,8 @@ pub struct LivingBrain {
     asr_prefill_base_len: Option<usize>,
     /// Last encoded visual span injected into L5 (kept for M-RoPE bookkeeping).
     pub last_vision_span: Option<EncodedVisionSpan>,
-    /// Native Rust Qwen4 tokenizer loaded from `.w4m` (defaults to byte-level fallback).
-    pub tokenizer: Arc<Qwen4Tokenizer>,
+    /// Native Rust Qwen4 tokenizer loaded from `.w4m` (must be set before tokenizing/decoding).
+    pub tokenizer: Option<Arc<Qwen4Tokenizer>>,
     /// Optional real 41-layer GPU runner (populated via `attach_gpu_runner`).
     #[cfg(not(cpu_only))]
     pub gpu_runner: Option<crate::qwen4_runner::Qwen4GpuRunner>,
@@ -364,14 +362,12 @@ impl LivingBrain {
             anchors: AnchorPool::default(),
             mtp_replay: MtpPendingReplay::new(),
             union_plan,
-            inactive_union_plan: None,
-            nested_game_masks: false,
             emotions,
             gdn_surprise_drift_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             lora_slots: ActiveLoraSlots::default(),
             asr_prefill_base_len: None,
             last_vision_span: None,
-            tokenizer: Arc::new(Qwen4Tokenizer::byte_level_fallback()),
+            tokenizer: None,
             #[cfg(not(cpu_only))]
             gpu_runner: None,
             #[cfg(not(cpu_only))]
@@ -400,7 +396,13 @@ impl LivingBrain {
     }
 
     pub fn set_tokenizer(&mut self, tokenizer: Qwen4Tokenizer) {
-        self.tokenizer = Arc::new(tokenizer);
+        self.tokenizer = Some(Arc::new(tokenizer));
+    }
+
+    pub fn tokenizer_required(&self) -> Result<&Arc<Qwen4Tokenizer>> {
+        self.tokenizer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("LivingBrain tokenizer not installed"))
     }
 
     pub fn mtp_enabled(&self) -> bool {
@@ -563,12 +565,11 @@ impl LivingBrain {
         let task_name = format!("speech_{}", self.cfg.language);
         let task_name = task_name.as_str();
         let mut rng = SamplerRng::new(req.sampling.seed);
-        let mut decoder = self.tokenizer.new_stream_decoder();
+        let tok = Arc::clone(self.tokenizer_required()?);
+        let mut decoder = tok.new_stream_decoder();
         let mut generated = Vec::new();
         let prefill_str = req.assistant_prefill.filter(|s| !s.is_empty());
-        let prefill_ids = prefill_str
-            .map(|s| self.tokenizer.encode(s))
-            .unwrap_or_default();
+        let prefill_ids = prefill_str.map(|s| tok.encode(s)).unwrap_or_default();
         let history_len = self.stream.exact_token_count();
         let lora_scales = self.lora_scale_array();
 
@@ -654,16 +655,16 @@ impl LivingBrain {
             if cancel.load(Ordering::Acquire) {
                 break;
             }
-            let tok = runner.sample_last_logits_gpu(req.sampling, &mut rng, &generated, None)?;
-            if tok == self.tokenizer.special.im_end || tok == self.tokenizer.special.ple_eos {
+            let tok_id = runner.sample_last_logits_gpu(req.sampling, &mut rng, &generated, None)?;
+            if tok_id == tok.special.im_end || tok_id == tok.special.ple_eos {
                 break;
             }
-            generated.push(tok);
-            self.stream.append_segment(ContextLayer::L5Sensory, &[tok]);
-            let piece = decoder.push_token(&self.tokenizer, tok);
-            on_token(tok, &piece);
+            generated.push(tok_id);
+            self.stream.append_segment(ContextLayer::L5Sensory, &[tok_id]);
+            let piece = decoder.push_token(&tok, tok_id);
+            on_token(tok_id, &piece);
             let cvec = self.emotions.snapshot_capped_scales();
-            runner.forward_tokens_graphed_noread(&[tok], task_name, true, &cvec, &lora_scales)?;
+            runner.forward_tokens_graphed_noread(&[tok_id], task_name, true, &cvec, &lora_scales)?;
         }
         let tail = decoder.flush();
         if !tail.is_empty() {
@@ -730,8 +731,8 @@ impl LivingBrain {
     ) -> Result<BranchAuxResult> {
         sampling.validate()?;
         let subtitle = TaskFamily::from_task_name(logical) == TaskFamily::Subtitle;
+        let tok = Arc::clone(self.tokenizer_required()?);
         let runner = self.gpu_runner.as_mut().ok_or_else(|| anyhow::anyhow!("missing GPU runner"))?;
-        let tok = &self.tokenizer;
         let bytes = tok.vocab_token_bytes(runner.vocab_size());
         let index = tok.vocab_byte_index(runner.vocab_size());
         let cv = [0.; NUM_EMOTION_DIMS];
@@ -884,7 +885,7 @@ impl LivingBrain {
         let base_pos = self.stream.exact_token_count() as i32;
         let coords = span.mrope_3d_coords(base_pos);
         let n_img = span.num_tokens();
-        let vis = crate::vision::VisionSpecialTokens::from_tokenizer(&self.tokenizer);
+        let vis = crate::vision::VisionSpecialTokens::from_tokenizer(self.tokenizer_required()?);
         let mut tokens = Vec::with_capacity(n_img + 2 + prompt_tokens.len());
         tokens.push(vis.vision_start);
         tokens.resize(1 + n_img, vis.image_pad);
@@ -895,14 +896,11 @@ impl LivingBrain {
         Ok((span, coords))
     }
 
-    /// Atomic language hot-switch (`zh <-> ja`): clears KV/states/anchors and returns
-    /// exact `(diff_evict, diff_load)` for the expert pool loader.
-    pub fn switch_language(&mut self, new_language: &str, new_plan: ActiveUnionPlan) -> UnionDiff {
+    /// Replace the active mask union plan (e.g. when `his_lang` subtitle/listen masks change;
+    /// companion `her_lang` is strictly `"ja"`), clearing KV/recurrent states and returning diff.
+    pub fn replace_plan(&mut self, new_plan: ActiveUnionPlan) -> UnionDiff {
         let diff = self.union_plan.diff_against(&new_plan);
         self.union_plan = new_plan;
-        self.inactive_union_plan = None;
-        self.nested_game_masks = false;
-        self.cfg.language = new_language.to_string();
         self.reset_character_state();
         diff
     }
@@ -927,28 +925,9 @@ impl LivingBrain {
         self.asr_prefill_base_len = None;
     }
 
-    /// Called after the matching GPU tables have been staged.
-    pub fn install_game_plan(&mut self, game_plan: Option<ActiveUnionPlan>) {
-        assert!(!self.nested_game_masks);
-        self.inactive_union_plan = game_plan;
-        self.sync_mask_tier();
-    }
-
-    fn sync_mask_tier(&mut self) {
-        let nested = self.cfg.vram_mode == VramMode::Game && self.inactive_union_plan.is_some();
-        #[cfg(not(cpu_only))]
-        let nested = self.gpu_runner.as_ref().map_or(nested, |r| r.uses_nested_game_masks());
-        if nested != self.nested_game_masks {
-            let alternate = self.inactive_union_plan.as_mut().expect("missing staged tier plan");
-            std::mem::swap(&mut self.union_plan, alternate);
-            self.nested_game_masks = nested;
-        }
-    }
-
     /// Switch Daily <-> Game mode (Game disables `blk.40` MTP to avoid double cold-expert DMA).
     pub fn set_vram_mode(&mut self, mode: VramMode) {
         self.cfg.vram_mode = mode;
-        self.sync_mask_tier();
     }
 
     /// Zero-copy `RgbFrameView` injection into ViT and L5 placeholder accounting.
@@ -965,7 +944,7 @@ impl LivingBrain {
         let base_pos = self.stream.exact_token_count() as i32;
         let coords = span.mrope_3d_coords(base_pos);
         let n_img = span.num_tokens();
-        let vis = crate::vision::VisionSpecialTokens::from_tokenizer(&self.tokenizer);
+        let vis = crate::vision::VisionSpecialTokens::from_tokenizer(self.tokenizer_required()?);
         let mut img_tokens = Vec::with_capacity(n_img + 2);
         img_tokens.push(vis.vision_start);
         img_tokens.resize(1 + n_img, vis.image_pad);
@@ -1092,42 +1071,6 @@ mod gpu_tests {
         let w_inject: Vec<f32> = (0..hc * hc_dim).map(|_| lcg(&mut seed)).collect();
         let block_out: Vec<f32> = (0..t * d).map(|_| lcg(&mut seed)).collect();
 
-        // Live 16-dim emotion link -> fuse kernel
-        let emo = EmotionStateLink::new(7.5);
-        emo.set_emotion(0, 1.2);
-        emo.set_emotion(6, 0.8);
-        let scales = emo.snapshot_capped_scales();
-        let cv_table_f32: Vec<f32> = (0..17 * 16 * d).map(|_| lcg(&mut seed) * 0.2).collect();
-        let cv_table_f16: Vec<u16> = cv_table_f32.iter().map(|&v| f32_to_f16(v)).collect();
-
-        let d_cv = DeviceBuffer::from_slice(&cv_table_f16).unwrap();
-        let d_sc = DeviceBuffer::from_slice(&scales).unwrap();
-        let d_deltas = DeviceBuffer::<f32>::alloc(17 * d).unwrap();
-        check_rt(
-            unsafe {
-                qwen4_fuse_steer_vectors_f16(
-                    d_cv.as_ptr(),
-                    d_sc.as_ptr(),
-                    d_deltas.as_ptr() as *mut f32,
-                    17,
-                    16,
-                    d as i32,
-                    stream.raw(),
-                )
-            },
-            "fuse_steer",
-        )
-        .unwrap();
-        let deltas_gpu = d_deltas.to_vec().unwrap();
-        let mut delta_l0_cpu = vec![0.0f32; d];
-        for k in 0..16 {
-            for i in 0..d {
-                delta_l0_cpu[i] += scales[k] * crate::codec::f16_to_f32(cv_table_f16[k * d + i]);
-            }
-        }
-        let d_steer = max_abs_diff(&deltas_gpu[..d], &delta_l0_cpu);
-        assert!(d_steer <= 1e-5, "steer fuse diff={d_steer}");
-
         // HC-4 pre-mix GPU
         let d_res = DeviceBuffer::from_slice(&res_hc).unwrap();
         let d_norm = DeviceBuffer::from_slice(&hc_norm).unwrap();
@@ -1195,7 +1138,7 @@ mod gpu_tests {
         assert!(max_abs_diff(&mix_gpu, &mix_cpu) <= 1e-4);
         assert!(max_abs_diff(&inj_gpu, &inj_cpu) <= 1e-4);
 
-        // HC-4 combine + steer
+        // HC-4 combine (steering runs via .w4cv v2 angular rotation)
         let d_bout = DeviceBuffer::from_slice(&block_out).unwrap();
         check_rt(
             unsafe {
@@ -1203,8 +1146,8 @@ mod gpu_tests {
                     d_res.as_ptr() as *mut f32,
                     d_bout.as_ptr(),
                     d_inj.as_ptr(),
-                    d_deltas.as_ptr(),
-                    1,
+                    std::ptr::null(),
+                    0,
                     t as i32,
                     hc as i32,
                     d as i32,
@@ -1221,7 +1164,7 @@ mod gpu_tests {
             for c in 0..hc {
                 let sc = 2.0 * sigmoid(inj_cpu[ti * hc + c]);
                 for i in 0..d {
-                    let cur = block_out[ti * d + i] + delta_l0_cpu[i];
+                    let cur = block_out[ti * d + i];
                     res_out_cpu[ti * hc_dim + c * d + i] += cur * sc;
                 }
             }
@@ -1720,19 +1663,45 @@ print(json.dumps({
             .map(|d| top_w[0] * y_e0[d] + top_w[1] * y_e1[d])
             .collect();
 
+        let d_h_act = DeviceBuffer::<f32>::alloc(2 * 2 * inter).unwrap();
+        let d_y_tmp = DeviceBuffer::<f32>::alloc(2 * hidden).unwrap();
+        let moe_ws = Qwen4MoeWorkspace {
+            h_act: d_h_act.as_ptr().cast_mut(),
+            y_tmp: d_y_tmp.as_ptr().cast_mut(),
+            sh_gate: std::ptr::null_mut(),
+            sh_up: std::ptr::null_mut(),
+            sh_scale: std::ptr::null_mut(),
+            staging_base: std::ptr::null_mut(),
+            staging_stride: 0,
+            all_slab_sizes: std::ptr::null(),
+            effective_ptrs: std::ptr::null_mut(),
+            host_base: 0,
+            host_end: 0,
+            num_experts: 2,
+            x_q8: std::ptr::null_mut(),
+            h_q8: std::ptr::null_mut(),
+            unpack_scratch: std::ptr::null_mut(),
+            unpack_stride: 0,
+            router_logits: std::ptr::null_mut(),
+        };
         check_rt(
             unsafe {
-                qwen4_huff_q4_q5magsign_moe_fused(
+                qwen4_any_codec_moe_fused_ws(
                     d_x.as_ptr(),
                     d_te.as_ptr(),
                     d_tw.as_ptr(),
                     d_h_ptrs.as_ptr() as *const *const u8,
                     d_luts.as_ptr(),
                     std::ptr::null(),
+                    0,
                     std::ptr::null(),
+                    0,
                     std::ptr::null(),
+                    0,
                     std::ptr::null(),
                     d_yh.as_ptr() as *mut f32,
+                    moe_ws,
+                    0,
                     1,
                     hidden as i32,
                     inter as i32,
@@ -2434,17 +2403,19 @@ config = {{
         "vocab_size": vocab,
         "eos_token_id": 248044,
         "hc_count": 4,
-        "hc_low_rank": hc_lr,
+        "hc_lowrank": hc_lr,
         "linear_num_key_heads": nk,
         "linear_num_value_heads": nv,
         "linear_key_head_dim": gd,
         "num_attention_heads": nh,
         "num_key_value_heads": nkvh,
         "head_dim": hd,
-        "index_n_heads": idx_h,
-        "index_head_dim": idx_d,
-        "index_compress_ratio": 4,
-        "index_topk": 8,
+        "indexer_n_heads": idx_h,
+        "indexer_head_dim": idx_d,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 8,
+        "rope_theta": 10000000.0,
+        "rms_norm_eps": 1e-6,
         "layer_types": layer_types,
         "ple_layer_ids": [2],
         "ple_embed_dim": 512,
@@ -2599,24 +2570,8 @@ summary = pack_w4m(
     verify_sample=2,
     strict_norm_audit=False,
 )
-
-# Write 16-dim .w4cv (17 layers L12..=L28 x 16 emotions x hidden FP16)
-cv_data = rng.normal(0, 0.2, (17, 16, hidden)).astype(np.float16).tobytes()
-cv_names = json.dumps(["love","longing","happy","shy","excited","relaxed","aroused","aggrieved","worried","anxious","scared","sad","frustrated","sleepy","puzzled","angry"]).encode("utf-8")
-names_off = 128
-data_off = wf.align_up(names_off + len(cv_names), 4096)
-total_cv = data_off + len(cv_data)
-cv_hdr = wf.W4CvHeader(
-    hidden_size=hidden,
-    base_model_blake3=bytes.fromhex(summary["header_blake3"]),
-    names_offset=names_off, names_bytes=len(cv_names),
-    data_offset=data_off, data_bytes=len(cv_data),
-    total_file_bytes=total_cv,
-)
-with open(r"{}", "wb") as f:
-    f.write(cv_hdr.pack())
-    f.write(cv_names + b"\x00" * (data_off - names_off - len(cv_names)))
-    f.write(cv_data)
+with open(r"{}.blake3", "w", encoding="utf-8") as bf:
+    bf.write(summary["header_blake3"])
 
 # Write rank=37 .w4lora on lm_head.weight (LPFchan style!)
 rank = 37
@@ -2651,6 +2606,66 @@ print("OK")
             .unwrap();
         assert!(out.status.success(), "python pack_w4m failed: {}", String::from_utf8_lossy(&out.stderr));
 
+        let digest_hex = std::fs::read_to_string(format!("{}.blake3", cv_path.display())).unwrap();
+        let mut digest = [0u8; 32];
+        for i in 0..32 {
+            digest[i] = u8::from_str_radix(&digest_hex[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        let mut cv_seed = 0x55AAu64;
+        let cv_vecs: Vec<f32> = (0..17 * 16 * 128).map(|_| lcg(&mut cv_seed)).collect();
+        let cv_names: Vec<String> = crate::qwen4_runner::W4CV_ORDER
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let cv_cfgs: std::collections::BTreeMap<String, crate::arch7_seka::GcadAxisConfig> =
+            cv_names
+                .iter()
+                .map(|n| {
+                    (
+                        n.clone(),
+                        crate::arch7_seka::default_axis_gcad_config(
+                            n,
+                            crate::arch7_seka::DEFAULT_GCAD_MAX_ANGLE_RAD,
+                        ),
+                    )
+                })
+                .collect();
+        let cv_bytes = crate::arch7_seka::serialize_w4cv_v2_bytes(
+            &crate::arch7_seka::W4CvV2Bundle {
+                header: crate::arch7_seka::W4CvV2Header {
+                    magic: crate::w4m::W4CV_MAGIC,
+                    format_version: crate::arch7_seka::W4CV_V2_CONTAINER_VERSION,
+                    arch_id: crate::w4m::ARCH_ID_QWEN4_35B_A3B,
+                    flags: crate::arch7_seka::W4CV_FLAG_ANGULAR_ROTATION
+                        | crate::arch7_seka::W4CV_FLAG_GCAD_CROPPING
+                        | crate::arch7_seka::W4CV_FLAG_HAS_AXIS_META,
+                    layer_start: 12,
+                    layer_end_inclusive: 28,
+                    num_layers: 17,
+                    num_channels: 16,
+                    hidden_size: 128,
+                    dtype: crate::w4m::WeightCodec::Fp16 as u16,
+                    _pad0: 0,
+                    default_total_l1_cap: crate::w4m::DEFAULT_TOTAL_L1_CAP,
+                    base_model_blake3: digest,
+                    names_offset: 0,
+                    names_bytes: 0,
+                    data_offset: 0,
+                    data_bytes: 0,
+                    total_file_bytes: 0,
+                    cvec_schema_version: crate::arch7_seka::W4CV_V2_SCHEMA_VERSION,
+                    steering_mode: crate::arch7_seka::STEERING_MODE_ANGULAR_GCAD,
+                    meta_bytes: 0,
+                    max_angle_rad: crate::arch7_seka::DEFAULT_GCAD_MAX_ANGLE_RAD,
+                },
+                axis_names: cv_names,
+                vectors: cv_vecs,
+                axis_configs: cv_cfgs,
+            },
+        )
+        .unwrap();
+        std::fs::write(&cv_path, cv_bytes).unwrap();
+
         let mask_ja = TaskMaskTable::full_identity("ja", "speech_ja");
         let mask_act = TaskMaskTable::full_identity("ja", "act");
         let mask_sub = TaskMaskTable::full_identity("ja", "subtitle");
@@ -2658,11 +2673,15 @@ print("OK")
 
         let mut runner = crate::qwen4_runner::Qwen4GpuRunner::load_from_w4m(
             &w4m_path,
-            Some(&ple_path),
             &plan,
-            Some(&cv_path),
-            &[lora_path.as_path()],
-            64,
+            &crate::qwen4_runner::Qwen4LoadOptions {
+                ple_companion_path: Some(&ple_path),
+                cvec_path: Some(&cv_path),
+                lora_paths: &[lora_path.as_path()],
+                max_seq_len: 64,
+                initial_game: false,
+                with_vision: true,
+            },
         )
         .unwrap();
         assert!(runner.forward_tokens_graphed(&[1],"unknown",false,&[0.;16],&[0.;4]).is_err());
@@ -2798,6 +2817,31 @@ print("OK")
         lb_cfg.gdn_conv_elems = 6;
         lb_cfg.ple_hist_elems = 9;
         let mut brain = LivingBrain::new(lb_cfg, plan, emo.clone());
+        let mut vocab = serde_json::Map::new();
+        let mut bs: Vec<u8> = (b'!'..=b'~')
+            .chain(0xA1..=0xAC)
+            .chain(0xAE..=0xFF)
+            .collect();
+        let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+        let mut extra = 0u32;
+        for b in 0u8..=255u8 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + extra);
+                extra += 1;
+            }
+        }
+        for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+            let ch = char::from_u32(c).unwrap();
+            vocab.insert(ch.to_string(), serde_json::json!(b as u64));
+        }
+        brain.set_tokenizer(
+            Qwen4Tokenizer::from_tokenizer_json_value(&serde_json::json!({
+                "model": { "vocab": vocab, "merges": [] },
+                "added_tokens": []
+            }))
+            .unwrap(),
+        );
         runner.reset_state().unwrap();
         brain.attach_gpu_runner(runner);
         brain.attach_vram_guard(

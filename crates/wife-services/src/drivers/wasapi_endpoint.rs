@@ -495,10 +495,14 @@ pub fn enumerate_endpoints(direction: EndpointDirection) -> Vec<AudioEndpointInf
     let winmm = enumerate_winmm_names(direction);
     let _guard = match ComGuard::init() {
         Ok(g) => g,
-        Err(_) => return fallback_winmm_endpoints(direction, &winmm),
+        Err(e) => {
+            tracing::error!("WASAPI COM initialization failed during endpoint enumeration: {e}");
+            return Vec::new();
+        }
     };
     let Some(enumerator) = (unsafe { create_enumerator() }) else {
-        return fallback_winmm_endpoints(direction, &winmm);
+        tracing::error!("WASAPI IMMDeviceEnumerator creation failed during endpoint enumeration");
+        return Vec::new();
     };
 
     let flow: i32 = match direction {
@@ -524,7 +528,8 @@ pub fn enumerate_endpoints(direction: EndpointDirection) -> Vec<AudioEndpointInf
             std::mem::transmute(*enumerator.vtable().add(3));
         let mut coll_ptr: *mut c_void = std::ptr::null_mut();
         if enum_fn(enumerator.0, flow, DEVICE_STATE_ACTIVE, &mut coll_ptr) < 0 || coll_ptr.is_null() {
-            return fallback_winmm_endpoints(direction, &winmm);
+            tracing::error!("WASAPI EnumAudioEndpoints failed for {:?}", direction);
+            return Vec::new();
         }
         let coll = ComPtr(coll_ptr);
         let get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
@@ -533,7 +538,8 @@ pub fn enumerate_endpoints(direction: EndpointDirection) -> Vec<AudioEndpointInf
             std::mem::transmute(*coll.vtable().add(4));
         let mut count = 0u32;
         if get_count(coll.0, &mut count) < 0 {
-            return fallback_winmm_endpoints(direction, &winmm);
+            tracing::error!("WASAPI IMMDeviceCollection::GetCount failed for {:?}", direction);
+            return Vec::new();
         }
         for i in 0..count {
             let mut dev_ptr: *mut c_void = std::ptr::null_mut();
@@ -560,25 +566,6 @@ pub fn enumerate_endpoints(direction: EndpointDirection) -> Vec<AudioEndpointInf
     }
     result.sort_by(|a, b| (!a.is_default).cmp(&!b.is_default).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     result
-}
-
-fn fallback_winmm_endpoints(direction: EndpointDirection, winmm: &[(u32, String)]) -> Vec<AudioEndpointInfo> {
-    let prefix = match direction {
-        EndpointDirection::Output => "waveout",
-        EndpointDirection::Input => "wavein",
-    };
-    winmm
-        .iter()
-        .enumerate()
-        .map(|(i, (id, name))| AudioEndpointInfo {
-            id: format!("{prefix}:{id}"),
-            name: name.clone(),
-            direction,
-            is_default: i == 0,
-            form_factor: None,
-            wave_device_id: Some(*id),
-        })
-        .collect()
 }
 
 /// Reads the live system volume of a Windows render endpoint (matched by Core Audio ID, normalized
@@ -932,7 +919,7 @@ pub enum EndpointMatchKind {
     ExactId,
     NormalizedName,
     DeviceFamilyProfileSwitch,
-    SystemDefaultFallback,
+    SystemDefault,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -956,22 +943,23 @@ fn device_family_key(name: &str) -> String {
 }
 
 /// Deterministic endpoint resolver supporting exact ID, normalized Bluetooth name,
-/// same-headset HFP/A2DP profile switch, and optional Windows default endpoint fallback.
-pub fn resolve_endpoint_with_fallback(
+/// same-headset HFP/A2DP profile switch (Physical Reality #2), and Windows default
+/// ONLY when no explicit device preference is configured (Physical Reality #3:
+/// never leak private audio to local speakers when a preferred headset disconnects).
+pub fn resolve_endpoint(
     endpoints: &[AudioEndpointInfo],
     preferred_id: Option<&str>,
     preferred_name: Option<&str>,
-    allow_default_fallback: bool,
 ) -> Option<ResolvedEndpoint> {
     if endpoints.is_empty() {
         return None;
     }
     let id_clean = preferred_id
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("waveout:") && s.parse::<u32>().is_err());
+        .filter(|s| !s.is_empty() && s.parse::<u32>().is_err());
     let name_clean = preferred_name
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("waveout:") && s.parse::<u32>().is_err());
+        .filter(|s| !s.is_empty() && s.parse::<u32>().is_err());
 
     if let Some(id) = id_clean {
         if let Some(ep) = endpoints.iter().find(|ep| ep.id.eq_ignore_ascii_case(id)) {
@@ -1017,26 +1005,25 @@ pub fn resolve_endpoint_with_fallback(
 
     let has_explicit_preference = preferred_id.map(str::trim).is_some_and(|s| !s.is_empty())
         || preferred_name.map(str::trim).is_some_and(|s| !s.is_empty());
-    if !has_explicit_preference || allow_default_fallback {
+    if !has_explicit_preference {
         let chosen = endpoints
             .iter()
             .find(|ep| ep.is_default)
             .unwrap_or(&endpoints[0]);
         return Some(ResolvedEndpoint {
             endpoint: chosen.clone(),
-            match_kind: EndpointMatchKind::SystemDefaultFallback,
+            match_kind: EndpointMatchKind::SystemDefault,
         });
     }
     None
 }
 
 /// Resolves a WinMM output device ID and its friendly name for hot-swap recovery, supporting
-/// exact Core Audio ID, normalized name, cached friendly-name Bluetooth A2DP <-> HFP profile
-/// switches, and optional Windows default fallback.
+/// exact Core Audio ID, normalized name, and cached friendly-name Bluetooth A2DP <-> HFP profile
+/// switches. Refuses to fall back to local speakers when an explicit selector is unavailable.
 pub fn resolve_wave_output_device_for_recovery_with_name(
     selector: Option<&str>,
     cached_friendly_name: Option<&str>,
-    allow_default_fallback: bool,
 ) -> anyhow::Result<(u32, Option<String>)> {
     let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok((u32::MAX, None));
@@ -1046,18 +1033,10 @@ pub fn resolve_wave_output_device_for_recovery_with_name(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(sel);
-    let resolved = resolve_endpoint_with_fallback(
-        &endpoints,
-        Some(sel),
-        Some(preferred_name),
-        allow_default_fallback,
-    );
+    let resolved = resolve_endpoint(&endpoints, Some(sel), Some(preferred_name));
     if let Some(res) = resolved {
         if let Some(wave_id) = res.endpoint.wave_device_id {
             return Ok((wave_id, Some(res.endpoint.name)));
-        }
-        if res.match_kind == EndpointMatchKind::SystemDefaultFallback {
-            return Ok((u32::MAX, Some(res.endpoint.name)));
         }
     }
     Err(AudioDeviceError::new(
@@ -1070,13 +1049,11 @@ pub fn resolve_wave_output_device_for_recovery_with_name(
 }
 
 /// Resolves a WinMM output device ID for hot-swap recovery, supporting normalized names and
-/// Bluetooth profile switches while honoring `allow_default_fallback`.
+/// Bluetooth profile switches without leaking to local speakers on disconnect.
 pub fn resolve_wave_output_device_for_recovery(
     selector: Option<&str>,
-    allow_default_fallback: bool,
 ) -> anyhow::Result<u32> {
-    resolve_wave_output_device_for_recovery_with_name(selector, None, allow_default_fallback)
-        .map(|(id, _)| id)
+    resolve_wave_output_device_for_recovery_with_name(selector, None).map(|(id, _)| id)
 }
 
 #[cfg(test)]
@@ -1273,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_endpoint_with_fallback_exact_normalized_hfp_and_default() {
+    fn test_resolve_endpoint_exact_normalized_hfp_and_no_speaker_leak() {
         let endpoints = vec![
             AudioEndpointInfo {
                 id: "{0.0.0.00000000}.{speakers-id}".into(),
@@ -1294,76 +1271,60 @@ mod tests {
         ];
 
         // 1. Exact ID match
-        let r1 = resolve_endpoint_with_fallback(
+        let r1 = resolve_endpoint(
             &endpoints,
             Some("{0.0.0.00000000}.{bt-headset-hfp}"),
             None,
-            false,
         )
         .unwrap();
         assert_eq!(r1.match_kind, EndpointMatchKind::ExactId);
         assert_eq!(r1.endpoint.wave_device_id, Some(1));
 
         // 2. Normalized name match ignores "2- " and " - Find My"
-        let r2 = resolve_endpoint_with_fallback(
+        let r2 = resolve_endpoint(
             &endpoints,
             Some("{old-id}"),
             Some("Headset (BT Headset Hands-Free)"),
-            false,
         )
         .unwrap();
         assert_eq!(r2.match_kind, EndpointMatchKind::NormalizedName);
         assert_eq!(r2.endpoint.id, "{0.0.0.00000000}.{bt-headset-hfp}");
 
         // 3. Bluetooth A2DP <-> HFP profile switch matches same headset family
-        let r3 = resolve_endpoint_with_fallback(
+        let r3 = resolve_endpoint(
             &endpoints,
             Some("{old-a2dp-id}"),
             Some("Headphones (BT Headset Stereo)"),
-            false,
         )
         .unwrap();
         assert_eq!(r3.match_kind, EndpointMatchKind::DeviceFamilyProfileSwitch);
         assert_eq!(r3.endpoint.id, "{0.0.0.00000000}.{bt-headset-hfp}");
 
-        // 4. Missing private headset stays None when allow_default_fallback is false
-        assert!(resolve_endpoint_with_fallback(
+        // 4. Missing private headset refuses to fall back to local speakers (Physical Reality #3)
+        assert!(resolve_endpoint(
             &endpoints,
             Some("{missing-id}"),
             Some("Headphones (Sony WH-1000XM5)"),
-            false,
         )
         .is_none());
 
-        // 5. Missing device falls back to Windows default when allow_default_fallback is true
-        let r5 = resolve_endpoint_with_fallback(
-            &endpoints,
-            Some("{missing-id}"),
-            Some("Headphones (Sony WH-1000XM5)"),
-            true,
-        )
-        .unwrap();
-        assert_eq!(r5.match_kind, EndpointMatchKind::SystemDefaultFallback);
+        // 5. No explicit preference selects current Windows default
+        let r5 = resolve_endpoint(&endpoints, None, None).unwrap();
+        assert_eq!(r5.match_kind, EndpointMatchKind::SystemDefault);
         assert!(r5.endpoint.is_default);
 
-        // 6. No preference selects current Windows default regardless of allow_default_fallback
-        let r6 = resolve_endpoint_with_fallback(&endpoints, None, None, false).unwrap();
-        assert_eq!(r6.match_kind, EndpointMatchKind::SystemDefaultFallback);
-        assert!(r6.endpoint.is_default);
-
-        // 7. GUID-only selector recovers across Bluetooth A2DP <-> HFP profile switch when cached
+        // 6. GUID-only selector recovers across Bluetooth A2DP <-> HFP profile switch when cached
         //    friendly name is preserved
-        let r7 = resolve_endpoint_with_fallback(
+        let r6 = resolve_endpoint(
             &endpoints,
             Some("{0.0.0.00000000}.{old-a2dp-guid}"),
             Some("Headphones (BT Headset Stereo)"),
-            false,
         )
         .unwrap();
-        assert_eq!(r7.match_kind, EndpointMatchKind::DeviceFamilyProfileSwitch);
-        assert_eq!(r7.endpoint.id, "{0.0.0.00000000}.{bt-headset-hfp}");
+        assert_eq!(r6.match_kind, EndpointMatchKind::DeviceFamilyProfileSwitch);
+        assert_eq!(r6.endpoint.id, "{0.0.0.00000000}.{bt-headset-hfp}");
 
-        // 8. Nested `(R)` parentheses never collide across unrelated vendors under family match
+        // 7. Nested `(R)` parentheses never collide across unrelated vendors under family match
         let nested_endpoints = vec![AudioEndpointInfo {
             id: "{0.0.0.00000000}.{nvidia-id}".into(),
             name: "Monitor (NVIDIA(R) Audio)".into(),
@@ -1374,11 +1335,10 @@ mod tests {
         }];
         assert_eq!(device_part("Speakers (Realtek(R) Audio)"), "realtek(r) audio");
         assert_eq!(device_part("Monitor (NVIDIA(R) Audio)"), "nvidia(r) audio");
-        assert!(resolve_endpoint_with_fallback(
+        assert!(resolve_endpoint(
             &nested_endpoints,
             Some("{old-realtek-guid}"),
             Some("Speakers (Realtek(R) Audio)"),
-            false,
         )
         .is_none());
     }

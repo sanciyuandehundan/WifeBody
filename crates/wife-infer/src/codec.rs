@@ -703,9 +703,6 @@ pub(crate) fn slab_layout(slab: &[u8], hidden: usize, inter: usize, lut_bytes: u
     }
     let h: ExpertSlabHeader = pod_read_unaligned(&slab[..64]);
     let codec = WeightCodec::from_u16(h.codec)?;
-    if codec.is_retired() {
-        bail!("unsupported retired expert codec {:?}", codec);
-    }
     let signed = codec == WeightCodec::HuffQ5MagSign;
     if h.gate_up_scales_off != 64 { bail!("invalid gate scales"); }
     for (rows, cols, sc, offsets, data, signs, words, end) in [
@@ -772,9 +769,6 @@ pub fn unpack_expert_slab_exact(
     let dn_sc = read_scales(hdr.down_scales_off as usize, dn_sc_n)?;
 
     let (gu_q, dn_q) = match codec {
-        WeightCodec::MarlinW4 | WeightCodec::MarlinW5 => {
-            bail!("unsupported retired expert codec {:?}", codec);
-        }
         WeightCodec::HuffQ3 => {
             let cb_off = (hdr.codebook_id as usize) * HUFF_LUT_SIZE;
             let lut = &codebooks_lut[cb_off..cb_off + HUFF_LUT_SIZE];
@@ -945,42 +939,15 @@ print(json.dumps(payload))
         let (_, h5_gu, _, _, _) = unpack_expert_slab_exact(&h5_slab, &luts, 128, 128).unwrap();
         assert_eq!(h5_gu, h5_q_py, "HuffQ5MagSign Python <-> Rust MUST be 0-bit identical");
 
-        // Retired Marlin codecs (20/21) keep reserved enum IDs but must fail with a clear error,
-        // even when section offsets are malformed or minimal.
-        for retired_id in [WeightCodec::MarlinW4 as u16, WeightCodec::MarlinW5 as u16] {
+        // Retired Marlin codec IDs (20/21) are removed from WeightCodec and fail closed.
+        for retired_id in [20u16, 21u16] {
             let mut retired_slab = h4_slab.clone();
             let mut hdr: ExpertSlabHeader = pod_read_unaligned(&retired_slab[..64]);
             hdr.codec = retired_id;
             retired_slab[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
-            let err = unpack_expert_slab_exact(&retired_slab, &luts, 128, 128)
-                .expect_err("retired Marlin codec must be rejected");
             assert!(
-                err.to_string().contains("retired"),
-                "unexpected error for retired codec {retired_id}: {err}"
-            );
-
-            let mut malformed = vec![0u8; 80];
-            let malformed_hdr = ExpertSlabHeader {
-                gate_up_scales_off: 0,
-                gate_up_tile_offs_off: 0,
-                gate_up_huff_off: 0,
-                gate_up_sign_off: 0,
-                down_scales_off: 0,
-                down_tile_offs_off: 0,
-                down_huff_off: 0,
-                down_sign_off: 0,
-                gate_up_words: 0,
-                down_words: 0,
-                codebook_id: 0,
-                codec: retired_id,
-                _reserved: [0; 5],
-            };
-            malformed[..64].copy_from_slice(bytemuck::bytes_of(&malformed_hdr));
-            let err2 = unpack_expert_slab_exact(&malformed, &luts, 128, 128)
-                .expect_err("malformed retired Marlin slab must still report retired error");
-            assert!(
-                err2.to_string().contains("retired"),
-                "unexpected error for malformed retired codec {retired_id}: {err2}"
+                unpack_expert_slab_exact(&retired_slab, &luts, 128, 128).is_err(),
+                "retired codec id {retired_id} must be rejected"
             );
         }
 

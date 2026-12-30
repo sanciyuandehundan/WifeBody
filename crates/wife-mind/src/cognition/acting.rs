@@ -70,8 +70,7 @@ pub fn system_prompt(her: &HerLocale<'_>, tools_catalog: &str) -> String {
 }
 
 pub fn who_she_is(base: &str, character: &Character) -> String {
-    let lang = character.her_lang();
-    let ctx = LocaleContext::new(lang, lang);
+    let ctx = LocaleContext::new(Lang::Ja);
     who_she_is_with_locale(base, character, &ctx.her())
 }
 
@@ -157,30 +156,34 @@ pub fn schema(declared: &[Value]) -> Value {
     json!({"type": "object", "anyOf": variants})
 }
 
-fn localized_tool_desc(her: &HerLocale<'_>, tool_name: &str, fallback: &str) -> String {
+fn localized_tool_desc(her: &HerLocale<'_>, tool_name: &str) -> anyhow::Result<String> {
     let key = match tool_name {
-        "calculate" => Some(PromptKey::ToolCalculate),
-        "look_up" => Some(PromptKey::ToolLookUp),
-        "weather" => Some(PromptKey::ToolWeather),
-        "note_plan" => Some(PromptKey::ToolNote),
-        "note_done" => Some(PromptKey::ToolNoteDone),
-        "tell_him" => Some(PromptKey::ToolTellHim),
-        "message_phone" => Some(PromptKey::ToolMessagePhone),
-        n if n.starts_with("pc_") => Some(PromptKey::ToolHisPc),
-        n if n.starts_with("her_pc_") || n == "show_her_window" => Some(PromptKey::ToolHerPc),
-        n if n.starts_with("her_box_") => Some(PromptKey::ToolHerSandbox),
-        n if n.starts_with("game_") => Some(PromptKey::ToolGame),
-        _ => None,
+        "calculate" => PromptKey::ToolCalculate,
+        "look_up" => PromptKey::ToolLookUp,
+        "bilibili_feed" => PromptKey::SandboxToolsBiliFeedDesc,
+        "bilibili_search" => PromptKey::SandboxToolsBiliSearchDesc,
+        "bilibili_watch" => PromptKey::SandboxToolsBiliWatchDesc,
+        "weather" => PromptKey::ToolWeather,
+        "note_plan" => PromptKey::ToolNote,
+        "note_done" => PromptKey::ToolNoteDone,
+        "tell_him" => PromptKey::ToolTellHim,
+        "message_phone" => PromptKey::ToolMessagePhone,
+        "interest" => PromptKey::SandboxToolsInterestDesc,
+        "presence" => PromptKey::SandboxToolsPresenceDesc,
+        n if n.starts_with("pc_") => PromptKey::ToolHisPc,
+        n if n.starts_with("her_pc_") || n == "show_her_window" => PromptKey::ToolHerPc,
+        n if n.starts_with("her_box_") => PromptKey::ToolHerSandbox,
+        n if n.starts_with("game_") => PromptKey::ToolGame,
+        _ => anyhow::bail!("tool '{tool_name}' has no registered i18n PromptKey"),
     };
-    key.map(|k| her.text(k).into_string())
-        .unwrap_or_else(|| fallback.to_string())
+    Ok(her.text(key).into_string())
 }
 
-pub fn tools_from(declared: &[Value]) -> Vec<Value> {
+pub fn tools_from(declared: &[Value]) -> anyhow::Result<Vec<Value>> {
     tools_from_locale(&wife_i18n::global().her(), declared)
 }
 
-pub fn tools_from_locale(her: &HerLocale<'_>, declared: &[Value]) -> Vec<Value> {
+pub fn tools_from_locale(her: &HerLocale<'_>, declared: &[Value]) -> anyhow::Result<Vec<Value>> {
     declared
         .iter()
         .map(|t| {
@@ -205,14 +208,13 @@ pub fn tools_from_locale(her: &HerLocale<'_>, declared: &[Value]) -> Vec<Value> 
                     param_map.insert(k.clone(), Value::String(type_str));
                 }
             }
-            let fallback = t.get("description").and_then(|v| v.as_str()).unwrap_or("");
-            let desc = localized_tool_desc(her, name, fallback);
-            json!({
+            let desc = localized_tool_desc(her, name)?;
+            Ok(json!({
                 "action": name,
                 "mutates": !t.get("reads").and_then(|v| v.as_bool()).unwrap_or(false),
                 "description": desc,
                 "args": Value::Object(param_map),
-            })
+            }))
         })
         .collect()
 }
@@ -281,7 +283,7 @@ pub fn calculator_messages_for_lang(
     trigger: &str,
     second: bool,
 ) -> Vec<(String, String)> {
-    let ctx = LocaleContext::new(his_lang, his_lang);
+    let ctx = LocaleContext::new(his_lang);
     calculator_messages_with_locale(&ctx, his_lang, trigger, second)
 }
 
@@ -461,13 +463,13 @@ mod plan_tests {
 
     #[test]
     fn ja_act_and_calc_prompts_have_zero_chinese_leak() {
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let ja_view = ctx.her();
         let zh_view = ctx.for_lang(Lang::Zh);
-        let tools = tools_from_locale(&ja_view, &[crate::sandbox::calculate_tool()]);
+        let tools = tools_from_locale(&ja_view, &[crate::sandbox::calculate_tool()]).unwrap();
         let catalog = format_tool_catalog(&ja_view, &tools);
         let sys = system_prompt(&ja_view, &catalog);
-        let zh_tools = tools_from_locale(&zh_view, &[crate::sandbox::calculate_tool()]);
+        let zh_tools = tools_from_locale(&zh_view, &[crate::sandbox::calculate_tool()]).unwrap();
         let zh_catalog = format_tool_catalog(&zh_view, &zh_tools);
         let zh_sys = system_prompt(&zh_view, &zh_catalog);
         assert_eq!(sys, ja_view.fmt_aux_act(&catalog).into_string());
@@ -477,6 +479,7 @@ mod plan_tests {
         let calc = calculator_messages_for_lang(Lang::Ja, "1+2", true);
         assert_eq!(calc[0].1, ja_view.text(PromptKey::AuxCalculatorCheck).into_string());
         assert_ne!(calc[0].1, zh_view.text(PromptKey::AuxCalculatorCheck).into_string());
+        assert!(tools_from_locale(&ja_view, &[json!({"name": "unknown_tool", "reads": true})]).is_err());
     }
 
     #[test]
@@ -506,7 +509,7 @@ mod plan_tests {
 
     #[test]
     fn calculator_few_shots_follow_his_lang_when_her_lang_differs() {
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let zh = ctx.for_lang(Lang::Zh);
         let ja = ctx.for_lang(Lang::Ja);
         let first = calculator_messages_with_locale(&ctx, Lang::Zh, "300*0.7", false);
@@ -535,8 +538,8 @@ mod plan_tests {
     #[test]
     fn act_prompt_prefers_a_fitting_tool_in_every_language() {
         for lang in [Lang::Zh, Lang::Ja, Lang::En] {
-            let ctx = LocaleContext::new(lang, lang);
-            let sys = system_prompt(&ctx.her(), "TOOL_CATALOG");
+            let ctx = LocaleContext::new(lang);
+            let sys = system_prompt(&ctx.for_lang(lang), "TOOL_CATALOG");
             assert!(sys.contains("TOOL_CATALOG") && sys.contains("null") && sys.contains("args"), "{lang:?}");
         }
     }

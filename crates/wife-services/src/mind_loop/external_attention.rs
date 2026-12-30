@@ -904,7 +904,7 @@ mod tests {
 
         let slots = world.snapshot_slots();
         let attn = ExternalAttention::new(Arc::clone(&world), None, None);
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let sub = SubconsciousSnapshot::default();
         let sel = attn.select(&AttentionSelectRequest {
             her: &ctx.her(),
@@ -951,7 +951,7 @@ mod tests {
         world.mark_third_person_present(60.0, 5980.0);
 
         let attn = ExternalAttention::new(Arc::clone(&world), None, None);
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let mut sub = SubconsciousSnapshot::default();
         sub.privacy_guarded = true;
         sub.attention_tension = 0.15;
@@ -1001,7 +1001,7 @@ mod tests {
         );
 
         let attn = ExternalAttention::new(Arc::clone(&world), None, None);
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let sub = SubconsciousSnapshot::default();
         let slots = world.snapshot_slots();
 

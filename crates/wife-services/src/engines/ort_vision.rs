@@ -445,7 +445,7 @@ impl Siglip2ImageEmbedder {
     /// Runs dual-tower SigLIP2 inference returning BOTH unit-normalized `image_embeds` AND
     /// zero-shot `semantic_tags` scored from `logits_per_image` (calibrated `text_embeds` cached
     /// after the first dual-tower call so steady-state CPU latency stays `< 100 ms`).
-    pub fn classify_frame(&self, frame: &RgbFrame) -> Result<Option<Siglip2GlanceOutput>> {
+    pub fn classify_frame(&self, frame: &RgbFrame) -> Result<Siglip2GlanceOutput> {
         if !self.is_available() {
             bail!(
                 "SigLIP2 vision model unavailable at {}",
@@ -469,7 +469,7 @@ impl Siglip2ImageEmbedder {
             let outputs = st.session.run_f32_outputs(&inputs, &["image_embeds"])?;
             let raw = outputs.into_iter().next().unwrap_or_default();
             if raw.is_empty() {
-                return Ok(None);
+                bail!("SigLIP2 vision tower returned empty image_embeds");
             }
             let img_emb = unit(&raw);
             let logits: Vec<f32> = bank
@@ -480,10 +480,10 @@ impl Siglip2ImageEmbedder {
                     bank.logit_scale * dot + bank.logit_bias
                 })
                 .collect();
-            return Ok(Some(Siglip2GlanceOutput {
+            return Ok(Siglip2GlanceOutput {
                 embedding: img_emb,
                 semantic_tags: self.build_tags(&logits),
-            }));
+            });
         }
 
         // Dual-tower pass: evaluate BOTH `pixel_values` AND `input_ids` -> `image_embeds`,
@@ -511,7 +511,7 @@ impl Siglip2ImageEmbedder {
             let raw_txt = it.next().unwrap_or_default();
             let raw_logits = it.next().unwrap_or_default();
             if raw_img.is_empty() {
-                return Ok(None);
+                bail!("SigLIP2 dual-tower pass returned empty image_embeds");
             }
             let img_emb = unit(&raw_img);
             let dim = img_emb.len();
@@ -533,13 +533,13 @@ impl Siglip2ImageEmbedder {
                 }
             }
             let tags = self.build_tags(&raw_logits);
-            return Ok(Some(Siglip2GlanceOutput {
+            return Ok(Siglip2GlanceOutput {
                 embedding: img_emb,
                 semantic_tags: tags,
-            }));
+            });
         }
 
-        // Vision-only fallback when no tokenizer/prompts manifest is configured.
+        // Vision-only mode when caller explicitly loaded raw ONNX without prompts.
         let inputs = [OrtInputTensor::SharedF32 {
             name: "pixel_values",
             data: Arc::new(nchw),
@@ -548,19 +548,19 @@ impl Siglip2ImageEmbedder {
         let outputs = st.session.run_f32_outputs(&inputs, &["image_embeds"])?;
         let raw = outputs.into_iter().next().unwrap_or_default();
         if raw.is_empty() {
-            return Ok(None);
+            bail!("SigLIP2 vision-only pass returned empty image_embeds");
         }
         let _ = &st.tokenizer;
-        Ok(Some(Siglip2GlanceOutput {
+        Ok(Siglip2GlanceOutput {
             embedding: unit(&raw),
             semantic_tags: Vec::new(),
-        }))
+        })
     }
 
     /// Extracts a unit-normalized SigLIP2 image embedding vector on CPU (in-process AVX2 SIMD, 0 VRAM).
-    /// Gracefully returns `Ok(None)` when the model file is not installed.
-    pub fn embed_frame(&self, frame: &RgbFrame) -> Result<Option<Vec<f32>>> {
-        Ok(self.classify_frame(frame)?.map(|out| out.embedding))
+    /// Fails closed with `Err(...)` when the model is unavailable or produces empty embeddings.
+    pub fn embed_frame(&self, frame: &RgbFrame) -> Result<Vec<f32>> {
+        Ok(self.classify_frame(frame)?.embedding)
     }
 }
 
@@ -1610,8 +1610,7 @@ impl MultimodalEmbedder for Siglip2ImageEmbedder {
     }
 
     fn embed_image_rgb(&self, frame: &RgbFrame) -> Result<Vec<f32>> {
-        self.embed_frame(frame)?
-            .ok_or_else(|| anyhow::anyhow!("SigLIP2 image embedding returned empty output"))
+        self.embed_frame(frame)
     }
 }
 

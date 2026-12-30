@@ -363,7 +363,7 @@ fn render_aux_with_ctx(ctx: AuxRenderCtx<'_>) -> Result<RenderResponse> {
                             .collect()
                     })
                     .unwrap_or_else(|| vec![sandbox::calculate_tool_for_locale(&her_view)]);
-                let tools = acting::tools_from_locale(&her_view, &declared);
+                let tools = acting::tools_from_locale(&her_view, &declared)?;
                 let catalog = acting::format_tool_catalog(&her_view, &tools);
                 let sys = acting::who_she_is_for_profile(
                     &acting::system_prompt(&her_view, &catalog),
@@ -610,7 +610,7 @@ fn render_with_ctx(
     let her_lang = match raw_her_lang {
         None => Lang::Ja,
         Some(raw) => {
-            if Lang::from_alias(raw) != Lang::Ja {
+            if Lang::try_from_alias(raw) != Some(Lang::Ja) {
                 anyhow::bail!(
                     "unsupported her_lang {raw:?}: only Japanese (\"ja\") companion characters are supported"
                 );
@@ -618,11 +618,11 @@ fn render_with_ctx(
             Lang::Ja
         }
     };
-    let his_lang = req
-        .his_lang
-        .as_deref()
-        .map(Lang::from_alias)
-        .unwrap_or(Lang::Zh);
+    let his_lang = match req.his_lang.as_deref() {
+        None => Lang::Zh,
+        Some(raw) => Lang::try_from_alias(raw)
+            .ok_or_else(|| anyhow::anyhow!("unsupported his_lang {raw:?}"))?,
+    };
 
     if let Some(aux_kind) = req.aux_kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return render_aux_with_ctx(AuxRenderCtx {
@@ -684,7 +684,7 @@ fn render_with_ctx(
     }
 
     let tier = ContextTier::from_n_ctx(req.context_per_slot);
-    let mut epoch = ContextEpochState::new(tier, her_lang, dt.format("%Y-%m-%d").to_string());
+    let mut epoch = ContextEpochState::new(tier, dt.format("%Y-%m-%d").to_string());
     if let Some(bridge) = &req.episodic_bridge {
         epoch.episodic_bridge = bridge.clone();
     }
@@ -1119,7 +1119,7 @@ mod tests {
                 .expect("voice in L5 beat schema");
             assert!(
                 p_t < p_b && p_b < p_s,
-                "ja Single L5 v59 body-first order mismatch:\n{l5}"
+                "ja Single L5 body-first order mismatch:\n{l5}"
             );
             assert!(
                 !default_template.contains("voice_kana"),
@@ -1416,7 +1416,7 @@ mod tests {
             }
         });
         let custom = json!({
-            "name": "custom_probe", "reads": true,
+            "name": "game_probe", "reads": true,
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}
         });
         let resp = render_with_ctx(
@@ -1433,7 +1433,21 @@ mod tests {
             .map(|v| &v["properties"]["args"]["properties"]["expression"])
             .expect("calculate variant");
         assert_eq!(expr["x-wire-format"], "arithmetic");
-        assert!(variants.iter().any(|v| v["properties"]["action"]["const"] == "custom_probe"));
+        assert!(variants.iter().any(|v| v["properties"]["action"]["const"] == "game_probe"));
+
+        // Unregistered tool without an i18n PromptKey fails closed.
+        let unregistered = json!({
+            "name": "custom_probe", "reads": true,
+            "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}
+        });
+        assert!(render_with_ctx(
+            &serde_json::from_value(json!({
+                "her_lang": "ja", "his_lang": "zh", "aux_kind": "act",
+                "aux_payload": {"tools": [unregistered], "request": fx("act_calc_req")}
+            }))?,
+            &ctx,
+        )
+        .is_err());
         Ok(())
     }
 
@@ -1461,13 +1475,13 @@ mod tests {
         let s_no_thought = check("silent", "quiet", r#"{"interpretation":"He wants quiet."}"#)?;
         assert!(!s_no_thought.valid, "silent missing inner_thought must fail");
         let s_with_voice = check("silent", "quiet", r#"{"interpretation":"He wants quiet.","inner_thought":"Let him rest.","voice":""}"#)?;
-        assert!(!s_with_voice.valid, "v59 silent beat must omit reply/voice");
+        assert!(!s_with_voice.valid, "silent beat must omit reply/voice");
         let s_valid = check("silent", "quiet", r#"{"interpretation":"He wants quiet.","inner_thought":"Let him rest."}"#)?;
-        assert!(s_valid.valid, "v59 silent beat without voice must pass: {:?}", s_valid.error);
+        assert!(s_valid.valid, "silent beat without voice must pass: {:?}", s_valid.error);
         let s_valid_motion = check("silent", "quiet", r#"{"interpretation":"He wants quiet.","inner_thought":"Lean closer quietly.","body":{"head":"leaning"}}"#)?;
-        assert!(s_valid_motion.valid, "v59 silent beat with independent motion must pass: {:?}", s_valid_motion.error);
+        assert!(s_valid_motion.valid, "silent beat with independent motion must pass: {:?}", s_valid_motion.error);
         let s_vocal_only_body = check("silent", "quiet", r#"{"interpretation":"He wants quiet.","inner_thought":"Stay quiet.","body":{"tone":"breathy"}}"#)?;
-        assert!(!s_vocal_only_body.valid, "v59 silent beat with vocal-only body must fail");
+        assert!(!s_vocal_only_body.valid, "silent beat with vocal-only body must fail");
 
         // 2. Single/Double/Continue carrying interpretation -> invalid.
         let single_interp = check("single", "hi", r#"{"interpretation":"He waved.","inner_thought":"Glad.","voice":"Hey."}"#)?;
@@ -1609,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn v59_tier2_vocal_contract_renders_and_validates_body_first_and_ja_voice_kana() -> Result<()> {
+    fn tier2_vocal_contract_renders_and_validates_body_first_and_ja_voice_kana() -> Result<()> {
         let ctx = wife_i18n::LocaleContext::default();
 
         // 1. JA Single beat: inner_thought -> body(breathy, mood, pace, whisper_tail) -> voice.
@@ -1627,7 +1641,7 @@ mod tests {
             json!(["inner_thought", "body", "voice", "voice_kana"])
         );
 
-        // 2. Legacy post-utterance body on Single beat must fail v59 validation.
+        // 2. Legacy post-utterance body on Single beat must fail contract validation.
         let legacy_order: RenderRequest = serde_json::from_value(json!({
             "her_lang": "ja",
             "his_lang": "zh",
@@ -1638,7 +1652,7 @@ mod tests {
         assert!(!render_with_ctx(&legacy_order, &ctx)?.validation.unwrap().valid);
 
         // 3. JA Route-B Single beat with body-first AND optional voice_kana.
-        let ja_single: RenderRequest = serde_json::from_value(fx_json("v59_ja_single_kana_req").clone())?;
+        let ja_single: RenderRequest = serde_json::from_value(fx_json("ja_single_kana_req").clone())?;
         let resp_ja = render_with_ctx(&ja_single, &ctx)?;
         assert!(resp_ja.validation.as_ref().unwrap().valid, "{:?}", resp_ja.validation);
         assert_eq!(
@@ -1648,7 +1662,7 @@ mod tests {
         assert_eq!(resp_ja.schema["properties"]["voice_kana"]["x-no-ascii-alpha"], json!(true));
 
         // 4. JA Route-B Double beat with voice_kana on both Beat 1 and follow_beat.
-        let ja_double: RenderRequest = serde_json::from_value(fx_json("v59_ja_double_kana_req").clone())?;
+        let ja_double: RenderRequest = serde_json::from_value(fx_json("ja_double_kana_req").clone())?;
         let resp_ja_d = render_with_ctx(&ja_double, &ctx)?;
         assert!(resp_ja_d.validation.as_ref().unwrap().valid, "{:?}", resp_ja_d.validation);
         assert_eq!(

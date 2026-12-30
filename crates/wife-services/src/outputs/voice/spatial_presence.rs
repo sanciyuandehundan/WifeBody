@@ -399,8 +399,9 @@ impl BodySpace {
                 contact: Some(cur.contact.clone()),
                 ..Default::default()
             };
-            let resolved = self.resolve(&cur, input);
-            cur = resolved.state();
+            if let Ok(resolved) = self.resolve(&cur, input) {
+                cur = resolved.state();
+            }
         }
         cur
     }
@@ -591,7 +592,7 @@ impl BodySpace {
         motion
     }
 
-    pub fn resolve(&self, current: &BodyState, mut input: BodyPlanInput) -> ResolvedBodyPlan {
+    pub fn resolve(&self, current: &BodyState, mut input: BodyPlanInput) -> anyhow::Result<ResolvedBodyPlan> {
         let mode = self.carrier(current, &input);
         input.doll_carrier = self.doll;
         input.user_height_cm = self.user_height;
@@ -628,7 +629,7 @@ impl BodySpace {
         input.hand_act = None;
         input.contact = None;
         input.head = Some("ear".into());
-        let mut body = resolve_body_plan(&input, Some(&clear));
+        let mut body = resolve_body_plan(&input, Some(&clear))?;
         body.head = "ear".into();
         body.hand = "none".into();
         body.contact = "none".into();
@@ -644,7 +645,7 @@ impl BodySpace {
         if requested_non_ear_head {
             body.push_adjustment(BodyAdjustment::AudioIntimateEarAlign);
         }
-        body
+        Ok(body)
     }
 }
 
@@ -783,8 +784,6 @@ pub enum BodyAdjustment {
     DollHeightRestrict,
     /// Hard line: doll carrier rejects autonomous walking away (far_seat/far_lie) or chasing (pursue=chase).
     DollFarOrChaseRestrict,
-    /// Hard line: invalid enum rejected.
-    InvalidEnumFallback,
 }
 
 impl BodyAdjustment {
@@ -798,7 +797,6 @@ impl BodyAdjustment {
             Self::DailyNoBodyStrip => "daily_no_body_strip",
             Self::DollHeightRestrict => "doll_height_restrict",
             Self::DollFarOrChaseRestrict => "doll_far_or_chase_restrict",
-            Self::InvalidEnumFallback => "invalid_enum_fallback",
         }
     }
 }
@@ -857,7 +855,41 @@ pub fn posture_summary_label(plan: &ResolvedBodyPlan) -> Option<String> {
 /// Faithful physical execution plan solver driven by `BodyCapabilityGate`:
 /// - Legality is enforced at the source by capability gating and atomic `protocol.rs` validation;
 /// - Rendering faithfully executes valid plans without silently swapping slots, inventing poses, or fabricating hand actions.
-pub fn resolve_body_plan(plan: &BodyPlanInput, current: Option<&BodyState>) -> ResolvedBodyPlan {
+pub fn resolve_body_plan(
+    plan: &BodyPlanInput,
+    current: Option<&BodyState>,
+) -> anyhow::Result<ResolvedBodyPlan> {
+    if let Some(h) = plan.head.as_deref() {
+        anyhow::ensure!(HEADS.contains(&h), "invalid body head enum: {h}");
+    }
+    if let Some(s) = plan.lr.as_deref() {
+        anyhow::ensure!(LRS.contains(&s), "invalid body lr enum: {s}");
+    }
+    if let Some(s) = plan.sector.as_deref() {
+        anyhow::ensure!(
+            s.is_empty() || is_valid_spot(s),
+            "invalid body sector enum: {s}"
+        );
+    }
+    if let Some(p) = plan.pursue.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        anyhow::ensure!(PURSUES.contains(&p), "invalid body pursue enum: {p}");
+    }
+    if let Some(h) = plan.hand.as_deref() {
+        anyhow::ensure!(HANDS.contains(&h), "invalid body hand enum: {h}");
+    }
+    if let Some(a) = plan.hand_act.as_deref() {
+        anyhow::ensure!(HAND_ACTS.contains(&a), "invalid body hand_act enum: {a}");
+    }
+    if let Some(c) = plan.contact.as_deref() {
+        anyhow::ensure!(CONTACTS.contains(&c), "invalid body contact enum: {c}");
+    }
+    if let Some(o) = plan.oral.as_deref() {
+        anyhow::ensure!(ORALS.contains(&o), "invalid body oral enum: {o}");
+    }
+    if let Some(t) = plan.tone.as_deref() {
+        anyhow::ensure!(TONES.contains(&t), "invalid body tone enum: {t}");
+    }
+
     let cur = current.cloned().unwrap_or_default();
     let mut adjustments: Vec<BodyAdjustment> = Vec::new();
     let mut record = |adj: BodyAdjustment| {
@@ -937,10 +969,8 @@ pub fn resolve_body_plan(plan: &BodyPlanInput, current: Option<&BodyState>) -> R
             record(BodyAdjustment::DollFarOrChaseRestrict);
         } else if doll_height_restricted && matches!(head.as_str(), "chest_hug" | "above") {
             record(BodyAdjustment::DollHeightRestrict);
-        } else if plan.daily_no_body {
-            record(BodyAdjustment::DailyNoBodyStrip);
         } else {
-            record(BodyAdjustment::InvalidEnumFallback);
+            record(BodyAdjustment::DailyNoBodyStrip);
         }
         head = if allowed_heads.contains(&cur.head.as_str()) {
             cur.head.clone()
@@ -961,11 +991,7 @@ pub fn resolve_body_plan(plan: &BodyPlanInput, current: Option<&BodyState>) -> R
         "none".to_string()
     } else {
         match plan.hand.as_deref() {
-            Some(h) if HANDS.contains(&h) => h.to_string(),
-            Some(_) => {
-                record(BodyAdjustment::InvalidEnumFallback);
-                "none".to_string()
-            }
+            Some(h) => h.to_string(),
             None if explicit_moving_away => "none".to_string(),
             None if HANDS.contains(&cur.hand.as_str()) => cur.hand.clone(),
             None => "none".to_string(),
@@ -984,7 +1010,7 @@ pub fn resolve_body_plan(plan: &BodyPlanInput, current: Option<&BodyState>) -> R
         match plan.hand_act.as_deref() {
             Some(a) if allowed_hand_acts.contains(&a) => a.to_string(),
             Some(_) => {
-                record(BodyAdjustment::InvalidEnumFallback);
+                record(BodyAdjustment::DailyNoBodyStrip);
                 "none".to_string()
             }
             None if !explicit_moving_away
@@ -1013,7 +1039,7 @@ pub fn resolve_body_plan(plan: &BodyPlanInput, current: Option<&BodyState>) -> R
                 "none".to_string()
             }
             Some(_) => {
-                record(BodyAdjustment::InvalidEnumFallback);
+                record(BodyAdjustment::DailyNoBodyStrip);
                 "none".to_string()
             }
             None if !explicit_moving_away
@@ -1036,7 +1062,7 @@ pub fn resolve_body_plan(plan: &BodyPlanInput, current: Option<&BodyState>) -> R
         match plan.oral.as_deref() {
             Some(o) if allowed_orals.contains(&o) => o.to_string(),
             Some(_) => {
-                record(BodyAdjustment::InvalidEnumFallback);
+                record(BodyAdjustment::DailyNoBodyStrip);
                 "none".to_string()
             }
             None if !explicit_moving_away
@@ -1087,7 +1113,7 @@ pub fn resolve_body_plan(plan: &BodyPlanInput, current: Option<&BodyState>) -> R
     }
 
     let adjusted = plan.adjusted || !adjustments.is_empty();
-    ResolvedBodyPlan {
+    Ok(ResolvedBodyPlan {
         head,
         lr,
         sector,
@@ -1104,7 +1130,7 @@ pub fn resolve_body_plan(plan: &BodyPlanInput, current: Option<&BodyState>) -> R
         heartbeat_bpm: heartbeat.then_some(plan.heartbeat_bpm).flatten(),
         heartbeat_seconds: heartbeat.then_some(plan.heartbeat_seconds).flatten(),
         pursue,
-    }
+    })
 }
 
 /// Natural Chinese relative-location summary matching `spatial_presence.py`.
@@ -1480,7 +1506,7 @@ impl Presence {
         };
     }
 
-    pub fn apply_plan(&mut self, plan: &BodyPlanInput, first: bool) -> MotionPlan {
+    pub fn apply_plan(&mut self, plan: &BodyPlanInput, first: bool) -> anyhow::Result<MotionPlan> {
         let owned_plan;
         let plan = if self.doll_carrier && !plan.doll_carrier {
             let mut p = plan.clone();
@@ -1491,7 +1517,7 @@ impl Presence {
             plan
         };
         let cur = self.body_position();
-        let body = resolve_body_plan(plan, Some(&cur));
+        let body = resolve_body_plan(plan, Some(&cur))?;
         let kiss = body
             .actions
             .iter()
@@ -1562,7 +1588,7 @@ impl Presence {
             doll_carrier: plan.doll_carrier,
         };
         self.hear(&motion, None, 0.0);
-        motion
+        Ok(motion)
     }
 }
 
@@ -2034,7 +2060,7 @@ pub fn render_scene(
             emotion: motion.emotion.as_deref().unwrap_or(""),
             sleep_mode: false,
         });
-        let raw = foley::stage_oral_action(
+        if let Some(raw) = foley::stage_oral_action(
             foley::StageOralInput {
                 sr,
                 kind: &motion.oral,
@@ -2043,26 +2069,33 @@ pub fn render_scene(
             },
             &mut rng,
             assets,
-        );
-        if !raw.is_empty() {
-            let dur = raw.len() as f64 / sr as f64;
-            clips.push(StagedClip {
-                at: move_s,
-                mono: raw.into_iter().map(|v| v * FOLEY_PEAK).collect(),
-                traj: ClipTrajectory::Static(goal),
-                size: 0.022,
-                level: foley_level_db(&motion.oral),
-                kind: motion.oral.clone(),
-            });
-            let rec = if matches!(
-                motion.oral.as_str(),
-                "puff" | "pant" | "ear_lick" | "ear_bite"
-            ) {
-                PUFF_RECOVERY
-            } else {
-                0.06
-            };
-            lead = lead.max(move_s + dur + rec);
+        ) {
+            if !raw.is_empty() {
+                let dur = raw.len() as f64 / sr as f64;
+                clips.push(StagedClip {
+                    at: move_s,
+                    mono: raw.into_iter().map(|v| v * FOLEY_PEAK).collect(),
+                    traj: ClipTrajectory::Static(goal),
+                    size: 0.022,
+                    level: foley_level_db(&motion.oral),
+                    kind: motion.oral.clone(),
+                });
+                let rec = if matches!(
+                    motion.oral.as_str(),
+                    "puff" | "pant" | "ear_lick" | "ear_bite"
+                ) {
+                    PUFF_RECOVERY
+                } else {
+                    0.06
+                };
+                lead = lead.max(move_s + dur + rec);
+            }
+        } else {
+            tracing::debug!(
+                "no oral foley asset staged for kind={} tier={:?}",
+                motion.oral,
+                tier
+            );
         }
     }
 
@@ -2917,7 +2950,7 @@ mod tests {
             contact: Some("chest_press".into()),
             ..Default::default()
         };
-        let resolved = resolve_body_plan(&plan, None);
+        let resolved = resolve_body_plan(&plan, None).unwrap();
         assert_eq!(resolved.head, "chest_hug");
         assert_eq!(resolved.oral, "kiss_lips");
         assert_eq!(resolved.contact, "chest_press");
@@ -2941,7 +2974,7 @@ mod tests {
             hand_act: Some("headpat".into()),
             ..Default::default()
         };
-        let resolved = resolve_body_plan(&stop_plan, Some(&current));
+        let resolved = resolve_body_plan(&stop_plan, Some(&current)).unwrap();
         assert_eq!(resolved.hand, "none");
         assert_eq!(resolved.hand_act, "none");
     }
@@ -2958,7 +2991,7 @@ mod tests {
             daily_no_body: true,
             ..Default::default()
         };
-        let daily = resolve_body_plan(&intimate, None);
+        let daily = resolve_body_plan(&intimate, None).unwrap();
         assert_eq!(daily.head, "beside");
         assert_eq!(daily.hand, "none");
         assert_eq!(daily.hand_act, "none");
@@ -2974,7 +3007,7 @@ mod tests {
             hand: Some("head_top".into()),
             ..Default::default()
         };
-        let reached = resolve_body_plan(&reach_plan, None);
+        let reached = resolve_body_plan(&reach_plan, None).unwrap();
         assert_eq!(reached.head, "far_seat");
         assert_eq!(reached.hand, "none");
         assert!(reached.adjusted);
@@ -2993,7 +3026,7 @@ mod tests {
         let motion = pres.apply_plan(
             &BodyPlanInput { head: Some("ear".into()), lr: Some("left".into()), ..Default::default() },
             true,
-        );
+        ).unwrap();
 
         assert_eq!(motion.head, "ear");
         assert_eq!(motion.side, "left");
@@ -3016,7 +3049,7 @@ mod tests {
             heartbeat_seconds: Some(0.4),
             ..Default::default()
         };
-        let motion_hb = pres.apply_plan(&plan_hb, true);
+        let motion_hb = pres.apply_plan(&plan_hb, true).unwrap();
         let (stereo_hb, track_hb) =
             render_scene(&SceneRenderRequest { mono: &mono, sr, motion: &motion_hb, voice_dir: None, normalize: true, ear_pressure: None }, &assets);
         assert_eq!(stereo_hb.len(), track_hb.frames);
@@ -3036,7 +3069,7 @@ mod tests {
             emotion: Some("aroused".into()),
             ..Default::default()
         };
-        let motion_nsfw = pres.apply_plan(&plan_nsfw, true);
+        let motion_nsfw = pres.apply_plan(&plan_nsfw, true).unwrap();
         assert!(is_nsfw_ear_2cm(&motion_nsfw));
         let (stereo_nsfw, track_nsfw) =
             render_scene(&SceneRenderRequest { mono: &mono, sr, motion: &motion_nsfw, voice_dir: None, normalize: true, ear_pressure: None }, &assets);
@@ -3067,7 +3100,7 @@ mod tests {
             emotion: Some("aroused".into()),
             ..Default::default()
         };
-        let motion_bed = pres.apply_plan(&plan_bed, true);
+        let motion_bed = pres.apply_plan(&plan_bed, true).unwrap();
         let (stereo_bed, _) = render_scene(&SceneRenderRequest { mono: &mono, sr, motion: &motion_bed, voice_dir: None, normalize: true, ear_pressure: None }, &assets);
         assert!(stereo_bed
             .iter()
@@ -3091,7 +3124,7 @@ mod tests {
             ..Default::default()
         };
         let her = wife_i18n::global().her();
-        let r_hb = resolve_body_plan(&hb_plan, None);
+        let r_hb = resolve_body_plan(&hb_plan, None).unwrap();
         assert_eq!(
             posture_summary_label(&r_hb).as_deref(),
             Some(her.text(wife_i18n::PromptKey::SpatialDescChestHug).as_str())
@@ -3102,7 +3135,7 @@ mod tests {
             oral: Some("kiss_ear".into()),
             ..Default::default()
         };
-        let r_kiss = resolve_body_plan(&kiss_plan, None);
+        let r_kiss = resolve_body_plan(&kiss_plan, None).unwrap();
         assert_eq!(
             posture_summary_label(&r_kiss).as_deref(),
             Some(her.text(wife_i18n::PromptKey::SpatialDescEar).as_str())
@@ -3113,7 +3146,7 @@ mod tests {
             hand_act: Some("headpat".into()),
             ..Default::default()
         };
-        let _ = resolve_body_plan(&pat_plan, None);
+        let _ = resolve_body_plan(&pat_plan, None).unwrap();
 
         let rub_plan = BodyPlanInput {
             doll_carrier: true,
@@ -3122,7 +3155,7 @@ mod tests {
             contact: Some("skin_rub".into()),
             ..Default::default()
         };
-        let r_rub = resolve_body_plan(&rub_plan, None);
+        let r_rub = resolve_body_plan(&rub_plan, None).unwrap();
         assert_eq!(
             posture_summary_label(&r_rub).as_deref(),
             Some(her.text(wife_i18n::PromptKey::SpatialDescFrontClose).as_str())
@@ -3142,7 +3175,7 @@ mod tests {
             hand: Some("none".into()),
             ..Default::default()
         };
-        let r_stop = resolve_body_plan(&stop_plan, Some(&cur));
+        let r_stop = resolve_body_plan(&stop_plan, Some(&cur)).unwrap();
         assert_eq!(posture_summary_label(&r_stop), None);
     }
 
@@ -3164,7 +3197,7 @@ mod tests {
                 oral: Some("ear_lick".into()),
                 ..Default::default()
             },
-        );
+        ).unwrap();
         let st1 = s1.state();
         assert_eq!(st1.oral, "ear_lick");
         let fx: serde_json::Value =
@@ -3178,7 +3211,7 @@ mod tests {
         ));
         assert!(!loc_audio.contains(fx["loc_lick"].as_str().unwrap()));
 
-        let s2 = space.resolve(&st1, BodyPlanInput::default());
+        let s2 = space.resolve(&st1, BodyPlanInput::default()).unwrap();
         assert_eq!(s2.oral, "ear_lick");
         assert_eq!(s2.state().oral, "ear_lick");
 
@@ -3189,7 +3222,7 @@ mod tests {
                 oral: Some("none".into()),
                 ..Default::default()
             },
-        );
+        ).unwrap();
         assert_eq!(s3.state().oral, "none");
 
         // 2. One-shot oral ("kiss_ear") does NOT stick into BodyState
@@ -3199,7 +3232,7 @@ mod tests {
                 oral: Some("kiss_ear".into()),
                 ..Default::default()
             },
-        );
+        ).unwrap();
         assert_eq!(s_kiss.oral, "kiss_ear");
         assert_eq!(s_kiss.state().oral, "none");
 
@@ -3213,9 +3246,9 @@ mod tests {
                 hand_act: Some("headpat".into()),
                 ..Default::default()
             },
-        );
+        ).unwrap();
         assert_eq!(p1.state().hand_act, "headpat");
-        let p2 = space.resolve(&p1.state(), BodyPlanInput::default());
+        let p2 = space.resolve(&p1.state(), BodyPlanInput::default()).unwrap();
         assert_eq!(p2.state().hand_act, "headpat");
     }
 
@@ -3230,7 +3263,7 @@ mod tests {
                 ..Default::default()
             },
             true,
-        );
+        ).unwrap();
         assert_eq!(stay_m.pursue.as_deref(), Some("stay"));
         assert!(stay_m.hold);
         let voice: Vec<f64> = (0..12000).map(|i| ((i as f64) * 0.05).sin() * 0.12).collect();
@@ -3241,7 +3274,7 @@ mod tests {
         let toward_left = pres.apply_plan(&BodyPlanInput {
             head: Some("beside".into()), lr: Some("left".into()), pursue: Some("stay".into()),
             ..Default::default()
-        }, true);
+        }, true).unwrap();
         assert!(!toward_left.hold);
         assert_eq!(toward_left.side, "left");
 
@@ -3251,7 +3284,7 @@ mod tests {
                 ..Default::default()
             },
             true,
-        );
+        ).unwrap();
         assert_eq!(chase_m.pursue.as_deref(), Some("chase"));
         assert_eq!(chase_m.head, "beside");
         let (_pcm_chase, tr_chase) = render_scene(&SceneRenderRequest { mono: &voice, sr: 24000, motion: &chase_m, voice_dir: None, normalize: false, ear_pressure: None }, &assets);
@@ -3278,13 +3311,13 @@ mod tests {
         assert_eq!(plan.user_height_cm, 158.0);
         assert_eq!(plan.doll_height_cm, 145.0);
 
-        let res = resolve_body_plan(&plan, None);
+        let res = resolve_body_plan(&plan, None).unwrap();
         assert_eq!(res.head, "behind_close");
         assert_eq!(res.contact, "none");
         assert!(!res.actions.iter().any(|a| a == "heartbeat"));
         assert!(res.adjusted);
 
-        // `above` head position is rejected when sitting height gap >= 8cm (safe fallback); valid near actions execute faithfully.
+        // `above` head position is rejected when sitting height gap >= 8cm; valid near actions execute faithfully.
         let above_res = resolve_body_plan(
             &BodyPlanInput {
                 doll_carrier: true,
@@ -3294,7 +3327,7 @@ mod tests {
                 ..Default::default()
             },
             None,
-        );
+        ).unwrap();
         assert_eq!(above_res.head, "behind_close");
         assert_eq!(above_res.hand_act, "headpat");
         assert!(above_res.adjusted);
@@ -3309,7 +3342,7 @@ mod tests {
                 ..Default::default()
             },
             None,
-        );
+        ).unwrap();
         assert_eq!(hug_res.head, "front_close");
         assert_eq!(hug_res.hand, "waist");
         assert_eq!(hug_res.hand_act, "hug_tight");
@@ -3328,7 +3361,7 @@ mod tests {
                     ..Default::default()
             },
             None,
-        );
+        ).unwrap();
         assert_eq!(res.head, "chest_hug");
         assert_eq!(res.contact, "chest_press");
         assert_eq!(res.hand_act, "headpat");
@@ -3343,7 +3376,7 @@ mod tests {
                 ..Default::default()
             },
             None,
-        );
+        ).unwrap();
         assert_eq!(ear_res.head, "ear");
         assert_eq!(ear_res.tone, "whisper");
     }
@@ -3368,7 +3401,7 @@ mod tests {
                 ..Default::default()
             },
             None,
-        );
+        ).unwrap();
         assert_eq!(tall_res.head, "chest_hug");
         assert_eq!(tall_res.contact, "chest_press");
         assert!(tall_res.actions.iter().any(|a| a == "chest_press"));
@@ -3384,7 +3417,7 @@ mod tests {
                 ..Default::default()
             },
             true,
-        );
+        ).unwrap();
         assert_eq!(blocked.pursue, None);
         assert!(blocked.adjusted);
         assert!(blocked.doll_carrier);
@@ -3410,19 +3443,30 @@ mod tests {
             &BodyPlanInput {
                 doll_carrier: true,
                 head: Some("far_seat".into()),
-                sector: Some("invalid_spot".into()),
-                pursue: Some("leave".into()),
+                sector: Some("back_diag".into()),
+                pursue: Some("chase".into()),
                 ..Default::default()
             },
             Some(&cur_near),
-        );
+        ).unwrap();
         assert_eq!(res.head, "leaning");
         assert_eq!(res.pursue, None);
         assert_eq!(res.sector, "back_diag");
         assert_eq!(res.hand, "none");
         assert!(res.adjusted);
+        // Invalid pursue enum ("leave") is rejected fail-closed.
+        assert!(resolve_body_plan(
+            &BodyPlanInput {
+                doll_carrier: true,
+                pursue: Some("leave".into()),
+                ..Default::default()
+            },
+            Some(&cur_near),
+        )
+        .is_err());
 
-        // 2. Downgrade existing cur.head="far_seat" to "beside"; keep the 5 valid blank-space SECTORS, clear invalid spot.
+        // 2. Downgrade existing cur.head="far_seat" to "beside"; keep the 5 valid blank-space SECTORS;
+        //    invalid enum strings are rejected fail-closed.
         let cur_far = BodyState {
             head: "far_seat".into(),
             lr: "right".into(),
@@ -3441,12 +3485,12 @@ mod tests {
                     ..Default::default()
                 },
                 Some(&cur_far),
-            );
+            ).unwrap();
             assert_eq!(res_valid.head, "beside");
             assert_eq!(res_valid.sector, valid_spot, "doll_carrier must preserve valid spot {valid_spot}");
             assert!(res_valid.adjusted);
         }
-        let res_invalid_spot = resolve_body_plan(
+        assert!(resolve_body_plan(
             &BodyPlanInput {
                 doll_carrier: true,
                 head: Some("far_seat".into()),
@@ -3454,23 +3498,20 @@ mod tests {
                 ..Default::default()
             },
             Some(&cur_far),
-        );
-        assert_eq!(res_invalid_spot.head, "beside");
-        assert_eq!(res_invalid_spot.sector, "back_diag");
-        assert!(res_invalid_spot.adjusted);
+        ).is_err());
 
-        // 3. daily_no_body branch likewise blocks far_seat / leave and keeps a valid sector.
+        // 3. daily_no_body branch likewise blocks far_seat / chase and preserves valid sector.
         let res_daily = resolve_body_plan(
             &BodyPlanInput {
                 doll_carrier: true,
                 daily_no_body: true,
                 head: Some("far_seat".into()),
-                sector: Some("invalid_spot".into()),
-                pursue: Some("leave".into()),
+                sector: Some("back_diag".into()),
+                pursue: Some("chase".into()),
                 ..Default::default()
             },
             Some(&cur_far),
-        );
+        ).unwrap();
         assert_eq!(res_daily.head, "beside");
         assert_eq!(res_daily.pursue, None);
         assert_eq!(res_daily.sector, "back_diag");
@@ -3579,7 +3620,7 @@ mod tests {
                 ..Default::default()
             },
             true,
-        );
+        ).unwrap();
         assert_eq!(m_lie.head, "far_lie");
         let (pcm_lie, tr_lie) = render_scene(&SceneRenderRequest { mono: &voice, sr, motion: &m_lie, voice_dir: None, normalize: false, ear_pressure: None }, &assets);
         assert_eq!(pcm_lie.len(), tr_lie.frames);
@@ -3596,7 +3637,7 @@ mod tests {
                 ..Default::default()
             },
             true,
-        );
+        ).unwrap();
         assert_eq!(m_cup.head, "ear");
         assert_eq!(m_cup.hand_action, "cup_ear");
         let (pcm_cup, _tr_cup) = render_scene(&SceneRenderRequest { mono: &voice, sr, motion: &m_cup, voice_dir: None, normalize: false, ear_pressure: None }, &assets);
@@ -3619,7 +3660,7 @@ mod tests {
                 oral: "none".into(),
                 contact: "none".into(),
             }),
-        );
+        ).unwrap();
         assert_eq!(res_doll_far_lie.head, "beside");
         assert!(res_doll_far_lie.adjusted);
     }
@@ -3643,7 +3684,7 @@ mod tests {
             user_posture: Some("lying".into()),
             ..Default::default()
         };
-        let daily = space.resolve(&cur, physical.clone());
+        let daily = space.resolve(&cur, physical.clone()).unwrap();
         assert_eq!(daily.contact, "none");
         assert_eq!(daily.hand, "none");
         let fx: serde_json::Value =
@@ -3655,7 +3696,7 @@ mod tests {
             hand_act: Some("cup_ear".into()),
             ..physical.clone()
         };
-        let close = space.resolve(&cur, ear.clone());
+        let close = space.resolve(&cur, ear.clone()).unwrap();
         assert_eq!(
             (close.head.as_str(), close.oral.as_str(), close.hand_act.as_str()),
             ("ear", "ear_lick", "cup_ear")
@@ -3664,9 +3705,9 @@ mod tests {
         assert_eq!(close.tone, "aroused");
         assert!(!close.actions.contains(&"heartbeat".to_owned()));
         space.doll = true;
-        assert_eq!(space.resolve(&cur, physical.clone()).contact, "none");
+        assert_eq!(space.resolve(&cur, physical.clone()).unwrap().contact, "none");
         space.posture = Some("lying".into());
-        assert_eq!(space.resolve(&cur, physical).contact, "chest_press");
+        assert_eq!(space.resolve(&cur, physical).unwrap().contact, "chest_press");
     }
 
     #[test]
@@ -3739,7 +3780,7 @@ mod tests {
                     ..Default::default()
                 },
                 None,
-            );
+            ).unwrap();
             assert_eq!(res_daily.sector, sp, "daily_no_body doll_carrier must preserve {sp}");
         }
 
@@ -3762,7 +3803,7 @@ mod tests {
                 ..Default::default()
             },
             Some(&cur_lying),
-        );
+        ).unwrap();
         assert_eq!(unknown_posture.head, "lie_beside");
         assert_eq!(unknown_posture.contact, "none");
 
@@ -3776,7 +3817,7 @@ mod tests {
                 ..Default::default()
             },
             Some(&cur_lying),
-        );
+        ).unwrap();
         assert_eq!(sit_override.head, "lie_beside");
         assert_eq!(sit_override.contact, "none");
     }
@@ -3792,7 +3833,7 @@ mod tests {
                 ..Default::default()
             },
             None,
-        );
+        ).unwrap();
         assert_eq!(dk.head, "chest_hug");
         assert_eq!(dk.oral, "deep_kiss");
 
@@ -3805,7 +3846,7 @@ mod tests {
                 ..Default::default()
             },
             None,
-        );
+        ).unwrap();
         assert_eq!(dk_from_beside.head, "beside");
     }
 }

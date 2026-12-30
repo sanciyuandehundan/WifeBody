@@ -394,7 +394,16 @@ fn real_w4m_warm_prefill_and_decode() -> anyhow::Result<()> {
         .flat_map(std::env::split_paths).collect();
     let paths: Vec<_> = adapters.iter().map(|p| p.as_path()).collect();
     let mut runner = Qwen4GpuRunner::load_from_w4m(
-        Path::new(&w4m), Some(Path::new(&ple)), &plan, Some(Path::new(&cvec)), &paths, 131_072,
+        Path::new(&w4m),
+        &plan,
+        &wife_infer::Qwen4LoadOptions {
+            ple_companion_path: Some(Path::new(&ple)),
+            cvec_path: Some(Path::new(&cvec)),
+            lora_paths: &paths,
+            max_seq_len: 131_072,
+            initial_game: false,
+            with_vision: true,
+        },
     )?;
     let tokenizer = Qwen4Tokenizer::load(runner.tokenizer_config_json())?;
     let prompt = tokenizer.encode(&verification_fixture().prompt_text);
@@ -542,11 +551,15 @@ fn real_35b_rtx4070tis_golden_daily_and_game_verification() {
         let t_load = Instant::now();
         let mut runner = Qwen4GpuRunner::load_from_w4m(
             w4m_path,
-            Some(ple_path),
             &full_plan,
-            None,
-            &[],
-            4096,
+            &wife_infer::Qwen4LoadOptions {
+                ple_companion_path: Some(ple_path),
+                cvec_path: None,
+                lora_paths: &[],
+                max_seq_len: 4096,
+                initial_game: false,
+                with_vision: true,
+            },
         )
         .expect("load full-256e 35B runner for Golden failed");
         let load_s = t_load.elapsed().as_secs_f64();
@@ -639,11 +652,15 @@ fn real_35b_rtx4070tis_golden_daily_and_game_verification() {
     // Use full 131K context to verify on-demand 2 MiB VMM KV mapping stays <= 400 MiB initially!
     let mut runner = Qwen4GpuRunner::load_from_w4m(
         w4m_path,
-        Some(ple_path),
         &ja_plan,
-        Some(cvec_ja_path),
-        &[],
-        131_072,
+        &wife_infer::Qwen4LoadOptions {
+            ple_companion_path: Some(ple_path),
+            cvec_path: Some(cvec_ja_path),
+            lora_paths: &[],
+            max_seq_len: 131_072,
+            initial_game: false,
+            with_vision: true,
+        },
     )
     .expect("load Daily Mode 35B runner failed");
     let daily_load_s = t_daily_load.elapsed().as_secs_f64();
@@ -1009,15 +1026,9 @@ fn real_35b_rtx4070tis_golden_daily_and_game_verification() {
     }
     let game_dec_s = t_game_dec.elapsed().as_secs_f64();
     let game_dec_tps = 32.0 / game_dec_s;
-    let (dma_stats, timeouts) = runner.game_dma_stats();
     println!(
-        "[GAME DECODE] 32 tok in {:.1} ms ({game_dec_tps:.2} tok/s) | DMA batches={} slabs={} bytes={:.2} MiB wddm_flushes={} max_pending={} timeouts={timeouts}",
+        "[GAME DECODE] 32 tok in {:.1} ms ({game_dec_tps:.2} tok/s)",
         game_dec_s * 1000.0,
-        dma_stats.promote_batches,
-        dma_stats.promote_slabs,
-        dma_stats.dma_bytes as f64 / 1048576.0,
-        dma_stats.wddm_flushes,
-        dma_stats.max_pending,
     );
     let snap_gprof = runner.capture_snapshot().unwrap();
     let p_game = runner.profile_decode_step(g_tok, task).expect("game profile failed");
@@ -1028,7 +1039,6 @@ fn real_35b_rtx4070tis_golden_daily_and_game_verification() {
         p_game.embed_ms, p_game.ple_ms, p_game.hc_ms, p_game.gdn_ms, p_game.qsa_ms, p_game.moe_ms, p_game.lm_head_ms
     );
     runner.restore_snapshot(&snap_gprof).unwrap();
-    assert_eq!(timeouts, 0, "Game Mode DMA experienced {timeouts} timeouts!");
 
     // Hot-switch back to Daily Mode
     let t_sw_daily = Instant::now();
@@ -1092,10 +1102,8 @@ fn real_35b_rtx4070tis_golden_daily_and_game_verification() {
         let mismatch = left.iter().zip(right).position(|(a,b)| a.to_bits() != b.to_bits());
         assert!(mismatch.is_none(), "cold placement changed output {i}, column {mismatch:?}");
     }
-    let (copies, stalled) = runner.game_dma_stats();
-    assert_eq!(stalled, 0);
     assert_eq!(runner.vram_telemetry().unwrap().expert_vram_mapped_bytes, original);
-    println!("[COLD PARITY] exact={} transfers={} peak_pending={}", game.len(), copies.promote_batches, copies.max_pending);
+    println!("[COLD PARITY] exact={}", game.len());
     runner.set_game(false).unwrap();
     drop((daily, game));
 

@@ -165,126 +165,6 @@ pub const SECRET_CONFIG_KEYS: &[&str] = &[
     "llm_api_key",
 ];
 
-/// Retired legacy configuration keys pruned deterministically on `WifeConfig` load and save.
-///
-/// Includes retired R2T2 ASR keys and retired non-Japanese companion language switches
-/// (`her_lang` is strictly Japanese-only after `ZONOS3-Mini` blind-listen evaluation).
-pub const RETIRED_LEGACY_CONFIG_KEYS: &[&str] = &[
-    "asr_r2t2",
-    "asr_r2t2_enabled",
-    "asr_r2t2_model_path",
-    "r2t2_asr_enabled",
-    "r2t2_model_path",
-    "companion_language",
-    "companion_lang",
-    "her_lang",
-    "her_language",
-    "primary_companion_language",
-    "zh_companion_enabled",
-    "en_companion_enabled",
-    "enable_zh_companion",
-    "enable_en_companion",
-];
-
-/// Managed model manifest keys checked for stale or missing disk paths during config hygiene.
-const MANAGED_MANIFEST_PATH_KEYS: &[&str] = &[
-    "local_cognition_managed_manifest_path",
-    "visual_semantic_model_manifest_path",
-];
-
-/// Reason why a configured managed path failed hygiene validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StalePathReason {
-    MissingOnDisk,
-}
-
-/// Structured diagnostic for a stale or missing configured path (reported without silently
-/// overwriting the user's explicit selection with a random model).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StalePathDiagnostic {
-    pub key: String,
-    pub configured_value: String,
-    pub resolved_path: PathBuf,
-    pub reason: StalePathReason,
-}
-
-/// Structured report emitted by `sanitize_legacy_config_keys` and `WifeConfig::load_with_report`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ConfigHygieneReport {
-    pub removed_legacy_keys: Vec<String>,
-    pub stale_paths: Vec<StalePathDiagnostic>,
-}
-
-impl ConfigHygieneReport {
-    pub fn is_clean(&self) -> bool {
-        self.removed_legacy_keys.is_empty() && self.stale_paths.is_empty()
-    }
-
-    pub fn has_stale_local_cognition_manifest(&self) -> bool {
-        self.stale_paths
-            .iter()
-            .any(|d| d.key == "local_cognition_managed_manifest_path")
-    }
-}
-
-pub fn is_retired_legacy_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    RETIRED_LEGACY_CONFIG_KEYS.contains(&lower.as_str())
-}
-
-/// Deterministically removes retired legacy config keys from `values` and checks configured
-/// managed model manifest paths against `project_root`.
-///
-/// Stale or missing manifest paths (such as an obsolete `v44` manifest) are reported in
-/// `ConfigHygieneReport::stale_paths` WITHOUT silently mutating or replacing the user's selection.
-pub fn sanitize_legacy_config_keys(
-    values: &mut Map<String, Value>,
-    project_root: &Path,
-) -> ConfigHygieneReport {
-    let mut removed_legacy_keys: Vec<String> = values
-        .keys()
-        .filter(|k| is_retired_legacy_key(k))
-        .cloned()
-        .collect();
-    removed_legacy_keys.sort();
-    for key in &removed_legacy_keys {
-        values.remove(key);
-    }
-
-    let stale_paths = collect_stale_path_diagnostics(values, project_root);
-
-    ConfigHygieneReport {
-        removed_legacy_keys,
-        stale_paths,
-    }
-}
-
-fn collect_stale_path_diagnostics(
-    values: &Map<String, Value>,
-    project_root: &Path,
-) -> Vec<StalePathDiagnostic> {
-    let mut stale_paths = Vec::new();
-    for &key in MANAGED_MANIFEST_PATH_KEYS {
-        let Some(raw) = values.get(key).and_then(Value::as_str) else {
-            continue;
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let resolved = resolve_project_path(trimmed, project_root);
-        if !resolved.is_file() {
-            stale_paths.push(StalePathDiagnostic {
-                key: key.to_string(),
-                configured_value: trimmed.to_string(),
-                resolved_path: resolved,
-                reason: StalePathReason::MissingOnDisk,
-            });
-        }
-    }
-    stale_paths
-}
-
 /// Class B (hardware / OS / external path) configuration keys persisted in `wife_config.json`.
 /// Note: Windows auto-start itself is stored directly in `HKCU\...\Run` via `crate::autostart`.
 pub const CLASS_B_KEYS: &[&str] = &[
@@ -319,7 +199,7 @@ pub const CLASS_B_KEYS: &[&str] = &[
     "hotkey_toggle_recap",
     // External paths, ports & VRAM helper process
     "active_character_profile",
-    "local_cognition_managed_manifest_path",
+    "active_brain",
     "visual_semantic_model_manifest_path",
     "model_search_dirs",
     "her_world_server",
@@ -397,7 +277,7 @@ pub fn default_config_map() -> Map<String, Value> {
         ("hotkey_type_focus", json!("alt+space")),
         ("hotkey_toggle_recap", json!("alt+r")),
         ("active_character_profile", json!("data/characters/Wife/character_profile.json")),
-        ("local_cognition_managed_manifest_path", json!("")),
+        ("active_brain", json!("")),
         ("visual_semantic_model_manifest_path", json!("")),
         ("model_search_dirs", json!([])),
         ("her_world_server", json!("")),
@@ -671,54 +551,53 @@ pub struct WifeConfig {
 }
 
 impl WifeConfig {
-    pub fn load(project_root: &Path, config_override: Option<&Path>) -> Self {
-        let (cfg, _report) = Self::load_with_report(project_root, config_override);
-        cfg
-    }
-
-    /// Loads `wife_config.json`, applies deterministic legacy-key hygiene via
-    /// `sanitize_legacy_config_keys`, and returns both the config and its structured hygiene report.
-    pub fn load_with_report(
-        project_root: &Path,
-        config_override: Option<&Path>,
-    ) -> (Self, ConfigHygieneReport) {
+    /// Loads `wife_config.json`. Creates clean defaults ONLY when the file does not yet exist;
+    /// fails closed on unreadable files, corrupt JSON, non-object JSON, or invalid `vram_mode`.
+    pub fn load(project_root: &Path, config_override: Option<&Path>) -> anyhow::Result<Self> {
         load_dotenv(project_root);
         let home = crate::home::AppHome::from_root(project_root);
         let data_dir = home.data_dir();
         let logs_dir = home.logs_dir();
-        let _ = std::fs::create_dir_all(&logs_dir);
-        let _ = std::fs::create_dir_all(home.config_dir());
+        std::fs::create_dir_all(&logs_dir)
+            .with_context(|| format!("failed creating logs dir {}", logs_dir.display()))?;
+        std::fs::create_dir_all(home.config_dir())
+            .with_context(|| format!("failed creating config dir {}", home.config_dir().display()))?;
         let config_file = config_override
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| home.config_file());
 
         let mut values = default_config_map();
-        if let Ok(bytes) = std::fs::read(&config_file) {
-            let text = String::from_utf8_lossy(&bytes);
-            let clean = text.strip_prefix(crate::text::BOM).unwrap_or(&text);
-            // Preserve unknown non-retired keys verbatim atop defaults; retired legacy keys are
-            // deterministically pruned immediately below.
-            if let Ok(Value::Object(loaded)) = serde_json::from_str::<Value>(clean) {
+        match std::fs::read(&config_file) {
+            Ok(bytes) => {
+                let text = String::from_utf8(bytes).with_context(|| {
+                    format!("config file is not valid UTF-8: {}", config_file.display())
+                })?;
+                let clean = text.strip_prefix(crate::text::BOM).unwrap_or(&text);
+                let parsed = serde_json::from_str::<Value>(clean).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}",
+                        wife_i18n::his().fmt_error_config_corrupt(
+                            &config_file.display().to_string(),
+                            &e.to_string(),
+                        )
+                    )
+                })?;
+                let Value::Object(loaded) = parsed else {
+                    anyhow::bail!(
+                        "{}",
+                        wife_i18n::his()
+                            .fmt_error_config_not_object(&config_file.display().to_string())
+                    );
+                };
                 for (k, v) in portable_settings(&loaded, project_root) {
                     values.insert(k, v);
                 }
             }
-        }
-
-        let report = sanitize_legacy_config_keys(&mut values, project_root);
-        if !report.removed_legacy_keys.is_empty() {
-            tracing::info!(
-                removed_keys = ?report.removed_legacy_keys,
-                "pruned retired legacy keys from wife_config"
-            );
-        }
-        for stale in &report.stale_paths {
-            tracing::warn!(
-                key = %stale.key,
-                configured = %stale.configured_value,
-                resolved = %stale.resolved_path.display(),
-                "configured managed manifest path does not exist on disk"
-            );
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed reading config {}", config_file.display()));
+            }
         }
 
         let cfg = Self {
@@ -728,22 +607,8 @@ impl WifeConfig {
             config_file,
             values,
         };
-        (cfg, report)
-    }
-
-    /// Computes a read-only hygiene report for the currently loaded configuration values.
-    pub fn hygiene_report(&self) -> ConfigHygieneReport {
-        let mut removed_legacy_keys: Vec<String> = self
-            .values
-            .keys()
-            .filter(|k| is_retired_legacy_key(k))
-            .cloned()
-            .collect();
-        removed_legacy_keys.sort();
-        ConfigHygieneReport {
-            removed_legacy_keys,
-            stale_paths: collect_stale_path_diagnostics(&self.values, &self.project_root),
-        }
+        let _ = cfg.vram_mode()?;
+        Ok(cfg)
     }
 
     pub fn get_bool(&self, key: &str, default: bool) -> bool {
@@ -774,13 +639,18 @@ impl WifeConfig {
         self.values.insert("ui_language".into(), json!(lang.code()));
     }
 
-    /// VRAM mode: `"auto"` (default), `"full"` (max VRAM), or `"low"` (game coexistence).
-    /// Unrecognized values fall back to `"auto"`.
-    pub fn vram_mode(&self) -> &'static str {
-        match self.get_str("vram_mode").trim().to_ascii_lowercase().as_str() {
-            "low" => "low",
-            "full" => "full",
-            _ => "auto",
+    /// VRAM mode: strictly `"auto"`, `"full"`, or `"low"`; fails closed on invalid values.
+    pub fn vram_mode(&self) -> anyhow::Result<&'static str> {
+        let raw = self.get_str("vram_mode");
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok("low"),
+            "full" => Ok("full"),
+            "auto" => Ok("auto"),
+            other => anyhow::bail!(
+                "invalid vram_mode {:?} in {} (expected \"auto\", \"full\", or \"low\")",
+                other,
+                self.config_file.display()
+            ),
         }
     }
 
@@ -908,7 +778,7 @@ impl WifeConfig {
                 );
             };
             for (k, v) in obj {
-                if !is_secret_key(k) && !is_retired_legacy_key(k) {
+                if !is_secret_key(k) {
                     let next_val = self.values.get(k).cloned().unwrap_or_else(|| v.clone());
                     sanitized.insert(k.clone(), next_val);
                 }
@@ -1003,7 +873,7 @@ mod tests {
     fn test_save_config_strips_secrets_and_guards_corrupt_json() {
         let dir = temp_dir("save");
         let cfg_path = dir.join("config").join("wife_config.json");
-        let mut cfg = WifeConfig::load(&dir, None);
+        let mut cfg = WifeConfig::load(&dir, None).unwrap();
         assert_eq!(cfg.config_file, cfg_path);
         assert_eq!(cfg.logs_dir, dir.join("logs"));
         assert!(cfg.logs_dir.is_dir());
@@ -1018,9 +888,10 @@ mod tests {
         assert!(!saved_text.contains("secret-2"));
         assert!(saved_text.contains("\"tts_output_volume_percent\": 80"));
 
-        // Corrupt JSON is not overwritten
+        // Corrupt JSON fails closed on both load and save, and is not overwritten.
         for invalid in ["{ broken json", "[]", "null"] {
             std::fs::write(&cfg_path, invalid).unwrap();
+            assert!(WifeConfig::load(&dir, Some(&cfg_path)).is_err());
             assert!(cfg.save().is_err());
             assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), invalid);
         }
@@ -1050,7 +921,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut cfg = WifeConfig::load(&dir, Some(&cfg_path));
+        let mut cfg = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
         assert_eq!(cfg.get_str("hotkey_toggle_window"), "rctrl");
         assert!(cfg.get_bool("auto_wake", false));
         assert!(cfg.get_bool("spotlight_pinned", false));
@@ -1083,7 +954,7 @@ mod tests {
     fn test_e4b_audio_frontend_defaults_and_override() {
         let dir = temp_dir("e4b_defaults");
         let cfg_path = dir.join("config").join("wife_config.json");
-        let cfg = WifeConfig::load(&dir, Some(&cfg_path));
+        let cfg = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
         assert!(cfg.get_bool("e4b_audio_frontend", false));
         assert_eq!(cfg.get_u64("e4b_audio_threads", 0), 8);
         assert!(cfg.get_bool("e4b_mic_tone", false));
@@ -1101,7 +972,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let loaded = WifeConfig::load(&dir, Some(&cfg_path));
+        let loaded = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
         assert!(!loaded.get_bool("e4b_audio_frontend", true));
         assert_eq!(loaded.get_u64("e4b_audio_threads", 8), 6);
         assert!(loaded.get_bool("e4b_mic_tone", false));
@@ -1154,7 +1025,7 @@ mod tests {
         std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
         std::fs::write(&profile_path, r#"{"name":"Sakura","doll_height_cm":154.0}"#).unwrap();
 
-        let mut cfg = WifeConfig::load(&dir, Some(&cfg_path));
+        let mut cfg = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
         assert_eq!(cfg.configured_user_height_cm(), None);
         assert_eq!(cfg.configured_doll_height_cm(None), None);
         assert_eq!(cfg.user_height_cm(), DEFAULT_USER_HEIGHT_CM);
@@ -1212,7 +1083,7 @@ mod tests {
         let cfg_path = dir.join("config").join("wife_config.json");
         assert!(!cfg_path.exists());
 
-        let mut cfg = WifeConfig::load(&dir, Some(&cfg_path));
+        let mut cfg = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
         assert!(!cfg.get_bool("doll_carrier", true));
         assert!(!cfg.get_bool("her_sandbox_enabled", true));
         cfg.values.insert("her_sandbox_enabled".into(), json!(true));
@@ -1224,7 +1095,7 @@ mod tests {
             .insert("cloud_permissions".into(), json!({"redact": false}));
         cfg.save().unwrap();
 
-        let mut reloaded = WifeConfig::load(&dir, Some(&cfg_path));
+        let mut reloaded = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
         assert!(reloaded.get_bool("her_sandbox_enabled", false));
         assert!(!reloaded.get_bool("mic_recordings_enabled", true));
         assert!(reloaded.get_bool("doll_carrier", false));
@@ -1233,13 +1104,13 @@ mod tests {
         assert_eq!(reloaded.values.get("cloud_permissions"), Some(&json!({"redact": false})));
         reloaded.values.insert("her_sandbox_enabled".into(), json!(false));
         reloaded.save().unwrap();
-        assert!(!WifeConfig::load(&dir, Some(&cfg_path)).get_bool("her_sandbox_enabled", true));
+        assert!(!WifeConfig::load(&dir, Some(&cfg_path)).unwrap().get_bool("her_sandbox_enabled", true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_vram_mode_default_and_explicit() {
+    fn test_vram_mode_default_explicit_and_rejects_invalid() {
         assert!(CLASS_B_KEYS.contains(&"vram_mode"));
         assert_eq!(default_config_map().get("vram_mode"), Some(&json!("auto")));
 
@@ -1247,15 +1118,25 @@ mod tests {
         let cfg_path = dir.join("config").join("wife_config.json");
         std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
 
-        // Default mode is auto.
-        let fresh = WifeConfig::load(&dir, Some(&cfg_path));
-        assert_eq!(fresh.vram_mode(), "auto");
+        // Default mode is auto when file does not exist yet.
+        let fresh = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
+        assert_eq!(fresh.vram_mode().unwrap(), "auto");
 
-        // Explicit values take effect; unknown values fall back to auto.
-        for (raw, expected) in [("low", "low"), ("full", "full"), ("auto", "auto"), ("bogus", "auto")] {
+        // Explicit valid values take effect.
+        for (raw, expected) in [("low", "low"), ("full", "full"), ("auto", "auto")] {
             std::fs::write(&cfg_path, format!(r#"{{"vram_mode": "{raw}"}}"#)).unwrap();
-            assert_eq!(WifeConfig::load(&dir, Some(&cfg_path)).vram_mode(), expected);
+            assert_eq!(
+                WifeConfig::load(&dir, Some(&cfg_path))
+                    .unwrap()
+                    .vram_mode()
+                    .unwrap(),
+                expected
+            );
         }
+
+        // Invalid values fail closed.
+        std::fs::write(&cfg_path, r#"{"vram_mode": "bogus"}"#).unwrap();
+        assert!(WifeConfig::load(&dir, Some(&cfg_path)).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1264,7 +1145,7 @@ mod tests {
     fn test_privacy_mode_follows_cloud_permissions_only() {
         let dir = temp_dir("privacy_mode");
         let cfg_path = dir.join("config").join("wife_config.json");
-        let mut cfg = WifeConfig::load(&dir, Some(&cfg_path));
+        let mut cfg = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
 
         // Non-full_cloud: no redaction.
         assert_eq!(cfg.privacy_mode(), PrivacyMode::NoPrivacy);
@@ -1290,101 +1171,9 @@ mod tests {
         std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
         std::fs::write(&cfg_path, r#"{"some_unknown_key": 7, "auto_wake": true}"#).unwrap();
 
-        let loaded = WifeConfig::load(&dir, Some(&cfg_path));
+        let loaded = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
         assert_eq!(loaded.values.get("some_unknown_key"), Some(&json!(7)));
         assert!(loaded.get_bool("auto_wake", false));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_sanitize_legacy_config_keys_prunes_retired_and_flags_stale_manifest() {
-        let dir = temp_dir("config_hygiene");
-        let cfg_path = dir.join("config").join("wife_config.json");
-        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-
-        let obsolete_manifest = "models/brains/v44_obsolete/manifest.json";
-        std::fs::write(
-            &cfg_path,
-            serde_json::to_string_pretty(&json!({
-                "asr_r2t2": true,
-                "asr_r2t2_model_path": "models/asr/r2t2.onnx",
-                "zh_companion_enabled": true,
-                "en_companion_enabled": true,
-                "companion_language": "zh",
-                "local_cognition_managed_manifest_path": obsolete_manifest,
-                "auto_wake": true,
-                "custom_user_extension_key": "keep"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let (cfg, report) = WifeConfig::load_with_report(&dir, Some(&cfg_path));
-        assert!(!report.is_clean());
-        assert_eq!(
-            report.removed_legacy_keys,
-            vec![
-                "asr_r2t2".to_string(),
-                "asr_r2t2_model_path".to_string(),
-                "companion_language".to_string(),
-                "en_companion_enabled".to_string(),
-                "zh_companion_enabled".to_string(),
-            ]
-        );
-        // Retired keys are pruned from loaded values, while custom & valid keys survive.
-        assert!(!cfg.values.contains_key("asr_r2t2"));
-        assert!(!cfg.values.contains_key("zh_companion_enabled"));
-        assert!(!cfg.values.contains_key("en_companion_enabled"));
-        assert!(!cfg.values.contains_key("companion_language"));
-        assert_eq!(cfg.values.get("custom_user_extension_key"), Some(&json!("keep")));
-        assert!(cfg.get_bool("auto_wake", false));
-
-        // Stale v44 manifest is flagged cleanly WITHOUT silently overwriting user choice.
-        assert!(report.has_stale_local_cognition_manifest());
-        assert_eq!(report.stale_paths.len(), 1);
-        assert_eq!(
-            report.stale_paths[0].key,
-            "local_cognition_managed_manifest_path"
-        );
-        assert_eq!(report.stale_paths[0].configured_value, obsolete_manifest);
-        assert_eq!(report.stale_paths[0].reason, StalePathReason::MissingOnDisk);
-        assert_eq!(
-            cfg.get_str("local_cognition_managed_manifest_path"),
-            obsolete_manifest
-        );
-
-        // Saving persists cleaned config with retired keys removed from disk too.
-        cfg.save().unwrap();
-        let on_disk: Value =
-            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        let disk_obj = on_disk.as_object().unwrap();
-        assert!(!disk_obj.contains_key("asr_r2t2"));
-        assert!(!disk_obj.contains_key("zh_companion_enabled"));
-        assert_eq!(
-            disk_obj.get("local_cognition_managed_manifest_path"),
-            Some(&json!(obsolete_manifest))
-        );
-
-        // A directory at the manifest path must STILL be flagged as stale (not a regular file).
-        let dir_as_manifest = dir.join("models/brains/v44_dir_only");
-        std::fs::create_dir_all(&dir_as_manifest).unwrap();
-        let mut dir_cfg_values = cfg.values.clone();
-        dir_cfg_values.insert(
-            "local_cognition_managed_manifest_path".into(),
-            json!("models/brains/v44_dir_only"),
-        );
-        let dir_report = sanitize_legacy_config_keys(&mut dir_cfg_values, &dir);
-        assert!(dir_report.has_stale_local_cognition_manifest());
-
-        // Once the manifest file exists on disk, hygiene report becomes clean.
-        let real_manifest = dir.join(obsolete_manifest);
-        std::fs::create_dir_all(real_manifest.parent().unwrap()).unwrap();
-        std::fs::write(&real_manifest, "{}").unwrap();
-        let (reloaded, clean_report) = WifeConfig::load_with_report(&dir, Some(&cfg_path));
-        assert!(clean_report.is_clean());
-        assert!(!clean_report.has_stale_local_cognition_manifest());
-        assert!(reloaded.hygiene_report().is_clean());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

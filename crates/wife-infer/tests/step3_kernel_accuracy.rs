@@ -257,7 +257,6 @@ fn test_hc_combine_norm_q8_and_router_warp_top8() {
     let x: Vec<f32> = (0..d).map(|_| lcg(&mut s)).collect();
     let gw_f32: Vec<f32> = (0..ne * d).map(|_| 0.1 * lcg(&mut s)).collect();
     let gw_f16: Vec<u16> = gw_f32.iter().map(|&v| f32_to_f16(v)).collect();
-    let bias_f16: Vec<u16> = (0..ne).map(|_| f32_to_f16(0.2 * lcg(&mut s))).collect();
     let mask = [0xFFFF_FFFF_FFFF_FFFFu64, 0xAAAA_5555_FFFF_0000u64, 0x0F0F_F0F0_1234_5678u64, 0xFFFF_0000_0000_FFFFu64];
 
     let mut probs = vec![f32::NEG_INFINITY; ne];
@@ -265,7 +264,7 @@ fn test_hc_combine_norm_q8_and_router_warp_top8() {
         if (mask[e / 64] >> (e % 64)) & 1 != 0 {
             let mut acc = 0.0f32;
             for k in 0..d { acc += f16_to_f32(gw_f16[e * d + k]) * x[k]; }
-            probs[e] = acc + f16_to_f32(bias_f16[e]);
+            probs[e] = acc;
         }
     }
     let max_l = probs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -288,7 +287,6 @@ fn test_hc_combine_norm_q8_and_router_warp_top8() {
     let dx = DeviceBuffer::from_slice(&x).unwrap();
     let dgw = DeviceBuffer::from_slice(&gw_f16).unwrap();
     let dmask = DeviceBuffer::from_slice(&mask).unwrap();
-    let dbias = DeviceBuffer::from_slice(&bias_f16).unwrap();
     let dsp = DeviceBuffer::from_slice(&[Qwen4StepParams { m_tokens: 1, task_mask_idx: 0, ..Default::default() }]).unwrap();
     let dlogits = DeviceBuffer::<f32>::alloc(ne).unwrap();
     let ddone = DeviceBuffer::from_slice(&[0i32]).unwrap();
@@ -296,7 +294,7 @@ fn test_hc_combine_norm_q8_and_router_warp_top8() {
     let dw = DeviceBuffer::<f32>::alloc(top_k).unwrap();
     check_rt(unsafe {
         qwen4_router_step_top8_ws(
-            dx.as_ptr(), dgw.as_ptr(), dmask.as_ptr(), dbias.as_ptr(), dsp.as_ptr(),
+            dx.as_ptr(), dgw.as_ptr(), dmask.as_ptr(), dsp.as_ptr(),
             dlogits.as_ptr() as *mut f32, ddone.as_ptr() as *mut i32, 0, 1, dids.as_ptr() as *mut i32, dw.as_ptr() as *mut f32,
             1, d as i32, ne as i32, top_k as i32, stream.raw()
         )

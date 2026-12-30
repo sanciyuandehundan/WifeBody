@@ -42,39 +42,6 @@ pub struct Qwen4RestoreRange {
     pub count: usize,
 }
 
-/// Exact 64B cache-line aligned device-host shared doorbell matching `Qwen4MissDoorbellEntry`.
-#[repr(C, align(64))]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Qwen4MissDoorbellEntry {
-    pub seq_no: u32,
-    pub layer: u32,
-    pub promote_count: u32,
-    pub tick: u32,
-    pub expert_ids: [i32; 8],
-    pub lru_slots: [i16; 8],
-}
-
-/// Exact 64B cache-line aligned Copy Engine completion flag matching `Qwen4DmaDoneEntry`.
-#[repr(C, align(64))]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Qwen4DmaDoneEntry {
-    pub done_seq: u32,
-    pub status: u32,
-    pub transferred: u32,
-    pub _pad: [u32; 13],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Qwen4GameCacheState {
-    pub table: *mut i16,
-    pub owners: *mut i16,
-    pub streak: *mut u8,
-    pub counters: *mut u32,
-    pub submitted: *mut u64,
-    pub timed_out: *mut u32,
-}
-
 /// Exact 256B fixed-address GPU parameter block matching `Qwen4StepParams`.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
@@ -140,12 +107,6 @@ impl Default for Qwen4StepParams {
     }
 }
 
-unsafe impl bytemuck::Zeroable for Qwen4MissDoorbellEntry {}
-unsafe impl bytemuck::Pod for Qwen4MissDoorbellEntry {}
-const _: () = assert!(std::mem::size_of::<Qwen4MissDoorbellEntry>() == 64);
-unsafe impl bytemuck::Zeroable for Qwen4DmaDoneEntry {}
-unsafe impl bytemuck::Pod for Qwen4DmaDoneEntry {}
-const _: () = assert!(std::mem::size_of::<Qwen4DmaDoneEntry>() == 64);
 unsafe impl bytemuck::Zeroable for Qwen4StepParams {}
 unsafe impl bytemuck::Pod for Qwen4StepParams {}
 const _: () = assert!(std::mem::size_of::<Qwen4StepParams>() == 256);
@@ -634,16 +595,6 @@ extern "C" {
         t: i32,
         hc: i32,
         d: i32,
-        stream: CudaStreamRaw,
-    ) -> i32;
-
-    pub fn qwen4_fuse_steer_vectors_f16(
-        table: *const u16,
-        scales: *const f32,
-        out_deltas: *mut f32,
-        num_layers: i32,
-        num_emotions: i32,
-        hidden: i32,
         stream: CudaStreamRaw,
     ) -> i32;
 
@@ -1251,24 +1202,6 @@ extern "C" {
         stream: CudaStreamRaw,
     ) -> i32;
 
-    pub fn qwen4_huff_q4_q5magsign_moe_fused(
-        x: *const f32,
-        top_experts: *const i32,
-        top_weights: *const f32,
-        slab_ptrs: *const *const u8,
-        codebooks_lut: *const u8,
-        sh_gate_w: *const f32,
-        sh_up_w: *const f32,
-        sh_down_w: *const f32,
-        sh_gate_inp: *const f32,
-        y_out: *mut f32,
-        t: i32,
-        hidden: i32,
-        inter: i32,
-        top_k: i32,
-        stream: CudaStreamRaw,
-    ) -> i32;
-
     pub fn qwen4_huff_decode_matrix_i8(
         huff_bytes: *const u8,
         sign_bytes: *const u8,
@@ -1290,24 +1223,6 @@ extern "C" {
         t: i32,
         in_dim: i32,
         out_dim: i32,
-        stream: CudaStreamRaw,
-    ) -> i32;
-
-    pub fn qwen4_any_codec_moe_fused(
-        x: *const f32,
-        top_experts: *const i32,
-        top_weights: *const f32,
-        slab_ptrs: *const *const u8,
-        codebooks_lut: *const u8,
-        sh_gate_w: *const f32,
-        sh_up_w: *const f32,
-        sh_down_w: *const f32,
-        sh_gate_inp: *const f32,
-        y_out: *mut f32,
-        t: i32,
-        hidden: i32,
-        inter: i32,
-        top_k: i32,
         stream: CudaStreamRaw,
     ) -> i32;
 
@@ -1406,18 +1321,6 @@ extern "C" {
         stream: CudaStreamRaw,
     ) -> i32;
 
-    pub fn qwen4_game_resolve_routes(
-        state: Qwen4GameCacheState,
-        request: *mut Qwen4MissDoorbellEntry,
-        done: *const Qwen4DmaDoneEntry,
-        ids: *const i32,
-        slots: *const *const u8,
-        original: *const *const u8,
-        resolved: *mut *const u8,
-        layer: i32, num_experts: i32, hot: i32, k_lru: i32, m: i32, top_k: i32,
-        timeout_ns: u64, stream: CudaStreamRaw,
-    ) -> i32;
-
     // DMA / Graph-capturable end-to-end 41-layer kernels
     pub fn qwen4_embed_broadcast_hc_step_f32(
         embed_table: *const f32,
@@ -1447,15 +1350,6 @@ extern "C" {
         t: i32,
         n_heads: i32,
         head_dim: i32,
-        stream: CudaStreamRaw,
-    ) -> i32;
-
-    pub fn qwen4_fuse_steer_step_f16(
-        table: *const u16,
-        sp: *const Qwen4StepParams,
-        out_deltas: *mut f32,
-        num_layers: i32,
-        hidden: i32,
         stream: CudaStreamRaw,
     ) -> i32;
 
@@ -1491,7 +1385,6 @@ extern "C" {
         hidden_states: *const f32,
         gate_weight: *const u16,
         all_task_masks: *const u64,
-        all_router_bias: *const u16,
         sp: *const Qwen4StepParams,
         router_logits_ws: *mut f32,
         done_cnt: *mut i32,
@@ -1840,7 +1733,6 @@ extern "C" {
         x: *const f32,
         gate_w_f16: *const u16,
         all_task_masks: *const u64,
-        all_router_bias: *const u16,
         step_params: *const c_void,
         logits_buf: *mut f32,
         layer_idx: i32,

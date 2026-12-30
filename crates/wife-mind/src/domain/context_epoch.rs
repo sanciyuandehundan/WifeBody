@@ -152,19 +152,18 @@ pub struct ContextEpochState {
     pub needs_full_snapshot: bool,
     pub last_capabilities_hash: u64,
     pub last_l3_hash: u64,
-    pub last_her_lang: Lang,
     pub last_day_key: String,
     pub last_bump_reason: Option<EpochBumpReason>,
 }
 
 impl Default for ContextEpochState {
     fn default() -> Self {
-        Self::new(ContextTier::Daily131K, Lang::Zh, String::new())
+        Self::new(ContextTier::Daily131K, String::new())
     }
 }
 
 impl ContextEpochState {
-    pub fn new(tier: ContextTier, her_lang: Lang, day_key: String) -> Self {
+    pub fn new(tier: ContextTier, day_key: String) -> Self {
         Self {
             epoch_id: 1,
             session: String::new(),
@@ -177,14 +176,13 @@ impl ContextEpochState {
             needs_full_snapshot: true,
             last_capabilities_hash: 0,
             last_l3_hash: 0,
-            last_her_lang: her_lang,
             last_day_key: day_key,
             last_bump_reason: None,
         }
     }
 
-    pub fn from_n_ctx(n_ctx: usize, her_lang: Lang, day_key: String) -> Self {
-        Self::new(ContextTier::from_n_ctx(n_ctx), her_lang, day_key)
+    pub fn from_n_ctx(n_ctx: usize, day_key: String) -> Self {
+        Self::new(ContextTier::from_n_ctx(n_ctx), day_key)
     }
 
     pub fn set_tier_for_n_ctx(&mut self, n_ctx: usize) {
@@ -389,10 +387,9 @@ impl ContextEpochState {
             return None;
         }
         let old_epoch_id = self.epoch_id;
-        let her_lang = self.last_her_lang;
         let mut next = self.clone();
         let reason = next.try_commit_epoch_bump(idle_now, current_tokens)?;
-        if next.commit_archive_to_db(db, &staged, old_epoch_id, her_lang.code()).is_ok() {
+        if next.commit_archive_to_db(db, &staged, old_epoch_id, Lang::Ja.code()).is_ok() {
             *self = next;
             Some(reason)
         } else {
@@ -443,22 +440,19 @@ impl ContextEpochState {
         Some(reason)
     }
 
-    /// Check the other three bump triggers:
+    /// Check external bump triggers:
     /// 1) Capability/carrier change (L2 changed)
-    /// 2) Long-term profile reflection update or day rollover (L3 changed)
-    /// 3) Character switch (`her_lang` changed)
+    /// 2) Long-term profile reflection update (L3 changed)
     pub fn check_external_bump(
         &mut self,
         capabilities_hash: u64,
         l3_hash: u64,
-        her_lang: Lang,
         day_key: &str,
     ) -> Option<EpochBumpReason> {
-        let first_init = self.last_capabilities_hash == 0 && self.last_l3_hash == 0 && self.turns.is_empty() && self.last_her_lang == her_lang;
+        let first_init = self.last_capabilities_hash == 0 && self.last_l3_hash == 0 && self.turns.is_empty();
         if first_init {
             self.last_capabilities_hash = capabilities_hash;
             self.last_l3_hash = l3_hash;
-            self.last_her_lang = her_lang;
             self.last_day_key = day_key.to_string();
             return None;
         }
@@ -469,9 +463,7 @@ impl ContextEpochState {
             self.last_day_key = day_key.to_string();
         }
 
-        let reason = if self.last_her_lang != her_lang {
-            Some(EpochBumpReason::CharacterSwitched)
-        } else if self.last_capabilities_hash != capabilities_hash {
+        let reason = if self.last_capabilities_hash != capabilities_hash {
             Some(EpochBumpReason::CapabilityChanged)
         } else if self.last_l3_hash != l3_hash {
             Some(EpochBumpReason::L3BackgroundChanged)
@@ -480,16 +472,9 @@ impl ContextEpochState {
         };
 
         if let Some(r) = reason {
-            let old_lang = self.last_her_lang;
             self.last_capabilities_hash = capabilities_hash;
             self.last_l3_hash = l3_hash;
-            self.last_her_lang = her_lang;
             self.last_day_key = day_key.to_string();
-            if old_lang != her_lang {
-                self.episodic_bridge.clear();
-                self.turns.clear();
-                self.pending_archive = None;
-            }
             self.perform_bump_reset(r);
         }
         reason
@@ -541,24 +526,22 @@ impl ContextEpochState {
         self.turns.push(turn);
     }
 
-    pub fn load_from_db(db: &Database, tier: ContextTier, her_lang: Lang, day_key: String) -> Self {
+    pub fn load_from_db(db: &Database, tier: ContextTier, day_key: String) -> anyhow::Result<Self> {
         let Some(val) = db.get_kv("context_epoch_state") else {
-            let mut s = Self::new(tier, her_lang, day_key);
-            if let Some(bridge) = db.latest_episodic_bridge(her_lang.code()) {
+            let mut s = Self::new(tier, day_key);
+            if let Some(bridge) = db.latest_episodic_bridge(Lang::Ja.code()) {
                 s.episodic_bridge = bridge;
             }
-            return s;
+            return Ok(s);
         };
-        serde_json::from_value::<Self>(val)
-            .map(|mut s| {
-                s.tier = tier;
-                // Sensor revisions are process-local. Never compare them across hub lifetimes.
-                s.emitted_slot_revisions = vec![0; SlotId::ALL.len()];
-                s.needs_full_snapshot = true;
-                s.try_commit_epoch_bump(true, 0);
-                s
-            })
-            .unwrap_or_else(|_| Self::new(tier, her_lang, day_key))
+        let mut s: Self = serde_json::from_value(val)
+            .map_err(|e| anyhow::anyhow!("corrupt context_epoch_state in DB: {e}"))?;
+        s.tier = tier;
+        // Sensor revisions are process-local. Never compare them across hub lifetimes.
+        s.emitted_slot_revisions = vec![0; SlotId::ALL.len()];
+        s.needs_full_snapshot = true;
+        s.try_commit_epoch_bump(true, 0);
+        Ok(s)
     }
 
     pub fn save_to_db(&self, db: &Database) {
@@ -629,7 +612,7 @@ mod tests {
 
     #[test]
     fn zero_amnesia_sliding_archive_and_instant_recall_reset() {
-        let mut st = ContextEpochState::new(ContextTier::Game32K, Lang::Zh, "2026-12-23".into());
+        let mut st = ContextEpochState::new(ContextTier::Game32K, "2026-12-23".into());
         assert_eq!(st.tier.soft_watermark(), 18_000);
         assert_eq!(st.tier.hard_watermark(), 24_000);
         assert_eq!(st.tier.keep_recent_budget(), 12_000);
@@ -687,9 +670,9 @@ mod tests {
         // Slid-out memory 101 is immediately recallable again in L5.
         assert_eq!(st.injected_memory_ids, HashSet::from([103, 104, 105, 106, 107]));
         assert_eq!(st.filter_uninjected_memory_ids(&[101, 102, 103]), vec![101, 102]);
-        st.check_external_bump(1, 2, Lang::Zh, "2026-12-23");
+        st.check_external_bump(1, 2, "2026-12-23");
         // Day rollover updates day key silently without spuriously invalidating KV cache.
-        assert_eq!(st.check_external_bump(1, 2, Lang::Zh, "2026-12-24"), None);
+        assert_eq!(st.check_external_bump(1, 2, "2026-12-24"), None);
         assert_eq!(st.last_day_key, "2026-12-24");
         assert_eq!(st.turns.len(), 5);
         assert_eq!(st.episodic_bridge, "early bridge summary");

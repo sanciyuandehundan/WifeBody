@@ -590,7 +590,7 @@ fn switching_role_clears_live_fields_and_rejects_old_bus_events() {
         st.spotlight.set_voice_partial("V1");
         st.spotlight.pinned = true;
         st.new_requirement_input = "Q1".into();
-        st.create_and_switch_character("SIMB", "B", fx("lang_zh"), "P2", "S2")
+        st.create_and_switch_character("SIMB", "B", "ja", "P2", "S2")
             .unwrap();
         assert_ne!(st.character.id, old);
     }

@@ -1505,13 +1505,12 @@ impl SpatiotemporalWorld {
             &prompt,
             spatiotemporal_comparison_schema(),
         )?;
-        Ok(self.finish_semantic_checkpoint(
+        self.finish_semantic_checkpoint(
             SenseDomain::Camera,
             &raw,
-            input.current_description,
             elapsed_anchor,
             input.at,
-        ))
+        )
     }
 
     /// Runs a low-frequency in-memory semantic checkpoint comparison for text-based domains
@@ -1530,13 +1529,12 @@ impl SpatiotemporalWorld {
             spatiotemporal_comparison_schema(),
             input.cancel,
         )?;
-        Ok(self.finish_semantic_checkpoint(
+        self.finish_semantic_checkpoint(
             input.domain,
             &raw,
-            input.current_summary,
             elapsed_anchor,
             input.at,
-        ))
+        )
     }
 
     /// Runs a low-frequency in-memory semantic checkpoint comparison for audio domains
@@ -1555,13 +1553,12 @@ impl SpatiotemporalWorld {
             &prompt,
             spatiotemporal_comparison_schema(),
         )?;
-        Ok(self.finish_semantic_checkpoint(
+        self.finish_semantic_checkpoint(
             input.domain,
             &raw,
-            input.current_summary,
             elapsed_anchor,
             input.at,
-        ))
+        )
     }
 
     fn prepare_semantic_checkpoint(
@@ -1591,26 +1588,24 @@ impl SpatiotemporalWorld {
         &self,
         domain: SenseDomain,
         raw: &str,
-        fallback_summary: &str,
         elapsed_anchor: f64,
         at: f64,
-    ) -> Option<SpatiotemporalObservation> {
-        let Some(parsed) = parse_semantic_comparison(raw) else {
-            let mut st = self.inner.write();
-            let spec = st.spec.clone();
-            st.semantic_rings
-                .entry(domain)
-                .or_default()
-                .push_anchor(at, fallback_summary.to_string(), &spec);
-            return None;
-        };
+    ) -> Result<Option<SpatiotemporalObservation>> {
+        let parsed = parse_semantic_comparison(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid spatiotemporal semantic comparison JSON for {:?}",
+                domain
+            )
+        })?;
         let mut st = self.inner.write();
         let spec = st.spec.clone();
-        let anchor_text = if parsed.anchor_summary.is_empty() {
-            fallback_summary.to_string()
-        } else {
-            parsed.anchor_summary.clone()
-        };
+        let anchor_text = parsed.anchor_summary.trim().to_string();
+        if anchor_text.is_empty() {
+            anyhow::bail!(
+                "spatiotemporal semantic comparison returned empty anchor_summary for {:?}",
+                domain
+            );
+        }
 
         if parsed.changed {
             st.active_observations
@@ -1634,10 +1629,10 @@ impl SpatiotemporalWorld {
                     expires_at: at + spec.observation_ttl_secs,
                 };
                 if register_observation(&mut st, obs.clone(), at) {
-                    return Some(obs);
+                    return Ok(Some(obs));
                 }
             }
-            return None;
+            return Ok(None);
         }
 
         st.semantic_rings
@@ -1664,10 +1659,10 @@ impl SpatiotemporalWorld {
                 expires_at: at + spec.observation_ttl_secs,
             };
             if register_observation(&mut st, obs.clone(), at) {
-                return Some(obs);
+                return Ok(Some(obs));
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -2630,7 +2625,7 @@ mod tests {
         assert_eq!(fired[0].kind, SpatiotemporalKind::AmbientDarkening);
         assert_eq!(fired[0].domain, SenseDomain::Camera);
         // Rendered through HerLocale (pure Japanese, zero hardcoded English).
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let rendered = fired[0].render_for_her(&ctx.her());
         assert!(!rendered.is_empty() && !rendered.contains("room dim"));
 

@@ -139,7 +139,6 @@ int qwen4_tc_router_top8(
     const float* x,
     const __half* gate_w_f16,
     const uint64_t* all_task_masks,
-    const __half* all_router_bias,
     const void* step_params,
     float* logits_buf,
     int layer_idx,

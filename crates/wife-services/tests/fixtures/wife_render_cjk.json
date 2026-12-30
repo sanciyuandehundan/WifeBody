@@ -496,14 +496,14 @@
     "user_text": "先别说话",
     "validate_target": "{\"interpretation\":\"他想安静一会儿，我先不打扰。\",\"inner_thought\":\"先陪他安静待着。\"}"
   },
-  "v59_ja_single_kana_req": {
+  "ja_single_kana_req": {
     "her_lang": "ja",
     "his_lang": "zh",
     "beat_mode": "single",
     "user_text": "いつ届く？",
     "validate_target": "{\"inner_thought\":\"日付と容量を読み間違えないようにかなを添えておこう。\",\"body\":{\"tone\":\"breathy\",\"mood\":\"warm\",\"pace\":\"slow\",\"whisper_tail\":true},\"voice\":\"十一月十八日に16GB届くよ。\",\"voice_kana\":\"じゅういちがつじゅうはちにちにじゅうろくぎがばいととどくよ。\"}"
   },
-  "v59_ja_double_kana_req": {
+  "ja_double_kana_req": {
     "her_lang": "ja",
     "his_lang": "zh",
     "beat_mode": "double",

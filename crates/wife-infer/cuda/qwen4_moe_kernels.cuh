@@ -236,27 +236,6 @@ int qwen4_shared_expert_add_ws(
     cudaStream_t stream
 );
 
-// Branchless register-level 128B SMEM LUT HuffQ4 (codec=30) & HuffQ5MagSign (codec=31)
-// MoE fused kernel with 16B uint4 trailing zero sentinel safety.
-// Produces BIT-EXACT identical dequantized integer values as CPU exact unpack.
-int qwen4_huff_q4_q5magsign_moe_fused(
-    const float* x,                   // [T, hidden]
-    const int32_t* top_experts,       // [T, top_k]
-    const float* top_weights,         // [T, top_k]
-    const uint8_t* const* slab_ptrs,  // [num_experts] pointer to each ExpertSlab
-    const uint8_t* codebooks_lut,     // [num_codebooks, 128]
-    const float* sh_gate_w,           // [inter, hidden] (nullable)
-    const float* sh_up_w,             // [inter, hidden] (nullable)
-    const float* sh_down_w,           // [hidden, inter] (nullable)
-    const float* sh_gate_inp,         // [hidden] (nullable)
-    float* y_out,                     // [T, hidden]
-    int t,
-    int hidden,
-    int inter,
-    int top_k,
-    cudaStream_t stream
-);
-
 // Helper: decode single Huffman slab matrix (HuffQ4 or HuffQ5MagSign) into int8 [rows, cols]
 // for direct 0-bit verification against CPU reference integer weights.
 int qwen4_huff_decode_matrix_i8(
@@ -290,44 +269,6 @@ int qwen4_lora_multi_add_f16(
     int t,
     int in_dim,
     int out_dim,
-    cudaStream_t stream
-);
-
-// ---------- Game-Mode Dual-Track Cold Expert DMA (Windows WDDM Stable) ----------
-// 64B cache-line aligned device-host shared doorbell & completion flag.
-struct alignas(64) Qwen4MissDoorbellEntry {
-    uint32_t seq_no;          // monotonic sequence written with release.sys after payload
-    uint32_t layer;           // trunk layer index 0..39
-    uint32_t promote_count;   // 0..=8 experts to DMA H2D into GPU LRU
-    uint32_t tick;            // monotonic LRU step tick
-    int32_t  expert_ids[8];   // global expert IDs (0..255)
-    int16_t  lru_slots[8];    // target dynamic GPU LRU slot (0..k_lru-1)
-};
-
-struct alignas(64) Qwen4DmaDoneEntry {
-    uint32_t done_seq;        // host release after the flushed copy stream has completed
-    uint32_t status;          // 0 = ok, 1 = error
-    uint32_t transferred;     // slabs transferred
-    uint32_t _pad[13];
-};
-
-// Codec-agnostic fused MoE kernel supporting HuffQ3(32), HuffQ4(30), HuffQ5MagSign(31)
-// in the same layer/model seamlessly.
-int qwen4_any_codec_moe_fused(
-    const float* x,
-    const int32_t* top_experts,
-    const float* top_weights,
-    const uint8_t* const* slab_ptrs,
-    const uint8_t* codebooks_lut,
-    const float* sh_gate_w,
-    const float* sh_up_w,
-    const float* sh_down_w,
-    const float* sh_gate_inp,
-    float* y_out,
-    int t,
-    int hidden,
-    int inter,
-    int top_k,
     cudaStream_t stream
 );
 
@@ -399,29 +340,6 @@ int qwen4_moe_reduce_daily_ws(
     int hidden,
     int top_k,
     cudaStream_t stream
-);
-
-// Only storage decisions are made here. The router and MoE kernels are
-// shared with Daily so cache state cannot change the reduction order.
-struct Qwen4GameCacheState {
-    int16_t* table;
-    int16_t* owners;
-    uint8_t* streak;
-    uint32_t* counters; // last use per slot, tick, sequence, timeout count, timed-out sequence
-    uint64_t* submitted;
-    uint32_t* timed_out;
-};
-
-int qwen4_game_resolve_routes(
-    Qwen4GameCacheState state,
-    Qwen4MissDoorbellEntry* request,
-    const Qwen4DmaDoneEntry* done,
-    const int32_t* ids,
-    const uint8_t* const* slots,
-    const uint8_t* const* original,
-    const uint8_t** resolved,
-    int layer, int num_experts, int hot, int k_lru, int m, int top_k,
-    uint64_t timeout_ns, cudaStream_t stream
 );
 
 // Fast multi-SM router logits (float4 + shared x) + FP16 variant.

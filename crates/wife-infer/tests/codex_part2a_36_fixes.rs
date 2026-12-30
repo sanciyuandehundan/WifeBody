@@ -22,7 +22,7 @@ use wife_infer::onnx_simd::{
 };
 use wife_infer::w4m::{
     ActiveUnionPlan, LayerMaskJson, TaskMaskFileJson, TaskMaskTable, W4mFile,
-    DEFAULT_NUM_EXPERTS, NUM_TOTAL_MOE_LAYERS, NUM_TRUNK_LAYERS,
+    NUM_TOTAL_MOE_LAYERS,
 };
 
 // -- Minimal Protobuf builder for deterministic ONNX regression models ------
@@ -562,7 +562,7 @@ fn h12_to_h18_m08_to_m17_l03_onnx_regressions() {
         assert!(load_onnx_bytes("h15_s", &m_short).is_err());
     }
 
-    // H16: Softmax opset 11 vs opset 13 omitted axis on [1,2,2] zeros.
+    // H16: Softmax rejects legacy opset < 13 fail-closed; opset 13 defaults axis=-1.
     {
         let m11 = build_onnx_model(
             11,
@@ -572,13 +572,13 @@ fn h12_to_h18_m08_to_m17_l03_onnx_regressions() {
             &[pb_node("Softmax", &["X"], &["Y"], &[])],
         );
         let s11 = load_onnx_bytes("h16_11", &m11).unwrap();
-        let o11 = s11
+        let err11 = s11
             .run_f32_outputs(
                 &[OnnxInput::F32 { name: "X", data: &[0.0; 4], shape: &[1, 2, 2] }],
                 &["Y"],
             )
-            .unwrap();
-        assert_eq!(o11[0], vec![0.25, 0.25, 0.25, 0.25]);
+            .unwrap_err();
+        assert!(format!("{err11:#}").contains("opset >= 13"));
 
         let m13 = build_onnx_model(
             13,
@@ -943,7 +943,7 @@ fn h12_to_h18_m08_to_m17_l03_onnx_regressions() {
 
 // -- H21-H22, M28: w4m.rs regressions ---------------------------------------
 
-fn make_mask(lang: &str, task: &str, bias: Option<Vec<Vec<f32>>>) -> anyhow::Result<TaskMaskTable> {
+fn make_mask(lang: &str, task: &str) -> anyhow::Result<TaskMaskTable> {
     let layers = (0..NUM_TOTAL_MOE_LAYERS)
         .map(|l| LayerMaskJson {
             layer: l,
@@ -957,35 +957,33 @@ fn make_mask(lang: &str, task: &str, bias: Option<Vec<Vec<f32>>>) -> anyhow::Res
         language: lang.to_string(),
         task_id: task.to_string(),
         layers,
-        router_bias: bias,
         ..Default::default()
     })
 }
 
 #[test]
 fn h21_h22_m28_w4m_regressions() {
-    // H21: router_bias 70000.0 overflows FP16 -> rejected with layer/expert context.
-    let mut bad_bias = vec![vec![0.0f32; DEFAULT_NUM_EXPERTS]; NUM_TRUNK_LAYERS];
-    bad_bias[5][7] = 70_000.0;
-    let err = make_mask("ja", "think_ja_in_zh", Some(bad_bias)).unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(msg.contains("layer 5") && msg.contains("expert 7"), "unexpected err: {msg}");
+    // H21: retired router_bias field in mask JSON is rejected fail-closed.
+    let bad_json = serde_json::json!({
+        "schema_version": 2,
+        "language": "ja",
+        "task_id": "think_ja_in_zh",
+        "layers": [],
+        "router_bias": [[0.0]]
+    });
+    assert!(serde_json::from_value::<TaskMaskFileJson>(bad_json).is_err());
 
-    // 40-row valid router_bias leaves layer 40 zeroed.
-    let ok_bias = vec![vec![0.5f32; DEFAULT_NUM_EXPERTS]; NUM_TRUNK_LAYERS];
-    let ok_t = make_mask("ja", "think_ja_in_zh", Some(ok_bias)).unwrap();
-    assert_eq!(ok_t.router_bias.as_ref().unwrap()[40][0], 0);
-
-    // H22: duplicate TaskId (with bias then without) rejected; mixed languages rejected.
-    let t_no_bias = make_mask("ja", "think_ja_in_zh", None).unwrap();
-    assert!(ActiveUnionPlan::build(&[ok_t.clone(), t_no_bias], None).is_err());
+    // H22: duplicate TaskId rejected; mixed languages across non-Listen tasks rejected.
+    let ok_t = make_mask("ja", "think_ja_in_zh").unwrap();
+    let dup_t = make_mask("ja", "think_ja_in_zh").unwrap();
+    assert!(ActiveUnionPlan::build(&[ok_t.clone(), dup_t], None).is_err());
 
     // Listen masks with his_lang ("zh") or "shared" are explicitly allowed alongside her_lang ("ja"),
     // while mixed languages across non-Listen (Think) tasks remain strictly rejected.
-    let t_listen_zh = make_mask("zh", "listen_his_zh", None).unwrap();
+    let t_listen_zh = make_mask("zh", "listen_his_zh").unwrap();
     assert!(ActiveUnionPlan::build(&[ok_t.clone(), t_listen_zh], None).is_ok());
 
-    let t_think_zh = make_mask("zh", "speech_zh", None).unwrap();
+    let t_think_zh = make_mask("zh", "speech_zh").unwrap();
     assert!(ActiveUnionPlan::build(&[ok_t, t_think_zh], None).is_err());
 
     // M28: truncated file coalesced read returns Err cleanly (no panic/underflow).

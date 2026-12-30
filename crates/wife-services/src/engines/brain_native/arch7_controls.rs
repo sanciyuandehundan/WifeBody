@@ -156,7 +156,7 @@ impl WifeBrainKernel {
         Ok(())
     }
 
-    /// Opt-in Arch-7 pass-through: install or clear a unified `.w4cv` v1/v2 bundle.
+    /// Opt-in Arch-7 pass-through: install or clear a unified `.w4cv v2` bundle.
     pub fn set_cvec_v2_bundle(&self, bundle: Option<&W4CvV2Bundle>) -> Result<(), String> {
         if let Some(b) = bundle {
             let expected = (b.header.num_layers as usize)

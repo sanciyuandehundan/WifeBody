@@ -219,7 +219,7 @@ pub trait BrainClient: Send + Sync {
     ) -> Result<(), String> {
         Ok(())
     }
-    /// Opt-in Arch-7: install or clear a unified `.w4cv` v1/v2 bundle (18-axis tangent-space angular steering).
+    /// Opt-in Arch-7: install or clear a unified `.w4cv v2` bundle (18-axis tangent-space angular steering).
     fn set_cvec_v2_bundle(
         &self,
         _bundle: Option<&wife_infer::arch7_seka::W4CvV2Bundle>,
@@ -249,10 +249,6 @@ pub trait BrainClient: Send + Sync {
     }
     /// Exact interruption rollback: retains only the prefix tokens actually played out to eliminate KV pollution from unspoken tails.
     fn commit_delivered_text(&self, _full_generated: &str, _delivered_prefix: &str) {}
-    /// Atomically hot-switches language (`zh <-> ja`), reordering the mask union, `.w4lora`, and `.w4cv`.
-    fn switch_language(&self, _lang: wife_i18n::Lang) -> Result<(), String> {
-        Ok(())
-    }
     /// Candidate mappings are estimates. Free memory comes from a live driver sample.
     fn tier_residency(&self) -> Option<wife_infer::vram_guard::TierResidency> {
         None
@@ -451,7 +447,7 @@ pub fn default_control_at(mind: &Mind, follow_up_ids: &[i64], now: f64) -> Contr
         tts_emotion = "languid".to_string();
     } else if stage > 0
         && somatic.afterglow >= 0.35
-        && matches!(tts_emotion.as_str(), "general" | "calm" | "soft" | "happy" | "neutral")
+        && matches!(tts_emotion.as_str(), "general" | "calm" | "soft" | "happy")
     {
         let shy = vals.get("shy").copied().unwrap_or(0.0);
         tts_emotion = if shy >= 0.25 { "shy" } else { "languid" }.to_string();

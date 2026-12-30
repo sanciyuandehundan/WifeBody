@@ -172,7 +172,7 @@ fn previous_recording_permission_cannot_override_a_disabled_desktop_gate() {
 #[test]
 fn desktop_tool_switches_reach_the_active_policy() {
     let dir = wife_core::TestWorkspace::new("desktop_tool_switches");
-    let mut cfg = wife_core::config::WifeConfig::load(&dir.path(), None);
+    let mut cfg = wife_core::config::WifeConfig::load(&dir.path(), None).unwrap();
     for key in [
         "her_pc",
         "his_pc_control",
@@ -183,7 +183,7 @@ fn desktop_tool_switches_reach_the_active_policy() {
     }
     cfg.save().unwrap();
     let db = Database::open(":memory:").unwrap();
-    db.configure_desktop(&wife_core::config::WifeConfig::load(&dir.path(), None));
+    db.configure_desktop(&wife_core::config::WifeConfig::load(&dir.path(), None).unwrap());
     let p = PreferencePolicy::from_db(&db);
     assert!(!p.her_pc_enabled && !p.his_pc_control_allowed);
     assert!(!p.her_sandbox_install_allowed && !p.phone_messages_enabled);

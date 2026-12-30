@@ -1276,7 +1276,7 @@ mod tests {
         assert!(store.get(SlotId::Hr, 500.0).is_none());
         assert!(store.valid_entries(500.0).is_empty());
 
-        let ctx = LocaleContext::new(Lang::En, Lang::En);
+        let ctx = LocaleContext::new(Lang::En);
         assert!(store.render_valid(&ctx.her(), 500.0).is_empty());
     }
 }

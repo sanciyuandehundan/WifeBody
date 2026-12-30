@@ -83,62 +83,30 @@ pub fn resolve_port_from_binding(binding_path: &Path) -> u16 {
     protocol_default_port()
 }
 
-/// Resolves the addon credential directory dynamically:
+/// Resolves the addon credential directory strictly from explicit runtime root configuration:
 /// 1. `WIFE_CREDENTIAL_DIR` env var override
 /// 2. `<wife_root>/addons` (portable `AppHome` / `wife-binding.json`)
 /// 3. `<WIFE_HOME>/addons` env var
-/// 4. OS user-data fallback (`%LOCALAPPDATA%/Wife/addons` on Windows).
-pub fn resolve_credential_dir(wife_root: Option<&Path>) -> PathBuf {
+/// Fails closed if none is configured (zero `%LOCALAPPDATA%` / OS profile fallback).
+pub fn resolve_credential_dir(wife_root: Option<&Path>) -> anyhow::Result<PathBuf> {
     if let Ok(override_dir) = std::env::var("WIFE_CREDENTIAL_DIR") {
         let trimmed = override_dir.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return Ok(PathBuf::from(trimmed));
         }
     }
     if let Some(root) = wife_root {
         if !root.as_os_str().is_empty() {
-            return root.join("addons");
+            return Ok(root.join("addons"));
         }
     }
     if let Ok(home) = std::env::var("WIFE_HOME") {
         let trimmed = home.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("addons");
+            return Ok(PathBuf::from(trimmed).join("addons"));
         }
     }
-    #[cfg(windows)]
-    {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let trimmed = local.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("Wife").join("addons");
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("Wife")
-                .join("addons");
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("Wife").join("addons");
-        }
-    }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".local")
-        .join("share")
-        .join("Wife")
-        .join("addons")
+    anyhow::bail!("addon credential directory unavailable: set WIFE_CREDENTIAL_DIR, wife_root, or WIFE_HOME")
 }
 
 /// Acoustic amplitude and mouth/viseme cue computed directly from PCM16-LE samples.

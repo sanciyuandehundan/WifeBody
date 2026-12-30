@@ -45,13 +45,6 @@ impl Lang {
     pub const fn code(self) -> &'static str {
         catalog::LANGS[self as usize]
     }
-    pub fn from_code(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "ja" | "jp" | "ja-jp" | "japanese" => Self::Ja,
-            "en" | "eng" | "en-us" | "en-gb" | "english" => Self::En,
-            _ => Self::Zh,
-        }
-    }
     pub fn try_from_code(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "zh" | "zh-cn" | "zh-tw" | "zh-hans" | "zh-hant" => Some(Self::Zh),
@@ -63,16 +56,16 @@ impl Lang {
     pub fn native_label(self) -> &'static str {
         DATA[UiKey::LanguageNative as usize].patterns[self as usize].0[0]
     }
-    pub fn from_alias(raw: &str) -> Self {
+    pub fn try_from_alias(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if let Some(lang) = Self::try_from_code(trimmed) {
-            return lang;
+            return Some(lang);
         }
         let lower = trimmed.to_ascii_lowercase();
         match lower.as_str() {
-            "japanese" | "jp" => return Self::Ja,
-            "english" | "eng" => return Self::En,
-            "chinese" => return Self::Zh,
+            "japanese" | "jp" => return Some(Self::Ja),
+            "english" | "eng" => return Some(Self::En),
+            "chinese" => return Some(Self::Zh),
             _ => {}
         }
         for target in [Self::Ja, Self::En, Self::Zh] {
@@ -84,11 +77,11 @@ impl Lang {
             for view_lang in Self::ALL {
                 let s = DATA[key as usize].patterns[view_lang as usize].0[0];
                 if s.split('|').any(|alias| trimmed.eq_ignore_ascii_case(alias.trim())) {
-                    return target;
+                    return Some(target);
                 }
             }
         }
-        Self::Zh
+        None
     }
 }
 
@@ -129,14 +122,13 @@ struct Override {
 }
 
 pub struct LocaleContext {
-    her_lang: AtomicU8,
     his_lang: AtomicU8,
     store: RwLock<Option<Arc<Override>>>,
 }
 
 impl Default for LocaleContext {
     fn default() -> Self {
-        Self::new(Lang::Ja, Lang::Zh)
+        Self::new(Lang::Zh)
     }
 }
 
@@ -154,21 +146,16 @@ pub fn her() -> HerLocale<'static> {
 }
 
 impl LocaleContext {
-    pub fn new(_her_lang: Lang, his_lang: Lang) -> Self {
+    pub fn new(his_lang: Lang) -> Self {
         Self {
-            her_lang: AtomicU8::new(Lang::Ja as u8),
             his_lang: AtomicU8::new(his_lang as u8),
             store: RwLock::new(None),
         }
-    }
-    pub fn set_her_lang(&self, _lang: Lang) {
-        self.her_lang.store(Lang::Ja as u8, Ordering::Relaxed);
     }
     pub fn set_his_lang(&self, lang: Lang) {
         self.his_lang.store(lang as u8, Ordering::Relaxed);
     }
     pub fn her(&self) -> HerLocale<'_> {
-        let _ = self.her_lang.load(Ordering::Relaxed);
         self.for_lang(Lang::Ja)
     }
     pub fn his(&self) -> HisLocale<'_> {

@@ -1,6 +1,5 @@
 //! Record incomplete utterances without turning undelivered content into shared memories or promises.
 use crate::core_types::clock::{now_secs, run_started};
-use crate::core_types::sanitize::clean_model_text;
 use crate::storage::db::Database;
 
 pub const HELD_BACK_WINDOW_SECONDS: f64 = 900.0;
@@ -18,7 +17,7 @@ pub struct HeldBackRecord<'a> {
 }
 
 pub fn record_held_back(db: &Database, rec: &HeldBackRecord<'_>) -> bool {
-    let text = clean_model_text(rec.unspoken);
+    let text = rec.unspoken.trim();
     if text.is_empty() {
         return false;
     }

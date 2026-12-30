@@ -432,15 +432,9 @@ pub fn speech_character_classes() -> Value {
 }
 pub use wife_infer::RUNAWAY_MAX_CHARS;
 
-/// Normalizes a character's `her_lang` value strictly to Japanese (`"ja"`).
-pub fn normalize_primary_language(_raw: &str) -> &'static str {
-    "ja"
-}
-
 /// Deterministic structural non-empty check on model-produced Japanese `voice`.
 pub fn is_valid_voice_for_language(voice: &str, _primary_language: &str) -> bool {
-    let cleaned = crate::core_types::sanitize::clean_model_text(voice);
-    let trimmed = cleaned.trim();
+    let trimmed = voice.trim();
     !trimmed.is_empty() && trimmed.chars().any(is_protocol_letter)
 }
 
@@ -483,7 +477,7 @@ impl Default for Control {
 
 impl Control {
     pub fn voice_emotion(&self) -> &str {
-        if self.tts_emotion.is_empty() || self.tts_emotion == "neutral" {
+        if self.tts_emotion.is_empty() {
             "general"
         } else {
             &self.tts_emotion
@@ -524,7 +518,7 @@ pub fn parse_thought_field(key: &str, raw: &str) -> Result<String, ProtocolError
             "thought must not contain native <think> tags".into(),
         ));
     }
-    let cleaned = crate::core_types::sanitize::clean_model_text(raw);
+    let cleaned = raw.trim();
     if cleaned.is_empty() {
         return Err(ProtocolError(format!("{key} must not be empty")));
     }
@@ -545,7 +539,7 @@ pub fn parse_voice_kana_field(raw: &str) -> Result<String, ProtocolError> {
             "voice_kana must not contain ASCII letters".into(),
         ));
     }
-    let cleaned = crate::core_types::sanitize::clean_model_text(raw);
+    let cleaned = raw.trim();
     if cleaned.is_empty() || !cleaned.chars().any(is_protocol_letter) {
         return Err(ProtocolError("voice_kana must not be empty".into()));
     }
@@ -973,7 +967,7 @@ impl Decoder {
 
     fn accept_key(&mut self, key: &str, events: &mut Vec<DecoderEvent>) -> Result<ActiveKey, ProtocolError> {
         if let Some(spec) = self.contract {
-            // Check exact v59 wire key order before publishing any corresponding streaming event.
+            // Check exact wire key order before publishing any corresponding streaming event.
             let next = match spec.beat_mode {
                 BeatMode::Double => {
                     if !self.utterance_seen {
@@ -1476,7 +1470,7 @@ impl Decoder {
                                 }
                                 events.push(DecoderEvent::Body(b));
                             } else {
-                                // v59 zero-lag pre-utterance body: emit immediately when `}` closes,
+                                // Zero-lag pre-utterance body: emit immediately when `}` closes,
                                 // BEFORE the first token of `voice` arrives.
                                 if !self.control_emitted
                                     && !self.contract.is_some_and(|s| s.beat_mode == BeatMode::Silent)
@@ -1530,7 +1524,7 @@ impl Decoder {
                                 self.fail("invalid follow_beat", &events)?;
                                 break;
                             };
-                            let v_clean = crate::core_types::sanitize::clean_model_text(raw_voice);
+                            let v_clean = raw_voice.trim();
                             if !v_clean.is_empty() {
                                 val[VOICE] = json!(v_clean);
                                 self.follow_beat = Some(val);
@@ -1641,7 +1635,7 @@ impl Decoder {
             return Err(ProtocolError("empty voice must not include body".into()));
         }
         let voice = if self.voice_seen {
-            let cleaned = crate::core_types::sanitize::clean_model_text(&self.voice);
+            let cleaned = self.voice.trim();
             if cleaned.is_empty() && !self.voice.is_empty() {
                 return Err(ProtocolError("voice contains only protocol fragments".into()));
             }
@@ -1777,7 +1771,7 @@ impl SpeechContract {
     }
 
     /// Lightweight FSM constraint for foreground speech enforcing valid JSON closure, valid string escaping,
-    /// exact v59 top-level key order (`x-key-order`), carrier-scoped enums inside `body` (`x-unordered`),
+    /// exact top-level key order (`x-key-order`), carrier-scoped enums inside `body` (`x-unordered`),
     /// and optional JA `voice_kana` (`x-no-ascii-alpha`).
     pub fn fsm_schema(self) -> Value {
         let text = json!({"type": "string", "maxLength": RUNAWAY_MAX_CHARS});
@@ -2303,7 +2297,7 @@ mod tests {
             r#"{"inner_thought":"a","body":{"whisper_tail":"yes"},"voice":"b"}"#,
             r#"{"inner_thought":"a","body":{},"voice":"b"}"#,
             r#"{"inner_thought":"a","body":{"head":"beside","head":"far_seat"},"voice":"b"}"#,
-            // Legacy v58 post-utterance body on Single beat is rejected by v59 x-key-order FSM!
+            // Legacy post-utterance body on Single beat is rejected by x-key-order FSM!
             r#"{"inner_thought":"a","voice":"b","body":{"head":"beside"}}"#,
             // Retired Route-A reply field is rejected.
             r#"{"inner_thought":"a","reply":"b"}"#,
@@ -2392,7 +2386,6 @@ mod tests {
         let result = decode_with_case(raw, DecodeTestCase::answering_follow()).unwrap();
         assert_eq!(result.utterance(), "back already");
         assert_eq!(result.thought["inner_thought"], "missed him");
-        assert_eq!(crate::core_types::sanitize::clean_model_text("check `follow_beat`"), "check `follow_beat`");
     }
 
     #[test]
@@ -2750,7 +2743,7 @@ mod tests {
     }
 
     #[test]
-    fn v59_streaming_decoder_emits_body_before_first_utterance_delta_on_single_and_proactive() {
+    fn streaming_decoder_emits_body_before_first_utterance_delta_on_single_and_proactive() {
         for (mode, raw) in [
             (
                 BeatMode::Single,
@@ -2767,7 +2760,7 @@ mod tests {
             let mut body_seen_before_voice = false;
             let mut body_payload = None;
             for b in raw.as_bytes() {
-                for ev in dec.feed_bytes(&[*b]).expect("valid v59 stream") {
+                for ev in dec.feed_bytes(&[*b]).expect("valid stream") {
                     match ev {
                         DecoderEvent::InnerThought(_) => order.push("thought"),
                         DecoderEvent::Body(map) => {
@@ -2796,7 +2789,7 @@ mod tests {
     }
 
     #[test]
-    fn v59_body_validates_breathy_all_12_moods_all_3_paces_whisper_tail_and_voice_kana() {
+    fn body_validates_breathy_all_12_moods_all_3_paces_whisper_tail_and_voice_kana() {
         let daily = BodyLimits::default();
         for &mood in SAFE_MOODS {
             let b = json!({"tone": "breathy", "mood": mood, "whisper_tail": true});

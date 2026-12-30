@@ -3887,23 +3887,17 @@ pub fn select_lane_worker_count(
     }
 }
 
-/// Deterministic lane worker count selection supporting multi-group `HybridTopology` and
-/// legacy Group-0 `fallback_e_mask` without oversubscribing fallback masks.
+/// Deterministic lane worker count selection strictly from multi-group `HybridTopology`.
 pub fn select_lane_worker_count_from_topology(
     lane: WorkerLane,
     hybrid: Option<&HybridTopology>,
-    fallback_e_mask: Option<usize>,
     total_logical: usize,
     max_threads: Option<usize>,
 ) -> usize {
     let detected = match (lane, hybrid) {
         (WorkerLane::Realtime, Some(h)) => h.physical_p_cores.clamp(1, 8),
         (WorkerLane::Background, Some(h)) => h.logical_e_cores.max(1),
-        (WorkerLane::Background, None) => match fallback_e_mask {
-            Some(mask) if mask != 0 => (mask.count_ones() as usize).max(1),
-            _ => (total_logical.max(1) / 2).clamp(1, 8),
-        },
-        (WorkerLane::Realtime, None) => (total_logical.max(1) / 2).clamp(1, 8),
+        (_, None) => (total_logical.max(1) / 2).clamp(1, 8),
     };
     match max_threads {
         Some(req) => req.clamp(1, detected.max(1)),
@@ -4095,15 +4089,10 @@ pub fn detect_windows_e_core_mask() -> Option<usize> {
 }
 
 #[cfg(windows)]
-fn apply_worker_thread_policy(
-    lane: WorkerLane,
-    cpu_set_ids: &[u32],
-    fallback_mask: Option<usize>,
-) -> bool {
+fn apply_worker_thread_policy(lane: WorkerLane, cpu_set_ids: &[u32]) -> bool {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThread() -> isize;
-        fn SetThreadAffinityMask(thread: isize, affinity_mask: usize) -> usize;
         fn SetThreadPriority(thread: isize, priority: i32) -> i32;
         fn SetThreadSelectedCpuSets(
             thread: isize,
@@ -4121,18 +4110,8 @@ fn apply_worker_thread_policy(
     unsafe {
         let th = GetCurrentThread();
         let prio_ok = SetThreadPriority(th, priority) != 0;
-        // Bind to the full lane CPU Set list (supports >64 CPUs / multi-group and lets Windows
-        // Thread Director migrate across all cores in the lane instead of single-core pinning).
         let aff_ok = if !cpu_set_ids.is_empty() {
-            if SetThreadSelectedCpuSets(th, cpu_set_ids.as_ptr(), cpu_set_ids.len() as u32) != 0 {
-                true
-            } else if let Some(m) = fallback_mask.filter(|&m| m != 0) {
-                SetThreadAffinityMask(th, m) != 0
-            } else {
-                false
-            }
-        } else if let Some(m) = fallback_mask.filter(|&m| m != 0) {
-            SetThreadAffinityMask(th, m) != 0
+            SetThreadSelectedCpuSets(th, cpu_set_ids.as_ptr(), cpu_set_ids.len() as u32) != 0
         } else {
             true
         };
@@ -4141,11 +4120,7 @@ fn apply_worker_thread_policy(
 }
 
 #[cfg(not(windows))]
-fn apply_worker_thread_policy(
-    _lane: WorkerLane,
-    _cpu_set_ids: &[u32],
-    _fallback_mask: Option<usize>,
-) -> bool {
+fn apply_worker_thread_policy(_lane: WorkerLane, _cpu_set_ids: &[u32]) -> bool {
     false
 }
 
@@ -4311,9 +4286,7 @@ impl ECoreThreadPool {
     /// older APIs and deterministic symmetric sizing on homogeneous CPUs).
     pub fn new_for_lane(lane: WorkerLane, max_threads: Option<usize>) -> Self {
         let hybrid = detect_windows_hybrid_topology();
-        let e_mask = hybrid
-            .and_then(|h| h.e_mask_group0)
-            .or_else(detect_windows_e_core_mask);
+        let e_mask = hybrid.and_then(|h| h.e_mask_group0);
         let lane_mask = match lane {
             WorkerLane::Realtime => hybrid.and_then(|h| h.p_mask_group0),
             WorkerLane::Background => e_mask,
@@ -4329,7 +4302,6 @@ impl ECoreThreadPool {
         let n_threads = select_lane_worker_count_from_topology(
             lane,
             hybrid,
-            e_mask,
             total_logical,
             max_threads,
         );
@@ -4352,7 +4324,7 @@ impl ECoreThreadPool {
             let handle = thread::Builder::new()
                 .name(format!("{thread_prefix}-{wid}"))
                 .spawn(move || {
-                    apply_worker_thread_policy(lane, &cpu_set_ids, lane_mask);
+                    apply_worker_thread_policy(lane, &cpu_set_ids);
                     shared.worker();
                 })
                 .unwrap();
@@ -5145,7 +5117,6 @@ mod tests {
             select_lane_worker_count_from_topology(
                 WorkerLane::Realtime,
                 Some(&mg_topo),
-                None,
                 80,
                 None,
             ),
@@ -5155,23 +5126,21 @@ mod tests {
             select_lane_worker_count_from_topology(
                 WorkerLane::Background,
                 Some(&mg_topo),
-                None,
                 80,
                 None,
             ),
             12
         );
 
-        // Fallback Group-0 E-core mask (when CPU Set topology is unavailable) never oversubscribes
+        // Homogeneous fallback uses half logical cores clamped to 1..=8
         assert_eq!(
             select_lane_worker_count_from_topology(
                 WorkerLane::Background,
                 None,
-                Some(0b1111_0000),
                 32,
                 None,
             ),
-            4
+            8
         );
 
         // Exercise both Realtime and Background lane pools concurrently with zero deadlocks

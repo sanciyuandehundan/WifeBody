@@ -299,10 +299,10 @@ impl ContinuousMind {
         let mind = Arc::clone(&snap.mind);
         let policy = PreferencePolicy::from_db(&mind.db);
         let tz_offset = mind.tz.local_minus_utc();
-        let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
+        let her_lang = Lang::Ja;
         let his_lang = *self.his_lang.read();
-        let locale_ctx = LocaleContext::new(her_lang, his_lang);
-        let her = locale_ctx.for_lang(her_lang);
+        let locale_ctx = LocaleContext::new(his_lang);
+        let her = locale_ctx.her();
 
         let inputs = TurnInputPresence {
             photo_now: turn.kind == "user" && !images.is_empty(),
@@ -429,7 +429,6 @@ impl ContinuousMind {
             .check_external_bump(
                 assembled.capabilities_hash,
                 assembled.l3_hash,
-                her_lang,
                 &day_key,
             )
             .is_some()

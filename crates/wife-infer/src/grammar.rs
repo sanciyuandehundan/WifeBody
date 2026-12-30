@@ -2330,7 +2330,7 @@ impl JsonFieldRegionTracker {
         }
         matches!(
             self.active_key.as_slice(),
-            b"inner_thought" | b"voice" | b"voice_kana" | b"text" | b"interpretation" | b"reply" | b"thought"
+            b"inner_thought" | b"voice" | b"voice_kana" | b"text" | b"interpretation"
         )
     }
 

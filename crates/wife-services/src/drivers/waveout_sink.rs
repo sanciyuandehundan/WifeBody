@@ -833,12 +833,8 @@ impl WaveOutPlayer {
         h_event: HANDLE,
         stop_flag: &AtomicBool,
     ) -> Result<(CachedWaveOut, Option<String>)> {
-        let allow_default_fallback = selector.map(str::trim).is_none_or(str::is_empty);
-        let (dev_id, resolved_name) = resolve_wave_output_device_for_recovery_with_name(
-            selector,
-            cached_name,
-            allow_default_fallback,
-        )?;
+        let (dev_id, resolved_name) =
+            resolve_wave_output_device_for_recovery_with_name(selector, cached_name)?;
         let fmt = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
             nChannels: ch,
@@ -1417,11 +1413,9 @@ impl WaveOutPlayer {
             )
         };
         // Verify output device exists before queueing (supports Bluetooth profile switch matching).
-        let allow_default = sel.as_deref().map(str::trim).is_none_or(str::is_empty);
         let (_, resolved_name) = resolve_wave_output_device_for_recovery_with_name(
             sel.as_deref(),
             cached_name.as_deref(),
-            allow_default,
         )?;
         if let Some(name) = resolved_name {
             let mut st = lock.lock();
@@ -1641,7 +1635,6 @@ impl AudioSink for WaveOutPlayer {
         }
         cv.notify_all();
 
-        let allow_default = sel.as_deref().map(str::trim).is_none_or(str::is_empty);
         let mut backoff = HotSwapBackoff::new(HotSwapBackoffConfig {
             initial_ms: 40,
             max_ms: 320,
@@ -1654,7 +1647,6 @@ impl AudioSink for WaveOutPlayer {
             if let Ok((_, resolved_name)) = resolve_wave_output_device_for_recovery_with_name(
                 sel.as_deref(),
                 cached_name.as_deref(),
-                allow_default,
             ) {
                 if let Some(name) = resolved_name {
                     let mut st = lock.lock();
@@ -1671,7 +1663,6 @@ impl AudioSink for WaveOutPlayer {
         if let Ok((_, resolved_name)) = resolve_wave_output_device_for_recovery_with_name(
             sel.as_deref(),
             cached_name.as_deref(),
-            allow_default,
         ) {
             if let Some(name) = resolved_name {
                 let mut st = lock.lock();

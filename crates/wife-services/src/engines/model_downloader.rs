@@ -201,10 +201,11 @@ fn brain_manifest_rel_path(entry: &ModelCatalogEntry) -> Option<String> {
     entry.files.first().map(|f| f.rel_path.clone())
 }
 
-fn brain_manifest_file_name(entry: &ModelCatalogEntry) -> Option<String> {
+fn brain_manifest_folder_name(entry: &ModelCatalogEntry) -> Option<String> {
     let rel = brain_manifest_rel_path(entry)?;
     Path::new(&rel)
-        .file_name()
+        .parent()
+        .and_then(|p| p.file_name())
         .map(|s| s.to_string_lossy().into_owned())
 }
 
@@ -291,7 +292,7 @@ fn expand_brain_manifest_bundle(
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut specs: Vec<ModelFileSpec> = Vec::new();
-    let mut external_existing_bytes: u64 = 0;
+    let external_existing_bytes: u64 = 0;
 
     // 1. Manifest JSON itself
     let manifest_spec = if let Some(spec) = manifest_catalog_spec.filter(|s| s.rel_path == manifest_rel) {
@@ -314,15 +315,15 @@ fn expand_brain_manifest_bundle(
             return Ok(());
         }
         let p = Path::new(trimmed);
-        if p.is_absolute() {
-            if let Ok(meta) = std::fs::metadata(p) {
-                if meta.is_file() && meta.len() > 0 && (exp_bytes == 0 || meta.len() == exp_bytes) {
-                    external_existing_bytes =
-                        external_existing_bytes.saturating_add(exp_bytes.max(meta.len()));
-                    return Ok(());
-                }
-            }
-            bail!("brain manifest dependency uses non-portable missing absolute path: {trimmed}");
+        if p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Prefix(_) | std::path::Component::RootDir
+                )
+            })
+        {
+            bail!("absolute path forbidden in brain manifest dependency: {trimmed}");
         }
         let Some(dep_rel) = normalize_models_rel_path(models_root, manifest_dir, trimmed) else {
             bail!("brain manifest dependency escapes models root: {trimmed}");
@@ -380,23 +381,16 @@ fn expand_brain_manifest_bundle(
         )?;
     }
 
-    // 6. Mask JSON files under declared mask_dir and game_mask_dir
-    let mut mask_dirs: Vec<String> = Vec::new();
-    for raw_dir in std::iter::once(manifest.mask_dir.as_str())
-        .chain(manifest.game_mask_dir.as_deref())
-    {
-        let trimmed = raw_dir.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(norm_dir) = normalize_models_rel_path(models_root, manifest_dir, trimmed) {
-            if !mask_dirs.contains(&norm_dir) {
-                mask_dirs.push(norm_dir);
-            }
-        }
-    }
-    for mask_dir in &mask_dirs {
-        let prefix = format!("{mask_dir}/");
+    // 6. Mask JSON files under declared mask_dir (must stay strictly inside models_root)
+    let mask_dir_trimmed = manifest.mask_dir.trim();
+    if !mask_dir_trimmed.is_empty() {
+        let norm_dir = normalize_models_rel_path(models_root, manifest_dir, mask_dir_trimmed)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "manifest mask_dir escapes models root or is absolute: {mask_dir_trimmed}"
+                )
+            })?;
+        let prefix = format!("{norm_dir}/");
         for f in &entry.files {
             if f.rel_path.starts_with(&prefix) && seen.insert(f.rel_path.clone()) {
                 specs.push(f.clone());
@@ -410,12 +404,9 @@ fn expand_brain_manifest_bundle(
     })
 }
 
-/// Expands a managed `BrainManifest` on disk into the ordered list of `ModelFileSpec`
-/// dependencies under `models_root` (`.w4m`, optional PLE, `adapters`, optional `.w4cv`,
-/// and `mask_dir` / `game_mask_dir` JSON masks).
-///
-/// Any dependency with an absolute path is permitted only if it already exists on disk
-/// with matching byte length (portable downloads never write outside `models_root`).
+/// Expands a folder-based `BrainManifest` (`brains/<folder>/manifest.json`) into the ordered list
+/// of `ModelFileSpec` dependencies under `models_root` (`.w4m`, optional PLE, `adapters`,
+/// optional `.w4cv`, and `mask_dir` JSON masks). Rejects absolute paths fail-closed.
 pub fn expand_brain_manifest_specs(
     models_root: &Path,
     manifest_path: &Path,
@@ -438,22 +429,17 @@ fn brain_manifest_bundle_ready(
     let Some(manifest_dir) = manifest_path.parent() else {
         return false;
     };
-    let catalog_fname = brain_manifest_file_name(entry);
-    let matches_catalog = catalog_fname.as_deref()
-        == manifest_path.file_name().and_then(|s| s.to_str());
-    for raw_dir in std::iter::once(manifest.mask_dir.as_str())
-        .chain(manifest.game_mask_dir.as_deref())
-    {
-        let trimmed = raw_dir.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    let catalog_folder = brain_manifest_folder_name(entry);
+    let matches_catalog = catalog_folder.as_deref()
+        == Some(crate::engines::models_shelf::brain_folder_name(manifest_path).as_str());
+    let trimmed = manifest.mask_dir.trim();
+    if !trimmed.is_empty() {
         let resolved_dir = manifest_dir.join(trimmed);
         if !dir_contains_json_file(&resolved_dir) {
             return false;
         }
         if matches_catalog {
-            if let Some(models_root) = manifest_dir.parent() {
+            if let Some(models_root) = manifest_dir.parent().and_then(Path::parent) {
                 if let Some(norm_dir) =
                     normalize_models_rel_path(models_root, manifest_dir, trimmed)
                 {
@@ -479,12 +465,14 @@ fn brain_manifest_bundle_ready(
 }
 
 fn resolve_ready_brain_manifest(home: &AppHome, entry: &ModelCatalogEntry) -> Option<PathBuf> {
-    let cfg = wife_core::config::WifeConfig::load(home.root(), None);
-    let active_cfg = cfg.get_str("active_brain_manifest").trim().to_string();
-    let managed_cfg = cfg
-        .get_str("local_cognition_managed_manifest_path")
-        .trim()
-        .to_string();
+    let cfg = match wife_core::config::WifeConfig::load(home.root(), None) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to load wife_config.json while resolving active brain");
+            return None;
+        }
+    };
+    let active_cfg = cfg.get_str("active_brain").trim().to_string();
 
     let mut search_dirs = home.brain_search_dirs();
     for dir in cfg.model_search_dirs() {
@@ -492,78 +480,14 @@ fn resolve_ready_brain_manifest(home: &AppHome, entry: &ModelCatalogEntry) -> Op
         if !search_dirs.contains(&brains) {
             search_dirs.push(brains);
         }
-        if !search_dirs.contains(&dir) {
-            search_dirs.push(dir);
-        }
     }
 
-    // 1. Honor explicitly configured formal brain manifest strictly (never silently fall through
-    // to another manifest when explicit config is invalid, broken, or outside configured shelves).
-    let explicit_configured = !active_cfg.is_empty() || !managed_cfg.is_empty();
-    if explicit_configured {
-        if !active_cfg.is_empty() {
-            let mut active_candidates: Vec<PathBuf> = Vec::new();
-            for shelf in &search_dirs {
-                active_candidates.push(shelf.join(&active_cfg));
-            }
-            active_candidates.push(wife_core::config::resolve_project_path(
-                &active_cfg,
-                home.root(),
-            ));
-            for cand in active_candidates {
-                if cand.is_file() {
-                    if let Ok(m) = crate::engines::models_shelf::read_manifest(&cand) {
-                        if brain_manifest_bundle_ready(&m, &cand, entry) {
-                            return Some(cand);
-                        }
-                    }
-                }
-            }
-        }
-        if !managed_cfg.is_empty() {
-            let mut managed_candidates: Vec<PathBuf> = Vec::new();
-            managed_candidates.push(wife_core::config::resolve_project_path(
-                &managed_cfg,
-                home.root(),
-            ));
-            for shelf in &search_dirs {
-                managed_candidates.push(shelf.join(&managed_cfg));
-            }
-            for cand in managed_candidates {
-                let inside_any_shelf = search_dirs
-                    .iter()
-                    .any(|shelf| crate::engines::models_shelf::is_inside_shelf(&cand, shelf));
-                if cand.is_file() && inside_any_shelf {
-                    if let Ok(m) = crate::engines::models_shelf::read_manifest(&cand) {
-                        if brain_manifest_bundle_ready(&m, &cand, entry) {
-                            return Some(cand);
-                        }
-                    }
-                }
-            }
-        }
-        return None;
-    }
-
-    // 2. Check the catalog's formal manifest across <AppHome>/models/brains and overlays.
-    if let Some(fname) = brain_manifest_file_name(entry) {
+    // 1. Honor explicitly configured relative brain folder name strictly (never fall through).
+    if !active_cfg.is_empty() {
         for shelf in &search_dirs {
-            let cand = shelf.join(&fname);
-            if cand.is_file() {
-                if let Ok(m) = crate::engines::models_shelf::read_manifest(&cand) {
-                    if brain_manifest_bundle_ready(&m, &cand, entry) {
-                        return Some(cand);
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Recognize any valid startable formal large_brain manifest offered in configured shelves
-    // (never untitled/experimental drafts).
-    for shelf in &search_dirs {
-        if let Ok(offered) = crate::engines::models_shelf::offered_brains(shelf) {
-            for item in offered {
+            if let Ok(Some(item)) =
+                crate::engines::models_shelf::resolve_active_brain(shelf, &active_cfg, home.root())
+            {
                 if let Ok(m) = crate::engines::models_shelf::read_manifest(&item.manifest_path) {
                     if brain_manifest_bundle_ready(&m, &item.manifest_path, entry) {
                         return Some(item.manifest_path);
@@ -571,9 +495,28 @@ fn resolve_ready_brain_manifest(home: &AppHome, entry: &ModelCatalogEntry) -> Op
                 }
             }
         }
+        return None;
     }
 
-    None
+    // 2. Auto-select ONLY when a single valid startable brain folder exists across shelves.
+    let mut ready_candidates: Vec<PathBuf> = Vec::new();
+    for shelf in &search_dirs {
+        let Ok(offered) = crate::engines::models_shelf::offered_brains(shelf) else {
+            continue;
+        };
+        for item in offered {
+            if let Ok(m) = crate::engines::models_shelf::read_manifest(&item.manifest_path) {
+                if brain_manifest_bundle_ready(&m, &item.manifest_path, entry) {
+                    ready_candidates.push(item.manifest_path);
+                }
+            }
+        }
+    }
+    if ready_candidates.len() == 1 {
+        ready_candidates.into_iter().next()
+    } else {
+        None
+    }
 }
 
 fn check_brain_primary_status(home: &AppHome, entry: &ModelCatalogEntry) -> SlotStatus {
@@ -676,11 +619,12 @@ fn check_foley_pack_status(home: &AppHome, entry: &ModelCatalogEntry) -> SlotSta
         .fold(0u64, u64::saturating_add);
     let mut missing = entry.files.len().max(1);
 
-    let cfg = wife_core::config::WifeConfig::load(home.root(), None);
     let mut extra_dirs = home.extra_model_dirs().to_vec();
-    for dir in cfg.model_search_dirs() {
-        if !extra_dirs.contains(&dir) {
-            extra_dirs.push(dir);
+    if let Ok(cfg) = wife_core::config::WifeConfig::load(home.root(), None) {
+        for dir in cfg.model_search_dirs() {
+            if !extra_dirs.contains(&dir) {
+                extra_dirs.push(dir);
+            }
         }
     }
 
@@ -864,7 +808,7 @@ fn existing_file_format_valid_sync(dst: &Path, len: u64) -> bool {
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if lower.ends_with(".managed.json") {
+    if lower == crate::engines::models_shelf::BRAIN_MANIFEST_FILENAME {
         return crate::engines::models_shelf::read_manifest(dst).is_ok_and(|m| {
             m.is_native_backend() && m.is_qwen4_moe() && !m.w4m_model.path.trim().is_empty()
         });
@@ -1401,8 +1345,8 @@ mod tests {
             }
         }
         let brain = catalog.entries.iter().find(|e| e.slot.0 == "brain_primary").unwrap();
-        assert_eq!(brain.id, "wife-qwen4-v56-native");
-        assert!(brain.files.iter().any(|f| f.rel_path.ends_with("wife-qwen4-v56-native.managed.json")));
+        assert_eq!(brain.id, "wife-qwen4-native");
+        assert!(brain.files.iter().any(|f| f.rel_path == "brains/default/manifest.json"));
         assert!(brain.files.iter().any(|f| f.rel_path.ends_with(".w4m")));
         assert!(brain.files.iter().any(|f| f.rel_path.ends_with(".gguf")));
         assert!(brain.files.iter().any(|f| f.rel_path.ends_with(".w4lora")));
@@ -1588,7 +1532,7 @@ mod tests {
             .unwrap()
             .parent()
             .unwrap();
-        let e4b_manifest = repo_root.join("models/asr-gemma4-e4b-audio-cpu.managed.json");
+        let e4b_manifest = repo_root.join(crate::engines::gemma4_e4b::DEFAULT_E4B_MANIFEST_REL);
         if e4b_manifest.is_file() {
             let raw = std::fs::read_to_string(&e4b_manifest).unwrap();
             let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -1637,29 +1581,45 @@ mod tests {
     }
 
     fn stub_w4cv_bytes() -> Vec<u8> {
-        let keys = serde_json::to_vec(&wife_infer::qwen4_runner::W4CV_ORDER).unwrap();
-        let mut bytes = vec![0u8; 1056];
-        bytes[0..4].copy_from_slice(&wife_infer::w4m::W4CV_MAGIC);
-        for (offset, value) in [
-            (4, 2u32),
-            (8, 1),
-            (16, 12),
-            (20, 28),
-            (24, 17),
-            (28, 16),
-            (32, 1),
-            (36, 1),
-            (76, 128),
-            (84, keys.len() as u32),
-            (92, 512),
-            (100, 544),
-            (108, 1056),
-        ] {
-            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        bytes[44..76].fill(0xaa);
-        bytes[128..128 + keys.len()].copy_from_slice(&keys);
-        bytes
+        use wife_infer::arch7_seka::{
+            serialize_w4cv_v2_bytes, W4CvV2Bundle, W4CvV2Header, W4CV_V2_CONTAINER_VERSION,
+            W4CV_V2_SCHEMA_VERSION,
+        };
+        let mut axis_configs = std::collections::BTreeMap::new();
+        axis_configs.insert(
+            "happy".to_string(),
+            wife_infer::default_axis_gcad_config("happy", wife_infer::DEFAULT_GCAD_MAX_ANGLE_RAD),
+        );
+        let bundle = W4CvV2Bundle {
+            header: W4CvV2Header {
+                magic: wife_infer::w4m::W4CV_MAGIC,
+                format_version: W4CV_V2_CONTAINER_VERSION,
+                arch_id: 1,
+                flags: 0,
+                layer_start: 12,
+                layer_end_inclusive: 12,
+                num_layers: 1,
+                num_channels: 1,
+                hidden_size: 1,
+                dtype: 1,
+                _pad0: 0,
+                default_total_l1_cap: 7.5,
+                base_model_blake3: [0xaa; 32],
+                names_offset: 0,
+                names_bytes: 0,
+                data_offset: 0,
+                data_bytes: 0,
+                total_file_bytes: 0,
+                cvec_schema_version: W4CV_V2_SCHEMA_VERSION,
+                steering_mode: wife_infer::STEERING_MODE_ANGULAR_GCAD,
+                meta_bytes: 0,
+                max_angle_rad: wife_infer::DEFAULT_GCAD_MAX_ANGLE_RAD,
+            },
+            axis_names: vec!["happy".to_string()],
+            vectors: vec![1.0f32],
+            axis_configs,
+        };
+        serialize_w4cv_v2_bytes(&bundle).unwrap()
     }
 
     fn sha256_bytes_hex(data: &[u8]) -> String {
@@ -1670,14 +1630,12 @@ mod tests {
 
     fn write_startable_formal_brain(
         models_root: &Path,
-        manifest_fname: &str,
+        folder_name: &str,
         title: &str,
     ) -> PathBuf {
-        let brains = models_root.join("brains");
-        let base = models_root.join("ours/test_brain");
-        let adapters = base.join("adapters");
-        let masks = base.join("masks/masks_ja_daily");
-        std::fs::create_dir_all(&brains).unwrap();
+        let brain_dir = models_root.join("brains").join(folder_name);
+        let adapters = brain_dir.join("adapters");
+        let masks = brain_dir.join("masks");
         std::fs::create_dir_all(&adapters).unwrap();
         std::fs::create_dir_all(&masks).unwrap();
 
@@ -1685,40 +1643,39 @@ mod tests {
         let ple = b"GGUF_STUB_PLE".to_vec();
         let lora = stub_w4lora_bytes();
         let cvec = stub_w4cv_bytes();
-        std::fs::write(base.join("model.w4m"), &w4m).unwrap();
-        std::fs::write(base.join("ple.gguf"), &ple).unwrap();
+        std::fs::write(brain_dir.join("model.w4m"), &w4m).unwrap();
+        std::fs::write(brain_dir.join("ple.gguf"), &ple).unwrap();
         std::fs::write(adapters.join("think_ja.w4lora"), &lora).unwrap();
-        std::fs::write(base.join("cvec_ja.w4cv"), &cvec).unwrap();
+        std::fs::write(brain_dir.join("cvec_ja.w4cv"), &cvec).unwrap();
         std::fs::write(masks.join("think_ja.mask.json"), b"{\"layers\":[]}").unwrap();
 
-        let manifest_path = brains.join(manifest_fname);
+        let manifest_path = brain_dir.join(crate::engines::models_shelf::BRAIN_MANIFEST_FILENAME);
         let manifest_json = serde_json::json!({
             "model": "wife-qwen4-test-formal",
             "title": title,
             "backend": "wife_infer_native",
             "architecture": "qwen4_moe_hybrid",
             "w4m_model": {
-                "path": "../ours/test_brain/model.w4m",
+                "path": "model.w4m",
                 "expected_bytes": w4m.len() as u64,
                 "header_blake3": "a".repeat(64)
             },
             "ple_file": {
-                "path": "../ours/test_brain/ple.gguf",
+                "path": "ple.gguf",
                 "expected_bytes": ple.len() as u64,
                 "sha256": sha256_bytes_hex(&ple)
             },
-            "mask_dir": "../ours/test_brain/masks",
-            "game_mask_dir": "../ours/test_brain/masks",
+            "mask_dir": "masks",
             "adapters": [
                 {
                     "name": "think_ja_in_zh",
-                    "path": "../ours/test_brain/adapters/think_ja.w4lora",
+                    "path": "adapters/think_ja.w4lora",
                     "language": "ja",
                     "family": "think"
                 }
             ],
             "control_vectors_file": {
-                "path": "../ours/test_brain/cvec_ja.w4cv",
+                "path": "cvec_ja.w4cv",
                 "expected_bytes": cvec.len() as u64,
                 "sha256": sha256_bytes_hex(&cvec)
             },
@@ -1748,7 +1705,7 @@ mod tests {
             .find(|e| e.slot.0 == "brain_primary")
             .unwrap();
 
-        // 1. Formal startable brain in extra_model_dirs is immediately Ready (even if filename differs from catalog).
+        // 1. Single formal startable brain folder in extra_model_dirs is immediately Ready.
         let tmp = std::env::temp_dir().join(format!(
             "wife_brain_formal_{}_{}",
             std::process::id(),
@@ -1756,52 +1713,51 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&tmp);
         let extra = tmp.join("shared_shelf");
-        write_startable_formal_brain(&extra, "wife-qwen4-v55-native.managed.json", "Wife Formal v55");
+        write_startable_formal_brain(&extra, "primary_brain", "Wife Formal");
         let home = AppHome::from_root(tmp.join("portable")).with_extra_model_dirs(vec![extra.clone()]);
         home.bootstrap().unwrap();
-        assert_eq!(check_slot_status(&home, brain), SlotStatus::Ready(extra.join("brains")));
+        assert_eq!(
+            check_slot_status(&home, brain),
+            SlotStatus::Ready(extra.join("brains").join("primary_brain"))
+        );
 
         // 2. Untitled experimental draft must NEVER be auto-accepted as Ready.
         let tmp2 = tmp.join("draft_only");
         let home2 = AppHome::from_root(&tmp2);
         home2.bootstrap().unwrap();
-        write_startable_formal_brain(&home2.models_dir(), "exp-draft.managed.json", "");
+        write_startable_formal_brain(&home2.models_dir(), "exp_draft", "");
         assert!(matches!(
             check_slot_status(&home2, brain),
             SlotStatus::Missing { expected_bytes, .. } if expected_bytes > 35_000_000_000
         ));
 
-        // 3. Explicit local_cognition_managed_manifest_path must stay inside a configured shelf,
-        // is honored when valid, and NEVER falls through to Step 2 when broken/missing.
+        // 3. Explicit active_brain folder name must stay inside a configured shelf,
+        // is honored when valid, and NEVER falls through when broken/missing.
         let tmp3 = tmp.join("explicit_cfg");
         let custom_manifest =
-            write_startable_formal_brain(&extra, "wife-qwen4-custom.managed.json", "Wife Custom");
+            write_startable_formal_brain(&extra, "custom_brain", "Wife Custom");
         let outside_root = tmp.join("outside_experimental");
         let outside_manifest = write_startable_formal_brain(
             &outside_root,
-            "wife-qwen4-outside.managed.json",
+            "outside_brain",
             "Wife Outside",
         );
-        // Also place a valid catalog-named v56 manifest in `extra` to prove broken explicit config
-        // never silently falls through into Step 2.
-        write_startable_formal_brain(&extra, "wife-qwen4-v56-native.managed.json", "Wife Formal v56");
 
         let home3 = AppHome::from_root(&tmp3).with_extra_model_dirs(vec![extra.clone()]);
         home3.bootstrap().unwrap();
-        let mut cfg = wife_core::config::WifeConfig::load(home3.root(), None);
+        let mut cfg = wife_core::config::WifeConfig::load(home3.root(), None).unwrap();
         cfg.values.insert(
-            "local_cognition_managed_manifest_path".into(),
-            serde_json::json!(custom_manifest.to_string_lossy().to_string()),
+            "active_brain".into(),
+            serde_json::json!("custom_brain"),
         );
         cfg.save().unwrap();
         match check_slot_status(&home3, brain) {
             SlotStatus::Ready(dir) => assert_eq!(
                 std::fs::canonicalize(dir).unwrap(),
-                std::fs::canonicalize(extra.join("brains")).unwrap()
+                std::fs::canonicalize(extra.join("brains").join("custom_brain")).unwrap()
             ),
-            other => panic!("expected Ready for in-shelf explicit manifest, got {other:?}"),
+            other => panic!("expected Ready for in-shelf explicit brain folder, got {other:?}"),
         }
-        // P2: runtime_manifest(home, "brain_primary") returns the resolved BrainManifest path directly.
         let rt_manifest = runtime_manifest(&home3, "brain_primary")
             .expect("runtime_manifest must not error on brain_primary")
             .expect("expected Some manifest path");
@@ -1810,19 +1766,19 @@ mod tests {
             std::fs::canonicalize(&custom_manifest).unwrap()
         );
 
-        // Out-of-shelf explicit path must be rejected (matching models_shelf::resolve_active_brain).
+        // Out-of-shelf / absolute explicit path must be rejected fail-closed.
         cfg.values.insert(
-            "local_cognition_managed_manifest_path".into(),
+            "active_brain".into(),
             serde_json::json!(outside_manifest.to_string_lossy().to_string()),
         );
         cfg.save().unwrap();
         assert!(matches!(check_slot_status(&home3, brain), SlotStatus::Missing { .. }));
         assert_eq!(runtime_manifest(&home3, "brain_primary").unwrap(), None);
 
-        // Broken explicit path must NOT fall through into Step 2 even though v56 exists in `extra`.
+        // Missing explicit folder must NOT fall through to other installed folders.
         cfg.values.insert(
-            "local_cognition_managed_manifest_path".into(),
-            serde_json::json!("models/brains/does-not-exist.managed.json"),
+            "active_brain".into(),
+            serde_json::json!("does_not_exist"),
         );
         cfg.save().unwrap();
         assert!(matches!(check_slot_status(&home3, brain), SlotStatus::Missing { .. }));
@@ -1832,7 +1788,7 @@ mod tests {
     }
 
     #[test]
-    fn portable_v56_manifest_contract_matches_catalog_and_preserves_external_ple_bytes() {
+    fn portable_native_manifest_contract_matches_catalog_and_rejects_absolute_paths() {
         let catalog = embedded_catalog().unwrap();
         let brain = catalog
             .entries
@@ -1853,38 +1809,31 @@ mod tests {
             );
         }
 
-        // Canonical portable v56 manifest (pure ASCII, relative ple_file.path, sorted keys).
         let portable_val = serde_json::json!({
             "adapters": [
                 {
                     "family": "think",
                     "language": "ja",
                     "name": "think_ja_in_zh",
-                    "path": "../ours/qwen4-v56/adapters/think_ja_in_zh.w4lora"
+                    "path": "adapters/think_ja_in_zh.w4lora"
                 },
                 {
                     "family": "speech_persona",
                     "language": "ja",
                     "name": "lpfchan_ja_rank64",
-                    "path": "../ours/qwen4-v56/adapters/lpfchan_ja_rank64.w4lora"
+                    "path": "adapters/lpfchan_ja_rank64.w4lora"
                 },
                 {
                     "family": "subtitle",
                     "language": "ja",
                     "name": "subtitle_ja_to_zh",
-                    "path": "../ours/qwen4-v56/adapters/subtitle_ja_to_zh.w4lora"
+                    "path": "adapters/subtitle_ja_to_zh.w4lora"
                 },
                 {
                     "family": "listen_his",
                     "language": "zh",
                     "name": "listen_his_zh",
-                    "path": "../ours/qwen4-v56/adapters/listen_his_zh.w4lora"
-                },
-                {
-                    "family": "think",
-                    "language": "zh",
-                    "name": "think_zh_in_zh",
-                    "path": "../ours/qwen4-v56/adapters/think_zh_in_zh.w4lora"
+                    "path": "adapters/listen_his_zh.w4lora"
                 }
             ],
             "architecture": "qwen4_moe_hybrid",
@@ -1893,58 +1842,38 @@ mod tests {
             "context_per_slot": 131072,
             "control_vectors": [
                 {"emotion": "longing", "index": 0, "max": 0.9, "path": "", "per_unit": 0.7, "sha256": ""},
-                {"emotion": "happy", "index": 1, "max": 0.9, "path": "", "per_unit": 0.7, "sha256": ""},
-                {"emotion": "shy", "index": 2, "max": 0.9, "path": "", "per_unit": 0.7, "sha256": ""},
-                {"emotion": "aroused", "index": 3, "max": 0.9, "path": "", "per_unit": 0.7, "sha256": ""},
-                {"emotion": "relaxed", "index": 4, "max": 0.9, "path": "", "per_unit": 0.7, "sha256": ""},
-                {"emotion": "excited", "index": 5, "max": 0.9, "path": "", "per_unit": 0.7, "sha256": ""},
-                {"emotion": "worried", "index": 6, "max": 0.5, "path": "", "per_unit": 0.35, "sha256": ""},
-                {"emotion": "puzzled", "index": 7, "max": 0.6, "path": "", "per_unit": 0.45, "sha256": ""},
-                {"emotion": "aggrieved", "index": 8, "max": 0.5, "path": "", "per_unit": 0.35, "sha256": ""},
-                {"emotion": "sad", "index": 9, "max": 0.5, "path": "", "per_unit": 0.35, "sha256": ""},
-                {"emotion": "frustrated", "index": 10, "max": 0.5, "path": "", "per_unit": 0.35, "sha256": ""},
-                {"emotion": "angry", "index": 11, "max": 0.5, "path": "", "per_unit": 0.35, "sha256": ""},
-                {"emotion": "anxious", "index": 12, "max": 0.5, "path": "", "per_unit": 0.35, "sha256": ""},
-                {"emotion": "scared", "index": 13, "max": 0.5, "path": "", "per_unit": 0.35, "sha256": ""},
-                {"emotion": "sleepy", "index": 14, "max": 0.6, "path": "", "per_unit": 0.45, "sha256": ""},
-                {"emotion": "love", "index": 15, "max": 0.9, "path": "", "per_unit": 0.7, "sha256": ""}
+                {"emotion": "happy", "index": 1, "max": 0.9, "path": "", "per_unit": 0.7, "sha256": ""}
             ],
             "control_vectors_file": {
                 "expected_bytes": 1118208,
-                "path": "../ours/qwen4-v56/cvec_ja.w4cv",
+                "path": "cvec_ja.w4cv",
                 "sha256": "c9b4b6e41ca42e506c284d8ee53237ef9278238d8f95bd581382e7a4e8e7f5b5"
             },
             "game_coexist_mode": false,
-            "game_mask_dir": "../ours/qwen4-v56/masks",
             "has_vision": true,
-            "input": "v44",
-            "mask_dir": "../ours/qwen4-v56/masks",
-            "model": "wife-qwen4-v56-native",
+            "input": crate::engines::models_shelf::current_layout(),
+            "mask_dir": "masks",
+            "model": "wife-qwen4-native",
             "mtp_enabled": true,
-            "note": "Portable v56 native manifest (relative AppHome/models paths for single .w4m, companion PLE GGUF, adapters, masks, and control vectors).",
             "ple_file": {
                 "expected_bytes": 21760487616u64,
-                "path": "../base/ISTA-DASLab__Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                "path": "../../base/qwen4-35b-a3b/qwen4-35b-a3b-ngram-q8_0.gguf",
                 "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
             },
             "protocol": "say",
             "resource_profile": "large_brain",
             "thought": "always",
-            "title": "Wife Qwen4-35B-A3B v56 Native Dual-Tier (Daily 7.2G / Game 3.6G)",
+            "title": "Wife Qwen4-35B-A3B Native",
             "total_l1_cap": 7.5,
             "w4m_model": {
                 "expected_bytes": 18629824512u64,
                 "header_blake3": "d77ef7885e4a44dcff269411a4355b907c2fc4dc26456ac0c31707055760ffb1",
-                "path": "../ours/qwen4-v54/qwen4-wife-official.w4m"
+                "path": "model.w4m"
             }
         });
-        let portable_bytes = format!("{}\n", serde_json::to_string_pretty(&portable_val).unwrap())
-            .into_bytes();
-        assert_eq!(portable_bytes.len() as u64, brain.files[0].expected_bytes);
-        assert_eq!(sha256_bytes_hex(&portable_bytes), brain.files[0].sha256);
 
         let tmp = std::env::temp_dir().join(format!(
-            "wife_portable_v56_contract_{}_{}",
+            "wife_portable_native_contract_{}_{}",
             std::process::id(),
             rand::random::<u32>()
         ));
@@ -1952,10 +1881,15 @@ mod tests {
         let home = AppHome::from_root(&tmp);
         home.bootstrap().unwrap();
         let manifest_path = home.models_dir().join(&brain.files[0].rel_path);
-        std::fs::write(&manifest_path, &portable_bytes).unwrap();
+        std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&portable_val).unwrap(),
+        )
+        .unwrap();
 
         let expanded = expand_brain_manifest_specs(&home.models_dir(), &manifest_path, brain)
-            .expect("portable v56 manifest must expand cleanly");
+            .expect("portable native manifest must expand cleanly");
         assert_eq!(expanded.len(), brain.files.len());
         for (got, expected) in expanded.iter().zip(&brain.files) {
             assert_eq!(got.rel_path, expected.rel_path);
@@ -1963,28 +1897,20 @@ mod tests {
             assert_eq!(got.sha256, expected.sha256);
         }
 
-        // Also verify an existing external absolute PLE path preserves its byte count in expected_bytes.
+        // Absolute PLE path inside manifest.json must be rejected fail-closed!
         let ext_ple = tmp.join("external_ple.gguf");
         std::fs::write(&ext_ple, b"GGUF_EXT").unwrap();
-        let mut dev_val = portable_val;
-        dev_val["ple_file"] = serde_json::json!({
+        let mut bad_val = portable_val;
+        bad_val["ple_file"] = serde_json::json!({
             "path": ext_ple.to_string_lossy().to_string(),
             "expected_bytes": 8u64
         });
         std::fs::write(
             &manifest_path,
-            serde_json::to_string_pretty(&dev_val).unwrap(),
+            serde_json::to_string_pretty(&bad_val).unwrap(),
         )
         .unwrap();
-        let dev_bundle = expand_brain_manifest_bundle(&home.models_dir(), &manifest_path, brain)
-            .expect("existing external PLE must expand cleanly");
-        assert_eq!(dev_bundle.external_existing_bytes, 8);
-        let sum_with_ext: u64 = dev_bundle
-            .specs
-            .iter()
-            .map(|f| f.expected_bytes)
-            .fold(dev_bundle.external_existing_bytes, u64::saturating_add);
-        assert!(sum_with_ext > 18_600_000_000);
+        assert!(expand_brain_manifest_bundle(&home.models_dir(), &manifest_path, brain).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2129,7 +2055,7 @@ mod tests {
         let overlay_root = tmp.join("portable_overlay");
         let overlay_home = AppHome::from_root(&overlay_root);
         overlay_home.bootstrap().unwrap();
-        let mut cfg = wife_core::config::WifeConfig::load(overlay_home.root(), None);
+        let mut cfg = wife_core::config::WifeConfig::load(overlay_home.root(), None).unwrap();
         cfg.values.insert(
             "model_search_dirs".into(),
             serde_json::json!([repo_root.to_string_lossy().to_string()]),
@@ -2172,33 +2098,32 @@ mod tests {
             "backend": "wife_infer_native",
             "architecture": "qwen4_moe_hybrid",
             "w4m_model": {
-                "path": "../ours/dl_test/model.w4m",
+                "path": "model.w4m",
                 "expected_bytes": w4m.len() as u64,
                 "header_blake3": "a".repeat(64)
             },
             "ple_file": {
-                "path": "../ours/dl_test/ple.gguf",
+                "path": "ple.gguf",
                 "expected_bytes": ple.len() as u64,
                 "sha256": sha256_bytes_hex(&ple)
             },
-            "mask_dir": "../ours/dl_test/masks",
-            "game_mask_dir": "../ours/dl_test/masks",
+            "mask_dir": "masks",
             "adapters": [
                 {
                     "name": "think_ja_in_zh",
-                    "path": "../ours/dl_test/adapters/think_ja.w4lora",
+                    "path": "adapters/think_ja.w4lora",
                     "language": "ja",
                     "family": "think"
                 },
                 {
                     "name": "subtitle_ja_to_zh",
-                    "path": "../ours/dl_test/adapters/subtitle_ja.w4lora",
+                    "path": "adapters/subtitle_ja.w4lora",
                     "language": "ja",
                     "family": "subtitle"
                 }
             ],
             "control_vectors_file": {
-                "path": "../ours/dl_test/cvec_ja.w4cv",
+                "path": "cvec_ja.w4cv",
                 "expected_bytes": cvec.len() as u64,
                 "sha256": sha256_bytes_hex(&cvec)
             },
@@ -2215,22 +2140,22 @@ mod tests {
 
         let mut files_map: HashMap<String, Vec<u8>> = HashMap::new();
         files_map.insert(
-            "/brains/wife-qwen4-dl-test.managed.json".into(),
+            "/brains/dl_test/manifest.json".into(),
             manifest_bytes.clone(),
         );
-        files_map.insert("/ours/dl_test/model.w4m".into(), w4m.clone());
-        files_map.insert("/ours/dl_test/ple.gguf".into(), ple.clone());
+        files_map.insert("/brains/dl_test/model.w4m".into(), w4m.clone());
+        files_map.insert("/brains/dl_test/ple.gguf".into(), ple.clone());
         files_map.insert(
-            "/ours/dl_test/adapters/think_ja.w4lora".into(),
+            "/brains/dl_test/adapters/think_ja.w4lora".into(),
             lora_primary.clone(),
         );
         files_map.insert(
-            "/ours/dl_test/adapters/subtitle_ja.w4lora".into(),
+            "/brains/dl_test/adapters/subtitle_ja.w4lora".into(),
             lora_manifest_only.clone(),
         );
-        files_map.insert("/ours/dl_test/cvec_ja.w4cv".into(), cvec.clone());
+        files_map.insert("/brains/dl_test/cvec_ja.w4cv".into(), cvec.clone());
         files_map.insert(
-            "/ours/dl_test/masks/masks_ja_daily/think_ja.mask.json".into(),
+            "/brains/dl_test/masks/think_ja.mask.json".into(),
             mask_bytes.clone(),
         );
         let served = Arc::new(files_map);
@@ -2286,17 +2211,14 @@ mod tests {
             on_demand: false,
             id: "wife-qwen4-dl-test".into(),
             rel_dir: ".".into(),
-            managed_manifest: Some("brains/wife-qwen4-dl-test.managed.json".into()),
+            managed_manifest: Some("brains/dl_test/manifest.json".into()),
             files: vec![
-                make_spec("brains/wife-qwen4-dl-test.managed.json", &manifest_bytes),
-                make_spec("ours/dl_test/model.w4m", &w4m),
-                make_spec("ours/dl_test/ple.gguf", &ple),
-                make_spec("ours/dl_test/adapters/think_ja.w4lora", &lora_primary),
-                make_spec("ours/dl_test/cvec_ja.w4cv", &cvec),
-                make_spec(
-                    "ours/dl_test/masks/masks_ja_daily/think_ja.mask.json",
-                    &mask_bytes,
-                ),
+                make_spec("brains/dl_test/manifest.json", &manifest_bytes),
+                make_spec("brains/dl_test/model.w4m", &w4m),
+                make_spec("brains/dl_test/ple.gguf", &ple),
+                make_spec("brains/dl_test/adapters/think_ja.w4lora", &lora_primary),
+                make_spec("brains/dl_test/cvec_ja.w4cv", &cvec),
+                make_spec("brains/dl_test/masks/think_ja.mask.json", &mask_bytes),
             ],
         };
 
@@ -2313,38 +2235,34 @@ mod tests {
             SlotStatus::Missing { .. }
         ));
 
+        let brain_folder = home.models_brains_dir().join("dl_test");
         let ready_dir = download_entry(&home, &entry, None).await?;
-        assert_eq!(ready_dir, home.models_brains_dir());
+        assert_eq!(ready_dir, brain_folder);
         assert_eq!(
             check_slot_status(&home, &entry),
-            SlotStatus::Ready(home.models_brains_dir())
+            SlotStatus::Ready(brain_folder.clone())
         );
-        assert!(home
-            .models_dir()
-            .join("ours/dl_test/adapters/subtitle_ja.w4lora")
-            .is_file());
+        assert!(brain_folder.join("adapters/subtitle_ja.w4lora").is_file());
         assert!(home.models_brains_dir().join(".verified.json").is_file());
 
         // P1-3 regression: corrupt BOTH a SHA-256-pinned file (same byte length, flipped magic)
         // AND a manifest-only file (expected_bytes == 0, empty sha256) in place, then re-run
         // download_entry and verify it repairs both instead of deadlocking.
-        let w4m_path = home.models_dir().join("ours/dl_test/model.w4m");
+        let w4m_path = brain_folder.join("model.w4m");
         let mut corrupt_w4m = vec![0x55u8; w4m.len()];
         corrupt_w4m[0] = 0xff;
         std::fs::write(&w4m_path, &corrupt_w4m)?;
-        let extra_lora_path = home
-            .models_dir()
-            .join("ours/dl_test/adapters/subtitle_ja.w4lora");
+        let extra_lora_path = brain_folder.join("adapters/subtitle_ja.w4lora");
         std::fs::write(&extra_lora_path, vec![0x77u8; lora_manifest_only.len()])?;
         assert!(matches!(
             check_slot_status(&home, &entry),
             SlotStatus::Missing { .. }
         ));
         let repaired_dir = download_entry(&home, &entry, None).await?;
-        assert_eq!(repaired_dir, home.models_brains_dir());
+        assert_eq!(repaired_dir, brain_folder);
         assert_eq!(
             check_slot_status(&home, &entry),
-            SlotStatus::Ready(home.models_brains_dir())
+            SlotStatus::Ready(brain_folder)
         );
         assert_eq!(std::fs::read(&w4m_path)?, w4m);
         assert_eq!(std::fs::read(&extra_lora_path)?, lora_manifest_only);

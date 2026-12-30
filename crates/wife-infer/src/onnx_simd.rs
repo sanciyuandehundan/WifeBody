@@ -6056,33 +6056,14 @@ fn op_softmax(
     pool: &ECoreThreadPool,
     arena: &mut TensorArena,
 ) -> Result<Tensor> {
-    let legacy_2d = opset_version > 0 && opset_version < 13;
-    let default_axis = if legacy_2d { 1 } else { -1 };
-    let ax = normalize_axis(axis_opt.unwrap_or(default_axis), x.shape.len())?;
+    if opset_version > 0 && opset_version < 13 {
+        bail!("ONNX Softmax requires opset >= 13 (got legacy opset {opset_version})");
+    }
+    let ax = normalize_axis(axis_opt.unwrap_or(-1), x.shape.len())?;
     let xv = x.data.floats();
     let src = xv.as_ref();
     let mut out = arena.take_f32(src.len());
-    if legacy_2d {
-        // ONNX opset < 13: coerce shape to [prod(0..ax), prod(ax..)] and softmax across rows.
-        let outer: usize = x.shape[..ax].iter().copied().product();
-        let dim: usize = x.shape[ax..].iter().copied().product();
-        let ptr = out.as_mut_ptr() as usize;
-        let run = |o0: usize, o1: usize| {
-            for o in o0..o1 {
-                let row = unsafe {
-                    std::slice::from_raw_parts_mut((ptr as *mut f32).add(o * dim), dim)
-                };
-                row.copy_from_slice(&src[o * dim..(o + 1) * dim]);
-                softmax_f32_simd(row);
-            }
-        };
-        if outer >= 32 && out.len() >= 16_384 && pool.worker_count() > 1 {
-            let grain = (outer / pool.worker_count()).max(8);
-            pool.parallel_for(outer, grain, run);
-        } else {
-            run(0, outer);
-        }
-    } else {
+    {
         let outer: usize = x.shape[..ax].iter().copied().product();
         let dim = x.shape[ax];
         let inner: usize = x.shape[ax + 1..].iter().copied().product();

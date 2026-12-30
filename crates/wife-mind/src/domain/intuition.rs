@@ -1365,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v44_sensory_prototypes_and_guards() {
+    fn test_sensory_prototypes_and_guards() {
         let emb: Arc<dyn IntuitionEmbedder> = Arc::new(FakeEmbedder::new("fake-mini"));
         let int = SensoryIntuition::new(Some(emb), None);
 

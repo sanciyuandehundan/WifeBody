@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use wife_core::config::resolve_project_path;
-use wife_infer::w4m::{W4M_FORMAT_VERSION, W4M_FORMAT_VERSION_V1, W4M_MAGIC};
+use wife_infer::w4m::{W4M_FORMAT_VERSION, W4M_MAGIC};
 #[cfg(test)]
 use wife_infer::w4m::{W4CV_MAGIC, W4LORA_MAGIC};
 use wife_mind::steering::ControlVectorEntry;
@@ -21,6 +21,8 @@ pub const LARGE_BRAIN_PROFILE: &str = "large_brain";
 pub const BACKEND_WIFE_INFER_NATIVE: &str = "wife_infer_native";
 /// The sole main brain architecture constant.
 pub const ARCH_QWEN4_MOE: &str = "qwen4_moe_hybrid";
+/// Fixed canonical manifest filename inside each brain subdirectory `<shelf>/<folder>/manifest.json`.
+pub const BRAIN_MANIFEST_FILENAME: &str = "manifest.json";
 
 /// The sole input contract currently supported by the host, sourced from embedded `protocol_contract.json`.
 pub fn current_layout() -> &'static str {
@@ -111,8 +113,6 @@ pub struct BrainManifest {
     pub ple_file: Option<NativeFileAsset>,
     #[serde(default)]
     pub mask_dir: String,
-    #[serde(default)]
-    pub game_mask_dir: Option<String>,
     #[serde(default)]
     pub adapters: Vec<BrainAdapterSpec>,
     #[serde(default)]
@@ -226,15 +226,135 @@ fn read_header_prefix(path: &Path, len: usize) -> std::io::Result<(Vec<u8>, u64)
     Ok((buf, size))
 }
 
+fn lexical_normalize(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut probe = path;
+    let mut tail = Vec::new();
+    loop {
+        if probe.exists() {
+            let mut canon = std::fs::canonicalize(probe).ok()?;
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return Some(canon);
+        }
+        let name = probe.file_name()?;
+        tail.push(name.to_os_string());
+        probe = probe.parent()?;
+    }
+}
+
+fn resolve_contained_relative(
+    base_dir: &Path,
+    root_dir: &Path,
+    raw: &str,
+    field: &str,
+) -> std::result::Result<PathBuf, String> {
+    let rel = raw.trim();
+    if rel.is_empty() {
+        return Err(format!("empty {field}"));
+    }
+    let p = Path::new(rel);
+    if p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        })
+    {
+        return Err(format!(
+            "absolute path forbidden in {field}: {rel} (must be relative to brain folder)"
+        ));
+    }
+    let norm_root = lexical_normalize(root_dir)
+        .ok_or_else(|| format!("cannot normalize root dir for {field}"))?;
+    let norm_target = lexical_normalize(&base_dir.join(p))
+        .ok_or_else(|| format!("path traversal escapes root in {field}: {rel}"))?;
+    if !norm_target.starts_with(&norm_root) {
+        return Err(format!(
+            "path traversal forbidden in {field}: {rel} escapes {}",
+            root_dir.display()
+        ));
+    }
+    if let (Ok(canon_root), Some(canon_target)) = (
+        std::fs::canonicalize(root_dir),
+        canonicalize_existing_prefix(&norm_target),
+    ) {
+        if !canon_target.starts_with(&canon_root) {
+            return Err(format!(
+                "symlink or canonical escape forbidden in {field}: {rel} escapes {}",
+                canon_root.display()
+            ));
+        }
+    }
+    Ok(norm_target)
+}
+
+/// Strictly validates that a brain-local manifest asset path (`adapters`, `control_vectors_file`,
+/// `seka_file`, `memory_inception_file`, `mask_dir`) is a pure relative path contained strictly
+/// inside `base_dir` (forbids absolute paths, `..` traversal, and symlink escapes).
+pub fn resolve_relative_asset(
+    base_dir: &Path,
+    raw: &str,
+    field: &str,
+) -> std::result::Result<PathBuf, String> {
+    resolve_contained_relative(base_dir, base_dir, raw, field)
+}
+
+/// Strictly validates that a brain base/companion asset (`w4m_model.path`, `ple_file.path`) is a
+/// pure relative path either inside `base_dir` or pointing to a shared base asset strictly inside
+/// `<models_root>` (`base_dir.parent().parent()` when `base_dir` lives under `brains/<folder>/`).
+/// Rejects absolute paths, escapes above `<models_root>`, and symlink escapes fail-closed.
+pub fn resolve_shared_or_local_asset(
+    base_dir: &Path,
+    raw: &str,
+    field: &str,
+) -> std::result::Result<PathBuf, String> {
+    let rel = raw.trim();
+    let has_parent = Path::new(rel)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if !has_parent {
+        return resolve_contained_relative(base_dir, base_dir, rel, field);
+    }
+    let models_root = base_dir
+        .parent()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("brains"))
+        })
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            format!(
+                "parent traversal forbidden in {field}: {rel} (brain folder is not inside brains/)"
+            )
+        })?;
+    resolve_contained_relative(base_dir, models_root, rel, field)
+}
+
 fn validate_w4m_asset(base_dir: &Path, asset: &W4mModelAsset) -> std::result::Result<(usize, [u8; 32]), String> {
     let rel = asset.path.trim();
-    if rel.is_empty() {
-        return Err("empty w4m_model.path".into());
-    }
+    let full = resolve_shared_or_local_asset(base_dir, rel, "w4m_model.path")?;
     if !rel.to_ascii_lowercase().ends_with(".w4m") {
         return Err(format!("expected .w4m extension: {rel}"));
     }
-    let full = base_dir.join(rel);
     let (hdr, size) = read_header_prefix(&full, 512)
         .map_err(|e| format!("{}: {e}", full.display()))?;
     if asset.expected_bytes > 0 && size != asset.expected_bytes {
@@ -254,9 +374,9 @@ fn validate_w4m_asset(base_dir: &Path, asset: &W4mModelAsset) -> std::result::Re
         return Err("W4M header_blake3 mismatch".into());
     }
     let ver = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-    if ver != W4M_FORMAT_VERSION_V1 && ver != W4M_FORMAT_VERSION {
+    if ver != W4M_FORMAT_VERSION {
         return Err(format!(
-            "unsupported W4M format_version {ver} (expected {W4M_FORMAT_VERSION_V1} or {W4M_FORMAT_VERSION})"
+            "unsupported W4M format_version {ver} (strictly requires v{W4M_FORMAT_VERSION})"
         ));
     }
     let hidden = u32::from_le_bytes(hdr[32..36].try_into().unwrap()) as usize;
@@ -265,13 +385,10 @@ fn validate_w4m_asset(base_dir: &Path, asset: &W4mModelAsset) -> std::result::Re
 
 fn validate_w4cv_file(base_dir: &Path, asset: &NativeFileAsset, model: (usize, [u8; 32])) -> std::result::Result<(), String> {
     let rel = asset.path.trim();
-    if rel.is_empty() {
-        return Err("empty control_vectors_file.path".into());
-    }
+    let full = resolve_relative_asset(base_dir, rel, "control_vectors_file.path")?;
     if !rel.to_ascii_lowercase().ends_with(".w4cv") {
         return Err(format!("expected .w4cv extension: {rel}"));
     }
-    let full = base_dir.join(rel);
     let size = std::fs::metadata(&full)
         .map_err(|e| format!("{}: {e}", full.display()))?.len();
     if let Some(exp) = asset.expected_bytes.filter(|&n| n > 0) {
@@ -284,10 +401,7 @@ fn validate_w4cv_file(base_dir: &Path, asset: &NativeFileAsset, model: (usize, [
 
 fn validate_seka_file(base_dir: &Path, asset: &NativeFileAsset) -> std::result::Result<(), String> {
     let rel = asset.path.trim();
-    if rel.is_empty() {
-        return Err("empty seka_file.path".into());
-    }
-    let full = base_dir.join(rel);
+    let full = resolve_relative_asset(base_dir, rel, "seka_file.path")?;
     let size = std::fs::metadata(&full)
         .map_err(|e| format!("{}: {e}", full.display()))?
         .len();
@@ -306,10 +420,7 @@ fn validate_memory_inception_file(
     asset: &NativeFileAsset,
 ) -> std::result::Result<(), String> {
     let rel = asset.path.trim();
-    if rel.is_empty() {
-        return Err("empty memory_inception_file.path".into());
-    }
-    let full = base_dir.join(rel);
+    let full = resolve_relative_asset(base_dir, rel, "memory_inception_file.path")?;
     let size = std::fs::metadata(&full)
         .map_err(|e| format!("{}: {e}", full.display()))?
         .len();
@@ -327,13 +438,10 @@ fn validate_memory_inception_file(
 
 fn validate_w4lora_file(base_dir: &Path, rel: &str, digest: &[u8; 32]) -> std::result::Result<(), String> {
     let rel = rel.trim();
-    if rel.is_empty() {
-        return Err("empty adapter path".into());
-    }
+    let full = resolve_relative_asset(base_dir, rel, "adapter.path")?;
     if !rel.to_ascii_lowercase().ends_with(".w4lora") {
         return Err(format!("expected .w4lora extension: {rel}"));
     }
-    let full = base_dir.join(rel);
     let (hdr, size) = read_header_prefix(&full, 128)
         .map_err(|e| format!("{}: {e}", full.display()))?;
     wife_infer::qwen4_runner::check_w4lora_header(&hdr, size, Some(digest))
@@ -345,17 +453,21 @@ pub fn brain_startable(manifest: &BrainManifest, manifest_path: &Path) -> bool {
     brain_layout_error(manifest,manifest_path).is_none()
 }
 
+/// Returns the folder name `<folder>` of `<shelf>/<folder>/manifest.json`.
+pub fn brain_folder_name(manifest_path: &Path) -> String {
+    manifest_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 pub fn brain_name(manifest: &BrainManifest, manifest_path: &Path) -> String {
     [manifest.title.trim(), manifest.model.trim()]
         .into_iter()
         .find(|name| !name.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| {
-            manifest_path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        })
+        .unwrap_or_else(|| brain_folder_name(manifest_path))
 }
 
 /// Validates that the manifest conforms to the host's sole native contract: `wife_infer_native` + `qwen4_moe_hybrid` + `.w4m` v2.
@@ -408,7 +520,16 @@ pub fn brain_layout_error(manifest: &BrainManifest, manifest_path: &Path) -> Opt
         };
         if let Some(ref ple) = manifest.ple_file {
             let rel = ple.path.trim();
-            let full = base_dir.join(rel);
+            let full = match resolve_shared_or_local_asset(base_dir, rel, "ple_file.path") {
+                Ok(p) => p,
+                Err(reason) => {
+                    return Some(
+                        wife_i18n::his()
+                            .fmt_error_svc_shelf_bad_ple(&name, &reason)
+                            .into_string(),
+                    );
+                }
+            };
             match std::fs::metadata(&full) {
                 Ok(meta) if meta.is_file() => {
                     if rel.to_ascii_lowercase().ends_with(".gguf") {
@@ -463,26 +584,22 @@ pub fn brain_layout_error(manifest: &BrainManifest, manifest_path: &Path) -> Opt
             }
         }
         if !manifest.mask_dir.trim().is_empty() {
-            let md = base_dir.join(manifest.mask_dir.trim());
+            let md = match resolve_relative_asset(base_dir, &manifest.mask_dir, "mask_dir") {
+                Ok(p) => p,
+                Err(reason) => {
+                    return Some(
+                        wife_i18n::his()
+                            .fmt_error_svc_shelf_bad_mask_dir(&name, &reason)
+                            .into_string(),
+                    );
+                }
+            };
             if !md.is_dir() {
                 return Some(
                     wife_i18n::his()
                         .fmt_error_svc_shelf_bad_mask_dir(&name, &md.display().to_string())
                         .into_string(),
                 );
-            }
-        }
-        if let Some(ref gmd) = manifest.game_mask_dir {
-            let rel = gmd.trim();
-            if !rel.is_empty() {
-                let gd = base_dir.join(rel);
-                if !gd.is_dir() {
-                    return Some(
-                        wife_i18n::his()
-                            .fmt_error_svc_shelf_bad_mask_dir(&name, &gd.display().to_string())
-                            .into_string(),
-                    );
-                }
             }
         }
         for a in &manifest.adapters {
@@ -621,21 +738,27 @@ pub fn load_registry(registry_path: &Path) -> Result<Vec<RegistryFileEntry>> {
     Ok(out)
 }
 
-/// Ensures a manifest path strictly resides inside `shelf` (never `WifeBrain` or elsewhere).
+/// Ensures a manifest path strictly resides at `<shelf>/<brain_folder>/manifest.json`
+/// (never flat files, never `WifeBrain`, never symlink escapes).
 pub fn is_inside_shelf(manifest_path: &Path, shelf: &Path) -> bool {
+    if manifest_path.file_name().and_then(|s| s.to_str()) != Some(BRAIN_MANIFEST_FILENAME) {
+        return false;
+    }
     let Ok(real_shelf) = std::fs::canonicalize(shelf) else {
         return false;
     };
     let Ok(real_manifest) = std::fs::canonicalize(manifest_path) else {
         return false;
     };
-    real_manifest.parent() == Some(real_shelf.as_path())
+    real_manifest
+        .parent()
+        .and_then(|folder| folder.parent())
+        == Some(real_shelf.as_path())
 }
 
 fn shelf_item(
     path: PathBuf, manifest: BrainManifest, registry: &[RegistryFileEntry],
 ) -> BrainShelfItem {
-    let fname = path.file_name().unwrap_or_default().to_string_lossy();
     let mut sha_map = extract_note_sha256(&manifest.note);
     if let Some(ref ple) = manifest.ple_file {
         if let Some(ref s) = ple.sha256 {
@@ -657,9 +780,9 @@ fn shelf_item(
             sha_map.insert(mem_inc.path.clone(), s.to_ascii_lowercase());
         }
     }
-    let stem = fname.trim_end_matches(".managed.json");
+    let folder_name = brain_folder_name(&path);
     for reg in registry {
-        if reg.manifests.iter().any(|m| m == stem || m == &manifest.model) {
+        if reg.manifests.iter().any(|m| m == &folder_name || m == &manifest.model) {
             sha_map.insert(reg.path.clone(), reg.sha256.clone());
         }
     }
@@ -687,29 +810,24 @@ fn is_offered(item: &BrainShelfItem) -> bool {
         && item.startable && item.layout_error.is_none()
 }
 
+/// Scans `<shelf>/*/manifest.json` subdirectories. Fails closed on corrupt `manifest.json`.
 pub fn scan_shelf(shelf: &Path) -> Result<Vec<BrainShelfItem>> {
     if !shelf.is_dir() {
         return Ok(Vec::new());
     }
-    let registry = load_registry(&default_registry_path(shelf)).unwrap_or_default();
+    let registry = load_registry(&default_registry_path(shelf))?;
     let mut items = Vec::new();
     for entry in std::fs::read_dir(shelf)? {
         let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
+        let dir = entry.path();
+        if !dir.is_dir() {
             continue;
         }
-        let fname = entry.file_name().to_string_lossy().into_owned();
-        if !fname.ends_with(".managed.json") || !is_inside_shelf(&path, shelf) {
+        let path = dir.join(BRAIN_MANIFEST_FILENAME);
+        if !path.is_file() || !is_inside_shelf(&path, shelf) {
             continue;
         }
-        let manifest = match read_manifest(&path) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!("skipping invalid brain manifest: {e:#}");
-                continue;
-            }
-        };
+        let manifest = read_manifest(&path)?;
         items.push(shelf_item(path, manifest, &registry));
     }
     items.sort_by(|a, b| a.display_name.cmp(&b.display_name));
@@ -721,16 +839,49 @@ pub fn offered_brains(shelf: &Path) -> Result<Vec<BrainShelfItem>> {
     Ok(scan_shelf(shelf)?.into_iter().filter(is_offered).collect())
 }
 
-/// Fails explicitly when a manually specified manifest is invalid. Auto mode only activates when exactly one usable manifest exists.
+/// Resolves the active brain folder inside `shelf`.
+/// - When `configured` is non-empty, accepts a relative folder name `<folder>` inside `shelf`
+///   (or a relative path pointing to `<shelf>/<folder>` or `<shelf>/<folder>/manifest.json`).
+///   Rejects legacy `.managed.json` filenames, absolute paths, and out-of-shelf paths fail-closed.
+/// - When `configured` is empty, auto-selects ONLY when `shelf` has exactly 1 valid brain folder;
+///   returns `Ok(None)` if 0 and `Err(...)` if >1.
 pub fn resolve_active_brain(
     shelf: &Path,
-    configured_manifest_path: &str,
+    configured: &str,
     project_root: &Path,
 ) -> Result<Option<BrainShelfItem>> {
     let offered = offered_brains(shelf)?;
-    let trimmed = configured_manifest_path.trim();
+    let trimmed = configured.trim();
     if !trimmed.is_empty() {
-        let resolved = resolve_project_path(trimmed, project_root);
+        if trimmed.to_ascii_lowercase().ends_with(".managed.json") {
+            anyhow::bail!(
+                "legacy flat brain manifest '{trimmed}' is retired; configure a brain folder name under brains/<folder>/manifest.json"
+            );
+        }
+        let p = Path::new(trimmed);
+        if p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Prefix(_) | std::path::Component::RootDir
+                )
+            })
+        {
+            anyhow::bail!(
+                "absolute path forbidden for active_brain: '{trimmed}' (use relative folder name)"
+            );
+        }
+        let direct_folder_manifest = shelf.join(p).join(BRAIN_MANIFEST_FILENAME);
+        let resolved = if direct_folder_manifest.is_file() {
+            direct_folder_manifest
+        } else {
+            let proj_rel = resolve_project_path(trimmed, project_root);
+            if proj_rel.is_dir() {
+                proj_rel.join(BRAIN_MANIFEST_FILENAME)
+            } else {
+                proj_rel
+            }
+        };
         if is_inside_shelf(&resolved, shelf) {
             let canon = std::fs::canonicalize(&resolved)?;
             if let Some(found) = offered.iter().find(|item| {
@@ -868,398 +1019,11 @@ mod tests {
         std::fs::write(path, &bytes).unwrap();
     }
 
-    fn write_stub_w4cv(path: &Path) {
-        let keys = serde_json::to_vec(&wife_infer::qwen4_runner::W4CV_ORDER).unwrap();
-        let mut bytes = vec![0u8; 1056];
-        bytes[0..4].copy_from_slice(&W4CV_MAGIC);
-        for (offset, value) in [(4, 2u32), (8, 1), (16, 12), (20, 28), (24, 17), (28, 16),
-            (32, 1), (36, 1), (76, 128), (84, keys.len() as u32), (92, 512), (100, 544), (108, 1056)] {
-            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        bytes[44..76].fill(0xaa);
-        bytes[128..128 + keys.len()].copy_from_slice(&keys);
-        std::fs::write(path, &bytes).unwrap();
-    }
-
-    fn native_manifest(model: &str, title: &str, w4m_path: &str, w4m_bytes: u64) -> serde_json::Value {
-        json!({
-            "model": model,
-            "title": title,
-            "backend": BACKEND_WIFE_INFER_NATIVE,
-            "architecture": ARCH_QWEN4_MOE,
-            "w4m_model": {
-                "path": w4m_path,
-                "expected_bytes": w4m_bytes,
-                "header_blake3": "a".repeat(64)
-            },
-            "mask_dir": "../masks",
-            "adapters": [
-                {"name": "speech_zh", "path": "../ours/speech_zh.w4lora", "language": "zh", "task": "speech", "input": "v44"},
-                {"name": "speech_ja", "path": "../ours/speech_ja.w4lora", "language": "ja", "task": "speech", "input": "v44"}
-            ],
-            "capabilities": ["chat"],
-            "resource_profile": "large_brain",
-            "input": "v44",
-            "note": format!("{}{}", serde_json::from_str::<serde_json::Value>(include_str!("../../tests/fixtures/models_shelf_cjk.json")).unwrap()["note_prefix"].as_str().unwrap(), "b".repeat(64))
-        })
-    }
-
-    #[test]
-    fn test_shelf_scan_offered_brains_registry_and_boundary() {
-        let root = temp_dir("shelf");
-        let models_root = root.join("WifeModels");
-        let shelf = models_root.join("brains");
-        let project = root.join("WifeBody-re");
-        std::fs::create_dir_all(&shelf).unwrap();
-        std::fs::create_dir_all(&project).unwrap();
-        for dir in ["base", "ours", "masks"] {
-            std::fs::create_dir_all(models_root.join(dir)).unwrap();
-        }
-        let w4m_bytes = write_stub_w4m(&models_root.join("base/model.w4m"));
-        write_stub_w4lora(&models_root.join("ours/speech_zh.w4lora"));
-        write_stub_w4lora(&models_root.join("ours/speech_ja.w4lora"));
-
-        let digest = "c".repeat(64);
-        std::fs::write(
-            models_root.join("registry.json"),
-            serde_json::to_string_pretty(&json!({
-                "files": [{
-                    "path": "base/model.w4m",
-                    "sha256": digest,
-                    "bytes": w4m_bytes,
-                    "category": "base",
-                    "method": "single",
-                    "manifests": ["wife-v44-good"]
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let fx: serde_json::Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/models_shelf_cjk.json")).unwrap();
-        let good_manifest = shelf.join("wife-v44-good.managed.json");
-        std::fs::write(
-            &good_manifest,
-            serde_json::to_string_pretty(&native_manifest(
-                "wife-v44-good",
-                fx["good_title"].as_str().unwrap(),
-                "../base/model.w4m",
-                w4m_bytes,
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-
-        // Non-current layout must be excluded.
-        let mut old = native_manifest("wife-v40-old", fx["old_title"].as_str().unwrap(), "../base/model.w4m", w4m_bytes);
-        old["input"] = json!("v40");
-        std::fs::write(
-            shelf.join("wife-v40-old.managed.json"),
-            serde_json::to_string_pretty(&old).unwrap(),
-        )
-        .unwrap();
-
-        // Missing weight file must be excluded.
-        std::fs::write(
-            shelf.join("wife-v44-missing.managed.json"),
-            serde_json::to_string_pretty(&native_manifest(
-                "wife-v44-missing",
-                fx["missing_title"].as_str().unwrap(),
-                "../base/not_here.w4m",
-                w4m_bytes,
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-
-        // Out-of-shelf manifest must be rejected.
-        let outside = root.join("WifeBrain").join("exp.managed.json");
-        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
-        std::fs::write(&outside, std::fs::read_to_string(&good_manifest).unwrap()).unwrap();
-        assert!(!is_inside_shelf(&outside, &shelf));
-        assert!(is_inside_shelf(&good_manifest, &shelf));
-
-        assert_eq!(default_brain_shelf(&project), project.join("models").join("brains"));
-        let mut cfg = wife_core::config::WifeConfig::load(&project, None);
-        cfg.values.insert(
-            "model_search_dirs".into(),
-            serde_json::json!([models_root.to_string_lossy().to_string()]),
-        );
-        cfg.save().unwrap();
-        let all = scan_shelf(&shelf).unwrap();
-        assert_eq!(all.len(), 3);
-
-        let offered = offered_brains(&shelf).unwrap();
-        assert_eq!(offered.len(), 1);
-        assert_eq!(offered[0].model, "wife-v44-good");
-        assert_eq!(
-            offered[0].registered_sha256.get("base/model.w4m").map(String::as_str),
-            Some(digest.as_str())
-        );
-        assert_eq!(
-            offered[0].registered_sha256.get("speech_zh.w4lora").map(String::as_str),
-            Some("b".repeat(64).as_str())
-        );
-
-        assert!(resolve_active_brain(&shelf, &outside.to_string_lossy(), &project).is_err());
-        assert_eq!(
-            resolve_active_brain(&shelf, "", &project)
-                .unwrap()
-                .unwrap()
-                .model,
-            "wife-v44-good"
-        );
-        assert_eq!(
-            std::fs::canonicalize(
-                resolve_active_brain(&shelf, "", &project)
-                    .unwrap()
-                    .unwrap()
-                    .manifest_path,
-            )
-            .unwrap(),
-            std::fs::canonicalize(&good_manifest).unwrap()
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn test_native_manifest_schema_w4m_ple_w4cv_and_rejection_paths() {
-        let root = temp_dir("native_manifest");
-        let models_root = root.join("WifeModels");
-        let shelf = models_root.join("brains");
-        std::fs::create_dir_all(&shelf).unwrap();
-        for dir in ["base", "ours", "cvecs", "masks"] {
-            std::fs::create_dir_all(models_root.join(dir)).unwrap();
-        }
-        let w4m_bytes = write_stub_w4m(&models_root.join("base/qwen4-35b.w4m"));
-        std::fs::write(models_root.join("base/qwen4.w4ple"), b"PLE0").unwrap();
-        write_stub_w4lora(&models_root.join("ours/speech_zh.w4lora"));
-        write_stub_w4lora(&models_root.join("ours/lm_head_ja.w4lora"));
-        write_stub_w4cv(&models_root.join("cvecs/emotions_16.w4cv"));
-
-        let path = shelf.join("wife-qwen4-native.managed.json");
-        std::fs::write(
-            &path,
-            serde_json::to_string_pretty(&json!({
-                "model": "wife-qwen4-native",
-                "title": "Qwen4 35B Native",
-                "backend": "wife_infer_native",
-                "architecture": "qwen4_moe_hybrid",
-                "w4m_model": {
-                    "path": "../base/qwen4-35b.w4m",
-                    "expected_bytes": w4m_bytes,
-                    "header_blake3": "a".repeat(64)
-                },
-                "ple_file": {"path": "../base/qwen4.w4ple", "expected_bytes": 4},
-                "mask_dir": "../masks",
-                "adapters": [
-                    {"name": "speech_zh", "path": "../ours/speech_zh.w4lora", "language": "zh", "task": "speech"},
-                    {"name": "lm_head_ja", "path": "../ours/lm_head_ja.w4lora", "language": "ja", "task": "speech"}
-                ],
-                "control_vectors_file": {"path": "../cvecs/emotions_16.w4cv", "expected_bytes": 1056},
-                "total_l1_cap": 7.5,
-                "control_vectors": [
-                    {"emotion": serde_json::from_str::<serde_json::Value>(include_str!("../../tests/fixtures/models_shelf_cjk.json")).unwrap()["emotion_happy"].as_str().unwrap(), "index": 2, "per_unit": 2.0, "max": 3.5},
-                    {"emotion": "puzzled", "index": 14, "per_unit": 1.5, "max": 3.0},
-                    {"emotion": "angry", "index": 15, "per_unit": 1.5, "max": 3.0}
-                ],
-                "context_per_slot": 131072,
-                "has_vision": true,
-                "mtp_enabled": true,
-                "resource_profile": "large_brain",
-                "input": "v44"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let m = read_manifest(&path).unwrap();
-        assert!(m.is_native_backend());
-        assert!(m.is_qwen4_moe());
-        assert!(brain_startable(&m, &path));
-        assert!(brain_layout_error(&m, &path).is_none());
-
-        // Equal-length assets from a different base and a wrong channel
-        // count must not become ready solely on the strength of the magic.
-        for (file, offset) in [("ours/speech_zh.w4lora", 32), ("cvecs/emotions_16.w4cv", 44),
-                               ("cvecs/emotions_16.w4cv", 28)] {
-            let dst = models_root.join(file);
-            let mut bytes = std::fs::read(&dst).unwrap();
-            bytes[offset] ^= 1;
-            std::fs::write(&dst, &bytes).unwrap();
-            assert!(!brain_startable(&m, &path));
-            bytes[offset] ^= 1;
-            std::fs::write(&dst, &bytes).unwrap();
-        }
-        assert!(brain_startable(&m, &path));
-
-        // Legacy backend/architecture must be rejected.
-        let mut legacy = m.clone();
-        legacy.backend = "llama_server".into();
-        assert!(brain_layout_error(&legacy, &path).is_some());
-
-        let mut bad_arch = m.clone();
-        bad_arch.architecture = "qwen4exp".into();
-        assert!(brain_layout_error(&bad_arch, &path).is_some());
-
-        // Byte-size mismatch must be rejected.
-        let mut bad_size = m.clone();
-        bad_size.w4m_model.header_blake3="d".repeat(64);
-        assert!(!brain_startable(&bad_size,&path));
-        let mut bad_size=m.clone();
-        bad_size.w4m_model.expected_bytes += 16;
-        assert!(!brain_startable(&bad_size, &path));
-        assert!(brain_layout_error(&bad_size, &path).is_some());
-
-        // Scalar table without single-file .w4cv must be rejected.
-        let mut no_cvf = m.clone();
-        no_cvf.control_vectors_file = None;
-        assert!(!brain_startable(&no_cvf, &path));
-        assert!(brain_layout_error(&no_cvf, &path).is_some());
-
-        // Duplicate emotions or non-positive coefficients must be rejected.
-        let mut dup = m.clone();
-        dup.control_vectors.push(m.control_vectors[0].clone());
-        assert!(brain_layout_error(&dup, &path).is_some());
-
-        let mut zero_pu = m.clone();
-        zero_pu.control_vectors[0].per_unit = 0.0;
-        assert!(brain_layout_error(&zero_pu, &path).is_some());
-
-        // Corrupted .w4m magic must be rejected.
-        std::fs::write(models_root.join("base/qwen4-35b.w4m"), vec![0u8; 512]).unwrap();
-        assert!(!brain_startable(&m, &path));
-        assert!(brain_layout_error(&m, &path).is_some());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn test_three_family_think_lora_resolution_and_pair_slot_limit() {
-        use wife_infer::w4m::LoraFamily;
-
-        let root = temp_dir("qwen4_think_lora");
-        let models_root = root.join("WifeModels");
-        let shelf = models_root.join("brains");
-        std::fs::create_dir_all(&shelf).unwrap();
-        for dir in ["base", "ours", "masks"] {
-            std::fs::create_dir_all(models_root.join(dir)).unwrap();
-        }
-        let w4m_bytes = write_stub_w4m(&models_root.join("base/qwen4-test.w4m"));
-        for fname in [
-            "think_ja_in_zh.w4lora",
-            "lpfchan_ja_rank37.w4lora",
-            "think_zh_in_zh.w4lora",
-            "listen_his_zh.w4lora",
-            "subtitle_ja_to_zh.w4lora",
-            "extra_ja.w4lora",
-        ] {
-            write_stub_w4lora(&models_root.join("ours").join(fname));
-        }
-
-        let spec = |name: &str, file: &str, lang: &str, task: &str, family: Option<LoraFamily>| BrainAdapterSpec {
-            name: name.into(),
-            path: format!("../ours/{file}"),
-            language: Some(lang.into()),
-            task: Some(task.into()),
-            family,
-            input: json!("v44"),
-        };
-
-        let m = BrainManifest {
-            model: "wife-qwen4-test".into(),
-            title: "qwen4-test".into(),
-            backend: BACKEND_WIFE_INFER_NATIVE.into(),
-            architecture: ARCH_QWEN4_MOE.into(),
-            w4m_model: W4mModelAsset {
-                path: "../base/qwen4-test.w4m".into(),
-                expected_bytes: w4m_bytes,
-                header_blake3: "a".repeat(64),
-            },
-            mask_dir: "../masks".into(),
-            adapters: vec![
-                spec("think_ja_in_zh", "think_ja_in_zh.w4lora", "ja", "think", None),
-                spec("lpfchan_ja_rank37", "lpfchan_ja_rank37.w4lora", "ja", "speech_ja", Some(LoraFamily::SpeechPersona)),
-                spec("think_zh_in_zh", "think_zh_in_zh.w4lora", "zh", "think_zh_in_zh", None),
-                spec("listen_his_zh", "listen_his_zh.w4lora", "zh", "listen", Some(LoraFamily::ListenHis)),
-                spec("subtitle_ja_to_zh", "subtitle_ja_to_zh.w4lora", "ja", "subtitle", Some(LoraFamily::Subtitle)),
-            ],
-            resource_profile: "large_brain".into(),
-            input: "v44".into(),
-            ..Default::default()
-        };
-
-        // `"think"` and `"think_*"` resolve to `LoraFamily::Think`, while `"all"` is rejected.
-        assert_eq!(m.adapters[0].family_resolved(), Some(LoraFamily::Think));
-        assert_eq!(m.adapters[2].family_resolved(), Some(LoraFamily::Think));
-        let all_spec = spec("bad_all", "extra_ja.w4lora", "ja", "all", None);
-        assert_eq!(all_spec.family_resolved(), None);
-
-        // 5 total adapters across two her_lang values fit cleanly within 4 slots per pair.
-        let path = shelf.join("qwen4-test.managed.json");
-        assert_eq!(
-            m.adapters_for_pair("ja", "zh").iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-            vec!["think_ja_in_zh", "lpfchan_ja_rank37", "listen_his_zh", "subtitle_ja_to_zh"]
-        );
-        assert_eq!(
-            m.adapters_for_pair("zh", "zh").iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-            vec!["think_zh_in_zh", "listen_his_zh"]
-        );
-        assert_eq!(
-            m.adapters_for_pair("ja", "ja").iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-            vec!["think_ja_in_zh", "lpfchan_ja_rank37"]
-        );
-        assert_eq!(
-            m.adapters_for_pair("zh", "ja").iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-            vec!["think_zh_in_zh"]
-        );
-        assert!(brain_layout_error(&m, &path).is_none());
-
-        // Adding a 5th active adapter for `(ja, zh)` must be rejected by `brain_layout_error`.
-        let mut overflow = m.clone();
-        overflow.adapters.push(spec("extra_ja", "extra_ja.w4lora", "ja", "act", Some(LoraFamily::ThinkStructured)));
-        let err = brain_layout_error(&overflow, &path).expect("should reject 5 active (ja, zh) slots");
-        assert!(err.contains("(ja, zh)"), "unexpected error: {err}");
-
-        // Layout version comes dynamically from embedded protocol_contract.json.
-        let contract: serde_json::Value =
-            serde_json::from_str(wife_core::embedded_assets::PROTOCOL_CONTRACT_JSON).unwrap();
-        assert_eq!(current_layout(), contract["current_layout"].as_str().unwrap());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn test_v59_three_adapter_resolution_w4m_v1_and_w4cv_v2_validation() {
+    fn write_stub_w4cv_v2(path: &Path) -> u64 {
         use wife_infer::arch7_seka::{
             serialize_w4cv_v2_bytes, W4CvV2Bundle, W4CvV2Header, W4CV_V2_CONTAINER_VERSION,
             W4CV_V2_SCHEMA_VERSION,
         };
-        use wife_infer::w4m::LoraFamily;
-
-        let root = temp_dir("v59_w4m_v1_w4cv_v2");
-        let models_root = root.join("WifeModels");
-        let shelf = models_root.join("brains");
-        std::fs::create_dir_all(&shelf).unwrap();
-        for dir in ["base", "ours", "cvecs", "masks"] {
-            std::fs::create_dir_all(models_root.join(dir)).unwrap();
-        }
-
-        // Write a .w4m v1 header and verify validate_w4m_asset accepts v1 alongside v2.
-        let w4m_path = models_root.join("base/qwen4-v1.w4m");
-        let mut w4m_bytes = vec![0u8; 512];
-        w4m_bytes[0..4].copy_from_slice(&W4M_MAGIC);
-        w4m_bytes[4..8].copy_from_slice(&W4M_FORMAT_VERSION_V1.to_le_bytes());
-        w4m_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
-        w4m_bytes[32..36].copy_from_slice(&1u32.to_le_bytes());
-        w4m_bytes[416..424].copy_from_slice(&512u64.to_le_bytes());
-        w4m_bytes[424..456].fill(0xaa);
-        std::fs::write(&w4m_path, &w4m_bytes).unwrap();
-
-        // Write a valid .w4cv v2 bundle (format_version=3) and verify validate_w4cv_file accepts it.
-        let cvec_v2_path = models_root.join("cvecs/cvec_v2.w4cv");
         let mut axis_configs = BTreeMap::new();
         axis_configs.insert(
             "happy".to_string(),
@@ -1294,71 +1058,390 @@ mod tests {
             vectors: vec![1.0f32],
             axis_configs,
         };
-        let cvec_v2_bytes = serialize_w4cv_v2_bytes(&bundle).unwrap();
-        std::fs::write(&cvec_v2_path, &cvec_v2_bytes).unwrap();
+        let bytes = serialize_w4cv_v2_bytes(&bundle).unwrap();
+        std::fs::write(path, &bytes).unwrap();
+        bytes.len() as u64
+    }
 
-        for fname in ["thinking_ja.w4lora", "shared_listen.w4lora", "subtitle_ja.w4lora"] {
-            write_stub_w4lora(&models_root.join("ours").join(fname));
+    fn native_manifest(model: &str, title: &str, w4m_path: &str, w4m_bytes: u64) -> serde_json::Value {
+        let layout = current_layout();
+        json!({
+            "model": model,
+            "title": title,
+            "backend": BACKEND_WIFE_INFER_NATIVE,
+            "architecture": ARCH_QWEN4_MOE,
+            "w4m_model": {
+                "path": w4m_path,
+                "expected_bytes": w4m_bytes,
+                "header_blake3": "a".repeat(64)
+            },
+            "mask_dir": "masks",
+            "adapters": [
+                {"name": "speech_ja", "path": "adapters/speech_ja.w4lora", "language": "ja", "task": "speech", "input": layout}
+            ],
+            "capabilities": ["chat"],
+            "resource_profile": "large_brain",
+            "input": layout,
+            "note": format!("{}{}", serde_json::from_str::<serde_json::Value>(include_str!("../../tests/fixtures/models_shelf_cjk.json")).unwrap()["note_prefix"].as_str().unwrap(), "b".repeat(64))
+        })
+    }
+
+    #[test]
+    fn test_shelf_scan_offered_brains_registry_and_boundary() {
+        let root = temp_dir("shelf");
+        let models_root = root.join("WifeModels");
+        let shelf = models_root.join("brains");
+        let project = root.join("WifeBody-re");
+        std::fs::create_dir_all(&shelf).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        let good_dir = shelf.join("good_brain");
+        std::fs::create_dir_all(good_dir.join("adapters")).unwrap();
+        std::fs::create_dir_all(good_dir.join("masks")).unwrap();
+        let w4m_bytes = write_stub_w4m(&good_dir.join("model.w4m"));
+        write_stub_w4lora(&good_dir.join("adapters/speech_ja.w4lora"));
+
+        let digest = "c".repeat(64);
+        std::fs::write(
+            models_root.join("registry.json"),
+            serde_json::to_string_pretty(&json!({
+                "files": [{
+                    "path": "brains/good_brain/model.w4m",
+                    "sha256": digest,
+                    "bytes": w4m_bytes,
+                    "category": "base",
+                    "method": "single",
+                    "manifests": ["good_brain"]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let fx: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/models_shelf_cjk.json")).unwrap();
+        let good_manifest = good_dir.join(BRAIN_MANIFEST_FILENAME);
+        std::fs::write(
+            &good_manifest,
+            serde_json::to_string_pretty(&native_manifest(
+                "wife-good",
+                fx["good_title"].as_str().unwrap(),
+                "model.w4m",
+                w4m_bytes,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Non-current layout folder must be excluded from offered_brains.
+        let old_dir = shelf.join("old_brain");
+        std::fs::create_dir_all(old_dir.join("adapters")).unwrap();
+        std::fs::create_dir_all(old_dir.join("masks")).unwrap();
+        write_stub_w4m(&old_dir.join("model.w4m"));
+        write_stub_w4lora(&old_dir.join("adapters/speech_ja.w4lora"));
+        let mut old = native_manifest("wife-old", fx["old_title"].as_str().unwrap(), "model.w4m", w4m_bytes);
+        old["input"] = json!("retired_layout");
+        std::fs::write(
+            old_dir.join(BRAIN_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&old).unwrap(),
+        )
+        .unwrap();
+
+        // Missing weight file must be excluded from offered_brains.
+        let missing_dir = shelf.join("missing_brain");
+        std::fs::create_dir_all(missing_dir.join("masks")).unwrap();
+        std::fs::write(
+            missing_dir.join(BRAIN_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&native_manifest(
+                "wife-missing",
+                fx["missing_title"].as_str().unwrap(),
+                "not_here.w4m",
+                w4m_bytes,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Retired flat file at shelf root must be ignored.
+        std::fs::write(
+            shelf.join("retired.managed.json"),
+            std::fs::read_to_string(&good_manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Out-of-shelf manifest must be rejected.
+        let outside = root.join("WifeBrain").join("exp").join(BRAIN_MANIFEST_FILENAME);
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, std::fs::read_to_string(&good_manifest).unwrap()).unwrap();
+        assert!(!is_inside_shelf(&outside, &shelf));
+        assert!(is_inside_shelf(&good_manifest, &shelf));
+
+        assert_eq!(default_brain_shelf(&project), project.join("models").join("brains"));
+        let mut cfg = wife_core::config::WifeConfig::load(&project, None).unwrap();
+        cfg.values.insert(
+            "model_search_dirs".into(),
+            serde_json::json!([models_root.to_string_lossy().to_string()]),
+        );
+        cfg.save().unwrap();
+        let all = scan_shelf(&shelf).unwrap();
+        assert_eq!(all.len(), 3);
+
+        let offered = offered_brains(&shelf).unwrap();
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].model, "wife-good");
+        assert_eq!(
+            offered[0].registered_sha256.get("brains/good_brain/model.w4m").map(String::as_str),
+            Some(digest.as_str())
+        );
+
+        // Absolute paths, retired flat filenames, and `..` traversal are rejected fail-closed.
+        assert!(resolve_active_brain(&shelf, &outside.to_string_lossy(), &project).is_err());
+        assert!(resolve_active_brain(&shelf, "retired.managed.json", &project).is_err());
+        assert!(resolve_active_brain(&shelf, "../outside", &project).is_err());
+        assert!(resolve_active_brain(&shelf, "../../../../etc", &project).is_err());
+
+        // Path traversal containment checks for brain-local vs shared base assets.
+        assert!(resolve_relative_asset(&good_dir, "../other/a.w4lora", "adapter.path").is_err());
+        assert!(resolve_relative_asset(&good_dir, "../../../../escape.w4cv", "control_vectors_file.path").is_err());
+        assert!(resolve_shared_or_local_asset(&good_dir, "../../base/qwen4/ngram.gguf", "ple_file.path").is_ok());
+        assert!(resolve_shared_or_local_asset(&good_dir, "../../../outside.gguf", "ple_file.path").is_err());
+        assert!(resolve_shared_or_local_asset(&good_dir, "../../../../outside.w4m", "w4m_model.path").is_err());
+        // Relative folder name resolves cleanly.
+        assert_eq!(
+            resolve_active_brain(&shelf, "good_brain", &project)
+                .unwrap()
+                .unwrap()
+                .model,
+            "wife-good"
+        );
+        // Auto mode resolves the single valid folder.
+        assert_eq!(
+            std::fs::canonicalize(
+                resolve_active_brain(&shelf, "", &project)
+                    .unwrap()
+                    .unwrap()
+                    .manifest_path,
+            )
+            .unwrap(),
+            std::fs::canonicalize(&good_manifest).unwrap()
+        );
+
+        // Corrupt manifest.json in shelf must fail closed in scan_shelf.
+        let corrupt_dir = shelf.join("corrupt_brain");
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+        std::fs::write(corrupt_dir.join(BRAIN_MANIFEST_FILENAME), "{corrupt").unwrap();
+        assert!(scan_shelf(&shelf).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_native_manifest_schema_w4m_v2_w4cv_v2_and_strict_relative_paths() {
+        let root = temp_dir("native_manifest");
+        let models_root = root.join("WifeModels");
+        let shelf = models_root.join("brains");
+        let brain_dir = shelf.join("default");
+        for dir in ["adapters", "masks"] {
+            std::fs::create_dir_all(brain_dir.join(dir)).unwrap();
+        }
+        let w4m_bytes = write_stub_w4m(&brain_dir.join("model.w4m"));
+        std::fs::write(brain_dir.join("ple.w4ple"), b"PLE0").unwrap();
+        write_stub_w4lora(&brain_dir.join("adapters/thinking_ja.w4lora"));
+        write_stub_w4lora(&brain_dir.join("adapters/lm_head_ja.w4lora"));
+        let cvec_bytes = write_stub_w4cv_v2(&brain_dir.join("emotions.w4cv"));
+
+        let path = brain_dir.join(BRAIN_MANIFEST_FILENAME);
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "model": "wife-qwen4-native",
+                "title": "Qwen4 35B Native",
+                "backend": "wife_infer_native",
+                "architecture": "qwen4_moe_hybrid",
+                "w4m_model": {
+                    "path": "model.w4m",
+                    "expected_bytes": w4m_bytes,
+                    "header_blake3": "a".repeat(64)
+                },
+                "ple_file": {"path": "ple.w4ple", "expected_bytes": 4},
+                "mask_dir": "masks",
+                "adapters": [
+                    {"name": "thinking_ja", "path": "adapters/thinking_ja.w4lora", "language": "ja", "task": "think"},
+                    {"name": "lm_head_ja", "path": "adapters/lm_head_ja.w4lora", "language": "ja", "task": "speech"}
+                ],
+                "control_vectors_file": {"path": "emotions.w4cv", "expected_bytes": cvec_bytes},
+                "total_l1_cap": 7.5,
+                "control_vectors": [
+                    {"emotion": serde_json::from_str::<serde_json::Value>(include_str!("../../tests/fixtures/models_shelf_cjk.json")).unwrap()["emotion_happy"].as_str().unwrap(), "index": 2, "per_unit": 2.0, "max": 3.5},
+                    {"emotion": "puzzled", "index": 14, "per_unit": 1.5, "max": 3.0},
+                    {"emotion": "angry", "index": 15, "per_unit": 1.5, "max": 3.0}
+                ],
+                "context_per_slot": 131072,
+                "has_vision": true,
+                "mtp_enabled": true,
+                "resource_profile": "large_brain",
+                "input": current_layout()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let m = read_manifest(&path).unwrap();
+        assert!(m.is_native_backend());
+        assert!(m.is_qwen4_moe());
+        assert!(brain_startable(&m, &path));
+        assert!(brain_layout_error(&m, &path).is_none());
+
+        // Absolute paths inside manifest.json must be rejected fail-closed!
+        let mut abs_w4m = m.clone();
+        abs_w4m.w4m_model.path = brain_dir.join("model.w4m").to_string_lossy().into_owned();
+        let abs_err = brain_layout_error(&abs_w4m, &path).expect("absolute w4m path must fail");
+        assert!(abs_err.contains("absolute path forbidden"), "unexpected err: {abs_err}");
+
+        let mut abs_mask = m.clone();
+        abs_mask.mask_dir = brain_dir.join("masks").to_string_lossy().into_owned();
+        assert!(brain_layout_error(&abs_mask, &path).is_some());
+
+        // Retired .w4m v1 format must be rejected fail-closed!
+        {
+            let dst = brain_dir.join("model.w4m");
+            let mut bytes = std::fs::read(&dst).unwrap();
+            bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+            std::fs::write(&dst, &bytes).unwrap();
+            let err = brain_layout_error(&m, &path).expect(".w4m v1 must fail");
+            assert!(err.contains("strictly requires v2"), "unexpected err: {err}");
+            bytes[4..8].copy_from_slice(&W4M_FORMAT_VERSION.to_le_bytes());
+            std::fs::write(&dst, &bytes).unwrap();
+        }
+        assert!(brain_startable(&m, &path));
+
+        // Equal-length assets from a different base must fail.
+        for (file, offset) in [("adapters/thinking_ja.w4lora", 32), ("emotions.w4cv", 44)] {
+            let dst = brain_dir.join(file);
+            let mut bytes = std::fs::read(&dst).unwrap();
+            bytes[offset] ^= 1;
+            std::fs::write(&dst, &bytes).unwrap();
+            assert!(!brain_startable(&m, &path));
+            bytes[offset] ^= 1;
+            std::fs::write(&dst, &bytes).unwrap();
+        }
+        assert!(brain_startable(&m, &path));
+
+        // Legacy backend/architecture must be rejected.
+        let mut legacy = m.clone();
+        legacy.backend = "llama_server".into();
+        assert!(brain_layout_error(&legacy, &path).is_some());
+
+        let mut bad_arch = m.clone();
+        bad_arch.architecture = "qwen4exp".into();
+        assert!(brain_layout_error(&bad_arch, &path).is_some());
+
+        // Byte-size & digest mismatch must be rejected.
+        let mut bad_hash = m.clone();
+        bad_hash.w4m_model.header_blake3 = "d".repeat(64);
+        assert!(!brain_startable(&bad_hash, &path));
+        let mut bad_size = m.clone();
+        bad_size.w4m_model.expected_bytes += 16;
+        assert!(!brain_startable(&bad_size, &path));
+
+        // Scalar table without single-file .w4cv must be rejected.
+        let mut no_cvf = m.clone();
+        no_cvf.control_vectors_file = None;
+        assert!(!brain_startable(&no_cvf, &path));
+
+        // Duplicate emotions or non-positive coefficients must be rejected.
+        let mut dup = m.clone();
+        dup.control_vectors.push(m.control_vectors[0].clone());
+        assert!(brain_layout_error(&dup, &path).is_some());
+
+        let mut zero_pu = m.clone();
+        zero_pu.control_vectors[0].per_unit = 0.0;
+        assert!(brain_layout_error(&zero_pu, &path).is_some());
+
+        // Corrupted .w4m magic must be rejected.
+        std::fs::write(brain_dir.join("model.w4m"), vec![0u8; 512]).unwrap();
+        assert!(!brain_startable(&m, &path));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_three_family_think_lora_resolution_and_pair_slot_limit() {
+        use wife_infer::w4m::LoraFamily;
+
+        let root = temp_dir("qwen4_think_lora");
+        let shelf = root.join("WifeModels").join("brains");
+        let brain_dir = shelf.join("qwen4_test");
+        std::fs::create_dir_all(brain_dir.join("adapters")).unwrap();
+        std::fs::create_dir_all(brain_dir.join("masks")).unwrap();
+        let w4m_bytes = write_stub_w4m(&brain_dir.join("model.w4m"));
+        for fname in [
+            "think_ja_in_zh.w4lora",
+            "lpfchan_ja_rank37.w4lora",
+            "listen_his_zh.w4lora",
+            "subtitle_ja_to_zh.w4lora",
+            "extra_ja.w4lora",
+        ] {
+            write_stub_w4lora(&brain_dir.join("adapters").join(fname));
         }
 
+        let spec = |name: &str, file: &str, lang: &str, task: &str, family: Option<LoraFamily>| BrainAdapterSpec {
+            name: name.into(),
+            path: format!("adapters/{file}"),
+            language: Some(lang.into()),
+            task: Some(task.into()),
+            family,
+            input: json!(current_layout()),
+        };
+
         let m = BrainManifest {
-            model: "wife-v59".into(),
-            title: "Wife v59".into(),
+            model: "wife-qwen4-test".into(),
+            title: "qwen4-test".into(),
             backend: BACKEND_WIFE_INFER_NATIVE.into(),
             architecture: ARCH_QWEN4_MOE.into(),
             w4m_model: W4mModelAsset {
-                path: "../base/qwen4-v1.w4m".into(),
-                expected_bytes: 512,
+                path: "model.w4m".into(),
+                expected_bytes: w4m_bytes,
                 header_blake3: "a".repeat(64),
             },
-            mask_dir: "../masks".into(),
-            control_vectors_file: Some(NativeFileAsset {
-                path: "../cvecs/cvec_v2.w4cv".into(),
-                expected_bytes: Some(cvec_v2_bytes.len() as u64),
-                sha256: None,
-            }),
+            mask_dir: "masks".into(),
             adapters: vec![
-                BrainAdapterSpec {
-                    name: "thinking_ja".into(),
-                    path: "../ours/thinking_ja.w4lora".into(),
-                    language: Some("ja".into()),
-                    task: None,
-                    family: None,
-                    input: json!("v44"),
-                },
-                BrainAdapterSpec {
-                    name: "shared_listen".into(),
-                    path: "../ours/shared_listen.w4lora".into(),
-                    language: Some("shared".into()),
-                    task: None,
-                    family: None,
-                    input: json!("v44"),
-                },
-                BrainAdapterSpec {
-                    name: "subtitle_ja_to_zh".into(),
-                    path: "../ours/subtitle_ja.w4lora".into(),
-                    language: Some("ja".into()),
-                    task: None,
-                    family: None,
-                    input: json!("v44"),
-                },
+                spec("think_ja_in_zh", "think_ja_in_zh.w4lora", "ja", "think", None),
+                spec("lpfchan_ja_rank37", "lpfchan_ja_rank37.w4lora", "ja", "speech_ja", Some(LoraFamily::SpeechPersona)),
+                spec("listen_his_zh", "listen_his_zh.w4lora", "shared", "listen", Some(LoraFamily::ListenHis)),
+                spec("subtitle_ja_to_zh", "subtitle_ja_to_zh.w4lora", "ja", "subtitle", Some(LoraFamily::Subtitle)),
             ],
             resource_profile: "large_brain".into(),
             input: current_layout().into(),
             ..Default::default()
         };
 
+        // `"think"` resolves to `LoraFamily::Think`, while `"all"` is rejected.
         assert_eq!(m.adapters[0].family_resolved(), Some(LoraFamily::Think));
-        assert_eq!(m.adapters[1].family_resolved(), Some(LoraFamily::ListenHis));
-        assert_eq!(m.adapters[2].family_resolved(), Some(LoraFamily::Subtitle));
+        let all_spec = spec("bad_all", "extra_ja.w4lora", "ja", "all", None);
+        assert_eq!(all_spec.family_resolved(), None);
 
-        let ja_zh: Vec<&str> = m.adapters_for_pair("ja", "zh").iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(ja_zh, vec!["thinking_ja", "shared_listen", "subtitle_ja_to_zh"]);
-        let ja_ja: Vec<&str> = m.adapters_for_pair("ja", "ja").iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(ja_ja, vec!["thinking_ja", "shared_listen"]);
+        let path = brain_dir.join(BRAIN_MANIFEST_FILENAME);
+        assert_eq!(
+            m.adapters_for_pair("ja", "zh").iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            vec!["think_ja_in_zh", "lpfchan_ja_rank37", "listen_his_zh", "subtitle_ja_to_zh"]
+        );
+        assert_eq!(
+            m.adapters_for_pair("ja", "ja").iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            vec!["think_ja_in_zh", "lpfchan_ja_rank37", "listen_his_zh"]
+        );
+        assert!(brain_layout_error(&m, &path).is_none());
 
-        let manifest_path = shelf.join("wife-v59.managed.json");
-        assert_eq!(brain_layout_error(&m, &manifest_path), None);
+        // Adding a 5th active adapter for `(ja, zh)` must be rejected by `brain_layout_error`.
+        let mut overflow = m.clone();
+        overflow.adapters.push(spec("extra_ja", "extra_ja.w4lora", "ja", "act", Some(LoraFamily::ThinkStructured)));
+        let err = brain_layout_error(&overflow, &path).expect("should reject 5 active (ja, zh) slots");
+        assert!(err.contains("(ja, zh)"), "unexpected error: {err}");
+
+        // Layout version comes dynamically from embedded protocol_contract.json.
+        let contract: serde_json::Value =
+            serde_json::from_str(wife_core::embedded_assets::PROTOCOL_CONTRACT_JSON).unwrap();
+        assert_eq!(current_layout(), contract["current_layout"].as_str().unwrap());
 
         let _ = std::fs::remove_dir_all(&root);
     }

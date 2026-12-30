@@ -640,8 +640,7 @@ impl VisionPipeline {
 
         let (image_embedding, semantic_tags) = match &self.siglip2 {
             Some(emb) if emb.is_available() => match emb.classify_frame(&frame) {
-                Ok(Some(out)) => (Some(out.embedding), out.semantic_tags),
-                Ok(None) => (None, Vec::new()),
+                Ok(out) => (Some(out.embedding), out.semantic_tags),
                 Err(e) => {
                     tracing::warn!("screen SigLIP2 classification failed: {e:#}");
                     (None, Vec::new())

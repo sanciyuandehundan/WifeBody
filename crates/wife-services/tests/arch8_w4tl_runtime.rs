@@ -152,7 +152,7 @@ fn portable_empty_app_home_bootstraps_continuous_dirs_cleanly() {
     assert!(continuous_timelines_dir(&home).is_dir());
     assert!(continuous_models_dir(&home).is_dir());
 
-    let wife_cfg = WifeConfig::load(home.root(), None);
+    let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     let rt_cfg = ContinuousRuntimeConfig::from_home_and_config(&home, &wife_cfg);
     assert!(rt_cfg.enabled);
     assert!(rt_cfg.recording_enabled);
@@ -170,7 +170,7 @@ fn startup_without_w4cm_records_valid_daily_w4tl_and_flushes_on_runtime_stop() {
     let brain = Arc::new(SpyBrain::new(true));
     let runtime = boot_test_runtime(&home, Arc::clone(&brain) as Arc<dyn BrainClient>, tokio_rt.handle().clone());
 
-    let wife_cfg = WifeConfig::load(home.root(), None);
+    let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     let started = runtime
         .coordinator
         .start_continuous_ticker_for_home(&home, &wife_cfg)
@@ -325,7 +325,7 @@ fn config_toggle_and_live_reconfigure_control_recording_cleanly() {
         .unwrap(),
     )
     .unwrap();
-    let cfg_off = WifeConfig::load(home.root(), None);
+    let cfg_off = WifeConfig::load(home.root(), None).unwrap();
     assert!(!runtime
         .coordinator
         .start_continuous_ticker_for_home(&home, &cfg_off)
@@ -343,7 +343,7 @@ fn config_toggle_and_live_reconfigure_control_recording_cleanly() {
         .unwrap(),
     )
     .unwrap();
-    let cfg_no_rec = WifeConfig::load(home.root(), None);
+    let cfg_no_rec = WifeConfig::load(home.root(), None).unwrap();
     assert!(runtime
         .coordinator
         .reconfigure_continuous_ticker_for_home(&home, &cfg_no_rec)
@@ -369,7 +369,7 @@ fn config_toggle_and_live_reconfigure_control_recording_cleanly() {
         .unwrap(),
     )
     .unwrap();
-    let cfg_noop = WifeConfig::load(home.root(), None);
+    let cfg_noop = WifeConfig::load(home.root(), None).unwrap();
     assert!(runtime
         .coordinator
         .reconfigure_continuous_ticker_for_home(&home, &cfg_noop)
@@ -391,7 +391,7 @@ fn config_toggle_and_live_reconfigure_control_recording_cleanly() {
 }
 
 #[test]
-fn w4cm_discovery_loads_trained_mode_and_corrupt_w4cm_falls_back_safely() {
+fn w4cm_discovery_loads_trained_mode_and_corrupt_w4cm_fails_closed() {
     let tmp = TempPortableHome::new("w4cm_discovery");
     let home = tmp.app_home();
     let tokio_rt = tokio::runtime::Runtime::new().unwrap();
@@ -402,7 +402,7 @@ fn w4cm_discovery_loads_trained_mode_and_corrupt_w4cm_falls_back_safely() {
     let weights = ContinuousMindWeights::deterministic_seeded(32, 4, 8, 8, 20261230).unwrap();
     weights.to_archive().unwrap().save_file(&w4cm_path).unwrap();
 
-    let wife_cfg = WifeConfig::load(home.root(), None);
+    let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     assert_eq!(discover_w4cm_path(&home, &wife_cfg), Some(w4cm_path.clone()));
     assert!(runtime
         .coordinator
@@ -423,22 +423,14 @@ fn w4cm_discovery_loads_trained_mode_and_corrupt_w4cm_falls_back_safely() {
     );
     runtime.coordinator.stop_continuous_ticker();
 
-    // Corrupt .w4cm file must NEVER fail startup; it must gracefully fall back to ScalarCaptureOnly.
+    // Corrupt .w4cm file MUST fail closed instead of silently degrading.
     std::fs::write(&w4cm_path, b"CORRUPT_W4CM_BYTES").unwrap();
     assert!(runtime
         .coordinator
         .start_continuous_ticker_for_home(&home, &wife_cfg)
-        .unwrap());
-    assert_eq!(
-        runtime.coordinator.continuous_ticker_mode(),
-        Some(ContinuousTickerMode::ScalarCaptureOnly)
-    );
-    thread::sleep(Duration::from_millis(120));
+        .is_err());
     runtime.stop();
     runtime.bus.stop();
-
-    let segments = list_timeline_segments(&continuous_timelines_dir(&home), DEFAULT_W4TL_FILE_PREFIX);
-    assert!(!segments.is_empty());
 }
 
 #[test]
@@ -496,7 +488,7 @@ fn closed_slot_prevents_resurrection_after_runtime_stop() {
         tokio_rt.handle().clone(),
     );
 
-    let wife_cfg = WifeConfig::load(home.root(), None);
+    let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     assert!(runtime
         .coordinator
         .start_continuous_ticker_for_home(&home, &wife_cfg)
@@ -563,7 +555,7 @@ fn disabled_config_touches_zero_disk_and_unwritable_timelines_degrades_cleanly()
         .unwrap(),
     )
     .unwrap();
-    let cfg_off = WifeConfig::load(home.root(), None);
+    let cfg_off = WifeConfig::load(home.root(), None).unwrap();
     assert!(!runtime
         .coordinator
         .start_continuous_ticker_for_home(&home, &cfg_off)
@@ -587,25 +579,15 @@ fn disabled_config_touches_zero_disk_and_unwritable_timelines_degrades_cleanly()
         .unwrap(),
     )
     .unwrap();
-    let cfg_on = WifeConfig::load(home.root(), None);
-    assert!(runtime
-        .coordinator
-        .start_continuous_ticker_for_home(&home, &cfg_on)
-        .unwrap());
-    assert!(runtime.coordinator.is_continuous_ticker_running());
-    assert!(
-        !runtime.coordinator.has_continuous_timeline_recorder(),
-        "unwritable timelines path must degrade cleanly to recorder = None"
-    );
-    thread::sleep(Duration::from_millis(140));
+    let cfg_on = WifeConfig::load(home.root(), None).unwrap();
     assert!(
         runtime
             .coordinator
-            .continuous_ticker_telemetry()
-            .unwrap()
-            .tick_count
-            >= 2
+            .start_continuous_ticker_for_home(&home, &cfg_on)
+            .is_err(),
+        "unwritable timelines path must fail closed"
     );
+    assert!(!runtime.coordinator.is_continuous_ticker_running());
 
     runtime.stop();
     runtime.bus.stop();
@@ -652,7 +634,7 @@ fn flush_continuous_timeline_operates_without_blocking_telemetry_reads() {
         tokio_rt.handle().clone(),
     );
 
-    let wife_cfg = WifeConfig::load(home.root(), None);
+    let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     assert!(runtime
         .coordinator
         .start_continuous_ticker_for_home(&home, &wife_cfg)
@@ -687,7 +669,7 @@ fn flush_returns_false_when_recorder_write_fails_instead_of_fake_success() {
         tokio_rt.handle().clone(),
     );
 
-    let wife_cfg = WifeConfig::load(home.root(), None);
+    let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     assert!(runtime
         .coordinator
         .start_continuous_ticker_for_home(&home, &wife_cfg)
@@ -770,7 +752,7 @@ fn discover_w4cm_path_resolves_relative_config_against_home_not_cwd() {
         .unwrap(),
     )
     .unwrap();
-    let cfg_cwd_trap = WifeConfig::load(home.root(), None);
+    let cfg_cwd_trap = WifeConfig::load(home.root(), None).unwrap();
     assert_eq!(
         discover_w4cm_path(&home, &cfg_cwd_trap),
         None,
@@ -788,13 +770,13 @@ fn discover_w4cm_path_resolves_relative_config_against_home_not_cwd() {
         .unwrap(),
     )
     .unwrap();
-    let cfg_rel = WifeConfig::load(home.root(), None);
+    let cfg_rel = WifeConfig::load(home.root(), None).unwrap();
     assert_eq!(discover_w4cm_path(&home, &cfg_rel), Some(home_rel));
 }
 
 #[cfg(windows)]
 #[test]
-fn existing_write_denied_timelines_dir_fails_probe_and_degrades_to_recorder_off() {
+fn existing_write_denied_timelines_dir_fails_probe_closed() {
     struct AclRestoreGuard {
         dir: PathBuf,
         user: String,
@@ -840,18 +822,17 @@ fn existing_write_denied_timelines_dir_fails_probe_and_degrades_to_recorder_off(
     };
 
     // create_dir_all succeeds on the existing dir, so the write probe MUST catch the deny ACL
-    // and cleanly degrade to recorder = None without failing ticker startup.
+    // and fail closed instead of silently dropping recording.
     assert!(std::fs::create_dir_all(&dir).is_ok());
-    let wife_cfg = WifeConfig::load(home.root(), None);
-    assert!(runtime
-        .coordinator
-        .start_continuous_ticker_for_home(&home, &wife_cfg)
-        .unwrap());
-    assert!(runtime.coordinator.is_continuous_ticker_running());
+    let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     assert!(
-        !runtime.coordinator.has_continuous_timeline_recorder(),
-        "write-denied existing dir must fail write probe and degrade to recorder = None"
+        runtime
+            .coordinator
+            .start_continuous_ticker_for_home(&home, &wife_cfg)
+            .is_err(),
+        "write-denied existing dir must fail write probe closed"
     );
+    assert!(!runtime.coordinator.is_continuous_ticker_running());
 
     runtime.stop();
     runtime.bus.stop();

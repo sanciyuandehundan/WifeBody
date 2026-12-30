@@ -91,13 +91,6 @@ impl SfxTier {
     }
 }
 
-fn is_breath_or_cloth_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "puff" | "puff_subtle" | "inhale" | "breath" | "cloth" | "rustle"
-    )
-}
-
 fn is_aroused_oral_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -415,28 +408,12 @@ impl FoleyAssetPool {
             None
         };
 
-        // 1. Prefer the active tier's dedicated directory.
+        // 1. Strict active-tier directory lookup (zero downward cross-tier fallback).
         if let Some(clip) = try_tier_tag(tier.dir_tag(), rng) {
             return Some(clip);
         }
 
-        // 2. Hard-isolated fallback: step downward only, never upward.
-        let lower = match tier {
-            SfxTier::SleepSoothing => None,
-            SfxTier::SoftIntimate => {
-                // t2_soft allows only breath/cloth categories to fall back to t1_sleep.
-                if is_breath_or_cloth_kind(kind) {
-                    try_tier_tag(SfxTier::SleepSoothing.dir_tag(), rng)
-                } else {
-                    None
-                }
-            }
-            SfxTier::ArousedNsfw if !is_aroused_oral_kind(kind) => try_tier_tag(SfxTier::SoftIntimate.dir_tag(), rng),
-            SfxTier::ArousedNsfw => None,
-        };
-        if lower.is_some() {
-            return lower;
-        }
+        // 2. Shared non-character physical oral bundle (`oral/`).
         let bundled = match kind {
             "kiss_cheek" | "kiss_ear" => kind,
             "kiss_lips" | "lip_smack" | "swallow" if tier != SfxTier::SleepSoothing => kind,
@@ -1144,13 +1121,13 @@ pub fn puff(
     rng: &mut StdRng,
     tier: SfxTier,
     assets: &FoleyAssetPool,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     if let Some(s) = oral_take(sr, rng, "puff", tier, assets) {
-        return s;
+        return Some(s);
     }
     if tier == SfxTier::ArousedNsfw {
         if let Some(s) = oral_take(sr, rng, "puff_intimate", tier, assets) {
-            return s;
+            return Some(s);
         }
     }
     if let Some(root) = assets.root() {
@@ -1165,7 +1142,7 @@ pub fn puff(
             },
             rng,
         ) {
-            return shape_oral_clip(
+            return Some(shape_oral_clip(
                 &clip,
                 &OralActionSpec {
                     sr,
@@ -1175,10 +1152,10 @@ pub fn puff(
                 },
                 rng,
                 assets,
-            );
+            ));
         }
     }
-    Vec::new()
+    None
 }
 
 pub fn kiss(
@@ -1187,13 +1164,13 @@ pub fn kiss(
     spot: &str,
     tier: SfxTier,
     assets: &FoleyAssetPool,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     let kind = if spot == "deep" {
         "deep_kiss".to_string()
     } else {
         format!("kiss_{spot}")
     };
-    oral_take(sr, rng, &kind, tier, assets).unwrap_or_default()
+    oral_take(sr, rng, &kind, tier, assets)
 }
 
 pub fn lip_smack(
@@ -1201,8 +1178,8 @@ pub fn lip_smack(
     rng: &mut StdRng,
     tier: SfxTier,
     assets: &FoleyAssetPool,
-) -> Vec<f64> {
-    oral_take(sr, rng, "lip_smack", tier, assets).unwrap_or_default()
+) -> Option<Vec<f64>> {
+    oral_take(sr, rng, "lip_smack", tier, assets)
 }
 
 pub fn swallow(
@@ -1210,18 +1187,18 @@ pub fn swallow(
     rng: &mut StdRng,
     tier: SfxTier,
     assets: &FoleyAssetPool,
-) -> Vec<f64> {
-    oral_take(sr, rng, "swallow", tier, assets).unwrap_or_default()
+) -> Option<Vec<f64>> {
+    oral_take(sr, rng, "swallow", tier, assets)
 }
 
-/// Deep-kiss foley: prefers standalone `t3_nsfw/deep_kiss_*`, `lora_oral/deep_kiss_*`, or `oral/deep_kiss_*` clips;
-/// when only recorded `kiss_lips_*` and `lip_smack_*` exist, stitches those naturally with zero white-noise synthesis.
+/// Deep-kiss foley: uses standalone `deep_kiss_*` clips when present, or stitches recorded
+/// `kiss_lips_*` + optional `lip_smack_*` clips when available; returns `None` if absent.
 pub fn deep_kiss(
     sr: u32,
     rng: &mut StdRng,
     tier: SfxTier,
     assets: &FoleyAssetPool,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     deep_kiss_with_voice_dir(sr, rng, tier, None, assets)
 }
 
@@ -1231,7 +1208,7 @@ fn deep_kiss_with_voice_dir(
     tier: SfxTier,
     voice_dir: Option<&Path>,
     assets: &FoleyAssetPool,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     if let Some(direct) = oral_take_with_voice_dir(
         &OralActionSpec {
             sr,
@@ -1242,7 +1219,7 @@ fn deep_kiss_with_voice_dir(
         rng,
         assets,
     ) {
-        return direct;
+        return Some(direct);
     }
     let k1 = oral_take_with_voice_dir(
         &OralActionSpec {
@@ -1253,10 +1230,9 @@ fn deep_kiss_with_voice_dir(
         },
         rng,
         assets,
-    )
-    .unwrap_or_default();
+    )?;
     if k1.is_empty() {
-        return Vec::new();
+        return None;
     }
     let sm = oral_take_with_voice_dir(
         &OralActionSpec {
@@ -1267,8 +1243,7 @@ fn deep_kiss_with_voice_dir(
         },
         rng,
         assets,
-    )
-    .unwrap_or_default();
+    );
     let k2 = oral_take_with_voice_dir(
         &OralActionSpec {
             sr,
@@ -1278,25 +1253,27 @@ fn deep_kiss_with_voice_dir(
         },
         rng,
         assets,
-    )
-    .unwrap_or_default();
+    )?;
     let gap1 = (rng.gen_range(0.055..0.110) * sr as f64).round() as usize;
-    let gap2 = if sm.is_empty() {
+    let sm_len = sm.as_ref().map_or(0, Vec::len);
+    let gap2 = if sm_len == 0 {
         0
     } else {
         (rng.gen_range(0.045..0.090) * sr as f64).round() as usize
     };
-    let total = k1.len() + gap1 + sm.len() + gap2 + k2.len();
+    let total = k1.len() + gap1 + sm_len + gap2 + k2.len();
     let mut out = vec![0.0; total];
     let g1 = rng.gen_range(0.92..1.04);
     for (i, &v) in k1.iter().enumerate() {
         out[i] += v * g1;
     }
     let p1 = k1.len() + gap1;
-    for (i, &v) in sm.iter().enumerate() {
-        out[p1 + i] += 0.72 * v;
+    if let Some(sm_clip) = sm {
+        for (i, &v) in sm_clip.iter().enumerate() {
+            out[p1 + i] += 0.72 * v;
+        }
     }
-    let p2 = p1 + sm.len() + gap2;
+    let p2 = p1 + sm_len + gap2;
     let g2 = rng.gen_range(0.85..0.98);
     for (i, &v) in k2.iter().enumerate() {
         out[p2 + i] += v * g2;
@@ -1313,15 +1290,15 @@ fn deep_kiss_with_voice_dir(
             out[off + i] += 0.032 * tail[i];
         }
     }
-    peak1(out, sr, 0.012)
+    Some(peak1(out, sr, 0.012))
 }
 
-pub fn ear_lick(sr: u32, rng: &mut StdRng, assets: &FoleyAssetPool) -> Vec<f64> {
-    oral_take(sr, rng, "ear_lick", SfxTier::ArousedNsfw, assets).unwrap_or_default()
+pub fn ear_lick(sr: u32, rng: &mut StdRng, assets: &FoleyAssetPool) -> Option<Vec<f64>> {
+    oral_take(sr, rng, "ear_lick", SfxTier::ArousedNsfw, assets)
 }
 
-pub fn ear_bite(sr: u32, rng: &mut StdRng, assets: &FoleyAssetPool) -> Vec<f64> {
-    oral_take(sr, rng, "ear_bite", SfxTier::ArousedNsfw, assets).unwrap_or_default()
+pub fn ear_bite(sr: u32, rng: &mut StdRng, assets: &FoleyAssetPool) -> Option<Vec<f64>> {
+    oral_take(sr, rng, "ear_bite", SfxTier::ArousedNsfw, assets)
 }
 
 /// Continuous near-ear panting: stitches natural inhale/exhale rhythm only when cached breath clips exist; otherwise returns empty slice for ZONOS3.
@@ -1411,11 +1388,12 @@ pub fn soft_moan(
     sr: u32,
     rng: &mut StdRng,
     assets: &FoleyAssetPool,
-) -> Vec<f64> {
-    oral_take(sr, rng, "soft_moan", SfxTier::ArousedNsfw, assets).unwrap_or_default()
+) -> Option<Vec<f64>> {
+    oral_take(sr, rng, "soft_moan", SfxTier::ArousedNsfw, assets)
 }
 
-/// Unified scene oral-action dispatcher: tier-isolated, pulling real/fine-tuned clips from character `voice_dir` and global pools.
+/// Unified scene oral-action dispatcher: strictly tier-isolated, returning `None` when the
+/// requested oral asset is absent for that tier (zero cross-tier fallback or empty-vec masking).
 /// Typed input for `stage_oral_action` (<= 5 params).
 #[derive(Debug, Clone, Copy)]
 pub struct StageOralInput<'a> {
@@ -1429,7 +1407,7 @@ pub fn stage_oral_action(
     input: StageOralInput<'_>,
     rng: &mut StdRng,
     assets: &FoleyAssetPool,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     let StageOralInput {
         sr,
         kind,
@@ -1438,10 +1416,10 @@ pub fn stage_oral_action(
     } = input;
     // Hard isolation guard: non-ArousedNsfw tiers never trigger aroused-only oral actions.
     if tier != SfxTier::ArousedNsfw && is_aroused_oral_kind(kind) {
-        return Vec::new();
+        return None;
     }
     if let Some(raw) = assets.load_oral_sample(sr, rng, kind, tier, voice_dir) {
-        return shape_oral_clip(
+        return Some(shape_oral_clip(
             &raw,
             &OralActionSpec {
                 sr,
@@ -1451,19 +1429,22 @@ pub fn stage_oral_action(
             },
             rng,
             assets,
-        );
+        ));
     }
     match kind {
         "puff" => puff(sr, rng, tier, assets),
         "deep_kiss" => deep_kiss_with_voice_dir(sr, rng, tier, voice_dir, assets),
         "ear_lick" => ear_lick(sr, rng, assets),
         "ear_bite" => ear_bite(sr, rng, assets),
-        "pant" => pant_with_voice_dir(sr, rng, 1.15, voice_dir, assets),
+        "pant" => {
+            let p = pant_with_voice_dir(sr, rng, 1.15, voice_dir, assets);
+            (!p.is_empty()).then_some(p)
+        }
         "soft_moan" => soft_moan(sr, rng, assets),
         "swallow" => swallow(sr, rng, tier, assets),
         "lip_smack" => lip_smack(sr, rng, tier, assets),
-        other if other.starts_with("kiss_") => oral_take(sr, rng, other, tier, assets).unwrap_or_default(),
-        _ => Vec::new(),
+        other if other.starts_with("kiss_") => oral_take(sr, rng, other, tier, assets),
+        _ => None,
     }
 }
 
@@ -1896,16 +1877,16 @@ mod tests {
         assert_eq!(hair.len(), lat.len());
         assert!(hair.iter().all(|v| v.is_finite()) && bone.iter().all(|v| v.is_finite()));
 
-        // Verify invariant: when real/fine-tuned oral assets are absent, never synthesize fake white-noise oral foley (must return empty slice).
-        assert!(kiss(sr, &mut rng, "cheek", SfxTier::SleepSoothing, &empty).is_empty());
-        assert!(deep_kiss(sr, &mut rng, SfxTier::ArousedNsfw, &empty).is_empty());
-        assert!(ear_lick(sr, &mut rng, &empty).is_empty());
-        assert!(ear_bite(sr, &mut rng, &empty).is_empty());
-        assert!(lip_smack(sr, &mut rng, SfxTier::ArousedNsfw, &empty).is_empty());
-        assert!(swallow(sr, &mut rng, SfxTier::ArousedNsfw, &empty).is_empty());
-        assert!(puff(sr, &mut rng, SfxTier::ArousedNsfw, &empty).is_empty());
+        // Verify invariant: when real/fine-tuned oral assets are absent, never synthesize fake white-noise oral foley (must return None).
+        assert!(kiss(sr, &mut rng, "cheek", SfxTier::SleepSoothing, &empty).is_none());
+        assert!(deep_kiss(sr, &mut rng, SfxTier::ArousedNsfw, &empty).is_none());
+        assert!(ear_lick(sr, &mut rng, &empty).is_none());
+        assert!(ear_bite(sr, &mut rng, &empty).is_none());
+        assert!(lip_smack(sr, &mut rng, SfxTier::ArousedNsfw, &empty).is_none());
+        assert!(swallow(sr, &mut rng, SfxTier::ArousedNsfw, &empty).is_none());
+        assert!(puff(sr, &mut rng, SfxTier::ArousedNsfw, &empty).is_none());
         assert!(pant(sr, &mut rng, 1.0, &empty).is_empty());
-        assert!(soft_moan(sr, &mut rng, &empty).is_empty());
+        assert!(soft_moan(sr, &mut rng, &empty).is_none());
     }
 
     #[test]
@@ -1933,17 +1914,17 @@ mod tests {
         let pool = FoleyAssetPool::from_root(&tmp);
         let mut rng = StdRng::seed_from_u64(7);
 
-        let loaded_moan = soft_moan(44100, &mut rng, &pool);
+        let loaded_moan = soft_moan(44100, &mut rng, &pool).expect("soft_moan clip");
         assert!(loaded_moan.len() > 7000 && loaded_moan.len() < 10000);
 
         // Recorded kiss_lips + lip_smack automatically chain into deep_kiss.
-        let dk = deep_kiss(44100, &mut rng, SfxTier::ArousedNsfw, &pool);
+        let dk = deep_kiss(44100, &mut rng, SfxTier::ArousedNsfw, &pool).expect("deep_kiss clip");
         assert!(dk.len() > 15000);
 
         // Character-exclusive lora_oral/ takes priority and consecutive draws deduplicate.
         let vdir = tmp.join("char_voice");
-        let lick1 = stage_oral_action(StageOralInput { sr: 44100, kind: "ear_lick", tier: SfxTier::ArousedNsfw, voice_dir: Some(&vdir) }, &mut rng, &pool);
-        let lick2 = stage_oral_action(StageOralInput { sr: 44100, kind: "ear_lick", tier: SfxTier::ArousedNsfw, voice_dir: Some(&vdir) }, &mut rng, &pool);
+        let lick1 = stage_oral_action(StageOralInput { sr: 44100, kind: "ear_lick", tier: SfxTier::ArousedNsfw, voice_dir: Some(&vdir) }, &mut rng, &pool).expect("ear_lick 1");
+        let lick2 = stage_oral_action(StageOralInput { sr: 44100, kind: "ear_lick", tier: SfxTier::ArousedNsfw, voice_dir: Some(&vdir) }, &mut rng, &pool).expect("ear_lick 2");
         assert!(!lick1.is_empty() && !lick2.is_empty());
         assert_ne!(lick1.len(), lick2.len(), "consecutive draws should rotate to a different slice");
 
@@ -2059,8 +2040,8 @@ mod tests {
         assert!(pool.load_oral_sample(sr, &mut rng, "kiss_lips", SfxTier::SleepSoothing, None).is_none());
         assert!(pool.load_oral_sample(sr, &mut rng, "puff", SfxTier::SleepSoothing, None).is_some());
 
-        // t2_soft may step down to t1_sleep for breath clips, never up to t3_nsfw.
-        assert!(pool.load_oral_sample(sr, &mut rng, "puff", SfxTier::SoftIntimate, None).is_some());
+        // Strict tier isolation: t2_soft does NOT fall back downward to t1_sleep or upward to t3_nsfw.
+        assert!(pool.load_oral_sample(sr, &mut rng, "puff", SfxTier::SoftIntimate, None).is_none());
         assert!(pool.load_oral_sample(sr, &mut rng, "ear_lick", SfxTier::SoftIntimate, None).is_none());
 
         // Bundled kiss audio is available to both soft-intimate and aroused tiers.
@@ -2272,12 +2253,12 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(2026);
 
         // Public non-character CC0, TangoFlux material, and physical breath clips load cleanly.
-        assert!(!kiss(sr, &mut rng, "cheek", SfxTier::SleepSoothing, &assets).is_empty());
-        assert!(!kiss(sr, &mut rng, "ear", SfxTier::SoftIntimate, &assets).is_empty());
-        assert!(!kiss(sr, &mut rng, "lips", SfxTier::SoftIntimate, &assets).is_empty());
-        assert!(!lip_smack(sr, &mut rng, SfxTier::SoftIntimate, &assets).is_empty());
-        assert!(!swallow(sr, &mut rng, SfxTier::SoftIntimate, &assets).is_empty());
-        assert!(!deep_kiss(sr, &mut rng, SfxTier::ArousedNsfw, &assets).is_empty());
+        assert!(kiss(sr, &mut rng, "cheek", SfxTier::SleepSoothing, &assets).is_some());
+        assert!(kiss(sr, &mut rng, "ear", SfxTier::SoftIntimate, &assets).is_some());
+        assert!(kiss(sr, &mut rng, "lips", SfxTier::SoftIntimate, &assets).is_some());
+        assert!(lip_smack(sr, &mut rng, SfxTier::SoftIntimate, &assets).is_some());
+        assert!(swallow(sr, &mut rng, SfxTier::SoftIntimate, &assets).is_some());
+        assert!(deep_kiss(sr, &mut rng, SfxTier::ArousedNsfw, &assets).is_some());
         assert!(!heartbeat(sr, &mut rng, 1.0, Some(60.0), &assets).is_empty());
         assert!(!breath(
             BreathRenderSpec {
@@ -2291,17 +2272,17 @@ mod tests {
         )
         .is_empty());
 
-        // Removed private-character voice clips must cleanly return empty slices (never white noise).
-        assert!(soft_moan(sr, &mut rng, &assets).is_empty());
-        assert!(ear_lick(sr, &mut rng, &assets).is_empty());
-        assert!(ear_bite(sr, &mut rng, &assets).is_empty());
+        // Missing private-character voice clips explicitly return None (never empty-vec masking or white noise).
+        assert!(soft_moan(sr, &mut rng, &assets).is_none());
+        assert!(ear_lick(sr, &mut rng, &assets).is_none());
+        assert!(ear_bite(sr, &mut rng, &assets).is_none());
         for tier in [
             SfxTier::SleepSoothing,
             SfxTier::SoftIntimate,
             SfxTier::ArousedNsfw,
         ] {
             assert!(
-                puff(sr, &mut rng, tier, &assets).is_empty(),
+                puff(sr, &mut rng, tier, &assets).is_none(),
                 "public foley pack must not bundle private-character puff clips for {tier:?}"
             );
         }
@@ -2356,7 +2337,8 @@ mod tests {
                 },
                 &mut rng,
                 &assets,
-            );
+            )
+            .expect("per-character t3_nsfw clip must load");
             assert!(!clip.is_empty(), "per-character t3_nsfw {kind} must load");
             assert!(clip.iter().all(|v| v.is_finite()));
         }
@@ -2369,7 +2351,8 @@ mod tests {
             },
             &mut rng,
             &assets,
-        );
+        )
+        .expect("per-character t1_sleep puff_subtle must load");
         assert!(!sleep_puff.is_empty(), "per-character t1_sleep puff_subtle must load");
         assert!(
             stage_oral_action(
@@ -2382,11 +2365,11 @@ mod tests {
                 &mut rng,
                 &assets,
             )
-            .is_empty(),
+            .is_none(),
             "t1_sleep must never leak t3_nsfw soft_moan"
         );
 
-        // Composite deep_kiss fallback forwards voice_dir when standalone deep_kiss_* is absent.
+        // Composite deep_kiss stitches voice_dir kiss_lips + lip_smack + contact_air when standalone deep_kiss_* is absent.
         let tmp_dk = tmp.join("composite_dk");
         let dk_t3 = tmp_dk.join("foley").join("t3_nsfw");
         std::fs::create_dir_all(&dk_t3).unwrap();
@@ -2403,10 +2386,11 @@ mod tests {
             },
             &mut rng,
             &empty_global,
-        );
+        )
+        .expect("composite deep_kiss must stitch voice_dir kiss_lips + lip_smack + contact_air");
         assert!(
             composite_dk.len() > 20_000 && composite_dk.iter().all(|v| v.is_finite()),
-            "deep_kiss fallback must stitch voice_dir kiss_lips + lip_smack + contact_air"
+            "deep_kiss must stitch voice_dir kiss_lips + lip_smack + contact_air"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

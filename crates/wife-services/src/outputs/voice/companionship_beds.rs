@@ -1139,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn v59_p1_5_pending_sfx_speech_guard_fades_oral_and_ducks_non_oral() {
+    fn pending_sfx_speech_guard_fades_oral_and_ducks_non_oral() {
         // 1. Oral foley fades smoothly to 0 and requests stop_after == true when speaking begins.
         let mut oral_block = vec![[0.8f32, -0.8f32]; 100];
         let mut rem = None;

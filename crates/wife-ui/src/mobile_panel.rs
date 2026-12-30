@@ -478,7 +478,7 @@ mod tests {
     fn connected_phone_shows_name_before_activity() {
         let phone = json!({"name": "Phone A", "doing": "USB"});
         for lang in wife_i18n::Lang::ALL {
-            let ctx = wife_i18n::LocaleContext::new(wife_i18n::Lang::Zh, lang);
+            let ctx = wife_i18n::LocaleContext::new(lang);
             let line = connected_item(&ctx.his(), &phone).into_string();
             assert!(line.find("Phone A").unwrap() < line.find("USB").unwrap());
         }
@@ -504,7 +504,7 @@ mod tests {
         });
         panel.address = panel.pair.clone();
         let workspace = wife_core::TestWorkspace::new("mobile_panel");
-        let cfg = WifeConfig::load(&workspace.path(), None);
+        let cfg = WifeConfig::load(&workspace.path(), None).unwrap();
         let snap = panel.to_json(&cfg);
         assert_eq!(snap["enabled"], true);
         assert_eq!(snap["pair"]["qr_matrix"][0][0], true);

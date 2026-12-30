@@ -152,7 +152,7 @@ impl Memory {
             };
 
             // 2. High-salience recent episodes + embedding lookup map for pre-compiled RAM cache.
-            let rows = self.eligible_rows(when, false).unwrap_or_else(|_| Arc::new(Vec::new()));
+            let rows = self.eligible_rows(when, false)?;
             let mut row_by_id: HashMap<i64, &MemoryRow> = HashMap::with_capacity(rows.len());
             let mut scored_episodes: Vec<(f64, &MemoryRow)> = Vec::new();
             for row in rows.iter() {
@@ -367,16 +367,19 @@ impl Memory {
     /// Read-only cold warm-up from persisted `memory_hot_index` when `character_epoch` matches.
     /// Executes within a single `db.conn` acquisition, sampling `pre_rev` before reading and
     /// verifying `pre_rev == post_rev` before installing into RAM to eliminate TOCTOU races.
-    pub fn load_persisted_hot_index(&self, character_epoch: u64) -> Option<HotIndexSnapshot> {
-        self.db.with_conn(|_| {
+    pub fn load_persisted_hot_index(&self, character_epoch: u64) -> Result<Option<HotIndexSnapshot>> {
+        self.db.with_conn(|_| -> Result<Option<HotIndexSnapshot>> {
             let pre_rev = self.db.hot_index_revision();
-            let row = self.db.load_hot_index()?;
+            let Some(row) = self.db.load_hot_index() else {
+                return Ok(None);
+            };
             if row.character_epoch != character_epoch {
-                return None;
+                return Ok(None);
             }
-            let snapshot: HotIndexSnapshot = serde_json::from_str(&row.payload_json).ok()?;
+            let snapshot: HotIndexSnapshot = serde_json::from_str(&row.payload_json)
+                .map_err(|e| anyhow::anyhow!("corrupt memory_hot_index payload_json: {e}"))?;
             if snapshot.character_epoch != character_epoch {
-                return None;
+                return Ok(None);
             }
 
             let mut mem_ids: Vec<i64> = Vec::with_capacity(
@@ -425,7 +428,7 @@ impl Memory {
 
             let post_rev = self.db.hot_index_revision();
             if pre_rev != post_rev {
-                return None;
+                return Ok(None);
             }
             let compiled = Arc::new(CompiledHotIndex::compile(
                 snapshot.clone(),
@@ -435,7 +438,7 @@ impl Memory {
                 att_vecs,
             ));
             *self.hot_index.write() = Some(compiled);
-            Some(snapshot)
+            Ok(Some(snapshot))
         })
     }
 
@@ -474,13 +477,25 @@ impl Memory {
         let compiled = match compiled_opt {
             Some(c) => c,
             None => {
-                if self.load_persisted_hot_index(req.character_epoch).is_none() {
-                    return SpeculativeHotRecallResult {
-                        character_epoch: req.character_epoch,
-                        epoch_matched: false,
-                        cache_hit: false,
-                        ..Default::default()
-                    };
+                match self.load_persisted_hot_index(req.character_epoch) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return SpeculativeHotRecallResult {
+                            character_epoch: req.character_epoch,
+                            epoch_matched: false,
+                            cache_hit: false,
+                            ..Default::default()
+                        };
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "corrupt persisted memory_hot_index");
+                        return SpeculativeHotRecallResult {
+                            character_epoch: req.character_epoch,
+                            epoch_matched: false,
+                            cache_hit: false,
+                            ..Default::default()
+                        };
+                    }
                 }
                 let post_rev = self.db.hot_index_revision();
                 let guard = self.hot_index.read();

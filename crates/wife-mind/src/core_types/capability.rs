@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn capability_ids_match_prompt_capabilities_toml_order() {
         assert_eq!(CapabilityId::ALL.len(), 19);
-        let ctx = LocaleContext::new(Lang::Zh, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
         for id in CapabilityId::ALL {
             assert!(!her.text(id.prompt_key()).as_str().is_empty());
@@ -771,7 +771,7 @@ mod tests {
         policy.her_pc_enabled = false;
         let hw = RuntimeHardwareState::default();
         let caps = CapabilitySet::from_policy(&policy, &hw);
-        let ctx = LocaleContext::new(Lang::En, Lang::En);
+        let ctx = LocaleContext::new(Lang::En);
         let rendered = caps
             .render_block(&ctx.her())
             .into_iter()
@@ -810,7 +810,7 @@ mod tests {
     }
 
     fn closed_flags(caps: &CapabilitySet, lang: Lang, _texts: &[&str; 5]) -> [bool; 5] {
-        let ctx = LocaleContext::new(lang, lang);
+        let ctx = LocaleContext::new(lang);
         let her = ctx.her();
         let rendered: Vec<String> =
             caps.render_block(&her).into_iter().map(|t| t.into_string()).collect();
@@ -930,7 +930,7 @@ mod tests {
 
     #[test]
     fn state_anchor_is_zero_ascii_compact_and_tracks_carrier_and_sensors() {
-        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
 
         let daily_all_closed = blank();

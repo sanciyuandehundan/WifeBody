@@ -47,7 +47,7 @@ use crate::engines::models_shelf::{brain_layout_error, BrainManifest};
 
 use arch7_controls::PendingCvecV2State;
 use assets::{
-    hash_task_mask, load_union_plan, resolve_cvec_path, resolve_daily_and_game_mask_dirs,
+    hash_task_mask, load_union_plan, resolve_cvec_path, resolve_mask_dir,
     resolve_mask_key,
 };
 pub use prompt_cache::flatten_messages;
@@ -241,21 +241,38 @@ impl WifeBrainKernel {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let w4m_path = manifest_dir.join(manifest.w4m_model.path.trim());
-        let ple_path = manifest
+        let w4m_path = crate::models_shelf::resolve_shared_or_local_asset(
+            &manifest_dir,
+            &manifest.w4m_model.path,
+            "w4m_model.path",
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let ple_path = match manifest
             .ple_file
             .as_ref()
             .filter(|f| !f.path.trim().is_empty())
-            .map(|f| manifest_dir.join(f.path.trim()));
+        {
+            Some(f) => Some(
+                crate::models_shelf::resolve_shared_or_local_asset(
+                    &manifest_dir,
+                    &f.path,
+                    "ple_file.path",
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ),
+            None => None,
+        };
         let lang_code = initial_lang.code();
         let his_lang_val = wife_i18n::his().lang();
         let his_code = his_lang_val.code();
         let cvec_path = resolve_cvec_path(&manifest_dir, Some(&manifest), lang_code);
-        let lora_owned: Vec<PathBuf> = manifest
-            .adapters_for_pair(lang_code, his_code)
-            .into_iter()
-            .map(|a| manifest_dir.join(a.path.trim()))
-            .collect();
+        let mut lora_owned: Vec<PathBuf> = Vec::new();
+        for a in manifest.adapters_for_pair(lang_code, his_code) {
+            lora_owned.push(
+                crate::models_shelf::resolve_relative_asset(&manifest_dir, &a.path, "adapter.path")
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            );
+        }
         let lora_refs: Vec<&Path> = lora_owned.iter().map(PathBuf::as_path).collect();
 
         let w4m=W4mFile::open(&w4m_path)?;
@@ -263,25 +280,13 @@ impl WifeBrainKernel {
         let tokenizer=wife_infer::Qwen4Tokenizer::load(&w4m.config_json)?;
         // Pre-warm static vocab bytes + first-byte FSM inverted index once at load time.
         let _ = tokenizer.vocab_byte_index(w4m.header.vocab_size as usize);
-        let (union_plan, game_plan) = match mask_mode {
-            MaskLoadMode::UnmaskedCalibration => (
-                wife_infer::w4m::ActiveUnionPlan::unmasked_for_w4m(&w4m, lang_code, his_code)?,
-                None,
-            ),
+        let union_plan = match mask_mode {
+            MaskLoadMode::UnmaskedCalibration => {
+                wife_infer::w4m::ActiveUnionPlan::unmasked_for_w4m(&w4m, lang_code, his_code)?
+            }
             MaskLoadMode::ManifestMasks => {
-                let (mask_dir, game_mask_dir) =
-                    resolve_daily_and_game_mask_dirs(&manifest_dir, Some(&manifest), lang_code);
-                let up = load_union_plan(
-                    mask_dir.as_deref(),
-                    lang_code,
-                    his_code,
-                    Some(&w4m.header),
-                )?;
-                let gp = game_mask_dir
-                    .as_deref()
-                    .map(|gd| load_union_plan(Some(gd), lang_code, his_code, Some(&w4m.header)))
-                    .transpose()?;
-                (up, gp)
+                let mask_dir = resolve_mask_dir(&manifest_dir, Some(&manifest), lang_code);
+                load_union_plan(mask_dir.as_deref(), lang_code, his_code, Some(&w4m.header))?
             }
         };
         let l1_cap = manifest
@@ -303,31 +308,39 @@ impl WifeBrainKernel {
         lb_cfg.total_l1_cap = l1_cap;
 
         let mut living = LivingBrain::new(lb_cfg, union_plan, emotions.clone());
-        let mut runner = Qwen4GpuRunner::load_opened_w4m(
-            w4m,
-            ple_path.as_deref(),
-            &living.union_plan,
-            game_plan.as_ref(),
-            cvec_path.as_deref(),
-            &lora_refs,
+        let load_opts = wife_infer::qwen4_runner::Qwen4LoadOptions {
+            ple_companion_path: ple_path.as_deref(),
+            cvec_path: cvec_path.as_deref(),
+            lora_paths: &lora_refs,
             max_seq_len,
-            game_coexist_mode,
-            manifest.has_vision.unwrap_or(true),
-        )?;
+            initial_game: game_coexist_mode,
+            with_vision: manifest.has_vision.unwrap_or(true),
+        };
+        let mut runner = Qwen4GpuRunner::load_opened_w4m(w4m, &living.union_plan, &load_opts)?;
         if !living.union_plan.router_calibration.is_empty() && !runner.has_router_calibration() {
             runner.set_router_calibration(&living.union_plan.router_calibration)?;
         }
         if let Some(ref seka_asset) = manifest.seka_file {
-            let rel = seka_asset.path.trim();
-            if !rel.is_empty() {
-                let bundle = wife_infer::load_seka_binary(manifest_dir.join(rel))?;
+            if !seka_asset.path.trim().is_empty() {
+                let seka_path = crate::models_shelf::resolve_relative_asset(
+                    &manifest_dir,
+                    &seka_asset.path,
+                    "seka_file.path",
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let bundle = wife_infer::load_seka_binary(seka_path)?;
                 runner.set_seka_bundle(Some(&bundle))?;
             }
         }
         if let Some(ref mem_asset) = manifest.memory_inception_file {
-            let rel = mem_asset.path.trim();
-            if !rel.is_empty() {
-                let bank = wife_infer::load_memory_inception_binary(manifest_dir.join(rel))?;
+            if !mem_asset.path.trim().is_empty() {
+                let mem_path = crate::models_shelf::resolve_relative_asset(
+                    &manifest_dir,
+                    &mem_asset.path,
+                    "memory_inception_file.path",
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let bank = wife_infer::load_memory_inception_binary(mem_path)?;
                 runner.set_memory_inception_bank(Some(&bank))?;
             }
         }
@@ -342,7 +355,6 @@ impl WifeBrainKernel {
         let derived_vram_sizing = runner.current_vram_sizing();
         living.set_tokenizer(tokenizer);
         living.attach_gpu_runner(runner);
-        living.install_game_plan(game_plan);
         let active_ctx = if mode == VramMode::Game {
             GAME_SLOT_CTX.min(daily_slot_ctx)
         } else {
@@ -401,7 +413,7 @@ impl WifeBrainKernel {
     ) -> Self {
         let emotions = living.emotions.clone();
         let mode = living.cfg.vram_mode;
-        let lang = Lang::from_code(&living.cfg.language);
+        let lang = Lang::try_from_code(&living.cfg.language).unwrap_or(Lang::Ja);
         let his_lang_val = wife_i18n::his().lang();
         let active_ctx = if mode == VramMode::Game {
             GAME_SLOT_CTX.min(daily_slot_ctx)
@@ -579,7 +591,12 @@ impl WifeBrainKernel {
     }
 
     pub fn count_text_tokens(&self, text: &str) -> usize {
-        self.brain.lock().tokenizer.encode(text).len()
+        self.brain
+            .lock()
+            .tokenizer
+            .as_ref()
+            .map(|t| t.encode(text).len())
+            .unwrap_or(0)
     }
 
     pub fn count_messages_tokens(&self, messages: &[(String, String)]) -> usize {

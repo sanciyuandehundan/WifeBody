@@ -7,8 +7,8 @@ use super::duplex::{
     pcm16le_to_stereo_f32, prepare_pre_speech_mask, BackchannelDuckEnvelope, VoiceDuplexSpec,
 };
 use super::splitter::{
-    apply_ja_tts_pronunciation_from_root, apply_per_clause_text_normalization, clean_tts_text,
-    is_meaningful_char, partition_heard_labels, StreamingSplitter,
+    apply_per_clause_text_normalization, clean_tts_text, is_meaningful_char,
+    partition_heard_labels, StreamingSplitter,
 };
 use super::{UtteranceHandle, VoiceOutPipeline};
 use crate::drivers::wasapi_endpoint::classify_audio_error;
@@ -526,7 +526,6 @@ impl VoiceOutPipeline {
             }
         }
         let cancel = Arc::clone(&cur.cancel);
-        let project_root = self.project_root.lock().clone();
         let lease = self.service_lease();
         let turn = cur.turn_id;
         self.rt_handle.spawn_blocking(move || {
@@ -535,11 +534,7 @@ impl VoiceOutPipeline {
                 if cancel.load(Ordering::Acquire) || producer.tx.is_closed() {
                     break;
                 }
-                let input = if use_kana {
-                    clause
-                } else {
-                    apply_ja_tts_pronunciation_from_root(&clause, &opts.text_lang, project_root.as_deref())
-                };
+                let input = clause;
                 let mut first = true;
                 let result = tts.stream_blocking(&input, &ref_path, &opts, &cancel, |chunk| {
                     producer.send(PlayItem::Chunk {
@@ -596,7 +591,6 @@ impl VoiceOutPipeline {
         let tts_opt = self.tts.clone();
         let ref_path = self.effective_ref_audio_path();
         let voice_dir = self.voice_dir();
-        let project_root = self.project_root.lock().clone();
         let cue_cache_syn = Arc::clone(&self.cue_cache);
         let bus_syn = self.bus.clone();
         let turn = meta.turn_id;
@@ -692,11 +686,7 @@ impl VoiceOutPipeline {
                     opts.voice_dir = voice_dir.clone();
                 }
                 apply_per_clause_text_normalization(&mut opts, text_normalization);
-                let synth_input = if text_normalization {
-                    apply_ja_tts_pronunciation_from_root(&cleaned, &opts.text_lang, project_root.as_deref())
-                } else {
-                    cleaned.clone()
-                };
+                let synth_input = cleaned.clone();
                 if let Some(ref tts) = tts_opt {
                     // 300-380 ms pre-speech micro-vocal/foley latency masking during TTFA wait
                     // (strictly from real cached character clips, never white noise, cleanly crossfaded into chunk 0).

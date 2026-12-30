@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
-use wife_i18n::Lang;
 use wife_infer::arch7_seka::{GdnDeltaSConfig, MemoryInceptionBank, SekaBundle, W4CvV2Bundle};
 use wife_infer::engine::{ContextLayer, VramMode};
 use wife_infer::grammar::JsonSchemaFsm;
@@ -151,7 +150,10 @@ impl BrainClient for WifeBrainKernel {
         let mut living = self.brain.lock();
         self.last_prefix_key.lock().take();
         self.delivery.lock().take();
-        let toks = living.tokenizer.encode(text);
+        let Some(tokenizer) = living.tokenizer.as_ref() else {
+            return;
+        };
+        let toks = tokenizer.encode(text);
         living.append_context_segment(ctx_layer, &toks);
     }
 
@@ -171,7 +173,10 @@ impl BrainClient for WifeBrainKernel {
             }
             return;
         }
-        let toks = living.tokenizer.encode(clean);
+        let Some(tokenizer) = living.tokenizer.as_ref() else {
+            return;
+        };
+        let toks = tokenizer.encode(clean);
         living.speculative_prefill_asr(&toks);
     }
 
@@ -223,9 +228,12 @@ impl BrainClient for WifeBrainKernel {
         let mut anchors = self.anchors.lock();
         let generated: Vec<_> = living.stream.layers.iter().flatten()
             .skip(base.prompt_len).copied().collect();
-        let wire_end = generated.last().is_some_and(|&t| t == living.tokenizer.special.im_end
-            || t == living.tokenizer.special.ple_eos);
-        let raw = living.tokenizer.published_prefix(&generated[..generated.len() - usize::from(wire_end)]);
+        let Some(tokenizer) = living.tokenizer.as_ref().cloned() else {
+            return;
+        };
+        let wire_end = generated.last().is_some_and(|&t| t == tokenizer.special.im_end
+            || t == tokenizer.special.ple_eos);
+        let raw = tokenizer.published_prefix(&generated[..generated.len() - usize::from(wire_end)]);
         let Some(body) = delivered_body(&raw, full, heard, true) else {
             // An unrelated or incomplete callback cannot consume a newer turn.
             // Only a subsequent authoritative render can establish a match.
@@ -233,8 +241,8 @@ impl BrainClient for WifeBrainKernel {
             return;
         };
         let tokens = if body.is_empty() { Vec::new() } else {
-            let block = living.tokenizer.encode(&Part::Message("assistant", &body).render());
-            let start = living.tokenizer.encode(ASSISTANT_START);
+            let block = tokenizer.encode(&Part::Message("assistant", &body).render());
+            let start = tokenizer.encode(ASSISTANT_START);
             let Some(tail) = block.strip_prefix(start.as_slice()) else { return };
             tail.to_vec()
         };
@@ -275,11 +283,6 @@ impl BrainClient for WifeBrainKernel {
             anchors.live_uniform = true;
         }
         delivery.take();
-    }
-
-    fn switch_language(&self, lang: Lang) -> Result<(), String> {
-        let his = *self.his_lang.read();
-        self.switch_language_pair(lang, his)
     }
 
     fn tier_residency(&self) -> Option<wife_infer::vram_guard::TierResidency> {
@@ -421,7 +424,11 @@ impl BrainClient for WifeBrainKernel {
                 cv: &cv,
             },
         );
-        let tokenizer=Arc::clone(&living.tokenizer);
+        let tokenizer = living
+            .tokenizer
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "brain tokenizer not loaded".to_string())?;
         let mut decoder=tokenizer.new_stream_decoder();
         let (prompt, image_position) = if req.images.is_empty() {
             (self.prompt_cache.lock().encode(&living, &req.messages), 0)

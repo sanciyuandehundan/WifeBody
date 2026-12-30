@@ -2,7 +2,7 @@
 //!   1. `.w4seka` binary codec + QSA prefill L1 spectral key editing + L1 prefix pinning
 //!   2. 30L GDN 64K state decay protection (`DeltaS` / `DASC` on-device bounded surprise prior)
 //!   3. `.w4mem` binary codec + `< 2 MiB` Memory Inception pre-RoPE canonical rule slots
-//!   4. `.w4cv v2` binary codec (backwards-compatible with v1) + angular norm-preserving
+//!   4. `.w4cv v2` binary codec + angular norm-preserving
 //!      multi-channel tangent-space rotation + GCAD cropping (`ja_lock`, `anti_assistant_axis`)
 //!
 //! 100% byte- and math-aligned with `WifeBrain/tools/qwen4_engine/seka_memory_inception.py`
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::{f16_to_f32, f32_to_f16};
 use crate::w4m::{
-    align_up_u64, ARCH_ID_QWEN4_35B_A3B, PAGE_ALIGN, W4CV_MAGIC, W4M_FORMAT_VERSION, WeightCodec,
+    align_up_u64, ARCH_ID_QWEN4_35B_A3B, PAGE_ALIGN, W4CV_MAGIC, WeightCodec,
 };
 #[cfg(not(cpu_only))]
 use crate::w4m::DEFAULT_TOTAL_L1_CAP;
@@ -50,7 +50,6 @@ pub const MEM_LAYER_ENTRY_SIZE: usize = 32;
 pub const MEM_PAYLOAD_ALIGN: u64 = 64;
 
 pub const W4CV_HEADER_SIZE: usize = 128;
-pub const W4CV_V1_CONTAINER_VERSION: u32 = W4M_FORMAT_VERSION; // 2
 pub const W4CV_V2_CONTAINER_VERSION: u32 = 3;
 pub const W4CV_V2_SCHEMA_VERSION: u16 = 2;
 
@@ -60,7 +59,6 @@ pub const W4CV_FLAG_HAS_JA_LOCK: u32 = 1 << 2;
 pub const W4CV_FLAG_HAS_ANTI_ASSISTANT: u32 = 1 << 3;
 pub const W4CV_FLAG_HAS_AXIS_META: u32 = 1 << 4;
 
-pub const STEERING_MODE_LINEAR: u16 = 0;
 pub const STEERING_MODE_ANGULAR_GCAD: u16 = 1;
 
 pub const GATE_MODE_ALWAYS: i32 = 0;
@@ -280,11 +278,6 @@ pub fn qsa_attention_l1_pin_pasta_cpu(input: &QsaPinPastaCpuInput<'_>) -> Result
 
 pub const JA_LOCK_AXIS: &str = "ja_lock";
 pub const ANTI_ASSISTANT_AXIS: &str = "anti_assistant_axis";
-
-const CANONICAL_EMOTIONS_16: [&str; 16] = [
-    "love", "longing", "happy", "shy", "excited", "relaxed", "aroused", "aggrieved",
-    "worried", "anxious", "scared", "sad", "frustrated", "sleepy", "puzzled", "angry",
-];
 
 #[inline]
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
@@ -1161,7 +1154,7 @@ pub fn rotate_memory_inception_keys_cpu(k_pre: &[f32], p: &MemRopeCpuParams) -> 
 }
 
 // ===========================================================================
-// 4. .w4cv v1/v2 Binary Codec + Angular Tangent-Space Rotation + GCAD Cropping
+// 4. .w4cv v2 Binary Codec + Angular Tangent-Space Rotation + GCAD Cropping
 // ===========================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1253,8 +1246,7 @@ pub fn default_axis_gcad_config(axis_name: &str, max_angle_rad: f32) -> GcadAxis
     }
 }
 
-/// Exact 128-byte `.w4cv` v1/v2 binary header (`<4s8IHHf32s5QHHIf`).
-/// First 116 bytes are 100% byte-identical between v1 (`format_version = 2`) and v2 (`format_version = 3`).
+/// Exact 128-byte `.w4cv v2` binary header (`<4s8IHHf32s5QHHIf`, `format_version = 3`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct W4CvV2Header {
     pub magic: [u8; 4],
@@ -1283,10 +1275,7 @@ pub struct W4CvV2Header {
 
 impl W4CvV2Header {
     pub fn from_le_bytes(buf: &[u8]) -> Result<Self> {
-        ensure!(
-            buf.len() >= W4CV_HEADER_SIZE,
-            "truncated .w4cv v1/v2 header"
-        );
+        ensure!(buf.len() >= W4CV_HEADER_SIZE, "truncated .w4cv v2 header");
         let magic: [u8; 4] = buf[0..4].try_into().unwrap();
         ensure!(magic == W4CV_MAGIC, "invalid .w4cv magic: {magic:?}");
         let format_version = read_u32_le(buf, 4);
@@ -1296,11 +1285,9 @@ impl W4CvV2Header {
             "unsupported .w4cv arch_id {arch_id}"
         );
         ensure!(
-            format_version == W4CV_V1_CONTAINER_VERSION
-                || format_version == W4CV_V2_CONTAINER_VERSION,
-            "unsupported .w4cv container version {format_version}"
+            format_version == W4CV_V2_CONTAINER_VERSION,
+            "unsupported .w4cv container version {format_version} (strictly requires v2 container version {W4CV_V2_CONTAINER_VERSION})"
         );
-        let is_v1 = format_version == W4CV_V1_CONTAINER_VERSION;
         let mut base_model_blake3 = [0u8; 32];
         base_model_blake3.copy_from_slice(&buf[44..76]);
         Ok(Self {
@@ -1322,18 +1309,10 @@ impl W4CvV2Header {
             data_offset: read_u64_le(buf, 92),
             data_bytes: read_u64_le(buf, 100),
             total_file_bytes: read_u64_le(buf, 108),
-            cvec_schema_version: if is_v1 { 1 } else { read_u16_le(buf, 116) },
-            steering_mode: if is_v1 {
-                STEERING_MODE_LINEAR
-            } else {
-                read_u16_le(buf, 118)
-            },
-            meta_bytes: if is_v1 { 0 } else { read_u32_le(buf, 120) },
-            max_angle_rad: if is_v1 {
-                DEFAULT_GCAD_MAX_ANGLE_RAD
-            } else {
-                read_f32_le(buf, 124)
-            },
+            cvec_schema_version: read_u16_le(buf, 116),
+            steering_mode: read_u16_le(buf, 118),
+            meta_bytes: read_u32_le(buf, 120),
+            max_angle_rad: read_f32_le(buf, 124),
         })
     }
 
@@ -1374,7 +1353,7 @@ struct W4CvMetaJson {
     axes: BTreeMap<String, GcadAxisConfig>,
 }
 
-/// Unified in-memory representation of a loaded `.w4cv` v1 or v2 bundle.
+/// In-memory representation of a loaded `.w4cv v2` bundle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct W4CvV2Bundle {
     pub header: W4CvV2Header,
@@ -1390,7 +1369,7 @@ impl W4CvV2Bundle {
     }
 }
 
-/// Parse either a legacy `.w4cv` v1 (`format_version = 2`) or a `.w4cv` v2 (`format_version = 3`) file.
+/// Strictly parse a `.w4cv v2` (`format_version = 3`) container. Rejects retired formats fail-closed.
 pub fn parse_w4cv_v2_bytes(raw: &[u8]) -> Result<W4CvV2Bundle> {
     let header = W4CvV2Header::from_le_bytes(raw)?;
     ensure!(
@@ -1421,20 +1400,17 @@ pub fn parse_w4cv_v2_bytes(raw: &[u8]) -> Result<W4CvV2Bundle> {
             && header.hidden_size >= 1
             && header.default_total_l1_cap.is_finite()
             && header.default_total_l1_cap >= 0.0
-            && (header.steering_mode == STEERING_MODE_LINEAR
-                || header.steering_mode == STEERING_MODE_ANGULAR_GCAD)
+            && header.steering_mode == STEERING_MODE_ANGULAR_GCAD
             && header.max_angle_rad.is_finite()
             && header.max_angle_rad > 0.0
             && header.max_angle_rad <= std::f32::consts::PI + 1e-6,
-        "invalid .w4cv v1/v2 layout or steering metadata"
+        "invalid .w4cv v2 layout or steering metadata"
     );
-    if header.format_version == W4CV_V2_CONTAINER_VERSION {
-        ensure!(
-            header.cvec_schema_version == W4CV_V2_SCHEMA_VERSION,
-            "unsupported .w4cv v2 schema version {}",
-            header.cvec_schema_version
-        );
-    }
+    ensure!(
+        header.cvec_schema_version == W4CV_V2_SCHEMA_VERSION,
+        "unsupported .w4cv v2 schema version {}",
+        header.cvec_schema_version
+    );
 
     let names_start = header.names_offset as usize;
     let names_end = names_start + header.names_bytes as usize;
@@ -1449,15 +1425,6 @@ pub fn parse_w4cv_v2_bytes(raw: &[u8]) -> Result<W4CvV2Bundle> {
         uniq.len() == axis_names.len(),
         "duplicate axis names in .w4cv"
     );
-    if header.format_version == W4CV_V1_CONTAINER_VERSION {
-        ensure!(
-            axis_names.len() == CANONICAL_EMOTIONS_16.len()
-                && axis_names
-                    .iter()
-                    .all(|n| CANONICAL_EMOTIONS_16.contains(&n.as_str())),
-            "invalid v1 canonical emotion names"
-        );
-    }
 
     let mut axis_configs = BTreeMap::new();
     if header.meta_bytes > 0 {
@@ -1524,19 +1491,30 @@ pub fn load_w4cv_v2(path: impl AsRef<Path>) -> Result<W4CvV2Bundle> {
 
 pub fn serialize_w4cv_v2_bytes(bundle: &W4CvV2Bundle) -> Result<Vec<u8>> {
     let h = &bundle.header;
+    ensure!(
+        h.format_version == W4CV_V2_CONTAINER_VERSION,
+        "cannot serialize unsupported .w4cv format_version {} (strictly requires v2 version {W4CV_V2_CONTAINER_VERSION})",
+        h.format_version
+    );
+    ensure!(
+        h.cvec_schema_version == W4CV_V2_SCHEMA_VERSION,
+        "cannot serialize unsupported .w4cv cvec_schema_version {} (strictly requires v2 schema {W4CV_V2_SCHEMA_VERSION})",
+        h.cvec_schema_version
+    );
+    ensure!(
+        h.steering_mode == STEERING_MODE_ANGULAR_GCAD,
+        "cannot serialize unsupported .w4cv steering_mode {} (strictly requires angular+GCAD mode {STEERING_MODE_ANGULAR_GCAD})",
+        h.steering_mode
+    );
     let codec = WeightCodec::from_u16(h.dtype)?;
     let names_raw = serde_json::to_vec(&bundle.axis_names)?;
-    let meta_raw = if h.format_version == W4CV_V2_CONTAINER_VERSION {
-        let meta = W4CvMetaJson {
-            schema_version: W4CV_V2_SCHEMA_VERSION,
-            steering_mode: h.steering_mode,
-            max_angle_rad: h.max_angle_rad,
-            axes: bundle.axis_configs.clone(),
-        };
-        serde_json::to_vec(&meta)?
-    } else {
-        Vec::new()
+    let meta = W4CvMetaJson {
+        schema_version: W4CV_V2_SCHEMA_VERSION,
+        steering_mode: h.steering_mode,
+        max_angle_rad: h.max_angle_rad,
+        axes: bundle.axis_configs.clone(),
     };
+    let meta_raw = serde_json::to_vec(&meta)?;
     let data_raw = encode_float_slice(&bundle.vectors, codec)?;
     let names_offset = W4CV_HEADER_SIZE as u64;
     let data_offset = align_up_u64(
@@ -2411,7 +2389,7 @@ mem_bank = smi.build_memory_inception_bank(
 mem_bank.layers[15].attn_scale = 1.35
 smi.save_memory_inception_binary(out_dir / "test.w4mem", mem_bank)
 
-# 3. Real .w4cv v2 (16 emotions + ja_lock + anti_assistant_axis) AND legacy v1
+# 3. Real .w4cv v2 (16 emotions + ja_lock + anti_assistant_axis)
 axis_names = list(ec.CANONICAL_AXES_V2)
 vecs_v2 = rng.standard_normal((3, len(axis_names), 16)).astype(np.float32)
 vecs_v2 /= np.linalg.norm(vecs_v2, axis=-1, keepdims=True)
@@ -2428,17 +2406,6 @@ ec.save_w4cv_v2(
         steering_mode=smi.STEERING_MODE_ANGULAR_GCAD,
         max_angle_rad=0.32,
     ),
-)
-vecs_v1 = vecs_v2[:, :16, :].copy()
-ec.save_w4cv(
-    out_dir / "test_v1.w4cv",
-    vecs_v1,
-    emotion_names=ec.CANONICAL_EMOTIONS_16,
-    base_model_blake3=bytes(range(30, 62)),
-    layer_start=12,
-    layer_end_inclusive=14,
-    dtype=WeightCodec.FP16,
-    default_total_l1_cap=7.5,
 )
 
 # Compute exact Python reference output for .w4cv v2 steering
@@ -2525,8 +2492,9 @@ ref = {
             .collect();
         assert_eq!(rs_mk_bits, py_mk_bits, ".w4mem k_pre_rope must match Python 0-bit exactly");
 
-        // 3. Verify 0-bit exact unpack of Python-generated .w4cv v2 AND legacy v1 compatibility
-        let cv2 = load_w4cv_v2(tmp.join("test_v2.w4cv")).unwrap();
+        // 3. Verify 0-bit exact unpack of Python-generated .w4cv v2 and fail-closed rejection of retired container versions
+        let v2_bytes = std::fs::read(tmp.join("test_v2.w4cv")).unwrap();
+        let cv2 = parse_w4cv_v2_bytes(&v2_bytes).unwrap();
         assert_eq!(cv2.header.format_version, W4CV_V2_CONTAINER_VERSION);
         assert_eq!(cv2.header.steering_mode, STEERING_MODE_ANGULAR_GCAD);
         assert_eq!(cv2.axis_names.len(), 18);
@@ -2536,10 +2504,12 @@ ref = {
         let rs_cv_bits: Vec<u32> = cv2.vectors.iter().map(|v| v.to_bits()).collect();
         assert_eq!(rs_cv_bits, py_cv_bits, ".w4cv v2 tensor must match Python 0-bit exactly");
 
-        let cv1 = load_w4cv_v2(tmp.join("test_v1.w4cv")).unwrap();
-        assert_eq!(cv1.header.format_version, W4CV_V1_CONTAINER_VERSION);
-        assert_eq!(cv1.header.steering_mode, STEERING_MODE_LINEAR);
-        assert_eq!(cv1.axis_names.len(), 16);
+        let mut retired_v1_bytes = v2_bytes.clone();
+        retired_v1_bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(
+            parse_w4cv_v2_bytes(&retired_v1_bytes).is_err(),
+            "retired .w4cv container version 2 MUST be rejected fail-closed"
+        );
 
         // Verify exact Python <-> Rust numerical parity for multi-channel angular + GCAD steering
         let h_in: Vec<f32> = serde_json::from_value(ref_val["h_in"].clone()).unwrap();

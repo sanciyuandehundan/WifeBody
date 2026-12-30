@@ -157,18 +157,18 @@ fn make_test_mind(tag: &str) -> (Arc<Mind>, PathBuf) {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let db = Arc::new(Database::open(dir.join("mind.db").to_str().unwrap()).unwrap());
+    let db = Arc::new(Database::open(dir.join("wife.db").to_str().unwrap()).unwrap());
     let character = Character {
         id: format!("char_{tag}"),
         name: "Mio".into(),
         address: "darling".into(),
         initial_address: "darling".into(),
         intimate_address: "darling".into(),
-        profile: json!({ "name": "Mio", "her_lang": "en" }),
+        profile: json!({ "name": "Mio", "her_lang": "ja" }),
         profile_path: dir.join("character.json"),
         state_dir: dir.clone(),
         voice_dir: dir.join("voice"),
-        primary_language: "en".into(),
+        primary_language: "ja".into(),
     };
     let emotions = Arc::new(Emotions::new(
         Arc::clone(&db),
@@ -634,7 +634,7 @@ fn setup_temp_app_home(tag: &str) -> PathBuf {
 
     let card_a = json!({
         "schema_version": 6,
-        "her_lang": "en",
+        "her_lang": "ja",
         "scenario": "Quiet sunlit apartment beside his desk",
         "runtime_persona": {
             "character_name": "Aoi",
@@ -4162,7 +4162,7 @@ async fn spatiotemporal_external_attention_and_dynamic_l5_end_to_end() {
         "delivered non-Silent proactive turn must consume global proactive cooldown post-delivery"
     );
 
-    let ctx_ja = LocaleContext::new(Lang::Ja, Lang::Zh);
+    let ctx_ja = LocaleContext::new(Lang::Zh);
     let expected_ja_cue = render_spatiotemporal_cue(
         &ctx_ja.her(),
         &SpatiotemporalCue::AmbientDarkening { mins: 25 },
@@ -4275,7 +4275,7 @@ async fn silent_beat_does_not_consume_spatiotemporal_topic_cooldown() {
         tool_ctx,
         rt_handle: tokio::runtime::Handle::current(),
     });
-    let _ = LocaleContext::new(Lang::Ja, Lang::Zh);
+    let _ = LocaleContext::new(Lang::Zh);
 
     // Run a BeatMode::Silent proactive turn (e.g. third-person privacy guard):
     // must NOT consume the 2h room_lighting cooldown OR global proactive cooldown!

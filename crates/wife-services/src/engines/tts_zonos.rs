@@ -840,7 +840,7 @@ impl Drop for CancelOnDrop {
 
 pub fn is_japanese_lang(s: &str) -> bool {
     let l = s.trim().to_ascii_lowercase();
-    l == "ja" || l == "jp" || l == "japanese" || wife_i18n::Lang::from_alias(s) == wife_i18n::Lang::Ja
+    l == "ja" || l == "jp" || l == "japanese" || wife_i18n::Lang::try_from_alias(s) == Some(wife_i18n::Lang::Ja)
 }
 
 #[derive(PartialEq)]
@@ -1259,7 +1259,7 @@ pub fn ellipsis_onset_spans(text: &str, pitch_shift: f32, onset_frames: u8) -> V
 }
 
 #[cfg(test)]
-mod v59_payload_tests {
+mod vocal_payload_tests {
     use super::*;
     use serde_json::json;
 
@@ -1294,7 +1294,7 @@ mod v59_payload_tests {
     }
 
     #[test]
-    fn v59_p2_1_stationary_daily_payload_preserves_tier2_vocal_fields() {
+    fn stationary_daily_payload_preserves_tier2_vocal_fields() {
         let mut opts = TtsOptions::for_lang("ja", "general");
         opts.motion = Some(json!({
             "carrier": "daily_no_body",

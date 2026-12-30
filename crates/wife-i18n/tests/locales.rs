@@ -58,7 +58,7 @@ impl Drop for Pack {
 
 #[test]
 fn domains_and_language_changes_are_independent() {
-    let ctx = LocaleContext::new(Lang::Ja, Lang::En);
+    let ctx = LocaleContext::new(Lang::En);
     let old = ctx.her();
     let prompt: PromptText = old.text(PromptKey::CoreIdentity);
     let ui: UiText = ctx.his().text(UiKey::MainSend);
@@ -83,10 +83,12 @@ fn domains_and_language_changes_are_independent() {
     ctx.set_his_lang(Lang::Zh);
     assert_eq!(ctx.his().text(UiKey::MainSend).as_str(), fx["zh_send"].as_str().unwrap());
     assert_eq!(ctx.her().text(PromptKey::CoreIdentity), prompt);
-    ctx.set_her_lang(Lang::En);
     assert_eq!(ctx.her().lang(), Lang::Ja);
     assert_eq!(ctx.his().lang(), Lang::Zh);
     assert_eq!(old.lang(), Lang::Ja);
+    assert_eq!(Lang::try_from_code("unknown"), None);
+    assert_eq!(Lang::try_from_alias("klingon"), None);
+    assert_eq!(Lang::try_from_alias("Japanese"), Some(Lang::Ja));
     assert!(ctx
         .his()
         .error(ErrKey::ErrorTimeout)
