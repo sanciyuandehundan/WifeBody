@@ -498,7 +498,6 @@ impl ContinuousMind {
         let caps = self.derive_capability_set(&mind, policy, inputs, now, read_only_speculative);
         self.world.sync_active_spatiotemporal_trends(now);
         let mut slots = self.world.snapshot_sense_slots();
-        slots.apply_capabilities(&caps);
         let SpeechBackground {
             card,
             stage,

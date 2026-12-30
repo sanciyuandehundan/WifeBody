@@ -478,8 +478,7 @@ impl ContinuousMind {
             screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
         let caps = self.derive_capability_set(&mind, policy, inputs, now, true);
-        let mut slots = self.world.snapshot_sense_slots();
-        slots.apply_capabilities(&caps);
+        let slots = self.world.snapshot_sense_slots();
         let bg = SpeechBackground::read(&mind, policy, &her);
         let system = InputAssembler::render_system(&BrainSystemInput {
             her: &her,

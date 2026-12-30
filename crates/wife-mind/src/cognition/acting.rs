@@ -127,20 +127,6 @@ pub struct ActRenderTypedRequest<'a> {
     pub state_label: &'a str,
 }
 
-pub struct ActRenderRequest<'a> {
-    pub name: &'a str,
-    pub address: &'a str,
-    pub identity: &'a str,
-    pub tools: &'a [Value],
-    pub state: &'a Value,
-    pub wishes: &'a [String],
-    pub recent_lines: &'a [String],
-    pub trigger: &'a str,
-    pub rounds: &'a [Value],
-    pub notes_map: Option<&'a [(String, Vec<String>)]>,
-    pub state_label: &'a str,
-}
-
 pub const STEPS: usize = 6;
 pub const WAITS: usize = 3;
 pub const MADE_WAY: &str = "made_way";
@@ -275,46 +261,6 @@ pub fn schema(declared: &[Value]) -> Value {
         "additionalProperties": false
     }));
     json!({"type": "object", "anyOf": variants})
-}
-
-fn localized_tool_desc(her: &HerLocale<'_>, tool_name: &str, declared: &Value) -> anyhow::Result<String> {
-    let key = match tool_name {
-        "calculate" => Some(PromptKey::ToolCalculate),
-        "look_up" => Some(PromptKey::ToolLookUp),
-        "bilibili_feed" => Some(PromptKey::SandboxToolsBiliFeedDesc),
-        "bilibili_search" => Some(PromptKey::SandboxToolsBiliSearchDesc),
-        "bilibili_watch" => Some(PromptKey::SandboxToolsBiliWatchDesc),
-        "weather" => Some(PromptKey::ToolWeather),
-        "note_plan" => Some(PromptKey::ToolNote),
-        "note_done" => Some(PromptKey::ToolNoteDone),
-        "tell_him" => Some(PromptKey::ToolTellHim),
-        "message_phone" => Some(PromptKey::ToolMessagePhone),
-        "interest" => Some(PromptKey::SandboxToolsInterestDesc),
-        "presence" => Some(PromptKey::SandboxToolsPresenceDesc),
-        "her_world_start" => Some(PromptKey::ToolHerWorldStart),
-        "her_world_stop" => Some(PromptKey::ToolHerWorldStop),
-        "her_world_command" => Some(PromptKey::ToolHerWorldCommand),
-        "her_world_status" => Some(PromptKey::ToolHerWorldStatus),
-        "her_world_backup" => Some(PromptKey::ToolHerWorldBackup),
-        "her_world_logs" => Some(PromptKey::ToolHerWorldLogs),
-        n if n.starts_with("pc_") => Some(PromptKey::ToolHisPc),
-        n if n.starts_with("her_pc_") || n == "show_her_window" => Some(PromptKey::ToolHerPc),
-        n if n.starts_with("her_box_") => Some(PromptKey::ToolHerSandbox),
-        n if n.starts_with("game_") => Some(PromptKey::ToolGame),
-        _ => None,
-    };
-    if let Some(k) = key {
-        return Ok(her.text(k).into_string());
-    }
-    if let Some(summary) = declared
-        .get("description")
-        .and_then(Value::as_str)
-        .map(sanitize_untrusted_external_text)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(summary);
-    }
-    anyhow::bail!("tool '{tool_name}' has neither a registered PromptKey nor a non-empty description")
 }
 
 /// Builds strict JSON Schema directly from generic `&[ToolDescriptor]` (built-ins, `her_world_*`, and addons).
@@ -500,61 +446,6 @@ pub fn parse_plan_typed(raw: &str, descriptors: &[ToolDescriptor]) -> Option<Par
     None
 }
 
-/// Validates and parses a single-step tool plan directly against generic `&[ToolDescriptor]`.
-pub fn parse_plan_for_descriptors(raw: &str, descriptors: &[ToolDescriptor]) -> Option<Value> {
-    let plan = parse_plan_typed(raw, descriptors)?;
-    let calls: Vec<Value> = plan
-        .calls
-        .into_iter()
-        .map(|c| json!({"action": c.action, "args": Value::Object(c.args)}))
-        .collect();
-    Some(json!({
-        "calls": calls,
-        "continue": plan.should_continue,
-        "share": plan.share
-    }))
-}
-
-pub fn tools_from(declared: &[Value]) -> anyhow::Result<Vec<Value>> {
-    tools_from_locale(&wife_i18n::global().her(), declared)
-}
-
-pub fn tools_from_locale(her: &HerLocale<'_>, declared: &[Value]) -> anyhow::Result<Vec<Value>> {
-    declared
-        .iter()
-        .map(|t| {
-            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let mut param_map = serde_json::Map::new();
-            if let Some(props) = t
-                .get("parameters")
-                .and_then(|v| v.get("properties"))
-                .and_then(|v| v.as_object())
-            {
-                for (k, v) in props {
-                    let type_str = if let Some(arr) = v.get("enum").and_then(|e| e.as_array()) {
-                        let choices = arr
-                            .iter()
-                            .map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string()))
-                            .collect::<Vec<_>>()
-                            .join("|");
-                        format!("enum({choices})")
-                    } else {
-                        v.get("type").and_then(|x| x.as_str()).unwrap_or("string").to_string()
-                    };
-                    param_map.insert(k.clone(), Value::String(type_str));
-                }
-            }
-            let desc = localized_tool_desc(her, name, t)?;
-            Ok(json!({
-                "action": name,
-                "mutates": !t.get("reads").and_then(|v| v.as_bool()).unwrap_or(false),
-                "description": desc,
-                "args": Value::Object(param_map),
-            }))
-        })
-        .collect()
-}
-
 pub fn format_tool_catalog(her: &HerLocale<'_>, tools: &[Value]) -> String {
     tools
         .iter()
@@ -695,90 +586,6 @@ pub fn render_typed(req: &ActRenderTypedRequest<'_>) -> String {
                 r.thought,
                 calls_str,
                 py_json_dumps(&res_val)
-            ));
-        }
-    }
-    out.join("\n")
-}
-
-pub fn render(req: &ActRenderRequest<'_>) -> String {
-    let mut out = vec![
-        format!("[self] {} ({}); {}", req.name, req.address, req.identity),
-        String::new(),
-        "[tools]".to_string(),
-    ];
-    for t in req.tools {
-        let mode = if t.get("mutates").and_then(|v| v.as_bool()).unwrap_or(false) {
-            "write"
-        } else {
-            "read"
-        };
-        let tname = t.get("action").and_then(|v| v.as_str()).unwrap_or("");
-        let desc = t.get("description").and_then(|v| v.as_str()).unwrap_or("");
-        let args = t.get("args").cloned().unwrap_or_else(|| json!({}));
-        let args_str = if args.as_object().is_some_and(|o| !o.is_empty()) {
-            format!("; args={}", py_json_dumps(&args))
-        } else {
-            String::new()
-        };
-        out.push(format!("- {tname} ({mode}): {desc}{args_str}"));
-    }
-    if !req.wishes.is_empty() {
-        out.push(String::new());
-        out.push("[requirements]".to_string());
-        out.extend(req.wishes.iter().cloned());
-    }
-    if let Some(nmap) = req.notes_map {
-        for (title, lines) in nmap {
-            if !lines.is_empty() {
-                out.push(String::new());
-                out.push(format!("[{title}]"));
-                out.extend(lines.iter().cloned());
-            }
-        }
-    }
-    if !req.recent_lines.is_empty() {
-        out.push(String::new());
-        out.push("[recent]".to_string());
-        for line in req.recent_lines {
-            out.push(format!("  {line}"));
-        }
-    }
-    let state_json = if req.state.is_null() { json!({}) } else { req.state.clone() };
-    out.push(String::new());
-    out.push(format!("[{}] {}", req.state_label, py_json_dumps(&state_json)));
-    out.push(String::new());
-    out.push(format!("[task] {}", req.trigger));
-    if !req.rounds.is_empty() {
-        out.push(String::new());
-        out.push("[rounds]".to_string());
-        for (idx, r) in req.rounds.iter().enumerate() {
-            let calls_arr = r
-                .get("calls")
-                .and_then(|v| v.as_array())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let calls_str = if calls_arr.is_empty() {
-                "none".to_string()
-            } else {
-                calls_arr
-                    .iter()
-                    .map(|c| {
-                        let action = c.get("action").and_then(|v| v.as_str()).unwrap_or("");
-                        let args = c.get("args").cloned().unwrap_or_else(|| json!({}));
-                        format!("{action}{}", py_json_dumps(&args))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            };
-            let thought = r.get("thought").and_then(|v| v.as_str()).unwrap_or("");
-            let res = r.get("results").cloned().unwrap_or_else(|| json!([]));
-            out.push(format!(
-                "  #{}: {} -> {} -> {}",
-                idx + 1,
-                thought,
-                calls_str,
-                py_json_dumps(&res)
             ));
         }
     }

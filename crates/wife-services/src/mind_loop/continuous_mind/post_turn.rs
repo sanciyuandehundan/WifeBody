@@ -696,10 +696,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                     if online.stop_requested {
                         affective.set_stop_lock(true, now);
                     } else if affective.is_stop_locked()
-                        && (matches!(intimate_fb, "mutual" | "slower")
-                            || feeling_impact == "intimate"
-                            || online.turn_signals.resume_voice
-                            || online.turn_signals.intervention == Some(true))
+                        && (intimate_fb == "mutual" || feeling_impact == "intimate")
                     {
                         affective.set_stop_lock(false, now);
                     }
