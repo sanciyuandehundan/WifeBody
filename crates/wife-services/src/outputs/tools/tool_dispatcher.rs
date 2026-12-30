@@ -887,15 +887,27 @@ impl ToolDispatcher {
                 if key.is_empty() {
                     bail!("game_key missing key");
                 }
-                let summary = if mode == "hold" {
-                    let ms = req.args["duration_ms"].as_u64().unwrap_or(200);
-                    pc.hold_key(key, ms, true)?
-                } else {
-                    pc.press_key(key, true)?;
-                    wife_i18n::global()
-                        .her()
-                        .fmt_conv_t_key_tapped(key)
-                        .into_string()
+                let summary = match mode {
+                    "tap" => {
+                        pc.press_key(key, true)?;
+                        wife_i18n::global()
+                            .her()
+                            .fmt_conv_t_key_tapped(key)
+                            .into_string()
+                    }
+                    "hold" => {
+                        let ms = req.args["duration_ms"].as_u64().unwrap_or(200);
+                        pc.hold_key(key, ms, true)?
+                    }
+                    "down" => {
+                        pc.key_down(key, true)?;
+                        format!("key down {key}")
+                    }
+                    "up" => {
+                        pc.key_up(key, true)?;
+                        format!("key up {key}")
+                    }
+                    other => bail!("unsupported game_key mode: {other}"),
                 };
                 Ok(ToolOutcome {
                     tool_name: req.tool_name.clone(),
@@ -937,6 +949,22 @@ impl ToolDispatcher {
                         let x = req.args["x"].as_i64().map(|v| v as i32);
                         let y = req.args["y"].as_i64().map(|v| v as i32);
                         pc.mouse_click(btn, x, y)?
+                    }
+                    "down" => {
+                        let btn = req.args["button"].as_str().unwrap_or("").trim();
+                        if btn.is_empty() {
+                            bail!("game_mouse down missing button");
+                        }
+                        pc.mouse_down(btn)?;
+                        format!("mouse down {btn}")
+                    }
+                    "up" => {
+                        let btn = req.args["button"].as_str().unwrap_or("").trim();
+                        if btn.is_empty() {
+                            bail!("game_mouse up missing button");
+                        }
+                        pc.mouse_up(btn)?;
+                        format!("mouse up {btn}")
                     }
                     other => bail!("unsupported game_mouse action: {other}"),
                 };

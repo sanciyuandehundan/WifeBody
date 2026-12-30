@@ -635,6 +635,73 @@ impl Settings {
         );
         serde_json::Value::Object(root)
     }
+
+    /// Native JSON Schema matching every allowed field in `Settings::parse` 1:1.
+    pub fn json_schema() -> serde_json::Value {
+        let mut props = serde_json::Map::new();
+        for &(key, _) in SWITCHES {
+            props.insert(key.to_string(), serde_json::json!({ "type": "boolean" }));
+        }
+        for &(key, _) in EXTRA {
+            let schema = match key {
+                "quiet_always" | "quiet_gaming" | "quiet_video" | "quiet_busy" => {
+                    serde_json::json!({ "type": "boolean" })
+                }
+                "nudge_level" => serde_json::json!({
+                    "type": "string",
+                    "enum": ["quiet", "normal", "frequent"]
+                }),
+                "asr_language" => serde_json::json!({
+                    "type": "string",
+                    "enum": ["auto", "zh", "ja", "en"]
+                }),
+                "wake_hour" => serde_json::json!({
+                    "anyOf": [
+                        { "type": "null" },
+                        { "type": "integer", "minimum": 0, "maximum": 23 }
+                    ]
+                }),
+                "dnd_range" => serde_json::json!({
+                    "anyOf": [
+                        { "type": "null" },
+                        {
+                            "type": "array",
+                            "items": { "type": "integer", "minimum": 0, "maximum": 23 },
+                            "minItems": 2,
+                            "maxItems": 2
+                        }
+                    ]
+                }),
+                "relationship_stage_override" => serde_json::json!({
+                    "anyOf": [
+                        { "type": "null" },
+                        { "type": "integer", "minimum": 0, "maximum": 4 }
+                    ]
+                }),
+                "sex_experience_override" => serde_json::json!({
+                    "anyOf": [
+                        { "type": "null" },
+                        { "type": "integer", "minimum": 0, "maximum": 1000000 }
+                    ]
+                }),
+                "block_processes" | "unblock_processes" | "hide_names" | "unhide_names" => {
+                    serde_json::json!({
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1, "maxLength": 512 },
+                        "minItems": 1,
+                        "maxItems": 64
+                    })
+                }
+                _ => continue,
+            };
+            props.insert(key.to_string(), schema);
+        }
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": serde_json::Value::Object(props)
+        })
+    }
 }
 
 impl PreferencePolicy {

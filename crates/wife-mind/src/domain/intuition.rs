@@ -184,13 +184,32 @@ impl Immediate {
     }
 }
 
+/// Semantic prototype utterances for grounded real-time `SyncQuery` lookup requests
+/// (weather forecast, factual web lookup, open desktop windows) evaluated in the same
+/// 0-VRAM embedding forward pass alongside `Immediate::Calculate` (zero regex/wordlists).
+pub const SYNC_QUERY_PROTOTYPES: &[&str] = &[
+    "Check the weather forecast or rain probability for a city or right here.",
+    "Look up this topic, encyclopedia entry, or factual question online.",
+    "Search the web for the latest news or real-time information.",
+    "Check which desktop windows or applications are currently open on my computer.",
+];
+
 #[derive(Debug, Default)]
 pub struct InputReading {
     pub action:Immediate,
+    pub sync_query:bool,
     pub feeling:Option<FeelingMatch>,
     vector:Vec<f32>,
     context:String,
     original:Immediate,
+}
+
+impl InputReading {
+    /// Returns true when 0-VRAM semantic intuition detected a grounded synchronous query
+    /// (`Immediate::Calculate` or `SYNC_QUERY_PROTOTYPES`) requiring pre-reply tool grounding.
+    pub fn needs_sync_query(&self) -> bool {
+        self.action == Immediate::Calculate || self.sync_query
+    }
 }
 
 struct InputFeedback {
@@ -413,6 +432,7 @@ struct IntuitionState {
     proto_mat: Option<Vec<Vec<f32>>>,
     neutral_mat: Option<Vec<Vec<f32>>>,
     input_groups: Vec<TemplateGroup>,
+    sync_query_group: Option<TemplateGroup>,
 
     feedback: std::collections::VecDeque<InputFeedback>,
     seeing: Option<SeeingCache>,
@@ -430,6 +450,7 @@ impl Default for IntuitionState {
             proto_mat: None,
             neutral_mat: None,
             input_groups:Vec::new(),
+            sync_query_group: None,
 
             feedback: Default::default(),
             seeing: None,
@@ -568,6 +589,8 @@ impl SensoryIntuition {
         for (_,examples) in immediate_examples() {
             texts.extend(examples.iter().map(|s|s.to_string()));
         }
+        let sync_query_start = texts.len();
+        texts.extend(SYNC_QUERY_PROTOTYPES.iter().map(|s| (*s).to_string()));
         let vecs = emb.embed_classify(&texts)?;
         if vecs.len() != texts.len() || vecs.iter().any(|v| !valid_embedding(v, vecs[0].len())) {
             anyhow::bail!("invalid intuition prototype embeddings");
@@ -591,6 +614,10 @@ impl SensoryIntuition {
         }
         groups.push(TemplateGroup::new(Immediate::Other,&ordinary));
         st.input_groups=groups;
+        st.sync_query_group = Some(TemplateGroup::new(
+            Immediate::Other,
+            &vecs[sync_query_start..],
+        ));
 
         st.proto_names = protos_spec.iter().map(|p| p.name).collect();
         st.proto_mat = Some(protos);
@@ -703,6 +730,10 @@ impl SensoryIntuition {
         self.observe_in(text,foreground,"")
     }
 
+    pub fn needs_sync_query(&self, text: &str, foreground: &str) -> bool {
+        self.observe_input(text, foreground).needs_sync_query()
+    }
+
     pub fn observe_in(&self, text: &str, foreground: &str, context: &str) -> InputReading {
         self.read_input(text, foreground, context).unwrap_or_default()
     }
@@ -721,6 +752,17 @@ impl SensoryIntuition {
         let original=self.decide(&ranked);
         let invalidate=st.feedback.iter().any(|f|f.confirmed>=2 && f.same(&u,context,original));
         let action=if invalidate{Immediate::Other}else{original};
+        let sync_query = action == Immediate::Calculate
+            || st.sync_query_group.as_ref().is_some_and(|grp| {
+                let score = grp.score(&u);
+                let best_other = ranked
+                    .iter()
+                    .filter(|(k, _)| *k != Immediate::Calculate)
+                    .map(|(_, s)| *s)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let margin = (0.12 * (1.0 - score)).max(0.01);
+                score >= self.min_score() && (score - best_other) >= margin
+            });
 
         let feeling = Self::rank_vector(&RankVectorQuery {
             names: &st.proto_names,
@@ -733,7 +775,7 @@ impl SensoryIntuition {
             foreground,
             text,
         });
-        Some(InputReading{action,feeling,vector:u,context:context.into(),original})
+        Some(InputReading{action,sync_query,feeling,vector:u,context:context.into(),original})
     }
 
     /// A task label must beat quotes, hypotheticals, and other tasks by the required margin before being accepted.

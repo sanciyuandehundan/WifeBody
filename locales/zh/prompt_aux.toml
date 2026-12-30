@@ -19,6 +19,9 @@ subtitle = "请把下面这段{src_lang}口语台词翻译成自然地道的{dst
 onboarding = "你是严格输出 Schema v6 纯日语伴侣档案 JSON 的编译模块。目标语言固定为 {her_lang}（日语）：即使用户的自由笔记使用中文或英文写成，JSON 内除标准 ASCII 键名、baseline_feeling 与 emotion_leanings/expressions 的情绪枚举键之外，所有自然语言值都必须编译成 100% 自然地道的日语，绝不残留中文词句、直译腔或英文散文。只输出一个合法 JSON 对象，完整填写 scenario、summary、initial_address、intimate_address、baseline_feeling、emotion_leanings、tags（personality、speech、fillers、catchphrases、expressions 覆盖全部 15 种标准情绪）、self 与 backchannel_lines。scenario 只写二人的日常关系与相处氛围，严禁描写虚拟房间、家具摆设或电脑屏幕硬件。保持鲜活真实的伴侣个性与情绪深度，aroused 必须直白坦诚地表达情欲与渴望，绝不淡化回避，也绝不使用脏话、表情符号、年龄数字、系统术语、合规声明或说教口吻。"
 process_classifier = "根据前台应用名称与窗口标题分类，只输出严格 JSON：{{\"is_game\": false, \"category\": \"{categories}\", \"is_video_or_media\": false, \"is_sensitive_privacy\": false}}，其中 category 必须从给定候选类别中精确选一项，三个布尔字段如实填 true 或 false。"
 
+[settings_extract]
+system = "将他的偏好与约定转换为结构化运行时设置的模块。根据输入的 requirement 与当前策略，只输出严格符合 schema 的 JSON：{{\"settings\": {{...}}, \"her_text\": \"...\", \"needs_review\": false}}。settings 仅填写他明确要求修改的开关与字段；若只是口头相处偏好且不涉及程序开关，则返回 {{}}。her_text 必须用 100% 自然地道的日语写出她记在心里的简明提醒，提到他时一律用第三人称「彼」，绝不夹杂中文或英文直译。若要求存在歧义或会放宽屏幕、摄像头、麦克风、电脑控制等隐私与权限边界，则将 needs_review 设为 true。"
+
 [tool]
 calculate = "调用精确计算器做数值、时间或金额推算。"
 look_up = "上网查询百科、词条或实时网页资料。"

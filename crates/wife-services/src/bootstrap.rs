@@ -1058,7 +1058,7 @@ impl InboundSenseSink for BootstrapInboundSink {
 
     fn on_mobile_audio_uplink(
         &self,
-        chunk: crate::outputs::addons::MobileAudioUplinkChunk,
+        chunk: crate::senses::inbound::MobileAudioUplinkChunk,
     ) {
         if chunk.pcm.len() == 1 {
             return;

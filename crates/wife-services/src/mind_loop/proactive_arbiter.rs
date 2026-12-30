@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use wife_mind::brain::TurnRoute;
 use wife_mind::daily_slices;
 use wife_mind::policy::PolicyAuthority;
-use wife_mind::slots::{SenseSlotId, SlotValue};
+use wife_mind::slots::{PhoneStateKind, SenseSlotId, SlotValue};
 use wife_mind::snapshot::BeatMode;
 
 use crate::senses::world_state::{Activation, LiveWorld};
@@ -115,12 +115,13 @@ pub enum WakeVerdict {
 struct ArbiterState {
     last_wake_at: Option<f64>,
     last_source: Option<WakeSource>,
+    in_flight_count: usize,
     pending_wakes: VecDeque<WakeCandidate>,
 }
 
 const MAX_PENDING_WAKES: usize = 8;
 
-/// RAII lease preventing concurrent TOCTOU cooldown races while a proactive turn is executing.
+/// RAII lease preventing concurrent TOCTOU cooldown races while one or more proactive turns execute.
 struct WakeLease<'a> {
     arbiter: &'a ProactiveArbiter,
     source: WakeSource,
@@ -130,7 +131,7 @@ struct WakeLease<'a> {
 impl WakeLease<'_> {
     fn commit(mut self, at: f64) {
         let mut st = self.arbiter.state.lock();
-        st.in_flight = false;
+        st.in_flight_count = st.in_flight_count.saturating_sub(1);
         st.last_wake_at = Some(at);
         st.last_source = Some(self.source);
         self.committed = true;
@@ -141,7 +142,7 @@ impl Drop for WakeLease<'_> {
     fn drop(&mut self) {
         if !self.committed {
             let mut st = self.arbiter.state.lock();
-            st.in_flight = false;
+            st.in_flight_count = st.in_flight_count.saturating_sub(1);
         }
     }
 }
@@ -192,6 +193,22 @@ impl ProactiveArbiter {
         let prefs = &eff.preferences;
         let is_first_meet = candidate.source == WakeSource::FirstMeet;
 
+        if !is_first_meet && !is_silent_unvoiced {
+            if self
+                .world
+                .get_sense_value(SenseSlotId::SleepCompanion, now)
+                .is_some()
+            {
+                return Err(WakeVerdict::Rejected("sleep_companion_active"));
+            }
+            if matches!(
+                self.world.get_sense_value(SenseSlotId::PhonePowerFocus, now),
+                Some(SlotValue::PhonePowerFocus(PhoneStateKind::Focused))
+            ) {
+                return Err(WakeVerdict::Rejected("phone_focus_active"));
+            }
+        }
+
         if !is_first_meet && prefs.is_dnd_at(local_hour) {
             return Err(WakeVerdict::Rejected("dnd_active"));
         }
@@ -224,7 +241,7 @@ impl ProactiveArbiter {
         //    completions bypass the passive proactive cooldown).
         if !bypass_cooldown {
             let st = self.state.lock();
-            if st.in_flight {
+            if st.in_flight_count > 0 {
                 return WakeVerdict::Rejected("global_cooldown");
             }
             if let Some(last) = st.last_wake_at {
@@ -236,8 +253,9 @@ impl ProactiveArbiter {
         WakeVerdict::Approved
     }
 
-    /// Atomically evaluates all gates AND reserves the in-flight lease under `self.state.lock()`
-    /// so two concurrent wakes can NEVER both pass cooldown simultaneously (zero TOCTOU race).
+    /// Atomically evaluates all gates AND reserves an RAII in-flight lease under `self.state.lock()`
+    /// so two concurrent wakes can NEVER both pass cooldown simultaneously (zero TOCTOU race), and
+    /// a concurrent `bypass_cooldown` wake finishing NEVER clears another active wake's lease.
     fn try_reserve<'a>(
         &'a self,
         candidate: &WakeCandidate,
@@ -247,7 +265,7 @@ impl ProactiveArbiter {
         let bypass_cooldown = self.evaluate_policy_gates(candidate, local_hour, now)?;
         let mut st = self.state.lock();
         if !bypass_cooldown {
-            if st.in_flight {
+            if st.in_flight_count > 0 {
                 return Err(WakeVerdict::Rejected("global_cooldown"));
             }
             if let Some(last) = st.last_wake_at {
@@ -256,7 +274,7 @@ impl ProactiveArbiter {
                 }
             }
         }
-        st.in_flight = true;
+        st.in_flight_count = st.in_flight_count.saturating_add(1);
         Ok(WakeLease {
             arbiter: self,
             source: candidate.source,
@@ -411,6 +429,10 @@ impl ProactiveArbiter {
 
     pub fn last_wake_at(&self) -> Option<f64> {
         self.state.lock().last_wake_at
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.state.lock().in_flight_count
     }
 }
 
@@ -604,5 +626,116 @@ mod tests {
             arbiter.evaluate(&cand_a, 15, 1030.0),
             WakeVerdict::Rejected("global_cooldown")
         );
+    }
+
+    #[test]
+    fn sleep_companion_and_phone_focus_block_voiced_wakes_while_allowing_silent_and_first_meet() {
+        let overrides = CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+            "proactive_enabled": true
+        }))]);
+        let policy = Arc::new(PolicyAuthority::new(
+            HardwareMasterPolicy::default(),
+            overrides,
+        ));
+        let world = Arc::new(LiveWorld::new());
+        let arbiter = ProactiveArbiter::new(policy, Arc::clone(&world), 60.0);
+        let now = 2000.0;
+
+        let due = WakeCandidate::new(WakeSource::DueThread, "check reminder", 0.8);
+        let sub = WakeCandidate::new(WakeSource::Subconscious, "idle thought", 0.8);
+        let errand = WakeCandidate::new(WakeSource::AsyncErrand, "errand ready", 0.85);
+        let first_meet = WakeCandidate::new(WakeSource::FirstMeet, "hello", 1.0);
+        let mut silent = WakeCandidate::new(WakeSource::ExternalAttention, "quiet note", 0.7);
+        silent.beat_mode = BeatMode::Silent;
+        silent.voice = false;
+
+        // 1. SleepCompanion blocks voiced wakes across all regular sources.
+        world.record_sleep_companion(crate::senses::world_state::SleepCompanionState {
+            mins: 30,
+            sound: wife_mind::slots::SleepVoiceMode::Whisper,
+            phase: wife_mind::slots::SleepPhaseKind::P2,
+            at: now,
+        });
+        assert_eq!(
+            arbiter.evaluate(&due, 15, now + 5.0),
+            WakeVerdict::Rejected("sleep_companion_active")
+        );
+        assert_eq!(
+            arbiter.evaluate(&sub, 15, now + 5.0),
+            WakeVerdict::Rejected("sleep_companion_active")
+        );
+        assert_eq!(
+            arbiter.evaluate(&errand, 15, now + 5.0),
+            WakeVerdict::Rejected("sleep_companion_active")
+        );
+        assert_eq!(arbiter.evaluate(&silent, 15, now + 5.0), WakeVerdict::Approved);
+        assert_eq!(arbiter.evaluate(&first_meet, 15, now + 5.0), WakeVerdict::Approved);
+        world.clear_sense_slot(SenseSlotId::SleepCompanion);
+
+        // 2. PhonePowerFocus::Focused blocks voiced wakes across all regular sources.
+        world.set_sense_value(
+            SenseSlotId::PhonePowerFocus,
+            SlotValue::PhonePowerFocus(PhoneStateKind::Focused),
+            now + 10.0,
+        );
+        assert_eq!(
+            arbiter.evaluate(&due, 15, now + 15.0),
+            WakeVerdict::Rejected("phone_focus_active")
+        );
+        assert_eq!(
+            arbiter.evaluate(&errand, 15, now + 15.0),
+            WakeVerdict::Rejected("phone_focus_active")
+        );
+        assert_eq!(arbiter.evaluate(&silent, 15, now + 15.0), WakeVerdict::Approved);
+
+        // Switching phone focus back to Charging restores normal approval.
+        world.set_sense_value(
+            SenseSlotId::PhonePowerFocus,
+            SlotValue::PhonePowerFocus(PhoneStateKind::Charging),
+            now + 20.0,
+        );
+        assert_eq!(arbiter.evaluate(&due, 15, now + 25.0), WakeVerdict::Approved);
+    }
+
+    #[test]
+    fn concurrent_bypass_errand_completion_never_clears_active_wake_in_flight_count() {
+        let overrides = CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+            "proactive_enabled": true
+        }))]);
+        let policy = Arc::new(PolicyAuthority::new(
+            HardwareMasterPolicy::default(),
+            overrides,
+        ));
+        let world = Arc::new(LiveWorld::new());
+        let arbiter = ProactiveArbiter::new(policy, world, 60.0);
+
+        let wake_a = WakeCandidate::new(WakeSource::Subconscious, "primary wake", 0.8);
+        let wake_errand = WakeCandidate::new(WakeSource::AsyncErrand, "errand share", 0.85);
+        let wake_c = WakeCandidate::new(WakeSource::ThinkingScheduler, "blocked wake", 0.7);
+
+        let lease_a = arbiter
+            .try_reserve(&wake_a, 15, 3000.0)
+            .expect("wake_a reserves first lease");
+        assert_eq!(arbiter.in_flight_count(), 1);
+
+        // High-priority AsyncErrand bypasses cooldown concurrently and increments count to 2.
+        let lease_errand = arbiter
+            .try_reserve(&wake_errand, 15, 3000.0)
+            .expect("high-priority AsyncErrand bypasses cooldown");
+        assert_eq!(arbiter.in_flight_count(), 2);
+
+        // Completing the concurrent AsyncErrand must decrement to 1 (NOT clear to 0!).
+        drop(lease_errand);
+        assert_eq!(arbiter.in_flight_count(), 1);
+        assert_eq!(
+            arbiter.evaluate(&wake_c, 15, 3200.0),
+            WakeVerdict::Rejected("global_cooldown"),
+            "wake_c must stay blocked while wake_a is still in flight"
+        );
+
+        // Releasing wake_a brings in_flight_count back to 0.
+        drop(lease_a);
+        assert_eq!(arbiter.in_flight_count(), 0);
+        assert_eq!(arbiter.evaluate(&wake_c, 15, 3200.0), WakeVerdict::Approved);
     }
 }

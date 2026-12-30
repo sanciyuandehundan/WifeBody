@@ -340,10 +340,21 @@ impl AddonProcessManager {
         Ok(pid)
     }
 
-    pub fn start_background_addons(&self, manifests: &[AddonManifest]) -> Vec<(String, Result<u32>)> {
+    pub fn start_background_addons(
+        &self,
+        manifests: &[AddonManifest],
+        policy: &wife_mind::policy::EffectivePolicy,
+    ) -> Vec<(String, Result<u32>)> {
         let mut started = Vec::new();
         for m in manifests {
             if m.background.is_some() {
+                if policy.is_addon_disabled(&m.addon_id) {
+                    tracing::info!(
+                        addon_id = %m.addon_id,
+                        "skipping disabled background addon per EffectivePolicy"
+                    );
+                    continue;
+                }
                 started.push((m.addon_id.clone(), self.start_addon(m, LaunchKind::Background)));
             }
         }

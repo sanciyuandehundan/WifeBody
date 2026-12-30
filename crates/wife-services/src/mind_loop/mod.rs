@@ -8,6 +8,7 @@ pub mod characters;
 pub mod continuous_mind;
 pub mod external_attention;
 mod inbox;
+pub mod preference_settings;
 pub mod proactive_arbiter;
 pub mod schedulers;
 pub mod subconscious;

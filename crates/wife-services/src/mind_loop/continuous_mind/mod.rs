@@ -1021,10 +1021,14 @@ impl ContinuousMind {
         updated_char.profile = profile;
 
         let leanings = wife_mind::emotions::leaning(&updated_char.profile["runtime_persona"]);
-        let emotions = Arc::new(wife_mind::emotions::Emotions::new(
-            Arc::clone(&cur.db),
-            Arc::new(move || leanings.clone()),
-        ));
+        let emotions = Arc::new(
+            wife_mind::emotions::Emotions::new(
+                Arc::clone(&cur.db),
+                Arc::clone(&cur.emotions.own),
+                Arc::new(move || leanings.clone()),
+            )
+            .with_tz_offset(cur.tz.local_minus_utc()),
+        );
         let updated_mind = Arc::new(Mind {
             character: updated_char,
             db: Arc::clone(&cur.db),
@@ -1612,5 +1616,134 @@ impl<'a> MindPhaseGuard<'a> {
 impl Drop for MindPhaseGuard<'_> {
     fn drop(&mut self) {
         self.phase.store(MindPhase::Idle);
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+    use crate::drivers::waveout_sink::NullAudioSink;
+    use crate::outputs::voice::voice_out::VoiceOutConfig;
+    use std::sync::atomic::AtomicUsize;
+
+    struct DummyBrain;
+    impl BrainClient for DummyBrain {
+        fn stream_turn(
+            &self,
+            _req: &wife_mind::brain::TurnRequest,
+            _cancel: &AtomicBool,
+            _on_piece: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn adapter_call(
+            &self,
+            _req: &wife_mind::brain::AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+        fn base_call(
+            &self,
+            _req: &wife_mind::brain::AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    #[test]
+    fn reload_active_character_from_disk_preserves_her_own_feelings_flag() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_reload_own_feelings_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let profile_path = tmp.join("character_profile.json");
+        let profile = json!({
+            "schema_version": 6,
+            "runtime_persona": {
+                "character_name": "YukiUpdated",
+                "husband_address": "Master",
+                "initial_address": "Master",
+                "intimate_address": "Master",
+                "summary": "warm",
+                "scenario": "home",
+                "baseline_feeling": "happy",
+                "emotion_leanings": {},
+                "tags": {}
+            }
+        });
+        std::fs::write(&profile_path, serde_json::to_string_pretty(&profile).unwrap()).unwrap();
+
+        let db = Arc::new(wife_mind::db::Database::open(":memory:").unwrap());
+        let policy = Arc::new(PolicyAuthority::default());
+        let own_calls = Arc::new(AtomicUsize::new(0));
+        let own_counter = Arc::clone(&own_calls);
+        let emotions = Arc::new(wife_mind::emotions::Emotions::new(
+            Arc::clone(&db),
+            Arc::new(move || {
+                own_counter.fetch_add(1, Ordering::Relaxed);
+                true
+            }),
+            Arc::new(wife_mind::emotions::Leanings::default),
+        ));
+        let memory = Arc::new(wife_mind::memory::Memory::new(Arc::clone(&db), None, true));
+        let threads = Arc::new(wife_mind::threads::Threads::new(Arc::clone(&db), 0));
+        let character = wife_core::character::Character {
+            id: "yuki".into(),
+            name: "Yuki".into(),
+            address: "Master".into(),
+            initial_address: "Master".into(),
+            intimate_address: "Master".into(),
+            primary_language: "ja".into(),
+            profile_path: profile_path.clone(),
+            state_dir: tmp.clone(),
+            voice_dir: tmp.clone(),
+            profile: json!({"runtime_persona": {"character_name": "Yuki"}}),
+        };
+        let mind = Arc::new(Mind {
+            character,
+            db,
+            policy: Arc::clone(&policy),
+            memory,
+            emotions,
+            threads,
+            tz: FixedOffset::east_opt(0).unwrap(),
+        });
+        let output_bus = OutputBus::new();
+        let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            output_bus: output_bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: String::new(),
+            voice_dir: String::new(),
+            project_root: None,
+            head_pose: None,
+            emit_bus_replies: false,
+            sleep_ambience: None,
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let cm = ContinuousMind::with_client(
+            mind,
+            Arc::new(DummyBrain),
+            voice_out,
+            output_bus,
+            rt.handle().clone(),
+        );
+
+        assert!(cm.reload_active_character_from_disk().unwrap());
+        let reloaded = cm.active_mind();
+        assert_eq!(reloaded.character.name, "YukiUpdated");
+        assert!(
+            (reloaded.emotions.own)(),
+            "reload_active_character_from_disk MUST preserve her_own_feelings callback"
+        );
+        assert!(own_calls.load(Ordering::Relaxed) >= 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

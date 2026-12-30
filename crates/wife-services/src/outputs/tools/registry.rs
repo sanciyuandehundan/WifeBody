@@ -636,6 +636,8 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
                 "properties": {
                     "action": { "type": "string", "enum": ["click", "move_rel", "scroll", "down", "up"] },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
                     "dx": { "type": "integer" },
                     "dy": { "type": "integer" },
                     "delta": { "type": "integer" }

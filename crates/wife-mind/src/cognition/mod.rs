@@ -7,5 +7,6 @@ pub mod life;
 pub mod listening;
 pub mod reflection;
 pub mod sense_assembler;
+pub mod settings_extract;
 pub mod snapshot;
 pub mod thinking;

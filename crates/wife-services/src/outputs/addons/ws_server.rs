@@ -1554,6 +1554,21 @@ impl AddonApiServer {
 
     fn handle_binary_frame(&self, peer: &Arc<PeerEntry>, bin: &[u8]) {
         let Some((stream_id, chunk)) = split_binary_frame(bin) else {
+            let addon_id = peer.addon_id();
+            tracing::warn!(
+                peer_id = peer.peer_id,
+                %addon_id,
+                bytes = bin.len(),
+                "rejected malformed binary frame shorter than 8-byte stream header on /v2/addon"
+            );
+            let err_frame = json!({
+                "type": "error",
+                "code": 400,
+                "error": "invalid_binary_frame",
+                "message": "binary frame must include an 8-byte stream_id header",
+            })
+            .to_string();
+            let _ = peer.tx.try_send(Message::Text(err_frame));
             return;
         };
         enum ChunkOutcome {
@@ -1589,7 +1604,25 @@ impl AddonApiServer {
             ChunkOutcome::TooLarge(req_id) => {
                 Self::send_rpc_result(peer, &req_id, Err((413, "upload exceeds 32 MiB".into())));
             }
-            ChunkOutcome::NotAnUpload => {}
+            ChunkOutcome::NotAnUpload => {
+                let addon_id = peer.addon_id();
+                tracing::warn!(
+                    peer_id = peer.peer_id,
+                    %addon_id,
+                    stream_id,
+                    bytes = chunk.len(),
+                    "rejected untrusted non-upload binary frame on /v2/addon"
+                );
+                let err_frame = json!({
+                    "type": "error",
+                    "code": 400,
+                    "stream_id": stream_id,
+                    "error": "unexpected_binary_frame",
+                    "message": "binary frames on /v2/addon require an active binary.start upload session",
+                })
+                .to_string();
+                let _ = peer.tx.try_send(Message::Text(err_frame));
+            }
         }
     }
 
@@ -2284,9 +2317,10 @@ pub fn start_background_addons(
 ) -> Vec<(String, Result<u32>)> {
     let discovered =
         crate::outputs::addons::process_mgr::discover_addons(search_roots, registered);
+    let policy = server.effective_policy();
     server
         .processes()
-        .start_background_addons(&discovered.addons)
+        .start_background_addons(&discovered.addons, &policy)
 }
 
 #[cfg(test)]

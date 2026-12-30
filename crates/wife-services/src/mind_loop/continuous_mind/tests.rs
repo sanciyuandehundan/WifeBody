@@ -2398,7 +2398,6 @@ fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_ep
         policy: Arc::clone(&cm.policy),
         affective: Arc::clone(&cm.affective),
         proactive_arbiter: Arc::clone(&cm.proactive_arbiter),
-        external_attention: Arc::clone(&cm.external_attention),
         livekit_turn: None,
         epoch_counter: Arc::clone(&cm.epoch_counter),
         post_turn: cm.post_turn.clone(),

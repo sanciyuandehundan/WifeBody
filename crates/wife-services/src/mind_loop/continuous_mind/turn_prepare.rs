@@ -805,6 +805,28 @@ impl ContinuousMind {
         };
         turn.event_id = event_id;
 
+        // Gate synchronous `SyncQuery` tool round strictly on 0-VRAM `SensoryIntuition`
+        // (`Immediate::Calculate` or semantic `sync_query` prototype). Normal casual chat
+        // skips `run_sync_query_round` completely (0 blocking GPU `act` calls).
+        let should_run_sync_query = !text.trim().is_empty()
+            && !turn.cancel.load(Ordering::Acquire)
+            && self.subconscious.intuition().is_some_and(|intuition| {
+                intuition.needs_sync_query(text, &self.world.active_user_state())
+            });
+        let sync_query_populated = if should_run_sync_query {
+            self.run_sync_query_round(&SyncQueryRequest {
+                mind: &mind,
+                user_text: text,
+                turn_id: turn.id,
+                allow_his_pc_control: !is_addon_interaction,
+                cancel: &turn.cancel,
+                now,
+            })
+            .is_some()
+        } else {
+            false
+        };
+
         let beat_mode = match opts.double_beat {
             Some(true) => BeatMode::Double,
             Some(false) => BeatMode::Single,

@@ -35,7 +35,7 @@ pub mod storage;
 // Clean top-level module re-exports for external crates.
 pub use cognition::{
     acting, brain, consolidation, early, input_assembler, life, listening, reflection,
-    sense_assembler, snapshot, thinking,
+    sense_assembler, settings_extract, snapshot, thinking,
 };
 pub use core_types::{
     ambient, capability, clock, continuous, emotion_constants, policy, protocol, provenance,

@@ -223,6 +223,13 @@ impl ExternalAttention {
         }
     }
 
+    /// Clears the cached scene embedding features (e.g. on character switch).
+    pub fn clear_scene_cache(&self) {
+        let mut cache = self.features.lock();
+        cache.generation = cache.generation.saturating_add(1);
+        cache.entries.clear();
+    }
+
     /// Computes a budgeted `AttentionSelection` across all active sensory slots,
     /// cross-modal spatiotemporal observations, recalled memories, and subconscious state.
     pub fn select(&self, req: &AttentionSelectRequest<'_>) -> AttentionSelection {
@@ -821,7 +828,7 @@ mod tests {
         attn.scene("query", ["one", "two"].into_iter());
         attn.scene("query", ["one", "changed"].into_iter());
         assert_eq!(encoder.0.lock().as_slice(), &[vec!["one", "two", "query"], vec!["changed"]]);
-        attn.reset_proactive_cooldown();
+        attn.clear_scene_cache();
         attn.scene("query", ["one", "changed"].into_iter());
         assert_eq!(encoder.0.lock().len(), 3);
     }

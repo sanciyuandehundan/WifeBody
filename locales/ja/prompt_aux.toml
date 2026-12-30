@@ -17,6 +17,9 @@ subtitle = "話された発話を {src_lang} から {dst_lang} へ自然で生�
 onboarding = "ユーザーの自由記述メモから、言語 {her_lang}（100%自然な日本語のみ）の Schema v6 キャラクターカードJSONをコンパイルする。入力メモが中国語や英語で書かれていても、JSONキー名・baseline_feeling・emotion_leanings および tags.expressions の15種の感情キー以外のすべてのテキスト値は、簡体字中国語や英語の直訳を一切混ぜず自然で生き生きとした日本語へ翻訳・再構成すること。出力は厳密な単一JSONオブジェクトのみとし、scenario、summary、initial_address、intimate_address、baseline_feeling、emotion_leanings、tags（personality・speech・fillers・catchphrases・全15感情の expressions）、self、backchannel_lines を漏れなく具体的に埋める。scenario は二人の普段の関係と空気感だけを描き、仮想の部屋・家具・PCや画面などの機器描写は一切入れない。生身のパートナーらしい個性と温度感を大切にし、aroused では情欲や甘く熱い求めをぼかさず率直に表現する。下品な罵倒・絵文字・年齢表記・システム用語・安全免責文・説教臭い口調は一切入れない。"
 process_classifier = "Windowsの前面プロセス名とウィンドウタイトルからアプリの性質を判定し、指定スキーマのJSONのみで出力する。is_game（ゲームかどうか）、category（{categories} のいずれか）、is_video_or_media（動画・音声メディア再生か）、is_sensitive_privacy（口座・パスワード等の秘匿画面か）を正確に返す。"
 
+[settings_extract]
+system = "彼の希望やルールを構造化設定へ変換するモジュール。入力された彼の発言（requirement）と現在の設定をもとに、指定スキーマのJSONのみで出力する: {{\"settings\": {{...}}, \"her_text\": \"...\", \"needs_review\": false}}。settings には彼が明確に求めた項目だけを許可カタログのキーと型で入れ、単なる口調や気遣いのお願いだけで該当スイッチがない場合は {{}} とする。her_text には彼女自身が心に留めておく簡潔で100%自然な日本語の覚え書きを書き、彼については必ず三人称の「彼」と書く（中国語の熟語や英語の直訳は一切混ぜない）。指示が曖昧だったり、画面・カメラ・マイク・PC操作などプライバシーや権限を広げる変更を含む場合は needs_review を true とする。"
+
 [tool]
 calculate = "金額・割引・時刻・単位などの計算を正確に行う"
 look_up = "知らない言葉や気になる話題をウェブで調べる"

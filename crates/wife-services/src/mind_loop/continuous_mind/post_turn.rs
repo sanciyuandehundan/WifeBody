@@ -611,7 +611,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
         brain,
         policy,
         affective,
-        proactive_arbiter: _proactive_arbiter,
+        proactive_arbiter,
         tool_registry,
         output_bus,
         world,
@@ -767,7 +767,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
 
         if owner.is_current() && action_need != "none" && !action_need.trim().is_empty() {
             let latest_eff = policy.snapshot();
-            run_acting_loop(&ActingLoopInput {
+            if let Some(outcome) = run_acting_loop(&ActingLoopInput {
                 mind: &mind,
                 brain: &brain,
                 tool_registry: &tool_registry,
@@ -782,7 +782,15 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                 mode_filter: None,
                 now,
                 cancel: &owner.cancelled,
-            })
+            }) {
+                let summary = outcome.summary.trim();
+                if outcome.share && !summary.is_empty() && owner.is_current() {
+                    let mut candidate =
+                        WakeCandidate::new(WakeSource::AsyncErrand, summary.to_string(), 0.85);
+                    candidate.expected_owner = Some(Arc::clone(&owner));
+                    proactive_arbiter.enqueue_candidate(candidate);
+                }
+            }
         }
         // NOTE: Offline SleepConsolidator runs strictly on OfflineMemoryScheduler (NEVER
         // duplicated inline at the end of every post-turn job!).

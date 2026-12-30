@@ -22,7 +22,6 @@ use wife_mind::slots::{PostureKind, SenseSlotId};
 use wife_mind::snapshot::BeatMode;
 
 use crate::mind_loop::affective_kernel::AffectiveKernel;
-use crate::mind_loop::external_attention::ExternalAttention;
 use crate::mind_loop::proactive_arbiter::ProactiveArbiter;
 use crate::models::turn_livekit::LiveKitTurnOrt;
 use crate::outputs::tools::registry::ToolRegistry;
@@ -119,7 +118,6 @@ pub(super) struct PendingDeliveryCommit {
     pub(super) policy: Arc<PolicyAuthority>,
     pub(super) affective: Arc<AffectiveKernel>,
     pub(super) proactive_arbiter: Arc<ProactiveArbiter>,
-    pub(super) external_attention: Arc<ExternalAttention>,
     pub(super) livekit_turn: Option<Arc<LiveKitTurnOrt>>,
     pub(super) epoch_counter: Arc<AtomicU64>,
     pub(super) post_turn: PostTurnExecutor,
@@ -149,10 +147,8 @@ struct DeliveryCooldowns<'a> {
     state: &'a Mutex<MindLoopState>,
     owner: &'a Arc<Activation>,
     world: &'a LiveWorld,
-    external_attention: &'a ExternalAttention,
     mind: &'a Mind,
     surfaced_spatiotemporal: &'a [(SenseDomain, String)],
-    is_proactive: bool,
     pending_care: Option<&'a daily_slices::PendingCareFollowup>,
     due_thread_id: Option<i64>,
     now: f64,
@@ -359,10 +355,8 @@ impl PendingDeliveryCommit {
                 state: &self.state,
                 owner: &self.owner,
                 world: &self.world,
-                external_attention: &self.external_attention,
                 mind: &self.mind,
                 surfaced_spatiotemporal: &self.surfaced_spatiotemporal,
-                is_proactive: self.is_proactive,
                 pending_care: self.pending_care.as_ref(),
                 due_thread_id: self.due_thread_id,
                 now: self.now,
@@ -1186,7 +1180,6 @@ impl ContinuousMind {
                 policy: Arc::clone(&self.policy),
                 affective: Arc::clone(&self.affective),
                 proactive_arbiter: Arc::clone(&self.proactive_arbiter),
-                external_attention: Arc::clone(&self.external_attention),
                 livekit_turn: self.livekit_turn.clone(),
                 epoch_counter: Arc::clone(&self.epoch_counter),
                 post_turn: self.post_turn.clone(),
@@ -1257,10 +1250,8 @@ impl ContinuousMind {
                     state: &self.state,
                     owner: &owner,
                     world: &self.world,
-                    external_attention: &self.external_attention,
                     mind: &mind,
                     surfaced_spatiotemporal: &surfaced_spatiotemporal,
-                    is_proactive,
                     pending_care: pending_care.as_ref(),
                     due_thread_id,
                     now,

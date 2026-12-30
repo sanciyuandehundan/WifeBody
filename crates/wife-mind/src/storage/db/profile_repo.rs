@@ -236,12 +236,26 @@ impl Database {
     }
 
     pub fn finish_settings(&self, row: &PreferenceRow, settings: Option<&Settings>) -> bool {
+        self.finish_settings_staged(row, settings, false)
+    }
+
+    pub fn finish_settings_staged(
+        &self,
+        row: &PreferenceRow,
+        settings: Option<&Settings>,
+        force_review: bool,
+    ) -> bool {
         let (safe, pending) = match settings {
             Some(next) => {
                 let Some(previous) = row.settings.as_ref() else {
                     return false;
                 };
-                next.stage(previous)
+                let (staged_safe, staged_pending) = next.stage(previous);
+                if force_review && staged_pending.is_none() && next != previous {
+                    (Some(previous.clone()), Some(next.clone()))
+                } else {
+                    (staged_safe, staged_pending)
+                }
             }
             None => Default::default(),
         };
