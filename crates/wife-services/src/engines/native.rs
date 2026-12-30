@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use wife_i18n::Lang;
 use wife_infer::qwen4_runner::RunnerVramTelemetry;
+use wife_infer::w4m::RouterStatsAccumulator;
 use wife_mind::brain::BrainClient;
 
 pub trait NativeKernel: BrainClient + TextCondenser + ImageSemantic {
@@ -12,6 +13,11 @@ pub trait NativeKernel: BrainClient + TextCondenser + ImageSemantic {
     fn switch_language_pair(&self, her: Lang, his: Lang) -> Result<(), String>;
     fn count_messages_tokens(&self, messages: &[(String, String)]) -> usize;
     fn vram_telemetry(&self) -> Result<Option<RunnerVramTelemetry>, String>;
+    fn set_router_stats_enabled(&self, _enabled: bool) {}
+    fn reset_router_stats(&self) {}
+    fn take_router_stats(&self) -> Option<RouterStatsAccumulator> {
+        None
+    }
 }
 
 #[cfg(not(cpu_only))]
@@ -30,6 +36,18 @@ impl NativeKernel for super::brain_native::WifeBrainKernel {
 
     fn vram_telemetry(&self) -> Result<Option<RunnerVramTelemetry>, String> {
         self.vram_telemetry()
+    }
+
+    fn set_router_stats_enabled(&self, enabled: bool) {
+        self.set_router_stats_enabled(enabled);
+    }
+
+    fn reset_router_stats(&self) {
+        self.reset_router_stats();
+    }
+
+    fn take_router_stats(&self) -> Option<RouterStatsAccumulator> {
+        self.take_router_stats()
     }
 }
 

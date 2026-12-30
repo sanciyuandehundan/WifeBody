@@ -481,7 +481,7 @@ mod template_tests {
         write_mask(&tmp.join("masks_ja_game"), "ja", "think_ja_in_ja", 8, 0.3);
         write_mask(&tmp.join("masks_ja_game"), "ja", "listen_his_ja", 8, 0.3);
 
-        // 1. Auto-discovery from sibling masks_ja_daily -> masks_ja_game
+        // 1. Sibling masks_ja_game is NEVER auto-discovered; Game Mode stays unified on clean masks.
         let mut manifest = BrainManifest {
             mask_dir: "masks_ja_daily".into(),
             game_mask_dir: None,
@@ -489,47 +489,138 @@ mod template_tests {
         };
         let (d_ja, g_ja) = resolve_daily_and_game_mask_dirs(&tmp, Some(&manifest), "ja");
         assert_eq!(d_ja.as_deref(), Some(tmp.join("masks_ja_daily").as_path()));
-        assert_eq!(g_ja.as_deref(), Some(tmp.join("masks_ja_game").as_path()));
+        assert_eq!(g_ja, None);
 
         let daily_plan = load_union_plan(d_ja.as_deref(), "ja", "zh", None).unwrap();
-        let game_plan = load_union_plan(g_ja.as_deref(), "ja", "zh", None).unwrap();
         assert_eq!(daily_plan.layer_union_experts[0].len(), 16);
-        assert_eq!(game_plan.layer_union_experts[0].len(), 8);
-        assert!(game_plan.task_router_bias.contains_key(&TaskId("think_ja_in_zh".into())));
-        assert!(game_plan.task_router_bias.contains_key(&TaskId("listen_his_zh".into())));
-        assert!(game_plan.task_router_bias.contains_key(&TaskId("subtitle_ja_to_zh".into())));
+        assert!(daily_plan.task_router_bias.contains_key(&TaskId("think_ja_in_zh".into())));
+        assert!(daily_plan.task_router_bias.contains_key(&TaskId("listen_his_zh".into())));
+        assert!(daily_plan.task_router_bias.contains_key(&TaskId("subtitle_ja_to_zh".into())));
 
-        // 2. his_lang switch (ja, zh) -> (ja, ja) drops subtitle task from game plan
-        let ja_ja_game_plan = load_union_plan(g_ja.as_deref(), "ja", "ja", None).unwrap();
-        assert_eq!(ja_ja_game_plan.layer_union_experts[0].len(), 8);
-        assert!(!ja_ja_game_plan.task_bitmasks.contains_key(&TaskId("subtitle_ja_to_ja".into())));
-        assert!(ja_ja_game_plan.task_router_bias.contains_key(&TaskId("think_ja_in_ja".into())));
+        // 2. his_lang switch (ja, zh) -> (ja, ja) drops subtitle task from unified plan
+        let ja_ja_plan = load_union_plan(d_ja.as_deref(), "ja", "ja", None).unwrap();
+        assert_eq!(ja_ja_plan.layer_union_experts[0].len(), 16);
+        assert!(!ja_ja_plan.task_bitmasks.contains_key(&TaskId("subtitle_ja_to_ja".into())));
+        assert!(ja_ja_plan.task_router_bias.contains_key(&TaskId("think_ja_in_ja".into())));
 
-        // 3. Explicit manifest.game_mask_dir overrides sibling auto-discovery
+        // 3. Retired legacy manifest.game_mask_dir is ignored (never downgrades Game Mode)
         let custom_game = tmp.join("custom_game");
         write_mask(&custom_game, "ja", "think_ja_in_zh", 4, 0.5);
         manifest.game_mask_dir = Some("custom_game".into());
-        let (_d_exp, g_exp) = resolve_daily_and_game_mask_dirs(&tmp, Some(&manifest), "ja");
-        assert_eq!(g_exp.as_deref(), Some(custom_game.as_path()));
-        let exp_plan = load_union_plan(g_exp.as_deref(), "ja", "zh", None).unwrap();
-        assert_eq!(exp_plan.layer_union_experts[0].len(), 4);
+        let (d_exp, g_exp) = resolve_daily_and_game_mask_dirs(&tmp, Some(&manifest), "ja");
+        assert_eq!(d_exp.as_deref(), Some(tmp.join("masks_ja_daily").as_path()));
+        assert_eq!(g_exp, None);
 
-        // 4. Root directory containing masks_{her}_daily & masks_{her}_game
+        // 4. Root directory containing masks_{her}_daily & masks_{her}_game selects only daily
         manifest.mask_dir = ".".into();
         manifest.game_mask_dir = None;
         let (d_root, g_root) = resolve_daily_and_game_mask_dirs(&tmp, Some(&manifest), "ja");
         assert_eq!(d_root.as_deref(), Some(tmp.join("masks_ja_daily").as_path()));
-        assert_eq!(g_root.as_deref(), Some(tmp.join("masks_ja_game").as_path()));
+        assert_eq!(g_root, None);
 
-        // 5. Generic *_daily -> *_game fallback
-        let gen_daily = tmp.join("pack_daily");
-        let gen_game = tmp.join("pack_game");
-        write_mask(&gen_daily, "ja", "think_ja_in_zh", 12, 0.1);
-        write_mask(&gen_game, "ja", "think_ja_in_zh", 6, 0.2);
-        manifest.mask_dir = "pack_daily".into();
-        let (d_gen, g_gen) = resolve_daily_and_game_mask_dirs(&tmp, Some(&manifest), "ja");
-        assert_eq!(d_gen.as_deref(), Some(gen_daily.as_path()));
-        assert_eq!(g_gen.as_deref(), Some(gen_game.as_path()));
+        // 5. Unified masks/daily layout resolves cleanly with game_dir = None
+        let unified_masks = tmp.join("unified_masks");
+        let unified_daily = unified_masks.join("daily");
+        write_mask(&unified_daily, "ja", "think_ja_in_zh", 12, 0.1);
+        manifest.mask_dir = "unified_masks".into();
+        let (d_uni, g_uni) = resolve_daily_and_game_mask_dirs(&tmp, Some(&manifest), "ja");
+        assert_eq!(d_uni.as_deref(), Some(unified_daily.as_path()));
+        assert_eq!(g_uni, None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave1a_per_task_82scalar_sampling_min_p_and_pasta_default_off() {
+        use super::*;
+        use wife_infer::w4m::{LayerMaskJson, TaskMaskFileJson};
+
+        let tmp = std::env::temp_dir().join(format!("wife_wave1a_82s_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let make_layers = |keep: u16| -> Vec<LayerMaskJson> {
+            (0..41)
+                .map(|l| LayerMaskJson {
+                    layer: l,
+                    keep_experts: (0..keep).collect(),
+                    expert_mass: vec![1.0 / keep as f32; keep as usize],
+                })
+                .collect()
+        };
+        let speech_doc = TaskMaskFileJson {
+            schema_version: 2,
+            base_model_blake3: String::new(),
+            language: "ja".into(),
+            task_id: "speech_ja".into(),
+            layers: make_layers(8),
+            layer_router_temp: Some(vec![1.08; 41]),
+            layer_routed_scale: Some(vec![0.96; 41]),
+            ..Default::default()
+        };
+        let listen_doc = TaskMaskFileJson {
+            schema_version: 2,
+            base_model_blake3: String::new(),
+            language: "shared".into(),
+            task_id: "listen".into(),
+            layers: make_layers(8),
+            ..Default::default()
+        };
+        std::fs::write(
+            tmp.join("speech_ja.mask.json"),
+            serde_json::to_string(&speech_doc).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("listen.mask.json"),
+            serde_json::to_string(&listen_doc).unwrap(),
+        )
+        .unwrap();
+
+        let plan = load_union_plan(Some(&tmp), "ja", "zh", None).unwrap();
+        assert!(!plan.router_calibration.is_empty());
+        assert_eq!(
+            plan.router_calibration
+                .task_router_temp
+                .get(&TaskId("speech_ja".into()))
+                .map(Vec::len),
+            Some(41)
+        );
+        assert!(plan.task_bitmasks.contains_key(&TaskId("listen".into())));
+
+        // hash_task_mask changes when 82-scalar calibration changes.
+        let h1 = hash_task_mask(&plan, "speech_ja");
+        let mut plan2 = plan.clone();
+        plan2
+            .router_calibration
+            .task_router_temp
+            .get_mut(&TaskId("speech_ja".into()))
+            .unwrap()[0] = 1.25;
+        assert_ne!(h1, hash_task_mask(&plan2, "speech_ja"));
+
+        // Sampling propagation: min_p=0.08 + deterministic seed.
+        let mut params = SamplingParams::for_task("speech_ja");
+        assert!((params.min_p - 0.08).abs() < 1e-6);
+        assert!((params.temperature - 0.65).abs() < 1e-6);
+        assert!((params.top_p - 0.88).abs() < 1e-6);
+        params.seed = Some(12345);
+        let cfg = WifeBrainKernel::sampling_cfg(&params, 99999);
+        assert!((cfg.min_p - 0.08).abs() < 1e-6);
+        assert_eq!(cfg.seed, 12345);
+
+        // PASTA / L1 prefix pin defaults to OFF (0 tokens) even when system_end > 0.
+        let living = LivingBrain::new(
+            LivingBrainConfig::qwen4_35b_daily("ja"),
+            plan,
+            EmotionStateLink::new(7.5),
+        );
+        let kernel = WifeBrainKernel::from_living_brain(living, DAILY_SLOT_CTX, None, Vec::new());
+        assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(512, 1024), 0);
+        assert_eq!(wife_infer::DEFAULT_PASTA_ALPHA, 0.0);
+        assert_eq!(
+            wife_infer::L1PrefixPinConfig::default(),
+            wife_infer::L1PrefixPinConfig::disabled()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

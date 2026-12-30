@@ -249,6 +249,7 @@ impl VmmPool {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn plan_nested_tail(&mut self, game_bytes: usize) {
         debug_assert_eq!(self.mapped_bytes, 0);
         debug_assert_eq!(game_bytes % self.granularity, 0);
@@ -646,6 +647,25 @@ mod tests {
             assert_eq!(pool.va_base(), base);
             assert_eq!(pool.mapped_tail, None);
         }
+        assert_eq!(pool.resize_mapped(0).unwrap(), 0);
+        pool.close().unwrap();
+    }
+
+    #[test]
+    fn independently_trimmable_pool_trims_gracefully_without_zero_cliff() {
+        let _lock = crate::cuda_ffi::GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = VmmPool::reserve(0, 16 * VMM_CHUNK_BYTES).unwrap();
+        let gran = pool.granularity();
+        assert!(pool.independently_trimmable());
+        assert_eq!(pool.resize_mapped(12 * gran).unwrap(), 12 * gran);
+        // Simulate small WDDM dips trimming 1 chunk and 3 chunks without collapsing to 0.
+        assert_eq!(pool.resize_mapped(11 * gran).unwrap(), 11 * gran);
+        assert_eq!(pool.resize_mapped(8 * gran).unwrap(), 8 * gran);
+        assert_eq!(pool.mapped_bytes(), 8 * gran);
+        // Regrow back to Daily and shrink again to Game.
+        assert_eq!(pool.resize_mapped(12 * gran).unwrap(), 12 * gran);
+        assert_eq!(pool.resize_mapped(7 * gran).unwrap(), 7 * gran);
+        assert_eq!(pool.mapped_bytes(), 7 * gran);
         assert_eq!(pool.resize_mapped(0).unwrap(), 0);
         pool.close().unwrap();
     }

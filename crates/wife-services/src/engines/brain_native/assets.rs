@@ -39,6 +39,18 @@ pub(super) fn hash_task_mask(plan: &ActiveUnionPlan, mask_key: &str) -> u64 {
             }
         }
     }
+    if let Some(temps) = plan.router_calibration.task_router_temp.get(&id) {
+        mix(&mut h, b"rt");
+        for &v in temps {
+            mix(&mut h, &v.to_bits().to_le_bytes());
+        }
+    }
+    if let Some(scales) = plan.router_calibration.task_routed_scale.get(&id) {
+        mix(&mut h, b"rs");
+        for &v in scales {
+            mix(&mut h, &v.to_bits().to_le_bytes());
+        }
+    }
     h
 }
 
@@ -136,6 +148,10 @@ impl WifeBrainKernel {
                 r.switch_task_masks(&new_plan).map_err(|e| e.to_string())?;
                 r.reset_state().map_err(|e| e.to_string())?;
                 r.retire_owner();
+            }
+            if !new_plan.router_calibration.is_empty() && !r.has_router_calibration() {
+                r.set_router_calibration(&new_plan.router_calibration)
+                    .map_err(|e| e.to_string())?;
             }
         }
         let has_v2 = living
@@ -235,6 +251,21 @@ pub(super) fn resolve_mask_key(plan: &ActiveUnionPlan, logical_task: &str, her_l
     if plan.task_bitmasks.contains_key(&TaskId(fam_key.clone())) {
         return fam_key;
     }
+    match TaskFamily::from_task_name(logical_task) {
+        TaskFamily::Subtitle if plan.task_bitmasks.contains_key(&TaskId("subtitle".to_string())) => {
+            return "subtitle".to_string();
+        }
+        TaskFamily::Listen if plan.task_bitmasks.contains_key(&TaskId("listen".to_string())) => {
+            return "listen".to_string();
+        }
+        TaskFamily::Think
+            if logical_task == "profile_single_pass"
+                && plan.task_bitmasks.contains_key(&TaskId("profile".to_string())) =>
+        {
+            return "profile".to_string();
+        }
+        _ => {}
+    }
     // An absent task must fail at lookup. Never silently activate the speech mask.
     logical_task.to_string()
 }
@@ -265,14 +296,15 @@ pub(super) fn resolve_cvec_path(
     Some(base_path)
 }
 
-/// Resolve the Daily mask directory and optional companion Step 2 nested Game mask directory
-/// for `her_lang`.
+/// Resolve the unified clean mask directory for `her_lang`.
 ///
-/// Priority for Game mask directory:
-///   1. Explicit `manifest.game_mask_dir` (either `.../masks_{her}_game/` inside it, or the dir itself).
-///   2. Sibling/child `masks_{her}_game/` or `*_daily` -> `*_game` next to `mask_dir`.
-///
-/// Also resolves cross-language sibling `masks_{her}_daily/` when switching `her_lang`.
+/// Game Mode is unified onto the 3-Tier ProMoE clean expert set (VRAM Tier 0 + Pinned-RAM Tier 1),
+/// retiring legacy crippled 2-tier `game_mask` directories.
+///   - Supports `masks/daily/`, `masks/masks_{her}_daily/`, cross-language sibling
+///     `masks_{her}_daily/`, or direct `masks/`.
+///   - Never auto-discovers legacy `masks_*_game/` directories.
+///   - If a legacy manifest still sets `game_mask_dir`, logs a warning and returns `None` for
+///     the second tuple element so 3-Tier ProMoE is never downgraded.
 pub(super) fn resolve_daily_and_game_mask_dirs(
     manifest_dir: &Path,
     manifest: Option<&BrainManifest>,
@@ -283,10 +315,13 @@ pub(super) fn resolve_daily_and_game_mask_dirs(
     };
     let her = her_lang.trim().to_ascii_lowercase();
     let her_daily_name = format!("masks_{her}_daily");
-    let her_game_name = format!("masks_{her}_game");
 
     let base_mask_dir = (!m.mask_dir.trim().is_empty()).then(|| manifest_dir.join(m.mask_dir.trim()));
     let daily_dir = base_mask_dir.as_deref().map(|md| {
+        let unified_daily = md.join("daily");
+        if unified_daily.is_dir() {
+            return unified_daily;
+        }
         let child = md.join(&her_daily_name);
         if child.is_dir() {
             return child;
@@ -306,45 +341,19 @@ pub(super) fn resolve_daily_and_game_mask_dirs(
         md.to_path_buf()
     });
 
-    let game_dir = if let Some(explicit) = m.game_mask_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let gd = manifest_dir.join(explicit);
-        let child = gd.join(&her_game_name);
-        if child.is_dir() {
-            Some(child)
-        } else if gd.is_dir() {
-            Some(gd)
-        } else {
-            None
-        }
-    } else if let Some(md) = base_mask_dir.as_deref() {
-        let child_game = md.join(&her_game_name);
-        if child_game.is_dir() {
-            Some(child_game)
-        } else if let Some(parent) = md.parent() {
-            let base_name = md.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if base_name.starts_with("masks_") && base_name.ends_with("_daily") {
-                let sibling_her_game = parent.join(&her_game_name);
-                sibling_her_game.is_dir().then_some(sibling_her_game)
-            } else if let Some(prefix) = base_name.strip_suffix("_daily") {
-                let paired = parent.join(format!("{prefix}_game"));
-                if paired.is_dir() {
-                    Some(paired)
-                } else {
-                    let sibling_her_game = parent.join(&her_game_name);
-                    sibling_her_game.is_dir().then_some(sibling_her_game)
-                }
-            } else {
-                let sibling_her_game = parent.join(&her_game_name);
-                sibling_her_game.is_dir().then_some(sibling_her_game)
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    if let Some(explicit) = m
+        .game_mask_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        tracing::warn!(
+            legacy_game_mask_dir = explicit,
+            "ignoring retired legacy game_mask_dir; Game Mode uses unified 3-Tier ProMoE clean masks"
+        );
+    }
 
-    (daily_dir, game_dir)
+    (daily_dir, None)
 }
 
 /// Load 41-layer mask union plan for `(her_lang, his_lang)`:
@@ -379,11 +388,16 @@ pub(super) fn load_union_plan(
                 entries.push(p);
             }
         }
-        // Also pick up `listen_his_{his}.mask.json` from parent `root` if `dir` is a per-her subdir
+        // Also pick up shared listen masks from parent `root` if `dir` is a per-her subdir
         if dir != root {
             let shared_listen = root.join(format!("{listen_fam_name}.mask.json"));
             if shared_listen.is_file() {
                 entries.push(shared_listen);
+            } else {
+                let generic_listen = root.join("listen.mask.json");
+                if generic_listen.is_file() {
+                    entries.push(generic_listen);
+                }
             }
         }
         entries.sort();
@@ -399,7 +413,12 @@ pub(super) fn load_union_plan(
             let accept = if is_family_file {
                 match doc_fam {
                     TaskFamily::Subtitle => !same_lang && (doc_lang.is_empty() || doc_lang == her),
-                    TaskFamily::Listen => doc_lang.is_empty() || doc_lang == her,
+                    TaskFamily::Listen => {
+                        doc_lang.is_empty()
+                            || doc_lang == "shared"
+                            || doc_lang == his
+                            || doc_lang == her
+                    }
                     TaskFamily::Think => doc_lang.is_empty() || doc_lang == her,
                 }
             } else {
@@ -409,11 +428,16 @@ pub(super) fn load_union_plan(
                         if same_lang {
                             false // Never load subtitle when her_lang == his_lang!
                         } else {
-                            doc_lang == her
+                            doc_lang.is_empty() || doc_lang == her
                         }
                     }
-                    TaskFamily::Listen => doc_lang == his || doc_lang == her,
-                    TaskFamily::Think => doc_lang == her,
+                    TaskFamily::Listen => {
+                        doc_lang.is_empty()
+                            || doc_lang == "shared"
+                            || doc_lang == his
+                            || doc_lang == her
+                    }
+                    TaskFamily::Think => doc_lang.is_empty() || doc_lang == her,
                 }
             };
             if !accept {

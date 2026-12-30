@@ -21,28 +21,30 @@ pub use wife_infer::RUNAWAY_MAX_TOKENS;
 pub struct SamplingParams {
     pub temperature: f32,
     pub top_p: f32,
+    pub min_p: f32,
     pub top_k: i32,
     pub presence_penalty: f32,
     pub dry_multiplier: f32,
     pub dry_base: f32,
     pub dry_allowed_length: usize,
     pub dry_penalty_last_n: usize,
+    pub seed: Option<u64>,
 }
 
 impl SamplingParams {
     /// Greedy decoding: structured tasks (`listen` / `act` / `reflect` / `profile` / `episodic_bridge`) must not use high-temperature sampling.
     pub fn greedy() -> Self {
-        Self { temperature: 0.0, ..Self::default() }
+        Self { temperature: 0.0, min_p: 0.0, ..Self::default() }
     }
 
     /// Arithmetic is greedy. Repeated digits and operators retain their logits.
     pub fn calculator() -> Self {
-        Self { temperature: 0.0, dry_multiplier: 0.0, dry_base: 1.75, dry_allowed_length: 3, ..Self::default() }
+        Self { temperature: 0.0, min_p: 0.0, dry_multiplier: 0.0, dry_base: 1.75, dry_allowed_length: 3, ..Self::default() }
     }
 
     /// Subtitle translation: low temperature with narrow nucleus and DRY disabled.
     pub fn subtitle() -> Self {
-        Self { temperature: 0.15, top_p: 0.85, top_k: 20, presence_penalty: 0.0, dry_multiplier: 0.0, ..Self::default() }
+        Self { temperature: 0.15, top_p: 0.85, min_p: 0.0, top_k: 20, presence_penalty: 0.0, dry_multiplier: 0.0, ..Self::default() }
     }
 
     /// Single source of truth for per-task sampling parameters shared by production requests and `wife-eval`.
@@ -65,14 +67,16 @@ pub fn production_max_tokens(_task_id: &str) -> usize {
 impl Default for SamplingParams {
     fn default() -> Self {
         Self {
-            temperature: 0.7,
-            top_p: 0.9,
+            temperature: 0.65,
+            top_p: 0.88,
+            min_p: 0.08,
             top_k: 20,
             presence_penalty: 0.0,
             dry_multiplier: 0.0,
             dry_base: 1.0,
             dry_allowed_length: 2,
             dry_penalty_last_n: 4096,
+            seed: None,
         }
     }
 }
@@ -476,6 +480,7 @@ pub fn sampling_as_json(s: &SamplingParams) -> Value {
     json!({
         "temperature": s.temperature,
         "top_p": s.top_p,
+        "min_p": s.min_p,
         "top_k": s.top_k,
         "presence_penalty": s.presence_penalty,
         "dry_multiplier": s.dry_multiplier,

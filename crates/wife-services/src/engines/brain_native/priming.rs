@@ -127,7 +127,12 @@ impl SpeechPrefixCache for WifeBrainKernel {
         }
         let runner = living.gpu_runner.as_mut().ok_or("missing GPU runner")?;
         let pin_tokens = self.resolve_dialogue_l1_pin_tokens(prompt.system, prompt.ids.len());
-        runner.set_l1_prefix_pin(wife_infer::L1PrefixPinConfig::new(pin_tokens));
+        let l1_pin = if pin_tokens > 0 {
+            wife_infer::L1PrefixPinConfig::new(pin_tokens)
+        } else {
+            wife_infer::L1PrefixPinConfig::disabled()
+        };
+        runner.set_l1_prefix_pin(l1_pin);
         let gpu = runner.prime_system(&prompt.ids, &mask, &cv, &lora, &cancelled)
             .map_err(|err| err.to_string())?;
         if let Some(gpu) = gpu.filter(|_| !cancelled()) {

@@ -670,11 +670,69 @@ fn w4cv_layout(
     Ok((h, source))
 }
 
-/// Read the header and channel metadata without decoding tensor data.
+/// Read the header and channel metadata without decoding tensor data (supports both `.w4cv` v1 and v2).
 pub fn check_w4cv_layout(path: &Path, model: (usize, [u8; 32])) -> Result<()> {
     let file = File::open(path)?;
     let mmap = unsafe { Mmap::map(&file)? };
+    if mmap.len() >= 8
+        && mmap[0..4] == crate::w4m::W4CV_MAGIC
+        && u32::from_le_bytes(mmap[4..8].try_into().unwrap())
+            == crate::arch7_seka::W4CV_V2_CONTAINER_VERSION
+    {
+        let bundle = crate::arch7_seka::parse_w4cv_v2_bytes(&mmap)?;
+        anyhow::ensure!(
+            bundle.header.hidden_size as usize == model.0,
+            ".w4cv v2 hidden_size {} != expected {}",
+            bundle.header.hidden_size,
+            model.0
+        );
+        if bundle.header.base_model_blake3 != [0u8; 32]
+            && bundle.header.base_model_blake3 != model.1
+        {
+            bail!(".w4cv v2 base_model_blake3 mismatch");
+        }
+        return Ok(());
+    }
     w4cv_layout(&mmap, Some(model)).map(|_| ())
+}
+
+#[cfg(not(cpu_only))]
+enum LoadedCvecAsset {
+    V1(Vec<u16>),
+    V2(crate::arch7_seka::W4CvV2Bundle),
+}
+
+#[cfg(not(cpu_only))]
+fn read_w4cv_auto(
+    path: &Path,
+    model: Option<(usize, [u8; 32])>,
+) -> Result<LoadedCvecAsset> {
+    let file = File::open(path)?;
+    let mmap = unsafe { Mmap::map(&file)? };
+    if mmap.len() >= 8
+        && mmap[0..4] == crate::w4m::W4CV_MAGIC
+        && u32::from_le_bytes(mmap[4..8].try_into().unwrap())
+            == crate::arch7_seka::W4CV_V2_CONTAINER_VERSION
+    {
+        drop(mmap);
+        let bundle = crate::arch7_seka::W4CvV2Bundle::from_file(path)?;
+        if let Some((hidden, digest)) = model {
+            anyhow::ensure!(
+                bundle.header.hidden_size as usize == hidden,
+                ".w4cv v2 hidden_size {} != expected {}",
+                bundle.header.hidden_size,
+                hidden
+            );
+            if bundle.header.base_model_blake3 != [0u8; 32]
+                && bundle.header.base_model_blake3 != digest
+            {
+                bail!(".w4cv v2 base_model_blake3 mismatch");
+            }
+        }
+        return Ok(LoadedCvecAsset::V2(bundle));
+    }
+    let (_, data) = validate_w4cv(&mmap, model)?;
+    Ok(LoadedCvecAsset::V1(data))
 }
 
 fn validate_w4cv(
@@ -1157,16 +1215,11 @@ impl TieredExpertLayout {
             anyhow::ensure!(nested <= daily, "nested game experts exceed local memory");
             nested
         } else {
-            daily.min(game_budget / gran * gran)
+            let aligned_game = crate::vmm::align_up_chunk(self.game_hot_bytes, gran);
+            aligned_game.min(daily).min(game_budget / gran * gran)
         };
-        // A fully resident placement discards the Daily suffix as one unit.
-        // A partial one must be able to retire individual allocations if the
-        // OS changes its residency limit after the first device writes.
-        let full = daily >= self.daily_hot_bytes
-            && self.offsets.iter().flatten().filter(|off| off.is_some()).count() == self.total_union_experts;
-        if full || self.game_nested_active {
-            pool.plan_nested_tail(game);
-        }
+        // Keep all 2 MiB expert pool chunks independently trimmable so small WDDM
+        // VRAM dips trim gracefully by exact 2 MiB chunks instead of collapsing to 0.
         Ok((daily, game))
     }
 }
@@ -1213,6 +1266,65 @@ pub(crate) fn promoe_staging_budget_bytes(top_k: usize, strides: &[u32], has_off
     let max_stride = strides.iter().copied().max().unwrap_or(256) as usize;
     let aligned = crate::w4m::align_up_usize(max_stride.max(256), 256);
     2usize.saturating_mul(top_k).saturating_mul(aligned)
+}
+
+/// Edge-layer priority weight protecting input/output layers (`L0..L3` and `L34..L39` in 40L trunk)
+/// when ranking clean experts globally across layers for Game/Daily VRAM placement.
+#[cfg(any(not(cpu_only), test))]
+pub(crate) fn edge_layer_priority_weight(layer: usize, trunk_layers: usize) -> f32 {
+    if trunk_layers >= 12 && (layer < 4 || layer >= trunk_layers.saturating_sub(6)) {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+/// Resolve static `ThreeTierExpertPlan` from embedded `.w4m` v2 metadata, or synthesize one
+/// directly from `ActiveUnionPlan` + `.w4m` slab codecs when static metadata is absent so
+/// ProMoE async Pinned-RAM DMA works uniformly on both existing `.w4m` and `.w4m v2` files.
+#[cfg(any(not(cpu_only), test))]
+pub(crate) fn resolve_static_three_tier_plan(
+    file: &W4mFile,
+    plan: &ActiveUnionPlan,
+) -> Result<crate::w4m::ThreeTierExpertPlan> {
+    if let Some(p) = file.three_tier_plan() {
+        return Ok(p.clone());
+    }
+    let total_layers = file.header.num_total_moe_layers as usize;
+    let num_experts = file.header.num_experts as usize;
+    let mut tiers = vec![vec![crate::w4m::ExpertTier::PrunedDead; num_experts]; total_layers];
+    let mut codecs = vec![vec![WeightCodec::PrunedDead; num_experts]; total_layers];
+    for l in 0..total_layers {
+        let union_row = plan.layer_union_experts.get(l).map(Vec::as_slice).unwrap_or(&[]);
+        for &eid in union_row {
+            let e = eid as usize;
+            if e >= num_experts || file.is_expert_pruned_dead(l, e) {
+                continue;
+            }
+            if let Some(entry) = file.expert_entry(l, e) {
+                let codec = WeightCodec::from_u16(entry.codec)?;
+                if codec != WeightCodec::PrunedDead && !codec.is_retired() {
+                    tiers[l][e] = crate::w4m::ExpertTier::VramResident;
+                    codecs[l][e] = codec;
+                }
+            }
+        }
+    }
+    crate::w4m::ThreeTierExpertPlan::from_grids(tiers, codecs)
+}
+
+#[cfg(any(not(cpu_only), test))]
+fn resolve_plan_router_calibration(
+    file: Option<&W4mFile>,
+    plan: &ActiveUnionPlan,
+) -> Result<Option<crate::w4m::RouterCalibrationTable>> {
+    if !plan.router_calibration.is_empty() {
+        return Ok(Some(plan.router_calibration.clone()));
+    }
+    if let Some(w4m) = file {
+        return crate::w4m::RouterCalibrationTable::from_w4m_for_plan(w4m, plan);
+    }
+    Ok(None)
 }
 
 /// Derive the live runtime `ThreeTierExpertPlan` against current `active_hot_bytes`:
@@ -1931,6 +2043,8 @@ pub struct Qwen4GpuRunner {
     d_router_bias: Option<DeviceBuffer<u16>>,
     d_router_temp: Option<DeviceBuffer<f32>>,
     d_routed_scale: Option<DeviceBuffer<f32>>,
+    // Opt-in per-layer [num_experts] router softmax mass & top-k hit accumulator (zero overhead when None).
+    router_stats: Option<crate::w4m::RouterStatsAccumulator>,
     // Control vectors (.w4cv): [17, 16, hidden] FP16
     d_cvec_f16: Option<DeviceBuffer<u16>>,
     d_cvec_deltas: DeviceBuffer<f32>,
@@ -2037,6 +2151,66 @@ pub struct Qwen4GpuRunner {
     pub seq_pos: usize,
     last_m: usize,
     pub last_two_tokens: [i64; 2],
+}
+
+#[cfg(not(cpu_only))]
+struct GpuRouterRead {
+    layer: usize,
+    m_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    phase: crate::w4m::RouterStatsPhase,
+    logits_ptr: *const f32,
+    ids_ptr: *const i32,
+}
+
+#[cfg(not(cpu_only))]
+fn record_router_stats_into(
+    stats: &mut crate::w4m::RouterStatsAccumulator,
+    stream: &CudaStream,
+    read: GpuRouterRead,
+) -> Result<()> {
+    if read.m_tokens == 0 || read.num_experts == 0 || read.top_k == 0 {
+        return Ok(());
+    }
+    let logit_count = read.m_tokens * read.num_experts;
+    let id_count = read.m_tokens * read.top_k;
+    let mut logits = vec![0.0f32; logit_count];
+    let mut top_ids = vec![0i32; id_count];
+    check_rt(
+        unsafe {
+            crate::cuda_ffi::cudaMemcpyAsync(
+                logits.as_mut_ptr().cast(),
+                read.logits_ptr.cast(),
+                logit_count * std::mem::size_of::<f32>(),
+                crate::cuda_ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
+                stream.raw(),
+            )
+        },
+        "router_stats logits D2H",
+    )?;
+    check_rt(
+        unsafe {
+            crate::cuda_ffi::cudaMemcpyAsync(
+                top_ids.as_mut_ptr().cast(),
+                read.ids_ptr.cast(),
+                id_count * std::mem::size_of::<i32>(),
+                crate::cuda_ffi::CUDA_MEMCPY_DEVICE_TO_HOST,
+                stream.raw(),
+            )
+        },
+        "router_stats top_ids D2H",
+    )?;
+    stream.sync()?;
+    stats.record_layer_batch(crate::w4m::RouterLayerBatch {
+        layer: read.layer,
+        m_tokens: read.m_tokens,
+        top_k: read.top_k,
+        phase: read.phase,
+        logits: &logits,
+        top_ids: &top_ids,
+    });
+    Ok(())
 }
 
 #[cfg(not(cpu_only))]
@@ -2414,7 +2588,8 @@ impl Qwen4GpuRunner {
             || cfg.hidden_size>2048 || cfg.moe_intermediate>512 || cfg.vocab_size>248320 || cfg.vocab_size==0
             || [cfg.qsa_heads,cfg.qsa_idx_heads,cfg.qsa_idx_dim,cfg.qsa_head_dim,cfg.gdn_nk,cfg.gdn_d,cfg.hc_lr,cfg.ple_head_dim,cfg.hidden_size,cfg.moe_intermediate,cfg.top_k,cfg.qsa_budget].iter().any(|&n| !(1..=2048).contains(&n))
             || !(1..=135168).contains(&max_seq_len) || union_plan.task_bitmasks.is_empty() {bail!("invalid Qwen4 dimensions or empty task masks");}
-        let cvec = cvec_path.map(|path| read_w4cv(path, Some((cfg.hidden_size, w4m.header.header_blake3))))
+        let cvec = cvec_path
+            .map(|path| read_w4cv_auto(path, Some((cfg.hidden_size, w4m.header.header_blake3))))
             .transpose()?;
         let stream = CudaStream::new_non_blocking()?;
 
@@ -2565,15 +2740,19 @@ impl Qwen4GpuRunner {
         let (task_index_map, d_task_masks, d_router_bias) =
             Self::build_gpu_task_tables(union_plan, cfg.num_experts)?;
         let (d_router_temp, d_routed_scale) =
-            if let Some(cal) = crate::w4m::RouterCalibrationTable::from_w4m_for_plan(w4m, union_plan)? {
+            if let Some(cal) = resolve_plan_router_calibration(Some(w4m), union_plan)? {
                 Self::build_gpu_router_calibration(&task_index_map, union_plan.num_layers(), &cal)?
             } else {
                 (None, None)
             };
 
-        // Optional .w4cv control vector table
+        // Optional .w4cv control vector table (auto-dispatches v1 linear vs v2 angular/GCAD)
         let cvec_layers = cfg.cvec_end_inclusive - cfg.cvec_start_layer + 1;
-        let d_cvec_f16 = cvec.map(|(_, data)| DeviceBuffer::from_slice(&data)).transpose()?;
+        let (d_cvec_f16, pending_cvec_v2) = match cvec {
+            Some(LoadedCvecAsset::V1(data)) => (Some(DeviceBuffer::from_slice(&data)?), None),
+            Some(LoadedCvecAsset::V2(bundle)) => (None, Some(bundle)),
+            None => (None, None),
+        };
         let d_cvec_deltas = DeviceBuffer::from_slice(&vec![0.0f32; cvec_layers * cfg.hidden_size])?;
 
         let (adapters,lora_ranks)=Self::load_adapters(w4m,lora_paths)?;
@@ -2692,18 +2871,24 @@ impl Qwen4GpuRunner {
         let daily_init_kv_bytes = crate::vmm::align_up_chunk(daily_init_kv_tokens * row_bytes, VMM_CHUNK_BYTES).min(crate::vmm::align_up_chunk(max_kv_reserved, VMM_CHUNK_BYTES));
         let game_init_kv_tokens = max_seq_len.min(GAME_INITIAL_KV_TOKENS);
         let game_init_kv_bytes = crate::vmm::align_up_chunk(game_init_kv_tokens * row_bytes, VMM_CHUNK_BYTES).min(crate::vmm::align_up_chunk(max_kv_reserved, VMM_CHUNK_BYTES));
-        let game_lru_bytes: usize = w4m.layer_max_slab_bytes[..cfg.num_layers]
+        let static_three_tier = resolve_static_three_tier_plan(w4m, union_plan)?;
+        let use_promoe_game = game_plan.is_none();
+        let game_lru_bytes: usize = if use_promoe_game {
+            0
+        } else {
+            w4m.layer_max_slab_bytes[..cfg.num_layers]
+                .iter()
+                .map(|&s| (s as usize) * GAME_LRU_SLOTS)
+                .sum()
+        };
+        let has_three_tier_offload = static_three_tier
+            .pinned_ram_offload_masks
             .iter()
-            .map(|&s| (s as usize) * GAME_LRU_SLOTS)
-            .sum();
-        let has_three_tier_offload = w4m
-            .three_tier_plan
-            .as_ref()
-            .is_some_and(|p| p.pinned_ram_offload_masks.iter().any(|m| *m != [0u64; 4]));
+            .any(|m| *m != [0u64; 4]);
         let promoe_staging_bytes = promoe_staging_budget_bytes(
             cfg.top_k,
             &w4m.layer_max_slab_bytes[..cfg.num_layers],
-            has_three_tier_offload || game_plan.is_none(),
+            has_three_tier_offload || use_promoe_game,
         );
         let (free_after_dense, total_vram) = VmmPool::query_vram_info()?;
         let local = crate::vram_guard::query_dxgi_video_memory_info();
@@ -2721,7 +2906,7 @@ impl Qwen4GpuRunner {
             let gp = game_plan.expect("game_nested_active implies game_plan is Some");
             let (g_tasks, g_masks, g_bias) = Self::build_gpu_task_tables(gp, cfg.num_experts)?;
             let (g_temp, g_scale) =
-                if let Some(cal) = crate::w4m::RouterCalibrationTable::from_w4m_for_plan(w4m, gp)? {
+                if let Some(cal) = resolve_plan_router_calibration(Some(w4m), gp)? {
                     Self::build_gpu_router_calibration(&g_tasks, gp.num_layers(), &cal)?
                 } else {
                     (None, None)
@@ -2791,7 +2976,7 @@ impl Qwen4GpuRunner {
 
         let vis_toks = crate::vision::VisionSpecialTokens::from_w4m(&w4m.header, &w4m.config_json);
         let top_k_slots = cfg.top_k;
-        let three_tier_plan = w4m.three_tier_plan.clone();
+        let three_tier_plan = Some(static_three_tier);
         let last_gdn_group_layers = cfg
             .layer_is_qsa
             .iter()
@@ -2882,6 +3067,7 @@ impl Qwen4GpuRunner {
             d_router_bias,
             d_router_temp,
             d_routed_scale,
+            router_stats: None,
             d_cvec_f16,
             d_cvec_deltas,
             arch7: crate::arch7_seka::Arch7RuntimeState::default(),
@@ -2983,6 +3169,9 @@ impl Qwen4GpuRunner {
             last_m:0,
             last_two_tokens: [-1, -1],
         };
+        if let Some(bundle) = pending_cvec_v2 {
+            runner.set_cvec_v2_bundle(Some(&bundle))?;
+        }
         if initial_game {
             runner.set_game(true)?;
         } else {
@@ -3220,42 +3409,81 @@ impl Qwen4GpuRunner {
                 let game_avg_k = (game_trunk_count + trunk_layers / 2) / trunk_layers.max(1);
                 (g_aligned, daily_avg_k, game_avg_k, true)
             } else {
-                let max_trunk_k = ranked[..trunk_layers].iter().map(|r| r.len()).max().unwrap_or(0);
-                let trunk_fixed_bytes_for_k = |k: usize| -> usize {
-                    ranked[..trunk_layers]
-                        .iter()
-                        .map(|r| r.iter().take(k).map(|&(_, flen, _)| flen).sum::<usize>())
-                        .sum()
-                };
-                let fit_k = |budget: usize| -> usize {
-                    let mut lo = 0usize;
-                    let mut hi = max_trunk_k;
-                    while lo < hi {
-                        let mid = (lo + hi + 1) / 2;
-                        if trunk_fixed_bytes_for_k(mid) <= budget {
-                            lo = mid;
-                        } else {
-                            hi = mid - 1;
+                // Unified 3-Tier ProMoE placement:
+                // 1. Protect edge layers (L0..L3, L34..L39 in 40L trunk) with 2x priority boost;
+                // 2. Guarantee a minimum per-layer hot floor before filling remaining VRAM globally
+                //    by layer_weighted_mass so no layer is starved;
+                // 3. Strictly align game_hot_bytes to VMM_CHUNK_BYTES (2 MiB) so Daily<->Game
+                //    switches and WDDM trims never straddle a Tier-0 expert slab.
+                let mut mass_by_layer = vec![vec![0.0f32; n]; trunk_layers];
+                for l in 0..trunk_layers {
+                    for &(id, score) in &plan.layer_weighted_mass[l] {
+                        if (id as usize) < n {
+                            mass_by_layer[l][id as usize] = score;
                         }
                     }
-                    lo
-                };
-                let daily_hot_per_layer = fit_k(trunk_daily_budget);
-                let game_hot_per_layer = fit_k(game_budget_bytes).min(daily_hot_per_layer);
+                }
+                let game_budget_aligned =
+                    (game_budget_bytes.min(trunk_daily_budget) / VMM_CHUNK_BYTES) * VMM_CHUNK_BYTES;
+                let mut placed_game = vec![vec![false; n]; trunk_layers];
+                let mut game_trunk_count = 0usize;
 
-                // Tier 0: Game + Daily resident trunk hot core
+                // Phase 1: Minimum per-layer floor (edge layers first, then inner layers) up to top_k.
+                let floor_k = (file.header.top_k as usize).max(1);
+                let mut layer_order: Vec<usize> = (0..trunk_layers).collect();
+                layer_order.sort_by(|&a, &b| {
+                    edge_layer_priority_weight(b, trunk_layers)
+                        .total_cmp(&edge_layer_priority_weight(a, trunk_layers))
+                        .then_with(|| a.cmp(&b))
+                });
+                for &l in &layer_order {
+                    for &(e, flen, mlen) in ranked[l].iter().take(floor_k) {
+                        if vram_cursor.saturating_add(flen) <= game_budget_aligned {
+                            offsets[l][e] = Some(vram_cursor);
+                            vram_cursor += flen;
+                            mirror_offsets[l][e] = Some(mir_cursor);
+                            mir_cursor += mlen;
+                            placed_game[l][e] = true;
+                            game_trunk_count += 1;
+                        }
+                    }
+                }
+
+                // Phase 2: Global cross-layer ranking by edge-protected weighted mass for all remaining experts.
+                let mut global_cands: Vec<(f32, usize, usize, usize, usize)> = Vec::new();
                 for l in 0..trunk_layers {
-                    for &(e, flen, mlen) in ranked[l].iter().take(game_hot_per_layer) {
+                    let lw = edge_layer_priority_weight(l, trunk_layers);
+                    for &(e, flen, mlen) in &ranked[l] {
+                        if !placed_game[l][e] {
+                            global_cands.push((mass_by_layer[l][e] * lw, l, e, flen, mlen));
+                        }
+                    }
+                }
+                global_cands.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                let mut tier1_cands: Vec<(usize, usize, usize, usize)> = Vec::new();
+                for (_, l, e, flen, mlen) in global_cands {
+                    if vram_cursor.saturating_add(flen) <= game_budget_aligned {
                         offsets[l][e] = Some(vram_cursor);
                         vram_cursor += flen;
                         mirror_offsets[l][e] = Some(mir_cursor);
                         mir_cursor += mlen;
+                        placed_game[l][e] = true;
+                        game_trunk_count += 1;
+                    } else {
+                        tier1_cands.push((l, e, flen, mlen));
                     }
                 }
-                let game_hot_bytes = vram_cursor;
+
+                let game_hot_bytes = crate::vmm::align_up_chunk(vram_cursor, VMM_CHUNK_BYTES)
+                    .min(game_budget_aligned.max(crate::vmm::align_up_chunk(vram_cursor, VMM_CHUNK_BYTES)));
+                vram_cursor = game_hot_bytes;
 
                 // Place reserved blk.40 MTP experts immediately after Tier 0 so closed-loop Daily
-                // tail trim only drops Tier 1 trunk experts and never wipes out MTP.
+                // tail trim only drops lowest-priority Tier 1 trunk experts and never wipes out MTP.
                 place_mtp_slice(
                     0,
                     Some(mtp_reserve_k),
@@ -3265,17 +3493,20 @@ impl Qwen4GpuRunner {
                     &mut mir_cursor,
                 );
 
-                // Tier 1: Daily-only trunk warm core
-                for l in 0..trunk_layers {
-                    for &(e, flen, mlen) in ranked[l].iter().take(daily_hot_per_layer).skip(game_hot_per_layer) {
-                        if vram_cursor.saturating_add(flen) <= daily_budget_bytes {
-                            offsets[l][e] = Some(vram_cursor);
-                            vram_cursor += flen;
-                            mirror_offsets[l][e] = Some(mir_cursor);
-                            mir_cursor += mlen;
-                        }
+                // Tier 1: Daily-only trunk warm core in descending priority order so any 2 MiB
+                // tail trim evicts only the lowest-priority experts to Tier-2 Pinned RAM.
+                let mut daily_trunk_count = game_trunk_count;
+                for (l, e, flen, mlen) in tier1_cands {
+                    if vram_cursor.saturating_add(flen) <= daily_budget_bytes {
+                        offsets[l][e] = Some(vram_cursor);
+                        vram_cursor += flen;
+                        mirror_offsets[l][e] = Some(mir_cursor);
+                        mir_cursor += mlen;
+                        daily_trunk_count += 1;
                     }
                 }
+                let daily_hot_per_layer = (daily_trunk_count + trunk_layers / 2) / trunk_layers.max(1);
+                let game_hot_per_layer = (game_trunk_count + trunk_layers / 2) / trunk_layers.max(1);
                 (game_hot_bytes, daily_hot_per_layer, game_hot_per_layer, false)
             };
 
@@ -3877,18 +4108,24 @@ impl Qwen4GpuRunner {
         let free_no_exp = free_now.saturating_add(reclaim);
         let daily_budget = daily_residency(free_now, reclaim,
             crate::vram_guard::query_dxgi_video_memory_info());
-        let game_lru_bytes: usize = self.strides[..self.cfg.num_layers]
+        let static_three_tier = resolve_static_three_tier_plan(file, plan)?;
+        let use_promoe_game = game_plan.is_none();
+        let game_lru_bytes: usize = if use_promoe_game {
+            0
+        } else {
+            self.strides[..self.cfg.num_layers]
+                .iter()
+                .map(|&s| (s as usize) * self.game_lru_slots)
+                .sum()
+        };
+        let has_three_tier_offload = static_three_tier
+            .pinned_ram_offload_masks
             .iter()
-            .map(|&s| (s as usize) * self.game_lru_slots)
-            .sum();
-        let has_three_tier_offload = file
-            .three_tier_plan
-            .as_ref()
-            .is_some_and(|p| p.pinned_ram_offload_masks.iter().any(|m| *m != [0u64; 4]));
+            .any(|m| *m != [0u64; 4]);
         let promoe_bytes = promoe_staging_budget_bytes(
             self.cfg.top_k,
             &self.strides[..self.cfg.num_layers],
-            has_three_tier_offload || game_plan.is_none(),
+            has_three_tier_offload || use_promoe_game,
         );
         let game_init_kv_bytes = crate::vmm::align_up_chunk(
             self.cfg.max_seq_len.min(GAME_INITIAL_KV_TOKENS) * self.row_bytes,
@@ -3904,7 +4141,7 @@ impl Qwen4GpuRunner {
             .saturating_sub(game_min_free);
         let mut layout = Self::expert_layout_tiered(file, plan, game_plan, daily_budget, game_budget)?;
         let (daily_temp, daily_scale) =
-            if let Some(cal) = crate::w4m::RouterCalibrationTable::from_w4m_for_plan(file, plan)? {
+            if let Some(cal) = resolve_plan_router_calibration(Some(file), plan)? {
                 Self::build_gpu_router_calibration(&tasks, plan.num_layers(), &cal)?
             } else {
                 (None, None)
@@ -3913,7 +4150,7 @@ impl Qwen4GpuRunner {
             let gp = game_plan.expect("game_nested_active implies game_plan is Some");
             let (gt, gm, gb) = Self::build_gpu_task_tables(gp, self.cfg.num_experts)?;
             let (gtemp, gscale) =
-                if let Some(cal) = crate::w4m::RouterCalibrationTable::from_w4m_for_plan(file, gp)? {
+                if let Some(cal) = resolve_plan_router_calibration(Some(file), gp)? {
                     Self::build_gpu_router_calibration(&gt, gp.num_layers(), &cal)?
                 } else {
                     (None, None)
@@ -4066,9 +4303,7 @@ impl Qwen4GpuRunner {
             for (b, o) in self.blocks.iter_mut().chain(&mut self.mtp_block).zip(layout.offsets.iter_mut()) {
                 old_block_offsets.push(std::mem::replace(&mut b.moe.offsets, std::mem::take(o)));
             }
-            let finalize_res = self
-                .refresh_tables()
-                .and_then(|_| if was_game && !new_nested_resident { self.bind_game_cache() } else { Ok(()) });
+            let finalize_res = self.refresh_tables();
             if let Err(err) = finalize_res {
                 self.game_cache = None;
                 self.promoe_offload = None;
@@ -4093,7 +4328,7 @@ impl Qwen4GpuRunner {
             }
         }
         self.poisoned = None;
-        self.three_tier_plan = file.three_tier_plan.clone();
+        self.three_tier_plan = Some(static_three_tier);
         self.game_nested_plan_active = next_nested;
         self.game_nested_resident = new_nested_resident;
         if new_nested_resident {
@@ -4118,12 +4353,15 @@ impl Qwen4GpuRunner {
             self.d_routed_scale = daily_scale;
             self.inactive_task_tables = new_inactive_tables;
         }
-        if !self.game {
-            self.sync_runtime_three_tier_and_promoe()?;
-        } else if self.game_nested_resident {
+        if self.game_nested_resident {
             self.promoe_offload = None;
             self.runtime_three_tier_plan = None;
             self.promoe_planner.clear_banks();
+        } else {
+            self.sync_runtime_three_tier_and_promoe()?;
+            if self.game && !self.has_active_promoe_overlap() && !self.all_union_resident_vram() {
+                self.bind_game_cache()?;
+            }
         }
         self.adapters = adapters;
         self.lora_ranks = ranks;
@@ -4131,6 +4369,7 @@ impl Qwen4GpuRunner {
     }
 
     /// Atomically reload or clear the `.w4cv` emotion control vector table (`L12..=L28`).
+    /// Supports both `.w4cv` v1 (linear) and v2 (angular tangent-space + GCAD).
     /// Validates `base_model_blake3`, layer range, and `hidden_size` BEFORE mutating GPU state,
     /// then invalidates all cached CUDA graphs so no graph holds a stale `d_cvec_f16` pointer.
     pub fn switch_language_assets(
@@ -4138,14 +4377,24 @@ impl Qwen4GpuRunner {
         paths: &[&Path], cvec_path: Option<&Path>,
     ) -> Result<()> {
         anyhow::ensure!(file.header.header_blake3 == self.base_digest, "W4M digest mismatch");
-        let next_cvec = cvec_path.map(|path| {
-            let (_, data) = read_w4cv(path, Some((self.cfg.hidden_size, self.base_digest)))?;
-            DeviceBuffer::from_slice(&data)
-        }).transpose()?;
+        let next_cvec = cvec_path
+            .map(|path| read_w4cv_auto(path, Some((self.cfg.hidden_size, self.base_digest))))
+            .transpose()?;
         // switch_plan invalidates all graph instances and synchronizes the stream.
         self.switch_plan_with_game_plan(file, daily, game, paths)?;
-        self.d_cvec_f16 = next_cvec;
-        self.arch7.cvec_v2 = None;
+        match next_cvec {
+            Some(LoadedCvecAsset::V1(data)) => {
+                self.d_cvec_f16 = Some(DeviceBuffer::from_slice(&data)?);
+                self.arch7.cvec_v2 = None;
+            }
+            Some(LoadedCvecAsset::V2(bundle)) => {
+                self.set_cvec_v2_bundle(Some(&bundle))?;
+            }
+            None => {
+                self.d_cvec_f16 = None;
+                self.arch7.cvec_v2 = None;
+            }
+        }
         self.arch7.l1_prefix_pin = crate::arch7_seka::L1PrefixPinConfig::disabled();
         self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
         self.aux_prefix_cache.clear();
@@ -4297,10 +4546,15 @@ impl Qwen4GpuRunner {
                     .saturating_add(cur_exp)
                     .saturating_add(cur_kv)
                     .saturating_sub(game_kv_bytes);
-                let lru_bytes: usize = self.strides[..self.cfg.num_layers]
-                    .iter()
-                    .map(|&s| (s as usize) * self.game_lru_slots)
-                    .sum();
+                let use_promoe = self.three_tier_plan.is_some();
+                let lru_bytes: usize = if use_promoe {
+                    0
+                } else {
+                    self.strides[..self.cfg.num_layers]
+                        .iter()
+                        .map(|&s| (s as usize) * self.game_lru_slots)
+                        .sum()
+                };
                 let promoe_bytes = promoe_staging_budget_bytes(
                     self.cfg.top_k,
                     &self.strides[..self.cfg.num_layers],
@@ -4312,22 +4566,22 @@ impl Qwen4GpuRunner {
                 let max_keep = free_if_zero_exp.saturating_sub(min_free);
                 let mut target_hot = max_keep.min(self.game_hot_bytes).min(cur_exp) / exp_gran * exp_gran;
 
-                // A contiguous nested allocation can only be retired at a tier
-                // boundary. Its complete mirror remains accessible to the feeder.
+                // Keep chunks independently trimmable: trim gracefully by exact 2 MiB chunks
+                // on small WDDM dips instead of collapsing expert_pool.mapped_bytes() to 0.
                 if !self.memory.expert_pool.independently_trimmable() && target_hot < self.game_hot_bytes {
                     target_hot = 0;
                 }
                 self.memory.transition_daily_to_game_kv_only(
                     target_hot, game_kv_bytes, self.seq_pos, cap, self.row_bytes,
                 )?;
-                // Closed-loop WDDM guard: ensure free VRAM leaves headroom for Game LRU + ProMoE staging + live game reserve.
-                let min_free_before_lru = game_min_free_bytes(total_vram).saturating_add(extra_game_bytes);
+                // Closed-loop WDDM guard: ensure free VRAM leaves headroom for ProMoE staging + live game reserve.
+                let min_free_before_offload = game_min_free_bytes(total_vram).saturating_add(extra_game_bytes);
                 for _ in 0..3 {
                     let (free_chk, _total_chk) = VmmPool::query_vram_info()?;
-                    if free_chk >= min_free_before_lru || target_hot == 0 {
+                    if free_chk >= min_free_before_offload || target_hot == 0 {
                         break;
                     }
-                    let deficit = min_free_before_lru - free_chk;
+                    let deficit = min_free_before_offload - free_chk;
                     let trim = ((deficit + exp_gran - 1) / exp_gran) * exp_gran;
                     target_hot = if self.memory.expert_pool.independently_trimmable() {
                         target_hot.saturating_sub(trim)
@@ -4346,9 +4600,14 @@ impl Qwen4GpuRunner {
                 // Game Mode disables MTP: free ~62 MiB Ping-Pong shadow buffers so games get every MiB!
                 self.release_snap_buffers();
                 self.refresh_tables()?;
-                if let Err(err) = self.bind_game_cache() {
-                    self.set_game(false)?;
-                    return Err(err);
+                self.sync_runtime_three_tier_and_promoe()?;
+                // Eliminate the ~240-320 MiB double VRAM tax: only allocate legacy GameCache LRU
+                // + DmaFeeder when ProMoE clean offload is unavailable and cold experts exist.
+                if !self.has_active_promoe_overlap() && !self.all_union_resident_vram() {
+                    if let Err(err) = self.bind_game_cache() {
+                        self.set_game(false)?;
+                        return Err(err);
+                    }
                 }
             }
         } else {
@@ -4868,6 +5127,66 @@ impl Qwen4GpuRunner {
         self.d_router_bias.as_ref().map_or(0, |b| b.len() * std::mem::size_of::<u16>())
     }
 
+    pub fn has_router_calibration(&self) -> bool {
+        self.d_router_temp.is_some() || self.d_routed_scale.is_some()
+    }
+
+    /// Enable or disable lightweight opt-in per-layer `[num_experts]` router statistics
+    /// recording (prefill vs decode softmax mass and top-k hit counts across all MoE layers).
+    /// Zero runtime overhead when disabled.
+    pub fn set_router_stats_enabled(&mut self, enabled: bool) {
+        if enabled {
+            let total_layers = self.cfg.num_layers + usize::from(self.mtp_block.is_some());
+            self.router_stats = Some(crate::w4m::RouterStatsAccumulator::new(
+                total_layers,
+                self.cfg.num_experts,
+            ));
+        } else {
+            self.router_stats = None;
+        }
+    }
+
+    pub fn reset_router_stats(&mut self) {
+        if let Some(ref mut stats) = self.router_stats {
+            stats.reset();
+        }
+    }
+
+    /// Return the accumulated router statistics since the last reset/take and reset counters
+    /// in place while keeping recording armed. Returns `None` if recording is disabled.
+    pub fn take_router_stats(&mut self) -> Option<crate::w4m::RouterStatsAccumulator> {
+        let stats = self.router_stats.as_mut()?;
+        let snap = stats.clone();
+        stats.reset();
+        Some(snap)
+    }
+
+    fn record_router_stats_raw(
+        &mut self,
+        layer: usize,
+        m_tokens: usize,
+        phase: crate::w4m::RouterStatsPhase,
+        logits_ptr: *const f32,
+        ids_ptr: *const i32,
+    ) -> Result<()> {
+        let Some(ref mut stats) = self.router_stats else {
+            return Ok(());
+        };
+        record_router_stats_into(
+            stats,
+            &self.stream,
+            GpuRouterRead {
+                layer,
+                m_tokens,
+                num_experts: self.cfg.num_experts,
+                top_k: self.cfg.top_k,
+                phase,
+                logits_ptr,
+                ids_ptr,
+            },
+        )
+    }
+
     pub fn vram_telemetry(&self) -> Result<RunnerVramTelemetry> {
         let (free, total) = VmmPool::query_vram_info()?;
         let hot_limit = self.active_hot_bytes;
@@ -5000,6 +5319,12 @@ impl Qwen4GpuRunner {
             }
         }
         let (tasks, masks, bias) = Self::build_gpu_task_tables(plan, n)?;
+        let (d_temp, d_scale) =
+            if let Some(cal) = resolve_plan_router_calibration(None, plan)? {
+                Self::build_gpu_router_calibration(&tasks, plan.num_layers(), &cal)?
+            } else {
+                (None, None)
+            };
         self.stream.sync()?;
         self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
         self.release_branch_pages()?;
@@ -5011,8 +5336,8 @@ impl Qwen4GpuRunner {
         self.task_index_map = tasks;
         self.d_task_masks = masks;
         self.d_router_bias = bias;
-        self.d_router_temp = None;
-        self.d_routed_scale = None;
+        self.d_router_temp = d_temp;
+        self.d_routed_scale = d_scale;
         Ok(())
     }
 
@@ -5070,6 +5395,7 @@ impl Qwen4GpuRunner {
             task_bitmasks,
             task_router_bias: HashMap::new(),
             layer_weighted_mass: layer_mass,
+            router_calibration: crate::w4m::RouterCalibrationTable::default(),
         })
     }
 
@@ -6603,6 +6929,15 @@ impl Qwen4GpuRunner {
         let inter = self.cfg.moe_intermediate as i32;
         let stride = self.strides[l] as usize;
         self.stream.sync()?;
+        if self.router_stats.is_some() {
+            self.record_router_stats_raw(
+                l,
+                1,
+                crate::w4m::RouterStatsPhase::Decode,
+                self.d_router_logits.as_ptr(),
+                self.d_router_ids.as_ptr(),
+            )?;
+        }
         let top_ids = self.d_router_ids.read_prefix(top_k)?;
         let sched = {
             let plan = self
@@ -6799,10 +7134,125 @@ impl Qwen4GpuRunner {
         self.enqueue_trunk_suffix(1, pending_combine, project_logits)
     }
 
-    fn enqueue_trunk_forward(&self, m: i32, project_logits: bool) -> Result<()> {
+    fn enqueue_layer_moe(&self, l: usize, m: i32, use_m2_union_moe: bool) -> Result<()> {
         let c = &self.cfg;
         let d = c.hidden_size as i32;
         let inter = c.moe_intermediate as i32;
+        let blk = &self.blocks[l];
+        let slabs = self.resolve_expert_routes(l, &blk.moe, m)?;
+        let sh_lora = self.shared_expert_lora_projections(&blk.moe);
+        let (sg_p, sg_q6, su_p, su_q6, sd_p, sd_q6, sh_inp_p) = if sh_lora.is_some() {
+            (std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null())
+        } else {
+            let (gp, gq) = blk.moe.sh_gate_w.matrix.raw_ptr_and_q6();
+            let (up, uq) = blk.moe.sh_up_w.matrix.raw_ptr_and_q6();
+            let (dp, dq) = blk.moe.sh_down_w.matrix.raw_ptr_and_q6();
+            (gp, gq, up, uq, dp, dq, blk.moe.sh_gate_inp.as_ptr())
+        };
+        if use_m2_union_moe {
+            check_rt(
+                unsafe {
+                    qwen4_fixed_moe_fused_m2_union_ws(
+                        self.d_mixed.as_ptr(),
+                        self.d_router_ids.as_ptr(),
+                        self.d_router_w.as_ptr(),
+                        slabs,
+                        sg_p, sg_q6,
+                        su_p, su_q6,
+                        sd_p, sd_q6,
+                        sh_inp_p,
+                        self.d_block_out.as_ptr() as *mut f32,
+                        self.moe_ws(),
+                        d,
+                        inter,
+                        c.top_k as i32,
+                        self.stream.raw(),
+                    )
+                },
+                "fixed_moe_m2_union",
+            )?;
+        } else {
+            check_rt(
+                unsafe {
+                    qwen4_any_codec_moe_fused_ws(
+                        self.d_mixed.as_ptr(),
+                        self.d_router_ids.as_ptr(),
+                        self.d_router_w.as_ptr(),
+                        slabs,
+                        self.codebooks_lut.as_ptr(),
+                        sg_p, sg_q6,
+                        su_p, su_q6,
+                        sd_p, sd_q6,
+                        sh_inp_p,
+                        self.d_block_out.as_ptr() as *mut f32,
+                        self.moe_ws(),
+                        l as i32,
+                        m,
+                        d,
+                        inter,
+                        c.top_k as i32,
+                        self.stream.raw(),
+                    )
+                },
+                "any_codec_moe_fused",
+            )?;
+        }
+        if let Some((sh_g, sh_u, sh_d)) = sh_lora {
+            check_rt(
+                unsafe {
+                    qwen4_shared_expert_proj_add_ws(
+                        self.d_mixed.as_ptr(),
+                        sh_g, sh_u, sh_d,
+                        blk.moe.sh_gate_inp.as_ptr(),
+                        self.d_sh_gate.as_ptr() as *mut f32,
+                        self.d_sh_up.as_ptr() as *mut f32,
+                        self.d_sh_down.as_ptr() as *mut f32,
+                        self.d_sh_scale.as_ptr() as *mut f32,
+                        self.d_block_out.as_ptr() as *mut f32,
+                        self.d_step_params.as_ptr(),
+                        m, d, inter,
+                        self.stream.raw(),
+                    )
+                },
+                "shared_expert_lora",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_trunk_forward_eager_with_router_stats(
+        &mut self,
+        m: i32,
+        project_logits: bool,
+    ) -> Result<()> {
+        self.enqueue_trunk_prefix(m)?;
+        let mut pending_combine: Option<*const f32> = None;
+        let use_m2_snap = m == 2
+            && !self.game
+            && self.d_snap_allocated
+            && !self.branching
+            && !self.isolated
+            && self.cfg.gdn_d == 128;
+        let use_m2_union_moe = m == 2 && self.all_union_resident_vram();
+        let depth = self.blocks.len();
+        for l in 0..depth {
+            self.enqueue_layer_pre_moe(l, m, use_m2_snap, &mut pending_combine)?;
+            self.record_router_stats_raw(
+                l,
+                m as usize,
+                crate::w4m::RouterStatsPhase::Decode,
+                self.d_router_logits.as_ptr(),
+                self.d_router_ids.as_ptr(),
+            )?;
+            self.enqueue_layer_moe(l, m, use_m2_union_moe)?;
+            self.enqueue_cvec_v2_angular_steer(l, self.d_block_out.as_ptr() as *mut f32, m)?;
+            pending_combine = Some(self.layer_steer_ptr(l));
+        }
+        self.enqueue_trunk_suffix(m, pending_combine, project_logits)
+    }
+
+    fn enqueue_trunk_forward(&self, m: i32, project_logits: bool) -> Result<()> {
+        let c = &self.cfg;
         self.enqueue_trunk_prefix(m)?;
         let mut pending_combine: Option<*const f32> = None;
         let use_m2_snap = m == 2
@@ -6813,87 +7263,9 @@ impl Qwen4GpuRunner {
             && c.gdn_d == 128;
         let use_m2_union_moe = m == 2 && self.all_union_resident_vram();
 
-        for (l, blk) in self.blocks.iter().enumerate() {
+        for l in 0..self.blocks.len() {
             self.enqueue_layer_pre_moe(l, m, use_m2_snap, &mut pending_combine)?;
-
-            let slabs = self.resolve_expert_routes(l, &blk.moe, m)?;
-            let sh_lora = self.shared_expert_lora_projections(&blk.moe);
-            let (sg_p, sg_q6, su_p, su_q6, sd_p, sd_q6, sh_inp_p) = if sh_lora.is_some() {
-                (std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null())
-            } else {
-                let (gp, gq) = blk.moe.sh_gate_w.matrix.raw_ptr_and_q6();
-                let (up, uq) = blk.moe.sh_up_w.matrix.raw_ptr_and_q6();
-                let (dp, dq) = blk.moe.sh_down_w.matrix.raw_ptr_and_q6();
-                (gp, gq, up, uq, dp, dq, blk.moe.sh_gate_inp.as_ptr())
-            };
-            if use_m2_union_moe {
-                check_rt(
-                    unsafe {
-                        qwen4_fixed_moe_fused_m2_union_ws(
-                            self.d_mixed.as_ptr(),
-                            self.d_router_ids.as_ptr(),
-                            self.d_router_w.as_ptr(),
-                            slabs,
-                            sg_p, sg_q6,
-                            su_p, su_q6,
-                            sd_p, sd_q6,
-                            sh_inp_p,
-                            self.d_block_out.as_ptr() as *mut f32,
-                            self.moe_ws(),
-                            d,
-                            inter,
-                            c.top_k as i32,
-                            self.stream.raw(),
-                        )
-                    },
-                    "fixed_moe_m2_union",
-                )?;
-            } else {
-                check_rt(
-                    unsafe {
-                        qwen4_any_codec_moe_fused_ws(
-                            self.d_mixed.as_ptr(),
-                            self.d_router_ids.as_ptr(),
-                            self.d_router_w.as_ptr(),
-                            slabs,
-                            self.codebooks_lut.as_ptr(),
-                            sg_p, sg_q6,
-                            su_p, su_q6,
-                            sd_p, sd_q6,
-                            sh_inp_p,
-                            self.d_block_out.as_ptr() as *mut f32,
-                            self.moe_ws(),
-                            l as i32,
-                            m,
-                            d,
-                            inter,
-                            c.top_k as i32,
-                            self.stream.raw(),
-                        )
-                    },
-                    "any_codec_moe_fused",
-                )?;
-            }
-            if let Some((sh_g, sh_u, sh_d)) = sh_lora {
-                check_rt(
-                    unsafe {
-                        qwen4_shared_expert_proj_add_ws(
-                            self.d_mixed.as_ptr(),
-                            sh_g, sh_u, sh_d,
-                            blk.moe.sh_gate_inp.as_ptr(),
-                            self.d_sh_gate.as_ptr() as *mut f32,
-                            self.d_sh_up.as_ptr() as *mut f32,
-                            self.d_sh_down.as_ptr() as *mut f32,
-                            self.d_sh_scale.as_ptr() as *mut f32,
-                            self.d_block_out.as_ptr() as *mut f32,
-                            self.d_step_params.as_ptr(),
-                            m, d, inter,
-                            self.stream.raw(),
-                        )
-                    },
-                    "shared_expert_lora",
-                )?;
-            }
+            self.enqueue_layer_moe(l, m, use_m2_union_moe)?;
             self.enqueue_cvec_v2_angular_steer(l, self.d_block_out.as_ptr() as *mut f32, m)?;
             pending_combine = Some(self.layer_steer_ptr(l));
         }
@@ -7770,7 +8142,7 @@ impl Qwen4GpuRunner {
                         latb_confidence_margin: latb_margin,
                         latb_soft_penalty: latb_pen,
                         temperature: cfg.temperature,
-                        min_p: ext.min_p,
+                        min_p: if ext.min_p > 0.0 { ext.min_p } else { cfg.min_p },
                         top_p: cfg.top_p,
                         edt_min_temp: edt_min,
                         edt_max_temp: edt_max,
@@ -7901,15 +8273,56 @@ impl Qwen4GpuRunner {
             }
         }
         // q and p write result[0] at distinct times. The bonus writes result[1].
-        check_rt(unsafe {
-            crate::cuda_ffi::qwen4_sample_token_f32(
-                logits, self.cfg.vocab_size as i32, mask, history_mask,
-                cfg.presence_penalty, cfg.repeat_penalty, self.d_dry_ids.as_ptr(),
-                self.d_dry_vals.as_ptr(), if dry { self.dry_count as i32 } else { 0 }, cfg.temperature, cfg.top_k as i32,
-                cfg.top_p, u, self.d_sample_id.as_mut_ptr().add(slot.saturating_sub(1)),
-                self.d_sample_scratch.as_mut_ptr().add(slot * SAMPLE_WORDS), self.stream.raw(),
+        // When min_p > 0.0 on stochastic sampling, dispatch through qwen4_sample_token_f32_enhanced
+        // which populates the exact same SAMPLE_WORDS sparse support layout for qwen4_mtp_decide.
+        if cfg.min_p > 0.0 && cfg.temperature > 0.0 && cfg.top_k != 1 {
+            check_rt(
+                unsafe {
+                    crate::cuda_ffi::qwen4_sample_token_f32_enhanced(
+                        crate::cuda_ffi::Qwen4EnhancedSampleIo {
+                            logits,
+                            allowed_mask: mask,
+                            history_mask,
+                            latb_foreign_mask: null(),
+                            dry_ids: self.d_dry_ids.as_ptr(),
+                            dry_vals: self.d_dry_vals.as_ptr(),
+                            out_id: self.d_sample_id.as_mut_ptr().add(slot.saturating_sub(1)),
+                            scratch_u32: self.d_sample_scratch.as_mut_ptr().add(slot * SAMPLE_WORDS),
+                        },
+                        crate::cuda_ffi::Qwen4EnhancedSampleParams {
+                            vocab: self.cfg.vocab_size as i32,
+                            dry_count: if dry { self.dry_count as i32 } else { 0 },
+                            top_k: cfg.top_k as i32,
+                            edt_enabled: 0,
+                            presence_penalty: cfg.presence_penalty,
+                            repeat_penalty: cfg.repeat_penalty,
+                            latb_confidence_margin: 0.0,
+                            latb_soft_penalty: 0.0,
+                            temperature: cfg.temperature,
+                            min_p: cfg.min_p,
+                            top_p: cfg.top_p,
+                            edt_min_temp: 0.0,
+                            edt_max_temp: 0.0,
+                            edt_low_entropy: 0.0,
+                            edt_high_entropy: 0.0,
+                            rand_u: u,
+                        },
+                        self.stream.raw(),
+                    )
+                },
+                "qwen4_sample_token_f32_enhanced(min_p)",
             )
-        }, "qwen4_sample_token_f32")
+        } else {
+            check_rt(unsafe {
+                crate::cuda_ffi::qwen4_sample_token_f32(
+                    logits, self.cfg.vocab_size as i32, mask, history_mask,
+                    cfg.presence_penalty, cfg.repeat_penalty, self.d_dry_ids.as_ptr(),
+                    self.d_dry_vals.as_ptr(), if dry { self.dry_count as i32 } else { 0 }, cfg.temperature, cfg.top_k as i32,
+                    cfg.top_p, u, self.d_sample_id.as_mut_ptr().add(slot.saturating_sub(1)),
+                    self.d_sample_scratch.as_mut_ptr().add(slot * SAMPLE_WORDS), self.stream.raw(),
+                )
+            }, "qwen4_sample_token_f32")
+        }
     }
 
     /// Read ONLY the last row of logits (`vocab` FP32 values) to CPU (only for Golden / explicit inspection).
@@ -8029,10 +8442,14 @@ impl Qwen4GpuRunner {
         )
     }
 
+    fn has_game_offload(&self) -> bool {
+        self.game_cache.is_some() || (self.game && self.promoe_offload.is_some())
+    }
+
     fn lend_game_pages(&mut self, bytes: usize) -> Result<()> {
         // Bulk prefill reads the complete mirror directly. The decode graph
-        // and feeder do not use its static hot pages until the next step.
-        if self.game_cache.is_none() || self.active_hot_bytes == 0 { return Ok(()); }
+        // and offload engine do not use static hot pages until the next step.
+        if !self.has_game_offload() || self.active_hot_bytes == 0 { return Ok(()); }
         let (free, total) = VmmPool::query_vram_info()?;
         let gran = self.memory.expert_pool.granularity();
         let deficit = game_min_free_bytes(total).saturating_add(bytes).saturating_sub(free);
@@ -8083,7 +8500,7 @@ impl Qwen4GpuRunner {
         let result = self.prefill_with_workspace(
             &mut workspace, tokens, task, steer, cv, lora, read, None, cancel,
         );
-        if self.game_cache.is_some() && tokens.len() > 3 {
+        if self.has_game_offload() && tokens.len() > 3 {
             // The graph retains static addresses. Restore even on cancellation
             // and refuse further launches after any failed mapping or upload.
             drop(workspace);
@@ -8226,7 +8643,7 @@ impl Qwen4GpuRunner {
         let max_k = hc_dim.max(qd).max(gdn_v_dim).max(d).max(inter);
         // A flexible Daily tier can shrink after the workspace is charged.
         // Size the decode scratch for every reachable non-core expert.
-        let fixed_limit = if self.game_cache.is_some() {
+        let fixed_limit = if self.has_game_offload() {
             0
         } else if !self.game && self.memory.expert_pool.independently_trimmable() {
             self.active_hot_bytes.min(self.game_hot_bytes)
@@ -9034,6 +9451,21 @@ impl Qwen4GpuRunner {
                 }
 
                 if let Some(t) = t0_rtr { let _ = self.stream.sync(); pf_rtr_ms += t.elapsed().as_secs_f64() * 1000.0; }
+                if let Some(ref mut stats) = self.router_stats {
+                    record_router_stats_into(
+                        stats,
+                        &self.stream,
+                        GpuRouterRead {
+                            layer: l,
+                            m_tokens: m,
+                            num_experts: c.num_experts,
+                            top_k: c.top_k,
+                            phase: crate::w4m::RouterStatsPhase::Prefill,
+                            logits_ptr: d_router_logits.as_ptr(),
+                            ids_ptr: d_router_ids.as_ptr(),
+                        },
+                    )?;
+                }
                 let t0_moe = if prof_pf { Some(std::time::Instant::now()) } else { None };
                 let sh_lora = self.shared_expert_lora_projections(&blk.moe).map(|_| (
                     self.prefill_projection(&blk.moe.sh_gate_w, lora_scales),
@@ -9372,6 +9804,70 @@ impl Qwen4GpuRunner {
                                 )?;
                             }
                             mtp_rows_written = m_mtp;
+                            if self.router_stats.is_some() {
+                                let (mwd_p, mwd_q6) = mb.mlp_hc.w_down.raw_ptr_and_q6();
+                                let (mwu_p, mwu_q6) = mb.mlp_hc.w_up.raw_ptr_and_q6();
+                                check_rt(
+                                    unsafe {
+                                        qwen4_hc_combine_and_pre_mix_q6k_q8_ws(
+                                            d_ple_tmp.as_ptr() as *mut f32,
+                                            d_block_out.as_ptr(),
+                                            d_inject.as_ptr(),
+                                            std::ptr::null(),
+                                            self.d_step_params.as_ptr().cast(),
+                                            mb.mlp_hc.hc_norm.as_ptr(),
+                                            mwd_p, mwd_q6,
+                                            mwu_p, mwu_q6,
+                                            mb.mlp_hc.w_inject_f16.as_ref().unwrap().as_ptr(),
+                                            d_mixed.as_ptr() as *mut f32,
+                                            d_inject.as_ptr() as *mut f32,
+                                            d_ws_hc_xn.as_ptr() as *mut f32,
+                                            d_pf_xn_q8.as_ptr() as *mut std::ffi::c_void,
+                                            d_ws_hc_lo.as_ptr() as *mut f32,
+                                            std::ptr::null_mut(),
+                                            m_mtp_i32, hc as i32, d as i32, lr as i32, c.eps,
+                                            self.stream.raw(),
+                                        )
+                                    },
+                                    "prefill mtp_mlp_hc_stats",
+                                )?;
+                                let bias_ptr = self.d_router_bias.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                                check_rt(
+                                    unsafe {
+                                        qwen4_router_step_top8_ws(
+                                            d_mixed.as_ptr(),
+                                            mb.moe.gate_w.as_ptr(),
+                                            self.d_task_masks.as_ptr(),
+                                            bias_ptr,
+                                            self.d_step_params.as_ptr(),
+                                            d_router_logits.as_ptr() as *mut f32,
+                                            d_router_done.as_ptr() as *mut i32,
+                                            c.num_layers as i32,
+                                            self.task_mask_layers() as i32,
+                                            d_router_ids.as_ptr() as *mut i32,
+                                            d_router_w.as_ptr() as *mut f32,
+                                            m_mtp_i32, d as i32, c.num_experts as i32, c.top_k as i32,
+                                            self.stream.raw(),
+                                        )
+                                    },
+                                    "prefill mtp_router_stats",
+                                )?;
+                                if let Some(ref mut stats) = self.router_stats {
+                                    record_router_stats_into(
+                                        stats,
+                                        &self.stream,
+                                        GpuRouterRead {
+                                            layer: c.num_layers,
+                                            m_tokens: m_mtp,
+                                            num_experts: c.num_experts,
+                                            top_k: c.top_k,
+                                            phase: crate::w4m::RouterStatsPhase::Prefill,
+                                            logits_ptr: d_router_logits.as_ptr(),
+                                            ids_ptr: d_router_ids.as_ptr(),
+                                        },
+                                    )?;
+                                }
+                            }
                         }
                     }
                     // Save this chunk's final residual so the NEXT chunk pairs boundary row seamlessly.
@@ -9608,6 +10104,31 @@ impl Qwen4GpuRunner {
             let completed = self.stream.sync();
             if let Err(err) = run.and(completed) {
                 self.poisoned = Some(format!("promoe forward stream failed: {err:#}"));
+                return Err(err);
+            }
+            self.publish_last_gdn_drift();
+        } else if self.router_stats.is_some() {
+            if self.promoe_offload.is_some() {
+                self.promoe_planner.clear_banks();
+            }
+            if let Some(c) = &self.game_cache {
+                c.feeder.check_running()?;
+                c.timed_out.zero_async(&self.stream)?;
+                c.feeder.set_active(true);
+            }
+            let run = self
+                .run_trunk_forward_eager_with_router_stats(m as i32, project_logits)
+                .and_then(|_| self.enqueue_gdn_drift_host_copy(m))
+                .and_then(|_| after_launch(self));
+            let completed = self.stream.sync();
+            let feeder = if let Some(c) = &self.game_cache {
+                c.feeder.set_active(false);
+                c.feeder.check_running()
+            } else {
+                Ok(())
+            };
+            if let Err(err) = run.and(completed).and(feeder) {
+                self.poisoned = Some(format!("eager router-stats forward failed: {err:#}"));
                 return Err(err);
             }
             self.publish_last_gdn_drift();
@@ -10732,6 +11253,16 @@ impl Qwen4GpuRunner {
                 self.graph_launch_count += 1;
                 self.mtp_pos += 2;
                 self.trigger_mtp_lookahead_prefetch()?;
+                if self.router_stats.is_some() {
+                    let mtp_layer = self.cfg.num_layers;
+                    self.record_router_stats_raw(
+                        mtp_layer,
+                        1,
+                        crate::w4m::RouterStatsPhase::Decode,
+                        self.d_router_logits.as_ptr(),
+                        self.d_router_ids.as_ptr(),
+                    )?;
+                }
                 return Ok(());
             }
             if self.mtp_history_valid {
@@ -10772,6 +11303,16 @@ impl Qwen4GpuRunner {
         self.graph_launch_count += 1;
         self.mtp_pos += 1;
         self.trigger_mtp_lookahead_prefetch()?;
+        if self.router_stats.is_some() {
+            let mtp_layer = self.cfg.num_layers;
+            self.record_router_stats_raw(
+                mtp_layer,
+                1,
+                crate::w4m::RouterStatsPhase::Decode,
+                self.d_router_logits.as_ptr(),
+                self.d_router_ids.as_ptr(),
+            )?;
+        }
         Ok(())
     }
 

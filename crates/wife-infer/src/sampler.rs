@@ -142,6 +142,7 @@ pub struct SamplingConfig {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    pub min_p: f32,
     pub seed: u64,
     pub dry_multiplier: f32,
     pub dry_base: f32,
@@ -156,6 +157,7 @@ impl Default for SamplingConfig {
             temperature: 0.7,
             top_k: 40,
             top_p: 0.9,
+            min_p: 0.0,
             seed: 42,
             dry_multiplier: 0.0,
             dry_base: 1.75,
@@ -172,6 +174,7 @@ impl SamplingConfig {
             temperature: 0.0,
             top_k: 1,
             top_p: 1.0,
+            min_p: 0.0,
             ..Self::default()
         }
     }
@@ -201,6 +204,9 @@ impl SamplingConfig {
         }
         if !self.top_p.is_finite() || self.top_p <= 0.0 || self.top_p > 1.0 {
             bail!("invalid top_p: {}", self.top_p);
+        }
+        if !self.min_p.is_finite() || !(0.0..=1.0).contains(&self.min_p) {
+            bail!("invalid min_p: {}", self.min_p);
         }
         Ok(())
     }
@@ -503,6 +509,7 @@ impl EnhancedSamplingConfig {
                 temperature: 0.75,
                 top_k: 40,
                 top_p: 0.92,
+                min_p: 0.05,
                 seed: 42,
                 dry_multiplier: 0.7,
                 dry_base: 1.75,
@@ -520,8 +527,10 @@ impl EnhancedSamplingConfig {
     }
 
     pub fn from_base(base: SamplingConfig) -> Self {
+        let min_p = base.min_p;
         Self {
             base,
+            min_p,
             ..Self::default()
         }
     }
@@ -795,8 +804,9 @@ pub fn distribution_from_logits_enhanced(
         *p /= sum_e;
     }
 
-    if ext.min_p > 0.0 {
-        apply_min_p(&mut probs, ext.min_p);
+    let eff_min_p = if ext.min_p > 0.0 { ext.min_p } else { cfg.min_p };
+    if eff_min_p > 0.0 {
+        apply_min_p(&mut probs, eff_min_p);
     }
 
     if cfg.top_p < 1.0 {

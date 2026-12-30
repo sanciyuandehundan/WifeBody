@@ -15,7 +15,9 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use wife_i18n::Lang;
+use wife_infer::w4m::RouterStatsDumpBuilder;
 use wife_mind::brain::{production_max_tokens, SamplingParams, TurnRequest};
+use wife_mind::protocol::{BeatMode, BodyLimits, SpeechContract, SpeechContractOptions};
 use wife_services::native;
 use wife_services::models_shelf::read_manifest;
 
@@ -31,6 +33,7 @@ struct CliArgs {
     use_schema_for_speech: bool,
     input: PathBuf,
     output: PathBuf,
+    dump_router_stats: Option<PathBuf>,
     seed: u64,
     think: bool,
 }
@@ -43,6 +46,10 @@ struct ProbeRow {
     language: String,
     #[serde(default)]
     group: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    beat_mode: Option<String>,
     prompt_messages: Vec<Value>,
     #[serde(default)]
     host_schema: Option<Value>,
@@ -63,6 +70,7 @@ fn print_usage() {
            --no-use-schema-for-speech disable FSM schema for speech/vision (A/B baseline)\n\
            --think                    (default: on; matches ContinuousMind speech/vision TurnRequest)\n\
            --no-think                 disable think flag on speech/vision requests\n\
+           --dump-router-stats <path> write aggregated per-layer [256] router stats JSON\n\
            --seed <u64>               (default: 20261224)"
     );
 }
@@ -103,6 +111,7 @@ fn parse_args() -> Result<CliArgs> {
     let mut mode = "daily".to_string();
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
+    let mut dump_router_stats: Option<PathBuf> = None;
     let mut use_schema_for_aux = true;
     let mut use_schema_for_speech = false;
     let mut think = true;
@@ -164,6 +173,9 @@ fn parse_args() -> Result<CliArgs> {
             "--no-think" => {
                 think = false;
             }
+            "--dump-router-stats" => {
+                dump_router_stats = Some(PathBuf::from(take_val(&mut args, inline_val, flag)?));
+            }
             "--seed" => {
                 let v = take_val(&mut args, inline_val, flag)?;
                 seed = v.parse().with_context(|| format!("invalid --seed: {v}"))?;
@@ -185,9 +197,69 @@ fn parse_args() -> Result<CliArgs> {
         use_schema_for_speech,
         input,
         output,
+        dump_router_stats,
         seed,
         think,
     })
+}
+
+fn infer_beat_mode(row: &ProbeRow) -> BeatMode {
+    if let Some(raw) = row.beat_mode.as_deref().map(str::trim) {
+        match raw.to_ascii_lowercase().as_str() {
+            "double" => return BeatMode::Double,
+            "continue" => return BeatMode::Continue,
+            "proactive" => return BeatMode::Proactive,
+            "silent" => return BeatMode::Silent,
+            "single" => return BeatMode::Single,
+            _ => {}
+        }
+    }
+    if let Some(order) = row
+        .speech_fsm_schema
+        .as_ref()
+        .and_then(|s| s.get("x-key-order"))
+        .and_then(Value::as_array)
+    {
+        let keys: Vec<&str> = order.iter().filter_map(Value::as_str).collect();
+        if keys.first().copied() == Some("voice") {
+            return BeatMode::Double;
+        }
+        if keys.first().copied() == Some("interpretation") {
+            return if keys.contains(&"voice") {
+                BeatMode::Proactive
+            } else {
+                BeatMode::Silent
+            };
+        }
+    }
+    BeatMode::Single
+}
+
+fn validate_dialogue_contract(row: &ProbeRow, raw_output: &str) -> std::result::Result<(), String> {
+    let allow_body = row
+        .speech_fsm_schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+        .map_or(true, |props| props.contains_key("body"));
+    let contract = SpeechContract::from_beat_mode(
+        infer_beat_mode(row),
+        SpeechContractOptions {
+            mobile: false,
+            allow_body,
+            body_limits: BodyLimits {
+                doll_carrier: true,
+                audio_intimate: true,
+                doll_height_restricted: false,
+                first_meeting: false,
+            },
+        },
+    );
+    contract.decode(raw_output).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+fn probe_seed(base_seed: u64, idx: usize) -> u64 {
+    base_seed.wrapping_add((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 fn is_subtitle_task(task_id: &str) -> bool {
@@ -254,6 +326,10 @@ fn main() -> Result<()> {
         args.mode == "game",
     )?;
     let load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
+    let mut router_stats_builder: Option<RouterStatsDumpBuilder> = None;
+    if args.dump_router_stats.is_some() {
+        kernel.set_router_stats_enabled(true);
+    }
     let telem_summary = match kernel.vram_telemetry() {
         Ok(Some(t)) => format!(
             "is_game_mode={} nested_game_resident={} vram_resident_experts={} router_bias_bytes={}",
@@ -266,7 +342,7 @@ fn main() -> Result<()> {
         Err(err) => format!("telemetry_err={err}"),
     };
     eprintln!(
-        "[wife-eval] loaded manifest={} her={} his={} mode={} load={:.0}ms probes={} use_schema_for_aux={} use_schema_for_speech={} seed={} {} (note: BrainClient SamplingParams currently uses internal kernel seed)",
+        "[wife-eval] loaded manifest={} her={} his={} mode={} load={:.0}ms probes={} use_schema_for_aux={} use_schema_for_speech={} seed={} dump_router_stats={} {}",
         args.manifest.display(),
         args.her_lang.code(),
         args.his_lang.code(),
@@ -276,6 +352,7 @@ fn main() -> Result<()> {
         args.use_schema_for_aux,
         args.use_schema_for_speech,
         args.seed,
+        args.dump_router_stats.is_some(),
         telem_summary,
     );
 
@@ -292,22 +369,28 @@ fn main() -> Result<()> {
             .with_context(|| format!("invalid prompt_messages on line {num} (id={})", row.id))?;
         let task_id = row.task_id.trim().to_string();
         let _ = &row.language;
+        let mut sampling = SamplingParams::for_task(&task_id);
+        sampling.seed = Some(probe_seed(args.seed, idx));
+        if args.dump_router_stats.is_some() {
+            kernel.reset_router_stats();
+        }
 
         let t0 = Instant::now();
         let mut raw_output = String::new();
+        let is_dialogue = is_speech_or_vision_task(&task_id);
         let result: std::result::Result<(), String> = if is_subtitle_task(&task_id) {
             let req = TurnRequest {
                 cloud_scope: None,
                 messages,
                 schema: if args.use_schema_for_aux {
-                    row.host_schema
+                    row.host_schema.clone()
                 } else {
                     None
                 },
                 max_tokens: production_max_tokens(&task_id),
                 think: false,
                 think_budget: None,
-                sampling: SamplingParams::for_task(&task_id),
+                sampling,
                 adapter: "subtitle".to_string(),
                 control_vectors: Vec::new(),
                 task_id: task_id.clone(),
@@ -318,19 +401,19 @@ fn main() -> Result<()> {
             kernel.subtitle_call(&req, &cancel).map(|s| {
                 raw_output = s;
             })
-        } else if is_speech_or_vision_task(&task_id) {
+        } else if is_dialogue {
             let req = TurnRequest {
                 cloud_scope: None,
                 messages,
                 schema: if args.use_schema_for_speech {
-                    row.speech_fsm_schema.or(row.host_schema)
+                    row.speech_fsm_schema.clone().or_else(|| row.host_schema.clone())
                 } else {
                     None
                 },
                 max_tokens: production_max_tokens(&task_id),
                 think: args.think,
                 think_budget: None,
-                sampling: SamplingParams::for_task(&task_id),
+                sampling,
                 adapter: "speech".to_string(),
                 control_vectors: Vec::new(),
                 task_id: task_id.clone(),
@@ -344,14 +427,14 @@ fn main() -> Result<()> {
                 cloud_scope: None,
                 messages,
                 schema: if args.use_schema_for_aux {
-                    row.host_schema
+                    row.host_schema.clone()
                 } else {
                     None
                 },
                 max_tokens: production_max_tokens(&task_id),
                 think: false,
                 think_budget: None,
-                sampling: SamplingParams::for_task(&task_id),
+                sampling,
                 adapter: task_id.clone(),
                 control_vectors: Vec::new(),
                 task_id: task_id.clone(),
@@ -364,8 +447,30 @@ fn main() -> Result<()> {
             })
         };
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if args.dump_router_stats.is_some() {
+            if let Some(stats) = kernel.take_router_stats() {
+                let label = if !row.label.trim().is_empty() {
+                    row.label.trim()
+                } else if !row.group.trim().is_empty() {
+                    row.group.trim()
+                } else {
+                    "default"
+                };
+                let builder = router_stats_builder.get_or_insert_with(|| {
+                    RouterStatsDumpBuilder::new(stats.num_layers, stats.num_experts)
+                });
+                builder.add_probe(&format!("{task_id}::{label}"), &stats);
+            }
+        }
         let error = result.err();
-        let json_valid = error.is_none() && serde_json::from_str::<Value>(&raw_output).is_ok();
+        let contract_error = if error.is_none() && is_dialogue {
+            validate_dialogue_contract(&row, &raw_output).err()
+        } else {
+            None
+        };
+        let json_valid = error.is_none()
+            && contract_error.is_none()
+            && serde_json::from_str::<Value>(&raw_output).is_ok();
         if error.is_some() {
             err_count += 1;
         }
@@ -376,12 +481,14 @@ fn main() -> Result<()> {
         let record = json!({
             "id": row.id,
             "group": row.group,
+            "label": row.label,
             "task_id": task_id,
             "her_lang": args.her_lang.code(),
             "his_lang": args.his_lang.code(),
             "mode": args.mode,
             "latency_ms": latency_ms,
             "json_valid": json_valid,
+            "contract_error": contract_error,
             "raw_output": raw_output,
             "error": error,
             "prompt_messages": row.prompt_messages,
@@ -397,6 +504,26 @@ fn main() -> Result<()> {
                 latency_ms,
             );
         }
+    }
+
+    if let Some(ref dump_path) = args.dump_router_stats {
+        if let Some(parent) = dump_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create router stats dir {}", parent.display())
+            })?;
+        }
+        let dump = router_stats_builder
+            .unwrap_or_else(|| RouterStatsDumpBuilder::new(0, 0))
+            .finish();
+        let bytes = serde_json::to_vec(&dump)?;
+        fs::write(dump_path, &bytes)
+            .with_context(|| format!("failed to write router stats {}", dump_path.display()))?;
+        eprintln!(
+            "[wife-eval] wrote router stats groups={} bytes={} path={}",
+            dump.groups.len(),
+            bytes.len(),
+            dump_path.display(),
+        );
     }
 
     let total_ms = suite_t0.elapsed().as_secs_f64() * 1000.0;

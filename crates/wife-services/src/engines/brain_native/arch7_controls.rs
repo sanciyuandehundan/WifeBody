@@ -83,8 +83,8 @@ impl WifeBrainKernel {
     }
 
     /// Opt-in Arch-7 pass-through: pin the first `tokens` L1 prefix tokens in QSA sparse selection.
-    /// `tokens > 0` sets an explicit dialogue pin override (with PASTA `+0.5`); `tokens == 0`
-    /// clears the explicit override back to automatic exact system-prompt L1 boundary detection.
+    /// Default is disabled (`0` tokens, `pasta_alpha = 0.0`).
+    /// `tokens > 0` explicitly enables L1 prefix pinning; `tokens == 0` disables pinning cleanly.
     pub fn set_qsa_pin_prefix_tokens(&self, tokens: usize) -> Result<(), String> {
         let mut living = self.brain.lock();
         let Some(runner) = living.gpu_runner.as_mut() else {
@@ -104,13 +104,8 @@ impl WifeBrainKernel {
         Ok(())
     }
 
-    pub(super) fn resolve_dialogue_l1_pin_tokens(&self, system_end: usize, limit: usize) -> usize {
-        let explicit = self.qsa_pin_override.load(Ordering::Acquire);
-        if explicit > 0 {
-            explicit.min(limit)
-        } else {
-            system_end.min(limit)
-        }
+    pub(super) fn resolve_dialogue_l1_pin_tokens(&self, _system_end: usize, limit: usize) -> usize {
+        self.qsa_pin_override.load(Ordering::Acquire).min(limit)
     }
 
     /// Opt-in Arch-7 pass-through: enable or disable 30L GDN 64K DeltaS/DASC surprise prior.

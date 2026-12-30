@@ -80,7 +80,7 @@ impl WifeBrainKernel {
         if cancelled() {
             return Err("preempted by foreground turn".into());
         }
-        let seed = now_seed();
+        let seed = req.sampling.seed.unwrap_or_else(now_seed);
         let sampling = Self::sampling_cfg(&req.sampling, seed);
         let schema = req.schema.clone().unwrap_or_else(|| {
             json!({

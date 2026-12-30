@@ -106,10 +106,11 @@ pub use vram_guard::{
 pub use vram_guard::VramGuard;
 pub use w4m::{
     ActiveUnionPlan, ExpertSlabEntry, ExpertSlabHeader, ExpertTier, ProMoERoutePartition,
-    TaskId, TaskMaskTable, TensorDesc, ThreeTierExpertPlan, UnionDiff, W4CvHeader, W4LoraHeader,
-    W4LoraTargetDesc, W4mFile, W4mHeader, W4mThreeTierConfig, WeightCodec,
-    FLAG_HAS_TIER_METADATA, FLAG_MIXED_PRECISION_EXPERTS, TIER_PINNED_RAM_CLEAN_OFFLOAD,
-    TIER_PRUNED_DEAD, TIER_VRAM_RESIDENT, W4M_FORMAT_VERSION_V1,
+    RouterCalibrationTable, RouterLayerBatch, RouterStatsAccumulator, RouterStatsDump,
+    RouterStatsDumpBuilder, RouterStatsGroup, RouterStatsPhase, TaskId, TaskMaskTable, TensorDesc,
+    ThreeTierExpertPlan, UnionDiff, W4CvHeader, W4LoraHeader, W4LoraTargetDesc, W4mFile, W4mHeader,
+    W4mThreeTierConfig, WeightCodec, FLAG_HAS_TIER_METADATA, FLAG_MIXED_PRECISION_EXPERTS,
+    TIER_PINNED_RAM_CLEAN_OFFLOAD, TIER_PRUNED_DEAD, TIER_VRAM_RESIDENT, W4M_FORMAT_VERSION_V1,
 };
 pub use zonos3_tts::{
     discover_zonos3_model_dir, estimate_zonos3_weight_bytes, load_npy_f32_1d, load_npy_i32_2d,

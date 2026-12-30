@@ -72,15 +72,15 @@ pub const DEFAULT_GCAD_MAX_DELTA_RATIO: f32 = 0.35;
 pub const DEFAULT_GCAD_CROP_COS_MIN: f32 = 0.55;
 pub const DEFAULT_GCAD_CROP_COS_MAX: f32 = 0.90;
 
-/// Default PASTA pre-softmax additive QK logit boost for L1 system tokens (`I2b_qsa_pin_pasta05`).
-pub const DEFAULT_PASTA_ALPHA: f32 = 0.5;
+/// Default PASTA pre-softmax additive QK logit boost for L1 system tokens (`0.0` = disabled by default).
+pub const DEFAULT_PASTA_ALPHA: f32 = 0.0;
 
-/// Configurable zero-weight QSA L1 prefix pinning + PASTA attention reweighting (`I2b`).
+/// Configurable zero-weight QSA L1 prefix pinning + optional PASTA attention reweighting (`I2b`).
 ///
-/// Active whenever `l1_token_end > 0`:
+/// Disabled by default (`0` tokens, `pasta_alpha = 0.0`). Active whenever `l1_token_end > 0`:
 /// - All QSA blocks overlapping `[0, l1_token_end)` are force-pinned via additive union
 ///   (never evicted even when `l1_token_end > qsa_budget`, e.g. 964-tok natural L1 > 512).
-/// - All key positions `k < l1_token_end` receive `+pasta_alpha` (`+0.5`) pre-softmax QK bias.
+/// - All key positions `k < l1_token_end` receive `+pasta_alpha` pre-softmax QK bias.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct L1PrefixPinConfig {
     pub l1_token_end: usize,
@@ -89,10 +89,7 @@ pub struct L1PrefixPinConfig {
 
 impl Default for L1PrefixPinConfig {
     fn default() -> Self {
-        Self {
-            l1_token_end: 0,
-            pasta_alpha: DEFAULT_PASTA_ALPHA,
-        }
+        Self::disabled()
     }
 }
 
@@ -1385,6 +1382,12 @@ pub struct W4CvV2Bundle {
     /// Row-major `[num_layers, num_channels, hidden_size]` decoded FP32 vectors.
     pub vectors: Vec<f32>,
     pub axis_configs: BTreeMap<String, GcadAxisConfig>,
+}
+
+impl W4CvV2Bundle {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        load_w4cv_v2(path)
+    }
 }
 
 /// Parse either a legacy `.w4cv` v1 (`format_version = 2`) or a `.w4cv` v2 (`format_version = 3`) file.
@@ -3028,7 +3031,7 @@ ref = {
         let ratio = 4usize;
         let keep = 128usize;
         let l1_token_end = 605usize;
-        let pasta_alpha = DEFAULT_PASTA_ALPHA;
+        let pasta_alpha = 0.5f32;
         let cfg = L1PrefixPinConfig::with_alpha(l1_token_end, pasta_alpha);
         let pin_blocks = cfg.pin_blocks(ratio) as usize;
         assert_eq!(pin_blocks, 152);

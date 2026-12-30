@@ -1698,6 +1698,7 @@ pub struct ActiveUnionPlan {
     pub task_bitmasks: HashMap<TaskId, Vec<[u64; 4]>>,
     pub task_router_bias: HashMap<TaskId, Vec<Vec<u16>>>,
     pub layer_weighted_mass: Vec<Vec<(u16, f32)>>,
+    pub router_calibration: RouterCalibrationTable,
 }
 
 impl ActiveUnionPlan {
@@ -1721,15 +1722,20 @@ impl ActiveUnionPlan {
                 );
             }
             let lang = t.language.trim();
-            match active_lang {
-                None => active_lang = Some(lang),
-                Some(prev) if !prev.eq_ignore_ascii_case(lang) => {
-                    bail!(
-                        "ActiveUnionPlan::build mixed languages: '{prev}' vs '{lang}' (task '{}')",
-                        t.task_id.0
-                    );
+            let allow_cross_lang = t.task_id.family() == TaskFamily::Listen
+                || lang.is_empty()
+                || lang.eq_ignore_ascii_case("shared");
+            if !allow_cross_lang {
+                match active_lang {
+                    None => active_lang = Some(lang),
+                    Some(prev) if !prev.eq_ignore_ascii_case(lang) => {
+                        bail!(
+                            "ActiveUnionPlan::build mixed languages: '{prev}' vs '{lang}' (task '{}')",
+                            t.task_id.0
+                        );
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             if !seen_tasks.insert(&t.task_id) {
                 bail!(
@@ -1738,6 +1744,8 @@ impl ActiveUnionPlan {
                 );
             }
         }
+
+        let router_calibration = RouterCalibrationTable::from_tables(tables)?;
 
         let mut layer_union_experts: Vec<Vec<u16>> = vec![Vec::new(); num_layers];
         let mut global_to_pool_slot = vec![vec![-1i16; num_experts]; num_layers];
@@ -1788,6 +1796,7 @@ impl ActiveUnionPlan {
             task_bitmasks,
             task_router_bias,
             layer_weighted_mass,
+            router_calibration,
         })
     }
 
@@ -1932,6 +1941,223 @@ impl RouterCalibrationTable {
             }
         }
         Ok(Some(cal))
+    }
+}
+
+/// Phase tag separating prompt prefill from autoregressive decode router statistics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouterStatsPhase {
+    Prefill,
+    Decode,
+}
+
+/// Borrowed single-layer router batch passed into `RouterStatsAccumulator::record_layer_batch`.
+pub struct RouterLayerBatch<'a> {
+    pub layer: usize,
+    pub m_tokens: usize,
+    pub phase: RouterStatsPhase,
+    pub logits: &'a [f32],
+    pub top_ids: &'a [i32],
+    pub top_k: usize,
+}
+
+/// Opt-in per-layer `[num_experts]` router softmax mass & top-k hit accumulator
+/// split into prefill vs decode for local quantized contrastive mask calibration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouterStatsAccumulator {
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub prefill_tokens: u64,
+    pub decode_tokens: u64,
+    pub prefill_mass_sum: Vec<Vec<f64>>,
+    pub decode_mass_sum: Vec<Vec<f64>>,
+    pub prefill_top8_hits: Vec<Vec<u64>>,
+    pub decode_top8_hits: Vec<Vec<u64>>,
+}
+
+impl RouterStatsAccumulator {
+    pub fn new(num_layers: usize, num_experts: usize) -> Self {
+        Self {
+            num_layers,
+            num_experts,
+            prefill_tokens: 0,
+            decode_tokens: 0,
+            prefill_mass_sum: vec![vec![0.0; num_experts]; num_layers],
+            decode_mass_sum: vec![vec![0.0; num_experts]; num_layers],
+            prefill_top8_hits: vec![vec![0; num_experts]; num_layers],
+            decode_top8_hits: vec![vec![0; num_experts]; num_layers],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prefill_tokens = 0;
+        self.decode_tokens = 0;
+        for row in &mut self.prefill_mass_sum {
+            row.fill(0.0);
+        }
+        for row in &mut self.decode_mass_sum {
+            row.fill(0.0);
+        }
+        for row in &mut self.prefill_top8_hits {
+            row.fill(0);
+        }
+        for row in &mut self.decode_top8_hits {
+            row.fill(0);
+        }
+    }
+
+    pub fn record_layer_batch(&mut self, batch: RouterLayerBatch<'_>) {
+        if batch.layer >= self.num_layers || batch.m_tokens == 0 || self.num_experts == 0 {
+            return;
+        }
+        let ne = self.num_experts;
+        if batch.logits.len() < batch.m_tokens.saturating_mul(ne) {
+            return;
+        }
+        if batch.layer == 0 {
+            match batch.phase {
+                RouterStatsPhase::Prefill => self.prefill_tokens += batch.m_tokens as u64,
+                RouterStatsPhase::Decode => self.decode_tokens += batch.m_tokens as u64,
+            }
+        }
+        let (mass_row, hits_row) = match batch.phase {
+            RouterStatsPhase::Prefill => (
+                &mut self.prefill_mass_sum[batch.layer],
+                &mut self.prefill_top8_hits[batch.layer],
+            ),
+            RouterStatsPhase::Decode => (
+                &mut self.decode_mass_sum[batch.layer],
+                &mut self.decode_top8_hits[batch.layer],
+            ),
+        };
+        let mut exps = vec![0.0f64; ne];
+        for ti in 0..batch.m_tokens {
+            let row = &batch.logits[ti * ne..(ti + 1) * ne];
+            let mut max_v = f32::NEG_INFINITY;
+            for &v in row {
+                if v.is_finite() && v > max_v {
+                    max_v = v;
+                }
+            }
+            if max_v.is_finite() {
+                let mut sum_e = 0.0f64;
+                for (e, &v) in row.iter().enumerate() {
+                    let p = if v.is_finite() {
+                        ((v - max_v) as f64).exp()
+                    } else {
+                        0.0
+                    };
+                    exps[e] = p;
+                    sum_e += p;
+                }
+                if sum_e > 0.0 && sum_e.is_finite() {
+                    let inv = 1.0 / sum_e;
+                    for e in 0..ne {
+                        mass_row[e] += exps[e] * inv;
+                    }
+                }
+            }
+            if batch.top_k > 0
+                && batch.top_ids.len() >= (ti + 1).saturating_mul(batch.top_k)
+            {
+                let ids = &batch.top_ids[ti * batch.top_k..(ti + 1) * batch.top_k];
+                for &eid in ids {
+                    if eid >= 0 && (eid as usize) < ne {
+                        hits_row[eid as usize] += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Per-group aggregated router stats ready for compact JSON serialization (`< 2 MB`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RouterStatsGroup {
+    pub count: usize,
+    pub prefill_tokens: u64,
+    pub decode_tokens: u64,
+    pub prefill_mass_sum: Vec<Vec<f32>>,
+    pub decode_mass_sum: Vec<Vec<f32>>,
+    pub prefill_top8_hits: Vec<Vec<u64>>,
+    pub decode_top8_hits: Vec<Vec<u64>>,
+}
+
+/// Compact per-group router statistics dump produced by `wife-eval --dump-router-stats`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RouterStatsDump {
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub groups: std::collections::BTreeMap<String, RouterStatsGroup>,
+}
+
+/// High-precision `f64` aggregator that finalizes into compact `f32` `RouterStatsDump`.
+#[derive(Clone, Debug)]
+pub struct RouterStatsDumpBuilder {
+    num_layers: usize,
+    num_experts: usize,
+    groups: std::collections::BTreeMap<String, (usize, RouterStatsAccumulator)>,
+}
+
+impl RouterStatsDumpBuilder {
+    pub fn new(num_layers: usize, num_experts: usize) -> Self {
+        Self {
+            num_layers,
+            num_experts,
+            groups: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn add_probe(&mut self, group_key: &str, probe: &RouterStatsAccumulator) {
+        if self.num_layers == 0 && probe.num_layers > 0 {
+            self.num_layers = probe.num_layers;
+            self.num_experts = probe.num_experts;
+        }
+        let nl = self.num_layers.min(probe.num_layers);
+        let ne = self.num_experts.min(probe.num_experts);
+        let entry = self
+            .groups
+            .entry(group_key.to_string())
+            .or_insert_with(|| (0, RouterStatsAccumulator::new(self.num_layers, self.num_experts)));
+        entry.0 += 1;
+        entry.1.prefill_tokens += probe.prefill_tokens;
+        entry.1.decode_tokens += probe.decode_tokens;
+        for l in 0..nl {
+            for e in 0..ne {
+                entry.1.prefill_mass_sum[l][e] += probe.prefill_mass_sum[l][e];
+                entry.1.decode_mass_sum[l][e] += probe.decode_mass_sum[l][e];
+                entry.1.prefill_top8_hits[l][e] += probe.prefill_top8_hits[l][e];
+                entry.1.decode_top8_hits[l][e] += probe.decode_top8_hits[l][e];
+            }
+        }
+    }
+
+    pub fn finish(&self) -> RouterStatsDump {
+        let mut groups = std::collections::BTreeMap::new();
+        for (k, (count, acc)) in &self.groups {
+            let to_f32 = |rows: &[Vec<f64>]| -> Vec<Vec<f32>> {
+                rows.iter()
+                    .map(|r| r.iter().map(|&v| v as f32).collect())
+                    .collect()
+            };
+            groups.insert(
+                k.clone(),
+                RouterStatsGroup {
+                    count: *count,
+                    prefill_tokens: acc.prefill_tokens,
+                    decode_tokens: acc.decode_tokens,
+                    prefill_mass_sum: to_f32(&acc.prefill_mass_sum),
+                    decode_mass_sum: to_f32(&acc.decode_mass_sum),
+                    prefill_top8_hits: acc.prefill_top8_hits.clone(),
+                    decode_top8_hits: acc.decode_top8_hits.clone(),
+                },
+            );
+        }
+        RouterStatsDump {
+            num_layers: self.num_layers,
+            num_experts: self.num_experts,
+            groups,
+        }
     }
 }
 
@@ -2814,6 +3040,146 @@ with open(out, "wb") as f:
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn active_union_plan_allows_listen_mixed_languages_and_carries_router_calibration() {
+        let speech = TaskMaskTable::from_json_with_shape(
+            TaskMaskFileJson {
+                schema_version: 2,
+                language: "ja".into(),
+                task_id: "speech_ja".into(),
+                layers: vec![
+                    LayerMaskJson { layer: 0, keep_experts: vec![0, 1], expert_mass: vec![0.6, 0.4] },
+                    LayerMaskJson { layer: 1, keep_experts: vec![1, 2], expert_mass: vec![0.7, 0.3] },
+                ],
+                layer_router_temp: Some(vec![1.1, 0.95]),
+                layer_routed_scale: Some(vec![1.02, 0.97]),
+                ..Default::default()
+            },
+            1,
+            2,
+            4,
+        )
+        .unwrap();
+        let listen_shared = TaskMaskTable::from_json_with_shape(
+            TaskMaskFileJson {
+                schema_version: 2,
+                language: "shared".into(),
+                task_id: "listen".into(),
+                layers: vec![
+                    LayerMaskJson { layer: 0, keep_experts: vec![0, 2], expert_mass: vec![0.5, 0.5] },
+                    LayerMaskJson { layer: 1, keep_experts: vec![0, 3], expert_mass: vec![0.5, 0.5] },
+                ],
+                ..Default::default()
+            },
+            1,
+            2,
+            4,
+        )
+        .unwrap();
+        let listen_his = TaskMaskTable::from_json_with_shape(
+            TaskMaskFileJson {
+                schema_version: 2,
+                language: "zh".into(),
+                task_id: "listen_his_zh".into(),
+                layers: vec![
+                    LayerMaskJson { layer: 0, keep_experts: vec![1, 3], expert_mass: vec![0.5, 0.5] },
+                    LayerMaskJson { layer: 1, keep_experts: vec![2, 3], expert_mass: vec![0.5, 0.5] },
+                ],
+                ..Default::default()
+            },
+            1,
+            2,
+            4,
+        )
+        .unwrap();
+        let plan = ActiveUnionPlan::build(&[speech, listen_shared, listen_his], None).unwrap();
+        assert_eq!(plan.num_layers(), 2);
+        assert_eq!(plan.num_experts(), 4);
+        assert!(plan.task_bitmasks.contains_key(&TaskId("speech_ja".into())));
+        assert!(plan.task_bitmasks.contains_key(&TaskId("listen".into())));
+        assert!(plan.task_bitmasks.contains_key(&TaskId("listen_his_zh".into())));
+        assert!(!plan.router_calibration.is_empty());
+        assert_eq!(
+            plan.router_calibration
+                .task_router_temp
+                .get(&TaskId("speech_ja".into()))
+                .map(Vec::as_slice),
+            Some(&[1.1f32, 0.95][..])
+        );
+        assert_eq!(
+            plan.router_calibration
+                .task_routed_scale
+                .get(&TaskId("speech_ja".into()))
+                .map(Vec::as_slice),
+            Some(&[1.02f32, 0.97][..])
+        );
+    }
+
+    #[test]
+    fn router_stats_accumulator_and_dump_builder_math() {
+        let mut acc = RouterStatsAccumulator::new(2, 4);
+        // Prefill: 2 tokens on layer 0 and layer 1.
+        // Token 0 logits: [0, 0, 0, 0] -> uniform 0.25 each; top-2 = [0, 1].
+        // Token 1 logits: [2, 0, 0, 0] -> e^2 / (e^2 + 3) on expert 0; top-2 = [0, 2].
+        let prefill_logits = [0.0f32, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0];
+        let prefill_ids = [0i32, 1, 0, 2];
+        acc.record_layer_batch(RouterLayerBatch {
+            layer: 0,
+            m_tokens: 2,
+            top_k: 2,
+            phase: RouterStatsPhase::Prefill,
+            logits: &prefill_logits,
+            top_ids: &prefill_ids,
+        });
+        acc.record_layer_batch(RouterLayerBatch {
+            layer: 1,
+            m_tokens: 2,
+            top_k: 2,
+            phase: RouterStatsPhase::Prefill,
+            logits: &prefill_logits,
+            top_ids: &prefill_ids,
+        });
+        // Decode: 1 token on layer 0 and layer 1.
+        let decode_logits = [0.0f32, 3.0, 0.0, 0.0];
+        let decode_ids = [1i32, 3];
+        acc.record_layer_batch(RouterLayerBatch {
+            layer: 0,
+            m_tokens: 1,
+            top_k: 2,
+            phase: RouterStatsPhase::Decode,
+            logits: &decode_logits,
+            top_ids: &decode_ids,
+        });
+        acc.record_layer_batch(RouterLayerBatch {
+            layer: 1,
+            m_tokens: 1,
+            top_k: 2,
+            phase: RouterStatsPhase::Decode,
+            logits: &decode_logits,
+            top_ids: &decode_ids,
+        });
+
+        assert_eq!(acc.prefill_tokens, 2);
+        assert_eq!(acc.decode_tokens, 1);
+        let prefill_sum_l0: f64 = acc.prefill_mass_sum[0].iter().sum();
+        let decode_sum_l0: f64 = acc.decode_mass_sum[0].iter().sum();
+        assert!((prefill_sum_l0 - 2.0).abs() < 1e-6);
+        assert!((decode_sum_l0 - 1.0).abs() < 1e-6);
+        assert_eq!(acc.prefill_top8_hits[0], vec![2, 1, 1, 0]);
+        assert_eq!(acc.decode_top8_hits[0], vec![0, 1, 0, 1]);
+
+        let mut builder = RouterStatsDumpBuilder::new(2, 4);
+        builder.add_probe("speech_ja::daily", &acc);
+        builder.add_probe("speech_ja::daily", &acc);
+        let dump = builder.finish();
+        let grp = dump.groups.get("speech_ja::daily").unwrap();
+        assert_eq!(grp.count, 2);
+        assert_eq!(grp.prefill_tokens, 4);
+        assert_eq!(grp.decode_tokens, 2);
+        assert_eq!(grp.prefill_top8_hits[0], vec![4, 2, 2, 0]);
+        assert_eq!(grp.decode_top8_hits[0], vec![0, 2, 0, 2]);
     }
 }
 
