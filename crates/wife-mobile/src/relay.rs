@@ -314,8 +314,33 @@ impl Relay {
         let tasks = std::mem::take(&mut self.inner.lock().tasks);
         for t in tasks {
             t.abort();
+            let _ = t.await;
         }
         self.switch_active(None).await;
+        let drained = std::mem::take(&mut self.inner.lock().paths);
+        for path_arc in drained {
+            let (usb_wire, ble_wire) = {
+                let p = path_arc.lock();
+                if p.kind.dedicated() {
+                    p.wire.close_dedicated();
+                }
+                if p.chat {
+                    match &p.wire {
+                        PathWire::Usb(w) => (Some(Arc::clone(w)), None),
+                        PathWire::Bluetooth(w) => (None, Some(Arc::clone(w))),
+                        PathWire::Wireless { .. } => (None, None),
+                    }
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some(w) = usb_wire {
+                self.callbacks.on_usb_chat(w, false);
+            }
+            if let Some(w) = ble_wire {
+                self.callbacks.on_ble_chat(w, false);
+            }
+        }
     }
 
     fn allow_remote(&self) -> bool {
@@ -971,7 +996,7 @@ impl Relay {
             return;
         }
         let endpoint = self.relay_endpoint();
-        let source = match factory.open_endpoint(&endpoint).await {
+        let mut source = match factory.open_endpoint(&endpoint).await {
             Ok(s) => s,
             Err(_) => {
                 self.inner.lock().capture_failed = true;
@@ -983,11 +1008,15 @@ impl Relay {
                     allow_remote,
                 );
                 self.inner.lock().active_id = None;
+                let _ = self
+                    .callbacks
+                    .on_relay_lease(build_lease(&wanted_path, false))
+                    .await;
                 return;
             }
         };
 
-        let (media_gen, media_ms, kind) = {
+        let (media_gen, media_ms, kind, activated) = {
             let mut p = wanted_path.lock();
             p.media_gen += 1;
             p.media_ms = match &p.wire {
@@ -1011,11 +1040,18 @@ impl Relay {
             );
             if !ok {
                 p.fault = true;
-                self.inner.lock().active_id = None;
-                return;
             }
-            (p.media_gen, p.media_ms, p.kind)
+            (p.media_gen, p.media_ms, p.kind, ok)
         };
+        if !activated {
+            source.stop();
+            self.inner.lock().active_id = None;
+            let _ = self
+                .callbacks
+                .on_relay_lease(build_lease(&wanted_path, false))
+                .await;
+            return;
+        }
 
         let relay_clone = Arc::clone(self);
         let path_clone = Arc::clone(&wanted_path);
@@ -1098,10 +1134,10 @@ impl Relay {
         let active_id = {
             let inner = self.inner.lock();
             if inner.capture_task.is_none() || inner.streams.len() >= 4 || inner.waiting.len() >= 8 {
-                self.callbacks.on_playback_result(stream_id, false, 0, true);
-                return false;
+                None
+            } else {
+                inner.active_id
             }
-            inner.active_id
         };
         let Some(path_id) = active_id else {
             self.callbacks.on_playback_result(stream_id, false, 0, true);
@@ -1444,6 +1480,88 @@ mod tests {
         assert_eq!(relay.inner.lock().streams[&99].total, CAPTURE_FRAME_SAMPLES as u64);
         assert!(relay.inner.lock().streams[&99].rest.is_empty());
         assert_eq!(sent_pkts.lock().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_stop_drains_paths_and_closes_dedicated_usb_wire() {
+        use crate::crypto::{b64, seal_json, X25519Key};
+        use crate::relay_wire::{frame_be32, read_framed_record};
+        use tokio::io::AsyncWriteExt;
+
+        struct DisconnectSpy {
+            usb_disconnects: Mutex<usize>,
+        }
+        impl RelayHostCallbacks for DisconnectSpy {
+            fn on_usb_chat(&self, _: Arc<UsbWire>, connected: bool) {
+                if !connected {
+                    *self.usb_disconnects.lock() += 1;
+                }
+            }
+            fn on_ble_chat(&self, _: Arc<BleWire>, _: bool) {}
+            fn on_wire_message(&self, _: [u8; 8], _: PathKind, _: Value) {}
+            fn on_head_pose(&self, _: [u8; 8], _: Value) {}
+            fn on_relay_lease<'a>(&'a self, _: RelayLeaseRequest) -> RelayBoxFuture<'a, Result<bool>> {
+                Box::pin(async { Ok(true) })
+            }
+            fn on_sleep_request<'a>(&'a self, _: String, _: bool) -> RelayBoxFuture<'a, bool> {
+                Box::pin(async { true })
+            }
+            fn on_playback_result(&self, _: u64, _: bool, _: u64, _: bool) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "wife_mobile_relay_stop_{}",
+            crate::crypto::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open(dir.clone()).unwrap();
+        let dev = store.add([8; 8], "iPhone".to_owned(), [9; 32]).unwrap();
+        let devices = store.devices.clone();
+        let store = Arc::new(Mutex::new(store));
+
+        let (pc_side, mut phone_side) = tokio::io::duplex(4096);
+        let phone_dev = dev.clone();
+        let hold = tokio::spawn(async move {
+            let hello = read_framed_record(&mut phone_side).await.unwrap();
+            let phone_key = X25519Key::generate().unwrap();
+            let mut aad = [0u8; 44];
+            aad[..36].copy_from_slice(&hello);
+            aad[36..44].copy_from_slice(&phone_dev.dev);
+            let sealed = seal_json(
+                &phone_dev.key,
+                &json!({"e": b64(&phone_key.public_bytes()), "messages": true}),
+                &aad,
+            )
+            .unwrap();
+            let mut answer = Vec::with_capacity(8 + sealed.len());
+            answer.extend_from_slice(&phone_dev.dev);
+            answer.extend_from_slice(&sealed);
+            phone_side.write_all(&frame_be32(&answer)).await.unwrap();
+            phone_side.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let (r, w) = tokio::io::split(pc_side);
+        let usb = UsbWire::authenticate(r, w, &devices).await.unwrap();
+        let spy = Arc::new(DisconnectSpy {
+            usb_disconnects: Mutex::new(0),
+        });
+        let relay = Relay::new(
+            Arc::clone(&store),
+            None,
+            Arc::clone(&spy) as Arc<dyn RelayHostCallbacks>,
+        );
+        relay.add_path(PathWire::Usb(Arc::clone(&usb)), PathKind::Usb, true);
+        assert_eq!(relay.inner.lock().paths.len(), 1);
+        assert!(!usb.is_closed());
+
+        relay.stop().await;
+        assert!(relay.inner.lock().paths.is_empty());
+        assert!(usb.is_closed());
+        assert_eq!(*spy.usb_disconnects.lock(), 1);
+
+        hold.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

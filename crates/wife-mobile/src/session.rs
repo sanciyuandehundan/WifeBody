@@ -332,7 +332,7 @@ impl Session {
                 return;
             }
             inner.closed = true;
-            inner.callbacks.on_closed.clone()
+            std::mem::take(&mut inner.callbacks).on_closed
         };
         if let Some(cb) = cb {
             cb();
@@ -731,5 +731,28 @@ mod tests {
             sess_a.received(&ack, addr_5g).unwrap();
         }
         assert_eq!(sess_a.addr(), addr_5g);
+    }
+
+    #[test]
+    fn session_close_breaks_arc_reference_cycle() {
+        let sess = Session::new(
+            Arc::new(|_, _| {}),
+            SessionConfig {
+                sid: [1, 2, 3, 4],
+                send_key: [1; 32],
+                recv_key: [2; 32],
+                ping_every: 5.0,
+            },
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18766)),
+            SessionCallbacks::default(),
+        );
+        let weak = Arc::downgrade(&sess);
+        let captured = Arc::clone(&sess);
+        sess.set_on_closed(Arc::new(move || {
+            assert!(captured.is_closed());
+        }));
+        sess.close();
+        drop(sess);
+        assert!(weak.upgrade().is_none(), "Session::close must drop callbacks and break Arc cycle");
     }
 }

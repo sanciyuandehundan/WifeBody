@@ -71,9 +71,8 @@ mod winrt_impl {
     use super::*;
     use parking_lot::Mutex;
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-    use tokio::sync::{mpsc, Notify};
+    use tokio::sync::{mpsc, watch};
     use windows::core::{GUID, Ref};
     use windows::Devices::Bluetooth::Advertisement::{
         BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
@@ -153,8 +152,8 @@ mod winrt_impl {
         ctrl_tx: GattCharacteristic,
         audio_rx: GattCharacteristic,
         max_audio: usize,
-        closed: Arc<AtomicBool>,
-        closed_notify: Arc<Notify>,
+        closed_tx: watch::Sender<bool>,
+        closed_rx: watch::Receiver<bool>,
         notify_token: Mutex<Option<i64>>,
         services_token: Mutex<Option<i64>>,
         rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
@@ -211,17 +210,16 @@ mod winrt_impl {
             );
 
             let (tx, rx) = mpsc::channel::<Vec<u8>>(512);
-            let closed = Arc::new(AtomicBool::new(false));
-            let closed_notify = Arc::new(Notify::new());
+            let (closed_tx, closed_rx) = watch::channel(false);
             let frame_buf = Arc::new(Mutex::new(FrameBuffer::default()));
 
-            let closed_n = Arc::clone(&closed);
-            let notify_n = Arc::clone(&closed_notify);
+            let closed_n = closed_tx.clone();
+            let closed_rx_n = closed_rx.clone();
             let tx_n = tx.clone();
             let fb_n = Arc::clone(&frame_buf);
             let value_handler = TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(
                 move |_sender, args: Ref<'_, GattValueChangedEventArgs>| {
-                    if closed_n.load(Ordering::Relaxed) {
+                    if *closed_rx_n.borrow() {
                         return Ok(());
                     }
                     if let Some(a) = args.as_ref() {
@@ -231,15 +229,13 @@ mod winrt_impl {
                                     Ok(frames) => {
                                         for f in frames {
                                             if tx_n.try_send(f).is_err() {
-                                                closed_n.store(true, Ordering::SeqCst);
-                                                notify_n.notify_waiters();
+                                                let _ = closed_n.send_replace(true);
                                                 break;
                                             }
                                         }
                                     }
                                     Err(_) => {
-                                        closed_n.store(true, Ordering::SeqCst);
-                                        notify_n.notify_waiters();
+                                        let _ = closed_n.send_replace(true);
                                     }
                                 }
                             }
@@ -261,12 +257,10 @@ mod winrt_impl {
             }
 
             // Watch GattServicesChanged so stale cached handles trigger immediate clean reconnect.
-            let closed_s = Arc::clone(&closed);
-            let notify_s = Arc::clone(&closed_notify);
+            let closed_s = closed_tx.clone();
             let svc_handler = TypedEventHandler::<BluetoothLEDevice, windows::core::IInspectable>::new(
                 move |_sender, _args| {
-                    closed_s.store(true, Ordering::SeqCst);
-                    notify_s.notify_waiters();
+                    let _ = closed_s.send_replace(true);
                     Ok(())
                 },
             );
@@ -279,8 +273,8 @@ mod winrt_impl {
                 ctrl_tx,
                 audio_rx,
                 max_audio,
-                closed,
-                closed_notify,
+                closed_tx,
+                closed_rx,
                 notify_token: Mutex::new(Some(notify_token)),
                 services_token: Mutex::new(services_token),
                 rx: tokio::sync::Mutex::new(rx),
@@ -309,17 +303,17 @@ mod winrt_impl {
         }
 
         fn is_closed(&self) -> bool {
-            self.closed.load(Ordering::Relaxed)
+            *self.closed_rx.borrow()
         }
 
         fn write_ctrl<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<()>> {
             let payload = data.to_vec();
             let step = self.max_audio.min(MAX_CTRL_CHUNK).max(DEFAULT_CHUNK);
             let ch = self.ctrl_rx.clone();
-            let closed = Arc::clone(&self.closed);
-            let notify = Arc::clone(&self.closed_notify);
+            let closed_tx = self.closed_tx.clone();
+            let closed_rx = self.closed_rx.clone();
             Box::pin(async move {
-                if closed.load(Ordering::Relaxed) {
+                if *closed_rx.borrow() {
                     bail!("BLE connection closed");
                 }
                 let res = tokio::time::timeout(
@@ -335,8 +329,7 @@ mod winrt_impl {
                 match res {
                     Ok(Ok(Ok(()))) => Ok(()),
                     _ => {
-                        closed.store(true, Ordering::SeqCst);
-                        notify.notify_waiters();
+                        let _ = closed_tx.send_replace(true);
                         bail!("BLE control write failed or timed out");
                     }
                 }
@@ -346,10 +339,10 @@ mod winrt_impl {
         fn write_audio<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<()>> {
             let payload = data.to_vec();
             let ch = self.audio_rx.clone();
-            let closed = Arc::clone(&self.closed);
-            let notify = Arc::clone(&self.closed_notify);
+            let closed_tx = self.closed_tx.clone();
+            let closed_rx = self.closed_rx.clone();
             Box::pin(async move {
-                if closed.load(Ordering::Relaxed) {
+                if *closed_rx.borrow() {
                     bail!("BLE connection closed");
                 }
                 let res = tokio::time::timeout(
@@ -362,8 +355,7 @@ mod winrt_impl {
                 match res {
                     Ok(Ok(Ok(()))) => Ok(()),
                     _ => {
-                        closed.store(true, Ordering::SeqCst);
-                        notify.notify_waiters();
+                        let _ = closed_tx.send_replace(true);
                         bail!("BLE audio write failed or timed out");
                     }
                 }
@@ -371,25 +363,24 @@ mod winrt_impl {
         }
 
         fn read_frame<'a>(&'a self) -> BoxFuture<'a, Result<Vec<u8>>> {
+            let mut closed_rx = self.closed_rx.clone();
             Box::pin(async move {
-                let notified = self.closed_notify.notified();
-                if self.is_closed() {
+                if *closed_rx.borrow() {
                     bail!("BLE connection closed");
                 }
                 let mut rx = self.rx.lock().await;
                 tokio::select! {
                     biased;
-                    _ = notified => bail!("BLE connection closed"),
+                    _ = closed_rx.wait_for(|&c| c) => bail!("BLE connection closed"),
                     item = rx.recv() => item.ok_or_else(|| anyhow!("BLE notification stream ended")),
                 }
             })
         }
 
         fn close(&self) {
-            if self.closed.swap(true, Ordering::SeqCst) {
+            if self.closed_tx.send_replace(true) {
                 return;
             }
-            self.closed_notify.notify_waiters();
             *self.tx_drop.lock() = None;
             if let Some(tok) = self.notify_token.lock().take() {
                 let _ = self.ctrl_tx.RemoveValueChanged(tok);

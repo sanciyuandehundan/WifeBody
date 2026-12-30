@@ -1380,7 +1380,15 @@ impl MobileBridgeService {
         let mut st = self.state.lock();
         if let Some(phone) = st.phones.get_mut(&dev) {
             let _ = phone.outbox.put(item.clone());
-            phone.send(&item);
+            if phone.usb_connected() || phone.wireless() {
+                phone.send(&item);
+            } else if phone.ble_connected() && phone.ble_waiting.is_none() {
+                if let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_owned) {
+                    if phone.send(&item) {
+                        phone.ble_waiting = Some(id);
+                    }
+                }
+            }
         }
     }
 
@@ -1999,10 +2007,10 @@ impl MobileBridgeService {
                     }
                 }
                 BridgeCmd::Shutdown => {
-                    let maybe_link = self.link.lock().clone();
-                    let maybe_relay = self.relay.lock().clone();
+                    let maybe_link = self.link.lock().take();
+                    let maybe_relay = self.relay.lock().take();
                     if let Some(link) = maybe_link {
-                        link.stop();
+                        link.shutdown();
                     }
                     if let Some(relay) = maybe_relay {
                         relay.stop().await;
@@ -2011,7 +2019,9 @@ impl MobileBridgeService {
                         let mut st = self.state.lock();
                         st.audio_targets.clear();
                         Self::drop_bed_locked(&mut st);
-                        Self::take_call_locked(&mut st)
+                        let call = Self::take_call_locked(&mut st);
+                        st.phones.clear();
+                        call
                     };
                     if let Some(call) = ended_call {
                         self.finish_call_uplink(call);
@@ -2275,7 +2285,15 @@ impl MobileBridgeService {
             .unwrap_or("")
             .trim()
             .to_owned();
-        let mut port = cfg_val.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+        let mut port: u16 = match cfg_val.get("port") {
+            None | Some(Value::Null) => 0,
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("mail port must be a valid integer"))?;
+                u16::try_from(raw).map_err(|_| anyhow!("mail port out of range (0..=65535)"))?
+            }
+        };
         if host.is_empty() && !user.is_empty() {
             if let Some((inferred_host, inferred_port)) = infer_imap_host(&user, true) {
                 host = inferred_host;
@@ -2905,7 +2923,56 @@ mod tests {
         assert_eq!(saved.host, "imap.gmail.com");
         assert_eq!(saved.port, 993);
 
+        // P1-3: out-of-range mail port (>65535) must be rejected instead of truncated.
+        let bad_port = handle
+            .save_mail(json!({
+                "user": "alice@gmail.com",
+                "host": "imap.gmail.com",
+                "port": 70000,
+                "password": "app-password",
+                "test": false
+            }))
+            .await;
+        assert!(bad_port.is_err());
+
         handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_2_shutdown_breaks_mobile_bridge_service_arc_cycle() {
+        let dir = std::env::temp_dir().join(format!("wife_mobile_p0_2_drop_{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = Arc::new(MockHostSink::default());
+        let (svc, handle) = MobileBridgeService::start(
+            MobileBridgeConfig {
+                data_dir: dir.clone(),
+                link_port: Some(0),
+                local_dht: true,
+                enabled: true,
+            },
+            Arc::clone(&sink) as Arc<dyn MobileHostSink>,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let weak = Arc::downgrade(&svc);
+        drop(svc);
+        assert!(weak.upgrade().is_some());
+
+        handle.shutdown();
+        drop(handle);
+        for _ in 0..40 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "MobileBridgeService Arc cycle must break completely on Shutdown"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

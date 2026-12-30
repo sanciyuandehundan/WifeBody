@@ -70,7 +70,7 @@ struct LinkInner {
 pub struct Link {
     pub store: Arc<Mutex<Store>>,
     local: bool,
-    callbacks: LinkCallbacks,
+    callbacks: Mutex<LinkCallbacks>,
     v4_std: Mutex<Option<std::net::UdpSocket>>,
     v4_sock: Mutex<Option<Arc<UdpSocket>>>,
     v6_sock: Mutex<Option<Arc<UdpSocket>>>,
@@ -91,7 +91,7 @@ impl Link {
         Arc::new(Self {
             store,
             local,
-            callbacks,
+            callbacks: Mutex::new(callbacks),
             v4_std: Mutex::new(None),
             v4_sock: Mutex::new(None),
             v6_sock: Mutex::new(None),
@@ -220,6 +220,12 @@ impl Link {
         *self.v4_std.lock() = None;
         *self.v4_sock.lock() = None;
         *self.v6_sock.lock() = None;
+    }
+
+    /// Stops all listeners and drops callbacks to break `Arc` reference cycles on final shutdown.
+    pub fn shutdown(&self) {
+        self.stop();
+        *self.callbacks.lock() = LinkCallbacks::default();
     }
 
     async fn recv_loop(self: Arc<Self>, sock: Arc<UdpSocket>) {
@@ -381,7 +387,8 @@ impl Link {
     async fn watch_loop(self: Arc<Self>) {
         loop {
             self.refresh_interfaces();
-            if let Some(ref cb) = self.callbacks.on_pan {
+            let on_pan = self.callbacks.lock().on_pan.clone();
+            if let Some(cb) = on_pan {
                 let wanted = self
                     .store
                     .lock()
@@ -413,7 +420,8 @@ impl Link {
                 for s in sessions {
                     let _ = s.send_json(&update);
                 }
-                if let Some(ref cb) = self.callbacks.on_here {
+                let on_here = self.callbacks.lock().on_here.clone();
+                if let Some(cb) = on_here {
                     cb(update);
                 }
             }
@@ -530,7 +538,8 @@ impl Link {
             inner.mail_last = None;
             inner.mail_due = 0.0;
         }
-        if let Some(ref cb) = self.callbacks.on_mail_note {
+        let on_mail_note = self.callbacks.lock().on_mail_note.clone();
+        if let Some(cb) = on_mail_note {
             cb(if self.store.lock().mail_config().ok().flatten().is_none() {
                 "mail_cleared".to_owned()
             } else {
@@ -591,7 +600,8 @@ impl Link {
                     inner.mail_last = Some(sig);
                     inner.mail_due = due;
                 }
-                if let Some(ref cb) = self.callbacks.on_mail_note {
+                let on_mail_note = self.callbacks.lock().on_mail_note.clone();
+                if let Some(cb) = on_mail_note {
                     let note = if devices.is_empty() {
                         "mail_verified"
                     } else if beacon_here.away.is_empty() {
@@ -609,7 +619,8 @@ impl Link {
                     inner.mail_last = Some(sig);
                     inner.mail_due = now_secs_f64() + 300.0;
                 }
-                if let Some(ref cb) = self.callbacks.on_mail_note {
+                let on_mail_note = self.callbacks.lock().on_mail_note.clone();
+                if let Some(cb) = on_mail_note {
                     cb("mail_sync_failed".to_owned());
                 }
                 false
@@ -758,7 +769,8 @@ impl Link {
             }
         }
         self.send(&reply, addr);
-        if let Some(ref cb) = self.callbacks.on_paired {
+        let on_paired = self.callbacks.lock().on_paired.clone();
+        if let Some(cb) = on_paired {
             cb(device);
         }
     }
@@ -905,7 +917,8 @@ impl Link {
         let dev_end = device.clone();
         session.set_on_closed(Arc::new(move || {
             link_end.inner.lock().sessions.remove(&sid);
-            if let Some(ref cb) = link_end.callbacks.on_ended {
+            let on_ended = link_end.callbacks.lock().on_ended.clone();
+            if let Some(cb) = on_ended {
                 cb(Arc::clone(&sess_end), dev_end.clone());
             }
         }));
@@ -915,7 +928,8 @@ impl Link {
             .sessions
             .insert(sid, (Arc::clone(&session), device.clone()));
         self.send(&answer_pkt, addr);
-        if let Some(ref cb) = self.callbacks.on_session {
+        let on_session = self.callbacks.lock().on_session.clone();
+        if let Some(cb) = on_session {
             cb(Arc::clone(&session), device);
         }
         let run_sess = Arc::clone(&session);

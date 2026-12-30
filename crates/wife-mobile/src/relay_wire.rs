@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 pub const TRACK_CONTROL: u8 = 0;
 pub const TRACK_MEDIA: u8 = 1;
@@ -223,7 +223,8 @@ pub struct UsbWire {
     in_key: [u8; 32],
     queues: Mutex<UsbQueues>,
     wake: Notify,
-    closed_notify: Notify,
+    closed_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
     reader_state: tokio::sync::Mutex<(Box<dyn AsyncRead + Unpin + Send>, u64)>,
     parts: Mutex<MessageParts>,
     writer_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -274,6 +275,7 @@ impl UsbWire {
         let (out_key, in_key) = usb_keys(&key, &peer_pub, &device.key, &hello)?;
         let session_messages = sealed.get("messages").and_then(Value::as_bool) == Some(true);
 
+        let (closed_tx, closed_rx) = watch::channel(false);
         let wire = Arc::new(Self {
             device,
             session_messages,
@@ -290,7 +292,8 @@ impl UsbWire {
                 message_id: 0,
             }),
             wake: Notify::new(),
-            closed_notify: Notify::new(),
+            closed_tx,
+            closed_rx,
             reader_state: tokio::sync::Mutex::new((Box::new(reader), 0)),
             parts: Mutex::new(MessageParts::new()),
             writer_handle: Mutex::new(None),
@@ -305,30 +308,35 @@ impl UsbWire {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.queues.lock().closed
+        *self.closed_rx.borrow() || self.queues.lock().closed
     }
 
     pub fn send_record(&self, data: Vec<u8>) -> bool {
         if data.len() + 16 > MAX_RECORD {
             return false;
         }
-        let mut q = self.queues.lock();
-        if q.closed {
-            return false;
-        }
-        if data.first() == Some(&TRACK_MEDIA) {
-            if q.audio.len() >= 8 {
-                q.audio.pop_front();
-            }
-            q.audio.push_back(data);
-        } else {
-            if q.ctrl.len() >= 4096 {
-                q.closed = true;
+        let overflow = {
+            let mut q = self.queues.lock();
+            if q.closed {
                 return false;
             }
-            q.ctrl.push_back(data);
+            if data.first() == Some(&TRACK_MEDIA) {
+                if q.audio.len() >= 8 {
+                    q.audio.pop_front();
+                }
+                q.audio.push_back(data);
+                false
+            } else if q.ctrl.len() >= 4096 {
+                true
+            } else {
+                q.ctrl.push_back(data);
+                false
+            }
+        };
+        if overflow {
+            self.close();
+            return false;
         }
-        drop(q);
         self.wake.notify_one();
         true
     }
@@ -347,16 +355,25 @@ impl UsbWire {
         if !self.session_messages || data.is_empty() || data.len() > MAX_MESSAGE {
             return false;
         }
-        let mut q = self.queues.lock();
-        if q.closed || q.message_bytes + data.len() > 2 * MAX_MESSAGE {
-            q.closed = true;
+        let overflow = {
+            let mut q = self.queues.lock();
+            if q.closed {
+                return false;
+            }
+            if q.message_bytes + data.len() > 2 * MAX_MESSAGE {
+                true
+            } else {
+                q.message_id += 1;
+                let sid = q.message_id;
+                q.message_bytes += data.len();
+                q.messages.push_back((sid, data));
+                false
+            }
+        };
+        if overflow {
+            self.close();
             return false;
         }
-        q.message_id += 1;
-        let sid = q.message_id;
-        q.message_bytes += data.len();
-        q.messages.push_back((sid, data));
-        drop(q);
         self.wake.notify_one();
         true
     }
@@ -366,14 +383,14 @@ impl UsbWire {
     }
 
     pub async fn receive(&self) -> Result<Vec<u8>> {
-        let notified = self.closed_notify.notified();
-        if self.is_closed() {
+        let mut closed_rx = self.closed_rx.clone();
+        if *closed_rx.borrow() {
             bail!("usb wire closed");
         }
         let mut state = self.reader_state.lock().await;
         let encrypted = tokio::select! {
             biased;
-            _ = notified => bail!("usb wire closed"),
+            _ = closed_rx.wait_for(|&c| c) => bail!("usb wire closed"),
             res = read_framed_record(&mut state.0) => res?,
         };
         state.1 += 1;
@@ -390,8 +407,8 @@ impl UsbWire {
         q.message_bytes = 0;
         q.message_offset = 0;
         drop(q);
+        let _ = self.closed_tx.send_replace(true);
         self.wake.notify_one();
-        self.closed_notify.notify_waiters();
         if let Some(h) = self.writer_handle.lock().take() {
             h.abort();
         }
@@ -976,5 +993,72 @@ mod tests {
             .await
             .expect("receive must not block after close()");
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn usb_wire_close_before_first_poll_and_overflow_wakes_receive() {
+        use crate::crypto::{b64, seal_json};
+        use tokio::io::AsyncWriteExt;
+
+        async fn open_stalled_wire() -> (Arc<UsbWire>, tokio::task::JoinHandle<()>) {
+            let (pc_side, mut phone_side) = tokio::io::duplex(4096);
+            let dev = Device {
+                dev: [10; 8],
+                name: "iPhone".to_owned(),
+                key: [0x44u8; 32],
+                paired: 1.0,
+            };
+            let mut devices = HashMap::new();
+            devices.insert(dev.dev, dev.clone());
+            let phone_dev = dev.clone();
+            let hold = tokio::spawn(async move {
+                let hello = read_framed_record(&mut phone_side).await.unwrap();
+                let phone_key = X25519Key::generate().unwrap();
+                let mut aad = [0u8; 44];
+                aad[..36].copy_from_slice(&hello);
+                aad[36..44].copy_from_slice(&phone_dev.dev);
+                let sealed = seal_json(
+                    &phone_dev.key,
+                    &json!({"e": b64(&phone_key.public_bytes()), "messages": true}),
+                    &aad,
+                )
+                .unwrap();
+                let mut answer = Vec::with_capacity(8 + sealed.len());
+                answer.extend_from_slice(&phone_dev.dev);
+                answer.extend_from_slice(&sealed);
+                phone_side.write_all(&frame_be32(&answer)).await.unwrap();
+                phone_side.flush().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+            let (r, w) = tokio::io::split(pc_side);
+            (UsbWire::authenticate(r, w, &devices).await.unwrap(), hold)
+        }
+
+        // Case 1: close() fires BEFORE the created receive() future is polled even once.
+        let (wire1, hold1) = open_stalled_wire().await;
+        let fut = wire1.receive();
+        wire1.close();
+        let res1 = tokio::time::timeout(std::time::Duration::from_millis(500), fut)
+            .await
+            .expect("level-triggered watch must never lose wakeup");
+        assert!(res1.is_err());
+        hold1.abort();
+
+        // Case 2: message queue overflow triggers close() and wakes blocked receive().
+        let (wire2, hold2) = open_stalled_wire().await;
+        let w_over = Arc::clone(&wire2);
+        let recv_task = tokio::spawn(async move { w_over.receive().await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let big = vec![b'a'; MAX_MESSAGE];
+        assert!(wire2.send_message_bytes(big.clone()));
+        assert!(wire2.send_message_bytes(big.clone()));
+        assert!(!wire2.send_message_bytes(big));
+        assert!(wire2.is_closed());
+        let res2 = tokio::time::timeout(std::time::Duration::from_millis(500), recv_task)
+            .await
+            .expect("overflow must wake blocked receive()")
+            .unwrap();
+        assert!(res2.is_err());
+        hold2.abort();
     }
 }

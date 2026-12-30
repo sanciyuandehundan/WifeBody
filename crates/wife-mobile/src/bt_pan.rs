@@ -264,7 +264,9 @@ where
         }
     } else {
         use std::io::Write;
-        let rand_bytes = crate::crypto::random_bytes::<8>().unwrap_or([0x5a; 8]);
+        let Ok(rand_bytes) = crate::crypto::random_bytes::<8>() else {
+            return (false, status_with(&runner));
+        };
         let mut suffix = String::with_capacity(16);
         for b in rand_bytes {
             use std::fmt::Write as _;
