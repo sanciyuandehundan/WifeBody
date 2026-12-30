@@ -914,6 +914,18 @@ mod tests {
             .collect()
     }
 
+    fn default_render_state_anchor(her_view: &wife_i18n::HerLocale<'_>) -> String {
+        let mut flags = [false; 19];
+        flags[CapabilityId::ScreenVision as usize] = true;
+        flags[CapabilityId::ScreenText as usize] = true;
+        flags[CapabilityId::AmbientAudio as usize] = true;
+        flags[CapabilityId::SpatialCompanion as usize] = true;
+        flags[CapabilityId::NotebookPlans as usize] = true;
+        CapabilitySet::new(flags, BodyCapabilityGate::from_flags(BodyGateFlags::default()))
+            .render_state_anchor(her_view)
+            .into_string()
+    }
+
     #[test]
     fn kv_prefix_is_byte_identical_across_turns() -> Result<()> {
         let ctx = wife_i18n::LocaleContext::default();
@@ -1078,12 +1090,37 @@ mod tests {
             let beat_hdr = format!("[{}]", her_view.text(wife_i18n::PromptKey::SectionBeat).as_str());
             let beat_pos = l5.find(&beat_hdr).expect("beat section in L5");
             let beat_schema = &l5[beat_pos..];
-            let schema_open = beat_schema.find('{').expect("JSON schema in L5 beat");
-            let schema_tail = &beat_schema[schema_open..];
-            let p_t = schema_tail.find("inner_thought").expect("inner_thought in L5 beat schema");
-            let p_b = schema_tail.find("\"body\"").expect("body in L5 beat schema");
-            let p_s = schema_tail.find("\"voice\"").expect("voice in L5 beat schema");
-            assert!(p_t < p_b && p_b < p_s, "ja Single L5 v59 order mismatch:\n{l5}");
+            let schema_open = beat_schema.find("{\"").expect("JSON schema in L5 beat");
+            let schema_close = schema_open
+                + beat_schema[schema_open..]
+                    .find('}')
+                    .expect("closing brace in L5 beat schema")
+                + 1;
+            let default_template = &beat_schema[schema_open..schema_close];
+            let p_t = default_template
+                .find("inner_thought")
+                .expect("inner_thought in L5 beat schema");
+            let p_s = default_template
+                .find("\"voice\"")
+                .expect("voice in L5 beat schema");
+            assert!(p_t < p_s, "ja Single L5 v59 order mismatch:\n{l5}");
+            assert!(
+                !default_template.contains("\"body\"") && !default_template.contains("voice_kana"),
+                "ja Single default L5 JSON template must omit optional body/voice_kana:\n{default_template}"
+            );
+            assert_eq!(
+                resp.schema["x-key-order"],
+                json!(["inner_thought", "body", "voice", "voice_kana"])
+            );
+            let expected_anchor = default_render_state_anchor(&her_view);
+            assert!(
+                !expected_anchor.is_empty() && !expected_anchor.bytes().any(|b| b.is_ascii()),
+                "state anchor must be non-empty and zero-ASCII: {expected_anchor:?}"
+            );
+            assert!(
+                l5.ends_with(&expected_anchor),
+                "ja Single L5 missing zero-ASCII physical state anchor {expected_anchor:?}:\n{l5}"
+            );
             assert!(sys.contains(her_view.text(wife_i18n::PromptKey::CoreIdentity).as_str()), "ja identity mismatch:\n{sys}");
             assert!(resp.schema["properties"].get("voice_kana").is_some());
             assert_eq!(resp.schema["properties"]["voice_kana"]["x-no-ascii-alpha"], json!(true));
@@ -1114,15 +1151,19 @@ mod tests {
             }
             let resp = render_with_ctx(&req, &ctx)?;
             // BeatMode::Double contract lives in L5 to keep L1 byte-stable across BeatModes.
-            let sys = &resp.messages.last().expect("rendered messages").content;
-            let pos_speech = sys.find(speech_key).expect("speech key in double system");
-            let pos_fb = sys.find("follow_beat").expect("follow_beat in double system");
-            let pos_pause = sys.find("pause_ms").expect("pause_ms in double system");
-            let pos_body = sys.find("body").expect("body in double system");
-            let pos_thought = sys.rfind("inner_thought").expect("inner_thought in double system");
+            let l5 = &resp.messages.last().expect("rendered messages").content;
+            let quoted_speech = format!("\"{speech_key}\"");
+            let pos_speech = l5.find(&quoted_speech).expect("speech key in double L5");
+            let pos_fb = l5.find("\"follow_beat\"").expect("follow_beat in double L5");
+            let pos_pause = l5.find("\"pause_ms\"").expect("pause_ms in double L5");
+            let pos_thought = l5.rfind("\"inner_thought\"").expect("inner_thought in double L5");
             assert!(
-                pos_speech < pos_fb && pos_fb < pos_pause && pos_pause < pos_body && pos_body < pos_thought,
-                "{lang} Double key order mismatch: speech={pos_speech} fb={pos_fb} pause={pos_pause} body={pos_body} thought={pos_thought}\n{sys}"
+                pos_speech < pos_fb && pos_fb < pos_pause && pos_pause < pos_thought,
+                "{lang} Double key order mismatch: speech={pos_speech} fb={pos_fb} pause={pos_pause} thought={pos_thought}\n{l5}"
+            );
+            assert_eq!(
+                resp.schema["x-key-order"],
+                json!(["voice", "voice_kana", "follow_beat", "body", "inner_thought"])
             );
             assert!(resp.schema["properties"].get("follow_beat").is_some());
             let v = resp.validation.unwrap();
@@ -1487,16 +1528,18 @@ mod tests {
     }
 
     #[test]
-    fn p3_zh_bridge_activates_only_for_his_lang_zh_in_wife_render() -> Result<()> {
+    fn his_lang_renders_identical_pure_ja_prompts_with_zero_p3_bridge_and_state_anchor() -> Result<()> {
         let ctx = wife_i18n::LocaleContext::default();
         let her_view = ctx.her();
-        for (mode_str, bridge_key) in [
-            ("single", wife_i18n::PromptKey::BeatZhBridgeSingle),
-            ("continue", wife_i18n::PromptKey::BeatZhBridgeContinue),
-            ("proactive", wife_i18n::PromptKey::BeatZhBridgeProactive),
-            ("silent", wife_i18n::PromptKey::BeatZhBridgeSilent),
-            ("double", wife_i18n::PromptKey::BeatZhBridgeDouble),
-        ] {
+        let expected_anchor = default_render_state_anchor(&her_view);
+        assert!(
+            !expected_anchor.is_empty() && !expected_anchor.bytes().any(|b| b.is_ascii()),
+            "state anchor must be non-empty and zero-ASCII: {expected_anchor:?}"
+        );
+        let zh_leaks = fx_strs("ja_zh_leaks");
+        let zh_only_markers = fx_strs("zh_only_markers");
+
+        for mode_str in ["single", "continue", "proactive", "silent", "double"] {
             let user_text = if matches!(mode_str, "continue" | "proactive") { "" } else { "hello" };
             let req_zh: RenderRequest = serde_json::from_value(json!({
                 "her_lang": "ja",
@@ -1519,15 +1562,31 @@ mod tests {
             let resp_zh = render_with_ctx(&req_zh, &ctx)?;
             let resp_en = render_with_ctx(&req_en, &ctx)?;
             let resp_ja = render_with_ctx(&req_ja, &ctx)?;
+
             assert_eq!(resp_zh.prompt_locales_hash, wife_i18n::PROMPT_LOCALES_BLAKE3);
             assert_eq!(resp_zh.messages[0].content, resp_en.messages[0].content);
             assert_eq!(resp_zh.messages[0].content, resp_ja.messages[0].content);
-            let bridge_text = her_view.text(bridge_key).into_string();
-            let zh_lock_line = bridge_text.lines().nth(1).expect("P3 lock line");
-            assert!(resp_zh.messages[1].content.contains(&bridge_text));
-            assert!(!resp_en.messages[1].content.contains(zh_lock_line));
-            assert!(!resp_ja.messages[1].content.contains(zh_lock_line));
-            assert_eq!(resp_en.messages[1].content, resp_ja.messages[1].content);
+            assert_eq!(resp_zh.messages[1].content, resp_en.messages[1].content);
+            assert_eq!(resp_zh.messages[1].content, resp_ja.messages[1].content);
+
+            let l1 = &resp_zh.messages[0].content;
+            let l5 = &resp_zh.messages[1].content;
+            assert!(
+                l5.ends_with(&expected_anchor),
+                "L5 on mode={mode_str} must end with zero-ASCII state anchor {expected_anchor:?}:\n{l5}"
+            );
+            for leak in &zh_leaks {
+                assert!(
+                    !l1.contains(leak) && !l5.contains(leak),
+                    "Chinese prompt leak {leak:?} found on mode={mode_str}:\nL1:\n{l1}\nL5:\n{l5}"
+                );
+            }
+            for marker in &zh_only_markers {
+                assert!(
+                    !l1.contains(marker) && !l5.contains(marker),
+                    "Simplified Chinese P3/prompt marker {marker:?} found on mode={mode_str}:\nL1:\n{l1}\nL5:\n{l5}"
+                );
+            }
         }
         Ok(())
     }
