@@ -108,7 +108,7 @@ class AndroidSensors(
     private var lastHrSampleEpochMs = 0L
     private var lastLocation: Location? = null
     private var lastLocationEmitMs = 0L
-    private var geocoderLocale: Locale = HostLocale.resolvedLocale(HostLocale.loadPersisted(context))
+    @Volatile private var geocoderLocale: Locale = HostLocale.resolvedLocale(HostLocale.loadPersisted(context))
     private var homeGeofenceLat: Double? = null
     private var homeGeofenceLon: Double? = null
     private var homeGeofenceRadiusM: Float = 250f

@@ -56,6 +56,8 @@ class Chat(private val folder: File) {
             }
         } catch (e: org.json.JSONException) {
             readError = java.io.IOException("Invalid chat history format; original file preserved", e)
+        } catch (e: IllegalArgumentException) {
+            readError = java.io.IOException("Invalid chat history format; original file preserved", e)
         } catch (e: java.io.IOException) {
             readError = e
         }

@@ -36,5 +36,10 @@ class HostLocaleTest {
         assertEquals(Locale.SIMPLIFIED_CHINESE, HostLocale.resolvedLocale(""))
         assertEquals(Locale.JAPANESE, HostLocale.resolvedLocale("ja"))
         assertEquals(Locale.ENGLISH, HostLocale.resolvedLocale("en"))
+        assertEquals("zh-CN", HostLocale.resolvedLanguageTag(""))
+        assertEquals("zh-CN", HostLocale.resolvedLanguageTag("   "))
+        assertEquals("zh-CN", HostLocale.resolvedLanguageTag("zh-Hant-TW"))
+        assertEquals("ja", HostLocale.resolvedLanguageTag("ja"))
+        assertEquals("en", HostLocale.resolvedLanguageTag("en"))
     }
 }

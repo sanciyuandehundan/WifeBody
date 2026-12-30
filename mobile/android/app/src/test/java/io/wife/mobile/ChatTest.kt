@@ -28,6 +28,19 @@ class ChatTest {
     }
 
     @Test
+    fun blankIdHistorySetsReadErrorWithoutCrashingOrOverwriting() {
+        val folder = temporary.newFolder("blank-id")
+        val index = File(folder, "chat.json")
+        val raw = """{"items":[{"id":"   ","his":true,"t":1,"kind":"text","text":"hi"}]}"""
+        index.writeText(raw)
+        val chat = Chat(folder)
+        assertTrue(chat.items.isEmpty())
+        val failure = runCatching { chat.add(Item("m", true, 2, "text", "next")) }.exceptionOrNull()
+        assertTrue(failure is java.io.IOException)
+        assertEquals(raw, index.readText())
+    }
+
+    @Test
     fun liveReplyRejectsEarlierTurnsBeatsAndCharacters() {
         val order = ReplyOrder()
         fun receive(id: Int, follow: Boolean = false, final: Boolean = false, role: String = "B",

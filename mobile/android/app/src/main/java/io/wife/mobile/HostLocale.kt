@@ -45,6 +45,8 @@ object HostLocale {
 
     fun resolvedLocale(hostUiLang: String): Locale = toLocale(hostUiLang) ?: Locale.SIMPLIFIED_CHINESE
 
+    fun resolvedLanguageTag(hostUiLang: String): String = resolvedLocale(hostUiLang).toLanguageTag()
+
     fun loadPersisted(context: Context): String {
         val raw = context.getSharedPreferences("wife", Context.MODE_PRIVATE).getString(PREF_KEY, "")
         return normalizeHostUiLang(raw)
@@ -61,13 +63,9 @@ object HostLocale {
     fun applyApplicationLocales(context: Context, hostUiLang: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         val manager = context.getSystemService(LocaleManager::class.java) ?: return
-        val desiredTag = toLanguageTag(hostUiLang)
+        val desiredTag = resolvedLanguageTag(hostUiLang)
         val currentTags = manager.applicationLocales.toLanguageTags()
         if (currentTags == desiredTag) return
-        manager.applicationLocales = if (desiredTag.isEmpty()) {
-            LocaleList.getEmptyLocaleList()
-        } else {
-            LocaleList.forLanguageTags(desiredTag)
-        }
+        manager.applicationLocales = LocaleList.forLanguageTags(desiredTag)
     }
 }
