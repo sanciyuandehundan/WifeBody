@@ -1,0 +1,17 @@
+{
+  "model": "embeddinggemma-2:BF16",
+  "model_files": [
+    {
+      "path": "embeddinggemma-2-BF16.gguf"
+    },
+    {
+      "path": "mmproj-embeddinggemma-2-BF16.gguf"
+    }
+  ],
+  "capabilities": [
+    "embedding",
+    "vision_embedding",
+    "audio_embedding"
+  ],
+  "ctx_size": 2048
+}

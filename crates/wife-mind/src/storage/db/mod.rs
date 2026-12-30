@@ -1,0 +1,737 @@
+//! Typed SQLite storage layer (`storage::db`).
+//!
+//! Organized by repository domain (`events_repo`, `memory_repo`, `attitudes_repo`,
+//! `threads_repo`, `profile_repo`) so every consumer across `wife-mind` and `wife-ui`
+//! accesses persistent state through typed methods instead of raw SQL.
+
+pub mod attitudes_repo;
+pub mod events_repo;
+pub mod memory_repo;
+pub mod profile_repo;
+pub mod threads_repo;
+
+pub use attitudes_repo::{LivedAttitudeRecord, SurpriseStateRow, UpsertAttitudeRecord};
+pub use events_repo::{
+    expand_event_window, DesktopPerceptionMatch, EventRow, EventSourceTable, HeldBackInsert,
+    MediaPerceptionQuery, NewThought, ThoughtRow, ThoughtSummaryRow, UnsaidRow, VerbatimWindow,
+};
+pub use memory_repo::{
+    ActiveMemorySummary, CommitEpisodicArchiveRow, EmotionPeakDecayParams, HotIndexRow,
+    MemoryAssociationRow, MemoryBackfillRow, MemoryLinkWrite, ProfileMemoryCursor,
+    ReconsolidationDbStats, ReconsolidationDbUpdate,
+};
+pub use profile_repo::{
+    ActivePreferenceSummary, NarrativeWindowQuery, NewUserUnderstanding, ProfileOp,
+    SelfNarrativeRow, UserUnderstandingPatch, UserUnderstandingRow,
+};
+pub use threads_repo::{OpenThreadsQuery, ThreadDbRow, UpsertThreadRow};
+
+use crate::core_types::clock::KvStore;
+use crate::core_types::policy::PreferenceStore;
+use parking_lot::{Mutex, ReentrantMutex};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+
+pub use crate::core_types::clock::now_secs;
+pub use crate::core_types::policy::{DesktopPolicy, PreferenceRow, SettingsState};
+
+pub const VALID_REL_TYPES: [&str; 5] = ["causes", "follows", "supersedes", "about_same", "related"];
+
+pub fn normalize_rel_type(raw: &str) -> &'static str {
+    match raw.trim() {
+        "causes" => "causes",
+        "follows" => "follows",
+        "supersedes" => "supersedes",
+        "about_same" => "about_same",
+        _ => "related",
+    }
+}
+
+pub const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS events(
+    id INTEGER PRIMARY KEY, at REAL NOT NULL, kind TEXT NOT NULL,
+    speaker TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', meta TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS events_at ON events(at);
+CREATE INDEX IF NOT EXISTS events_input_id ON events(json_extract(meta,'$.msg_id'))
+    WHERE kind='user' AND json_valid(meta) AND json_extract(meta,'$.msg_id') IS NOT NULL;
+CREATE TABLE IF NOT EXISTS message_replies(
+    event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    outcome TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS thoughts(
+    id INTEGER PRIMARY KEY, at REAL NOT NULL, trigger TEXT NOT NULL, event_id INTEGER,
+    speak INTEGER NOT NULL, strategy TEXT NOT NULL, reply TEXT NOT NULL,
+    interpretation TEXT NOT NULL, inner_thought TEXT NOT NULL, next_seed TEXT NOT NULL,
+    raw TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS threads(
+    id INTEGER PRIMARY KEY, subject TEXT NOT NULL, summary TEXT NOT NULL, status TEXT NOT NULL,
+    weight REAL NOT NULL, follow_up_at REAL, follow_up_until REAL, due_at REAL,
+    created_at REAL NOT NULL, updated_at REAL NOT NULL, asked_at REAL, source_event_id INTEGER,
+    owner TEXT NOT NULL DEFAULT 'user', wake TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS memories(
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, content TEXT NOT NULL,
+    created_at REAL NOT NULL, updated_at REAL NOT NULL, source_event_id INTEGER,
+    source_event_ids TEXT NOT NULL DEFAULT '[]', embedding BLOB,
+    source_channel TEXT NOT NULL DEFAULT '', scene_context TEXT NOT NULL DEFAULT '',
+    media_type TEXT NOT NULL DEFAULT '', media_path TEXT NOT NULL DEFAULT '',
+    media_meta TEXT NOT NULL DEFAULT '{}', media_embedding BLOB,
+    emotion_peak REAL NOT NULL DEFAULT 0, emotion_name TEXT NOT NULL DEFAULT '',
+    felt_note TEXT NOT NULL DEFAULT '', valid_from REAL, valid_until REAL,
+    revision_of INTEGER REFERENCES memories(id) ON DELETE CASCADE,
+    entities TEXT NOT NULL DEFAULT '[]', trigger_cues TEXT NOT NULL DEFAULT '',
+    salience_boost REAL NOT NULL DEFAULT 0.0, recall_count INTEGER NOT NULL DEFAULT 0,
+    last_recalled_at REAL, surprise_score REAL NOT NULL DEFAULT 0.0,
+    retention_factor REAL NOT NULL DEFAULT 1.0);
+CREATE INDEX IF NOT EXISTS memories_source ON memories(source_event_id);
+CREATE INDEX IF NOT EXISTS memories_valid ON memories(valid_until, updated_at);
+CREATE TABLE IF NOT EXISTS memory_links(
+    src_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    dst_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    weight REAL NOT NULL,
+    rel_type TEXT NOT NULL DEFAULT 'related',
+    created_at REAL NOT NULL, PRIMARY KEY(src_id, dst_id));
+CREATE INDEX IF NOT EXISTS memory_links_dst ON memory_links(dst_id);
+CREATE TABLE IF NOT EXISTS memory_associations(
+    src_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    dst_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    weight REAL NOT NULL,
+    co_recall_count INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY(src_id, dst_id));
+CREATE INDEX IF NOT EXISTS memory_associations_dst ON memory_associations(dst_id);
+CREATE INDEX IF NOT EXISTS memory_associations_src_weight ON memory_associations(src_id, weight DESC);
+CREATE TABLE IF NOT EXISTS surprise_state(
+    scope_key TEXT PRIMARY KEY,
+    momentum REAL NOT NULL DEFAULT 0.0,
+    ema_embedding BLOB,
+    ema_emotion_peak REAL NOT NULL DEFAULT 0.0,
+    ema_valence REAL NOT NULL DEFAULT 0.0,
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_hot_index(
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    character_epoch INTEGER NOT NULL DEFAULT 0,
+    built_at REAL NOT NULL,
+    payload_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS lived_attitudes(
+    id INTEGER PRIMARY KEY,
+    target TEXT NOT NULL,
+    target_key TEXT NOT NULL UNIQUE,
+    exposure_count INTEGER NOT NULL DEFAULT 1,
+    arousal_intensity REAL NOT NULL,
+    valence_bias REAL NOT NULL DEFAULT 0.0,
+    dominant_emotion TEXT NOT NULL DEFAULT '',
+    attitude_summary TEXT NOT NULL,
+    source_event_ids TEXT NOT NULL DEFAULT '[]',
+    embedding BLOB,
+    scope TEXT NOT NULL DEFAULT 'daily',
+    surprise_momentum REAL NOT NULL DEFAULT 0.0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS lived_attitudes_key ON lived_attitudes(target_key);
+CREATE TABLE IF NOT EXISTS narrative(
+    id INTEGER PRIMARY KEY, at REAL NOT NULL, text TEXT NOT NULL, thought_id INTEGER);
+CREATE TABLE IF NOT EXISTS preferences(
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL, content TEXT NOT NULL,
+    her_text TEXT NOT NULL DEFAULT '',
+    active INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL, source_event_id INTEGER,
+    settings_json TEXT, settings_state INTEGER NOT NULL DEFAULT 0, settings_at REAL, proposal_json TEXT, source_ids TEXT);
+CREATE TABLE IF NOT EXISTS episodic_bridges(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    epoch_id INTEGER NOT NULL DEFAULT 0,
+    her_lang TEXT NOT NULL DEFAULT 'ja',
+    bridge_text TEXT NOT NULL,
+    entities TEXT NOT NULL DEFAULT '[]',
+    open_threads TEXT NOT NULL DEFAULT '[]',
+    cut_event_id INTEGER,
+    created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS episodic_bridges_lang ON episodic_bridges(her_lang, id DESC);
+CREATE TABLE IF NOT EXISTS unsaid(
+    id INTEGER PRIMARY KEY, at REAL NOT NULL, reason TEXT NOT NULL, text TEXT NOT NULL, about TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS user_understanding(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    facet TEXT NOT NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL,
+    evidence_ids TEXT NOT NULL DEFAULT '[]',
+    seen_count INTEGER NOT NULL DEFAULT 1,
+    locked INTEGER NOT NULL DEFAULT 0,
+    created_stage INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS user_understanding_status ON user_understanding(status, facet);
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_mem_ins AFTER INSERT ON memories BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_mem_upd AFTER UPDATE ON memories BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_mem_del AFTER DELETE ON memories BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_assoc_ins AFTER INSERT ON memory_associations BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_assoc_upd AFTER UPDATE ON memory_associations BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_assoc_del AFTER DELETE ON memory_associations BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_att_ins AFTER INSERT ON lived_attitudes BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_att_upd AFTER UPDATE ON lived_attitudes BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_att_del AFTER DELETE ON lived_attitudes BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_thr_ins AFTER INSERT ON threads BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_thr_upd AFTER UPDATE ON threads BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_thr_del AFTER DELETE ON threads BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_prof_ins AFTER INSERT ON user_understanding BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_prof_upd AFTER UPDATE ON user_understanding BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_prof_del AFTER DELETE ON user_understanding BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS hot_idx_inval_ev_upd AFTER UPDATE ON events BEGIN
+    DELETE FROM memory_hot_index WHERE id = 1;
+END;
+";
+
+/// Portraits and post-hoc reflection rely only on verified owner utterances. Her own lines provide context only.
+pub const OWNER_WORDS: &str = "kind='user' AND speaker='master'
+  AND coalesce(json_extract(meta,'$.unsure'),0)=0
+  AND coalesce(json_extract(meta,'$.misheard'),0)=0
+  AND coalesce(json_extract(meta,'$.disputed'),0)=0";
+pub const DELIVERED_WORDS: &str =
+    "kind='self' AND coalesce(json_extract(meta,'$.played'),'text') IN ('full','text','done')
+     AND coalesce(json_extract(meta,'$.disputed'),0)=0";
+
+/// Permission enforcement is separate from prompts. Active restrictions keep applying, while corrected utterances are no longer shown as his requests.
+pub(crate) const CURRENT_REQUIREMENT: &str = "active=1 AND NOT EXISTS (
+    SELECT 1 FROM events e WHERE (e.id=preferences.source_event_id OR e.id IN (
+        SELECT value FROM json_each(CASE WHEN json_valid(preferences.source_ids) THEN preferences.source_ids ELSE '[]' END)
+    )) AND (coalesce(json_extract(e.meta,'$.misheard'),0)<>0
+         OR coalesce(json_extract(e.meta,'$.unsure'),0)<>0
+         OR coalesce(json_extract(e.meta,'$.disputed'),0)<>0))";
+
+pub(super) const VALID_MEMORY_AT: &str =
+    "(valid_from IS NULL OR valid_from <= ?) AND (valid_until IS NULL OR valid_until > ?)";
+
+const MEMORY_REVISIONS: &str = "
+CREATE TEMP TABLE recall_revision (value INTEGER NOT NULL);
+INSERT INTO recall_revision VALUES (0);
+CREATE TEMP TABLE hot_revision (value INTEGER NOT NULL);
+INSERT INTO hot_revision VALUES (0);
+CREATE TEMP TRIGGER recall_insert AFTER INSERT ON main.memories BEGIN
+    UPDATE recall_revision SET value=value+1;
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER recall_update AFTER UPDATE ON main.memories BEGIN
+    UPDATE recall_revision SET value=value+1;
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER recall_delete AFTER DELETE ON main.memories BEGIN
+    UPDATE recall_revision SET value=value+1;
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_assoc_ins AFTER INSERT ON main.memory_associations BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_assoc_upd AFTER UPDATE ON main.memory_associations BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_assoc_del AFTER DELETE ON main.memory_associations BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_att_ins AFTER INSERT ON main.lived_attitudes BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_att_upd AFTER UPDATE ON main.lived_attitudes BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_att_del AFTER DELETE ON main.lived_attitudes BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_thr_ins AFTER INSERT ON main.threads BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_thr_upd AFTER UPDATE ON main.threads BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_thr_del AFTER DELETE ON main.threads BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_prof_ins AFTER INSERT ON main.user_understanding BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_prof_upd AFTER UPDATE ON main.user_understanding BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_prof_del AFTER DELETE ON main.user_understanding BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_ev_upd AFTER UPDATE ON main.events BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;
+CREATE TEMP TRIGGER hot_idx_del AFTER DELETE ON main.memory_hot_index BEGIN
+    UPDATE hot_revision SET value=value+1;
+END;";
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name == column);
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub type ChangedCallback = Arc<dyn Fn() + Send + Sync>;
+
+pub struct Database {
+    pub path: PathBuf,
+    media_root: Option<PathBuf>,
+    pub(super) conn: ReentrantMutex<Connection>,
+    changed: Mutex<Option<ChangedCallback>>,
+    requirement_changed: Mutex<Option<ChangedCallback>>,
+    pub(crate) memory_write: Mutex<()>,
+    pub(super) hot_index_gen: AtomicU64,
+    pub desktop: parking_lot::RwLock<DesktopPolicy>,
+}
+
+impl KvStore for Database {
+    fn get_kv_value(&self, key: &str) -> Option<Value> {
+        self.get_kv(key)
+    }
+}
+
+impl PreferenceStore for Database {
+    fn active_preferences_list(&self) -> Vec<PreferenceRow> {
+        self.active_preferences()
+    }
+
+    fn desktop_policy_snapshot(&self) -> DesktopPolicy {
+        self.desktop.read().clone()
+    }
+}
+
+impl Database {
+    pub fn configure_desktop(&self, cfg: &wife_core::config::WifeConfig) {
+        let local = cfg.get_str("cognition_execution_mode") != "full_cloud";
+        let mut senses = serde_json::Map::new();
+        for key in [
+            "sees_screen",
+            "screen_text_enabled",
+            "microphone_enabled",
+            "mic_recordings_enabled",
+            "voiceprint_check",
+            "system_audio_enabled",
+            "camera",
+            "heart_rate",
+            "health_sleep",
+            "motion_activity",
+            "device_state",
+            "location_enabled",
+            "asr_language",
+            "system_audio_focus_only",
+            "doll_carrier",
+            "her_life_enabled",
+            "her_pc",
+            "his_pc_control",
+            "her_sandbox_install",
+            "addons_acting_allowed",
+            "phone_messages_enabled",
+            "window_title_redacted",
+            "reply_subtitles",
+            "voice_subtitles",
+            "voice_confirm_before_send",
+            "backchannels_enabled",
+        ] {
+            if let Some(v) = cfg.values.get(key) {
+                senses.insert(key.into(), v.clone());
+            }
+        }
+        *self.desktop.write() = DesktopPolicy {
+            senses: senses.into(),
+            local,
+            disabled_addons: cfg.get_string_list("disabled_addons"),
+            cloud: (!local).then(|| {
+                cfg.values
+                    .get("cloud_permissions")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            }),
+        };
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let p = path.as_ref().to_path_buf();
+        let is_mem = p.as_os_str() == ":memory:";
+        let media_root = if !is_mem {
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+                let canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                let stem = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Some(canon.join("media").join(stem))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let conn = if is_mem {
+            Connection::open_in_memory()?
+        } else {
+            Connection::open(&p)?
+        };
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        conn.execute_batch(SCHEMA)?;
+        ensure_column(&conn, "memories", "source_event_ids", "TEXT NOT NULL DEFAULT '[]'")?;
+        ensure_column(&conn, "memories", "salience_boost", "REAL NOT NULL DEFAULT 0.0")?;
+        ensure_column(&conn, "memories", "recall_count", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "memories", "last_recalled_at", "REAL")?;
+        ensure_column(&conn, "memories", "surprise_score", "REAL NOT NULL DEFAULT 0.0")?;
+        ensure_column(&conn, "memories", "retention_factor", "REAL NOT NULL DEFAULT 1.0")?;
+        ensure_column(&conn, "memory_links", "rel_type", "TEXT NOT NULL DEFAULT 'related'")?;
+        ensure_column(&conn, "lived_attitudes", "scope", "TEXT NOT NULL DEFAULT 'daily'")?;
+        ensure_column(&conn, "lived_attitudes", "surprise_momentum", "REAL NOT NULL DEFAULT 0.0")?;
+        conn.execute_batch(MEMORY_REVISIONS)?;
+
+        Ok(Self {
+            path: p,
+            media_root,
+            conn: ReentrantMutex::new(conn),
+            desktop: Default::default(),
+            changed: Mutex::new(None),
+            requirement_changed: Mutex::new(None),
+            memory_write: Mutex::new(()),
+            hot_index_gen: AtomicU64::new(1),
+        })
+    }
+
+    pub fn set_requirement_changed(&self, cb: Option<ChangedCallback>) {
+        *self.requirement_changed.lock() = cb;
+    }
+
+    pub fn request_settings(&self) {
+        let notify = self.requirement_changed.lock().clone();
+        if let Some(cb) = notify {
+            cb();
+        }
+    }
+
+    pub fn set_changed(&self, cb: Option<ChangedCallback>) {
+        *self.changed.lock() = cb;
+    }
+
+    pub fn notify_changed(&self) {
+        let callback = self.changed.lock().clone();
+        if let Some(cb) = callback {
+            cb();
+        }
+    }
+
+    pub fn copy_in_memory(&self) -> anyhow::Result<Self> {
+        let mut dst = Connection::open_in_memory()?;
+        {
+            let src = self.conn.lock();
+            let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
+            backup.run_to_completion(1000, std::time::Duration::from_millis(0), None)?;
+        }
+        dst.execute_batch("PRAGMA foreign_keys=ON;")?;
+        dst.execute_batch(MEMORY_REVISIONS)?;
+        Ok(Self {
+            path: PathBuf::from(":memory:"),
+            media_root: self.media_root.clone(),
+            conn: ReentrantMutex::new(dst),
+            desktop: parking_lot::RwLock::new(self.desktop.read().clone()),
+            changed: Mutex::new(None),
+            requirement_changed: Mutex::new(None),
+            memory_write: Mutex::new(()),
+            hot_index_gen: AtomicU64::new(1),
+        })
+    }
+
+    /// Temporary visibility kept during Stage 2 caller migration; becomes private once all
+    /// consumers switch to the typed `storage::db` repository methods.
+    pub fn with_conn<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&Connection) -> R,
+    {
+        let guard = self.conn.lock();
+        f(&guard)
+    }
+
+    pub fn in_transaction<F, R>(&self, f: F) -> anyhow::Result<R>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> anyhow::Result<R>,
+    {
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn execute(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> anyhow::Result<i64> {
+        let row_id = {
+            let guard = self.conn.lock();
+            guard.execute(sql, params)?;
+            guard.last_insert_rowid()
+        };
+        if !sql.contains(" INTO kv") {
+            self.notify_changed();
+        }
+        Ok(row_id)
+    }
+
+    pub fn get_kv(&self, key: &str) -> Option<Value> {
+        let guard = self.conn.lock();
+        let val: Option<String> = guard
+            .query_row("SELECT value FROM kv WHERE key=?", [key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        val.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn set_kv(&self, key: &str, value: &Value) {
+        let encoded = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+        let guard = self.conn.lock();
+        let _ = guard.execute(
+            "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, encoded],
+        );
+    }
+
+    pub fn delete_kv(&self, key: &str) -> bool {
+        let guard = self.conn.lock();
+        matches!(guard.execute("DELETE FROM kv WHERE key=?", [key]), Ok(n) if n > 0)
+    }
+
+    /// Compare-and-swap update on `kv` (used by `life.rs` so stale invitations are never overwritten).
+    pub fn compare_and_swap_kv(&self, key: &str, expected: &Value, next: &Value) -> bool {
+        let expected_s = serde_json::to_string(expected).unwrap_or_else(|_| "null".to_string());
+        let next_s = serde_json::to_string(next).unwrap_or_else(|_| "null".to_string());
+        let guard = self.conn.lock();
+        matches!(
+            guard.execute(
+                "UPDATE kv SET value=?1 WHERE key=?2 AND value=?3",
+                params![next_s, key, expected_s],
+            ),
+            Ok(1)
+        )
+    }
+
+    pub fn evidence_id_exists(&self, eid: &str) -> bool {
+        let s = eid.trim();
+        let Some(prefix) = s.chars().next() else {
+            return false;
+        };
+        let Ok(num) = s[prefix.len_utf8()..].trim().parse::<i64>() else {
+            return false;
+        };
+        if num <= 0 {
+            return false;
+        }
+        let sql = match prefix.to_ascii_uppercase() {
+            'E' => "SELECT 1 FROM events WHERE id=? LIMIT 1",
+            'M' => "SELECT 1 FROM memories WHERE id=? LIMIT 1",
+            'P' => "SELECT 1 FROM preferences WHERE id=? AND active=1 LIMIT 1",
+            _ => return false,
+        };
+        let guard = self.conn.lock();
+        guard.query_row(sql, [num], |r| r.get::<_, i64>(0)).is_ok()
+    }
+
+    pub fn media_file(&self, name: &str) -> Option<PathBuf> {
+        let valid = name.len() == 68
+            && (name.ends_with(".jpg") || name.ends_with(".wav"))
+            && name[..64].chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+        if !valid {
+            return None;
+        }
+        let root = self.media_root.as_ref()?;
+        let path = root.join(name);
+        path.is_file().then_some(path)
+    }
+
+    pub fn media_directory(&self, create: bool) -> Option<PathBuf> {
+        let root = self.media_root.as_ref()?;
+        if create {
+            std::fs::create_dir_all(root).ok()?;
+        }
+        root.is_dir().then_some(root.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn archive_bridge_and_epoch_change_are_atomic() {
+        let db = Database::open(":memory:").unwrap();
+        let epoch_json = r#"{"epoch_id":7,"tier":"daily131k"}"#;
+        let req = CommitEpisodicArchiveRow {
+            epoch_state_json: epoch_json,
+            epoch_id: 7,
+            her_lang: "ja",
+            bridge_text: "abc",
+            entities: &[],
+            open_threads: &[],
+            cut_event_id: Some(1),
+            now: 100.0,
+        };
+        let save = || db.commit_episodic_archive(&req);
+        db.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER block_epoch BEFORE INSERT ON kv WHEN NEW.key='context_epoch_state'
+                 BEGIN SELECT RAISE(ABORT,'blocked'); END",
+            )
+        })
+        .unwrap();
+        assert!(save().is_err());
+        assert!(db.latest_episodic_bridge("ja").is_none());
+        db.with_conn(|c| c.execute_batch("DROP TRIGGER block_epoch"))
+            .unwrap();
+        save().unwrap();
+        assert_eq!(db.latest_episodic_bridge("ja").as_deref(), Some("abc"));
+        assert_eq!(
+            db.get_kv("context_epoch_state"),
+            Some(serde_json::from_str(epoch_json).unwrap())
+        );
+    }
+
+    #[test]
+    fn desktop_recording_gate_is_independent_of_microphone_and_refreshes() {
+        use crate::core_types::policy::PreferencePolicy;
+        let db = Database::open(":memory:").unwrap();
+        let mut cfg = wife_core::config::WifeConfig {
+            project_root: Default::default(),
+            data_dir: Default::default(),
+            logs_dir: Default::default(),
+            config_file: Default::default(),
+            values: wife_core::config::default_config_map(),
+        };
+        for (mic, recording) in [(true, false), (true, true), (false, true)] {
+            cfg.values.insert("microphone_enabled".into(), json!(mic));
+            cfg.values
+                .insert("mic_recordings_enabled".into(), json!(recording));
+            db.configure_desktop(&cfg);
+            let policy = PreferencePolicy::from_db(&db);
+            assert_eq!(policy.mic_enabled, mic);
+            assert_eq!(policy.mic_recordings_enabled, mic && recording);
+        }
+    }
+
+    #[test]
+    fn test_evidence_id_exists_rejects_zero_negative_and_accepts_canonical_positive() {
+        let db = Database::open(":memory:").unwrap();
+        let fx: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/db.json")).unwrap();
+        let e1 = db
+            .add_event(
+                "user",
+                fx["user_tea"].as_str().unwrap(),
+                "master",
+                Some(1_770_000_000.0),
+                Default::default(),
+            )
+            .unwrap();
+        assert!(db.evidence_id_exists(&format!("E{e1}")));
+        assert!(db.evidence_id_exists(&format!("e0{e1}")));
+        assert!(db.evidence_id_exists(&format!("E+{e1}")));
+        assert!(!db.evidence_id_exists("E0"));
+        assert!(!db.evidence_id_exists("E-1"));
+        assert!(!db.evidence_id_exists("M0"));
+        assert!(!db.evidence_id_exists("P-2"));
+    }
+
+    #[test]
+    fn test_memory_links_bidirectional_max_weight_and_cascade() {
+        let db = Database::open(":memory:").unwrap();
+        let now = 1_770_000_000.0;
+        let m1 = db
+            .execute(
+                "INSERT INTO memories(kind, content, created_at, updated_at) VALUES('reflected', 'A', ?, ?)",
+                &[&now, &now],
+            )
+            .unwrap();
+        let m2 = db
+            .execute(
+                "INSERT INTO memories(kind, content, created_at, updated_at) VALUES('reflected', 'B', ?, ?)",
+                &[&now, &now],
+            )
+            .unwrap();
+        db.upsert_memory_link(m1, m2, 0.62, now).unwrap();
+        assert!(db.replace_memory_links_for(m1, &[(i64::MAX, 0.9)], now).is_err());
+        assert_eq!(db.memory_links_for_seeds(&[m1]).len(), 2);
+        db.upsert_memory_link(m1, m2, 0.55, now + 10.0).unwrap();
+        let edges = db.memory_links_for_seeds(&[m1]);
+        assert!(edges
+            .iter()
+            .any(|&(s, d, w)| s == m1 && d == m2 && (w - 0.62).abs() < 1e-6));
+        assert!(edges
+            .iter()
+            .any(|&(s, d, w)| s == m2 && d == m1 && (w - 0.62).abs() < 1e-6));
+
+        db.upsert_memory_link(m1, m2, 0.85, now + 20.0).unwrap();
+        let edges2 = db.memory_links_for_seeds(&[m2]);
+        assert!(edges2
+            .iter()
+            .any(|&(s, d, w)| s == m2 && d == m1 && (w - 0.85).abs() < 1e-6));
+
+        let _ = db
+            .execute("DELETE FROM memories WHERE id=?", &[&m1])
+            .unwrap();
+        assert!(db.memory_links_for_seeds(&[m2]).is_empty());
+    }
+
+    #[test]
+    fn kv_delete_and_compare_and_swap_work_atomically() {
+        let db = Database::open(":memory:").unwrap();
+        let v1 = json!({"topic": "coffee", "considered_at": null});
+        let v2 = json!({"topic": "coffee", "considered_at": 123.0});
+        db.set_kv("life:test", &v1);
+        assert!(!db.compare_and_swap_kv("life:test", &v2, &v1));
+        assert!(db.compare_and_swap_kv("life:test", &v1, &v2));
+        assert_eq!(db.get_kv("life:test"), Some(v2));
+        assert!(db.delete_kv("life:test"));
+        assert!(!db.delete_kv("life:test"));
+        assert!(db.get_kv("life:test").is_none());
+    }
+}

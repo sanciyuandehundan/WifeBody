@@ -7,6 +7,7 @@ pub mod config;
 pub mod cpu_topology;
 pub mod embedded_assets;
 pub mod home;
+pub mod output_bus;
 pub mod performance;
 pub mod privacy;
 pub mod proc;

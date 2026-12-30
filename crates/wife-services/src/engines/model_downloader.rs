@@ -1539,9 +1539,9 @@ mod tests {
             let lora = v["lora_file"].as_str().unwrap_or("");
             assert!(
                 !lora.contains("..") && !lora.contains("WifeModels"),
-                "lora_file must be AppHome-relative without traversal: {lora}"
+                "lora_file must be manifest-dir-relative without traversal: {lora}"
             );
-            assert_eq!(lora, "asr/gemma4-e4b-audio/e4b-audio-lora.gguf");
+            assert_eq!(lora, "e4b-audio-lora.gguf");
         }
     }
 
