@@ -767,7 +767,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
 
         if owner.is_current() && action_need != "none" && !action_need.trim().is_empty() {
             let latest_eff = policy.snapshot();
-            let _ = run_acting_loop(&ActingLoopInput {
+            run_acting_loop(&ActingLoopInput {
                 mind: &mind,
                 brain: &brain,
                 tool_registry: &tool_registry,
@@ -782,7 +782,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                 mode_filter: None,
                 now,
                 cancel: &owner.cancelled,
-            });
+            })
         }
         // NOTE: Offline SleepConsolidator runs strictly on OfflineMemoryScheduler (NEVER
         // duplicated inline at the end of every post-turn job!).

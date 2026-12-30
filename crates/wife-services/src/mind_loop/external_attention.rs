@@ -191,7 +191,6 @@ pub struct ExternalAttention {
     embedder: Option<Arc<dyn MultimodalEmbedder>>,
     intuition: Option<Arc<SensoryIntuition>>,
     spec: ExternalAttentionSpec,
-    last_proactive_wake_at: Mutex<Option<f64>>,
     features: Mutex<SceneCache>,
 }
 
@@ -220,24 +219,8 @@ impl ExternalAttention {
             embedder,
             intuition,
             spec,
-            last_proactive_wake_at: Mutex::new(None),
             features: Mutex::new(SceneCache::default()),
         }
-    }
-
-    /// Records that a proactive cross-modal wake was dispatched, activating anti-nagging cooldown.
-    pub fn record_proactive_wake(&self, at: f64) {
-        if at.is_finite() {
-            *self.last_proactive_wake_at.lock() = Some(at);
-        }
-    }
-
-    /// Clears proactive cooldown state (called on character switch to prevent cross-character leak).
-    pub fn reset_proactive_cooldown(&self) {
-        *self.last_proactive_wake_at.lock() = None;
-        let mut cache = self.features.lock();
-        cache.generation += 1;
-        cache.entries.clear();
     }
 
     /// Computes a budgeted `AttentionSelection` across all active sensory slots,
@@ -570,13 +553,6 @@ impl ExternalAttention {
         let user_state = self.world.active_user_state();
         if let Some(policy) = ctx.policy {
             if !policy.allows_proactive(&user_state, ctx.local_hour) {
-                return ProactiveWakeDecision::default();
-            }
-        }
-
-        // Global anti-nagging proactive cooldown.
-        if let Some(last) = *self.last_proactive_wake_at.lock() {
-            if ctx.now - last < self.spec.proactive_cooldown_secs {
                 return ProactiveWakeDecision::default();
             }
         }
@@ -1131,22 +1107,5 @@ mod tests {
         assert!(woken.proactive_wake.should_wake);
         assert_eq!(woken.proactive_wake.beat_mode, BeatMode::Proactive);
         assert!(woken.proactive_wake.trigger_note.is_empty());
-
-        // 6. Cooldown blocks immediate re-wake, and reset_proactive_cooldown clears it cleanly.
-        attn.record_proactive_wake(6000.0);
-        let cooled = attn.select(&AttentionSelectRequest {
-            her: &ctx.her(),
-            slots: &slots,
-            epoch: None,
-            query_text: "",
-            trigger_note: None,
-            recalled_memories: &[],
-            subconscious: &sub,
-            policy: Some(&pol),
-            local_hour: 14,
-            db: None,
-            now: 6100.0,
-        });
-        assert!(!cooled.proactive_wake.should_wake);
     }
 }

@@ -185,12 +185,6 @@ pub fn analyze_pcm16_cue(pcm: &[u8], channels: u16) -> AudioCueMetrics {
 
 pub use crate::senses::inbound::{ExpressionSnapshot, SpatialAudioMeta};
 
-/// Optional callback for raw uplink audio PCM/Opus frames from WifeLink.
-pub type MobileAudioUplinkHandler = Arc<dyn Fn(&str, u64, &[u8]) + Send + Sync>;
-
-/// Peer-aware uplink audio callback: `(addon_id, peer_id, stream_id, payload)`.
-pub type MobileAudioPeerUplinkHandler = Arc<dyn Fn(&str, u64, u64, &[u8]) + Send + Sync>;
-
 /// Optional callback invoked when a WebSocket peer disconnects: `(addon_id, peer_id)`.
 pub type PeerDisconnectHandler = Arc<dyn Fn(&str, u64) + Send + Sync>;
 

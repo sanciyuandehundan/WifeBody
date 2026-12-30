@@ -1589,20 +1589,7 @@ impl AddonApiServer {
             ChunkOutcome::TooLarge(req_id) => {
                 Self::send_rpc_result(peer, &req_id, Err((413, "upload exceeds 32 MiB".into())));
             }
-            ChunkOutcome::NotAnUpload => {
-                // P0-1: Route binary PCM uplink in strict wire order through non-blocking
-                // bounded channel into MicVoiceSense's per-stream VAD/endpointing worker
-                // (NEVER spawn unserialized spawn_blocking per 20 ms chunk!).
-                if let Some(sink) = self.inbound_sink.read().clone() {
-                    sink.on_mobile_audio_uplink(crate::outputs::addons::MobileAudioUplinkChunk {
-                        peer_id: peer.peer_id,
-                        stream_id,
-                        addon_id: peer.addon_id(),
-                        session: peer.session(),
-                        pcm: chunk.to_vec(),
-                    });
-                }
-            }
+            ChunkOutcome::NotAnUpload => {}
         }
     }
 

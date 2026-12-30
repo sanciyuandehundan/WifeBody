@@ -805,24 +805,6 @@ impl ContinuousMind {
         };
         turn.event_id = event_id;
 
-        // Run grounded synchronous `SyncQuery` tool round BEFORE prompt assembly so `Calculation`
-        // / `HerActivity` slots populate before her live reply!
-        let sync_query_populated = if !text.trim().is_empty()
-            && !turn.cancel.load(Ordering::Acquire)
-        {
-            self.run_sync_query_round(&SyncQueryRequest {
-                mind: &mind,
-                user_text: text,
-                turn_id: turn.id,
-                allow_his_pc_control: !is_addon_interaction,
-                cancel: &turn.cancel,
-                now,
-            })
-            .is_some()
-        } else {
-            false
-        };
-
         let beat_mode = match opts.double_beat {
             Some(true) => BeatMode::Double,
             Some(false) => BeatMode::Single,

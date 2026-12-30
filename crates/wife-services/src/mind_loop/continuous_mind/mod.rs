@@ -1023,7 +1023,6 @@ impl ContinuousMind {
         let leanings = wife_mind::emotions::leaning(&updated_char.profile["runtime_persona"]);
         let emotions = Arc::new(wife_mind::emotions::Emotions::new(
             Arc::clone(&cur.db),
-            Arc::new(|| false),
             Arc::new(move || leanings.clone()),
         ));
         let updated_mind = Arc::new(Mind {

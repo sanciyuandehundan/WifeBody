@@ -22,5 +22,5 @@ pub use process_mgr::*;
 pub use ws_server::*;
 
 pub use crate::senses::inbound::{
-    ExpressionSnapshot, InboundSenseSink, MobileAudioUplinkChunk, SpatialAudioMeta,
+    ExpressionSnapshot, InboundSenseSink, SpatialAudioMeta,
 };

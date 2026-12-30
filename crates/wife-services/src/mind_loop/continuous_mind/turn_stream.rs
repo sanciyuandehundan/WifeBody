@@ -198,9 +198,6 @@ fn consume_delivery_cooldowns(ctx: &DeliveryCooldowns<'_>) {
             .spatiotemporal()
             .mark_delivered(*domain, key, ctx.now);
     }
-    if ctx.is_proactive {
-        ctx.external_attention.record_proactive_wake(ctx.now);
-    }
     if let Some(care) = ctx.pending_care {
         let tz_offset = ctx.mind.tz.local_minus_utc();
         daily_slices::mark_care_followed_up(&ctx.mind.db, care, ctx.now, tz_offset);

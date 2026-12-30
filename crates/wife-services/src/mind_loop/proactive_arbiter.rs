@@ -115,7 +115,6 @@ pub enum WakeVerdict {
 struct ArbiterState {
     last_wake_at: Option<f64>,
     last_source: Option<WakeSource>,
-    in_flight: bool,
     pending_wakes: VecDeque<WakeCandidate>,
 }
 
