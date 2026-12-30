@@ -214,6 +214,7 @@ pub struct BranchProgress {
     rng: SamplerRng,
     generated: Vec<u32>,
     forced: usize,
+    repeat_breaker: crate::RepeatLoopBreaker,
 }
 
 #[cfg(not(cpu_only))]
@@ -223,7 +224,36 @@ impl BranchProgress {
     }
 
     pub fn from_program(fsm: JsonSchemaFsm, seed: u64) -> Self {
-        Self { fsm, rng: SamplerRng::new(seed), generated: Vec::new(), forced: 0 }
+        Self {
+            fsm,
+            rng: SamplerRng::new(seed),
+            generated: Vec::new(),
+            forced: 0,
+            repeat_breaker: crate::RepeatLoopBreaker::new(),
+        }
+    }
+
+    pub(crate) fn record_forced(&mut self, logical: &str, tokens: &[u32]) -> Result<()> {
+        self.forced += tokens.len();
+        self.generated.extend_from_slice(tokens);
+        if self.repeat_breaker.push_slice(tokens) {
+            bail!(
+                "infinite repeat loop detected in branch generation (task={logical}, emitted={})",
+                self.generated.len()
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_sampled(&mut self, logical: &str, token: u32) -> Result<()> {
+        self.generated.push(token);
+        if self.repeat_breaker.push(token) {
+            bail!(
+                "infinite repeat loop detected in branch generation (task={logical}, emitted={})",
+                self.generated.len()
+            );
+        }
+        Ok(())
     }
 }
 
@@ -725,64 +755,62 @@ impl LivingBrain {
             if !cached && !r.prefill_interruptible(text, task, false, &cv, lora, &pause)? {
                 return Ok(false);
             }
-            let BranchProgress { fsm, rng, generated, forced } = progress;
-            if !cached && !r.prefill_interruptible(generated, task, false, &cv, lora, &pause)? {
+            if !cached && !r.prefill_interruptible(&progress.generated, task, false, &cv, lora, &pause)? {
                 return Ok(false);
             }
             if r.seq_pos == 0 {
                 r.forward_tokens_graphed_noread(&[0], task, false, &cv, lora)?;
             }
-            let budget = crate::generation_budget(limit, r.seq_pos - generated.len(), r.context_limit());
+            let budget = crate::generation_budget(limit, r.seq_pos - progress.generated.len(), r.context_limit());
             enum Prepared {
                 Mask(Vec<u64>),
                 Greedy(u32),
             }
             let greedy = sampling.temperature == 0.0 || sampling.top_k == 1;
             let mut prepared = None;
-            while generated.len() < budget && !fsm.is_terminal() {
+            while progress.generated.len() < budget && !progress.fsm.is_terminal() {
                 if pause() {
-                    if subtitle { r.park_task(tokens, generated); }
+                    if subtitle { r.park_task(tokens, &progress.generated); }
                     return Ok(false);
                 }
-                let skeleton = fsm.collect_forced_tokens_indexed(bytes, index, budget - generated.len());
+                let skeleton = progress.fsm.collect_forced_tokens_indexed(bytes, index, budget - progress.generated.len());
                 if !skeleton.is_empty() {
                     // The forced sequence advances the FSM before the next
                     // sample. Its incoming mask is no longer applicable.
                     prepared = None;
-                    *forced += skeleton.len();
-                    generated.extend_from_slice(&skeleton);
+                    progress.record_forced(logical, &skeleton)?;
                     if !r.prefill_interruptible(&skeleton, task, false, &cv, lora, &pause)? {
                         return Ok(false);
                     }
-                    if generated.len() == budget || fsm.is_terminal() { break; }
+                    if progress.generated.len() == budget || progress.fsm.is_terminal() { break; }
                 }
                 let choice = prepared.take().unwrap_or_else(|| Prepared::Mask(
-                    fsm.build_token_bitmask_indexed(bytes, index, Some(tok.special.im_end))
+                    progress.fsm.build_token_bitmask_indexed(bytes, index, Some(tok.special.im_end))
                 ));
                 if pause() {
-                    if subtitle { r.park_task(tokens, generated); }
+                    if subtitle { r.park_task(tokens, &progress.generated); }
                     return Ok(false);
                 }
                 let next = match choice {
-                    Prepared::Mask(mask) => r.sample_last_logits_gpu(sampling, rng, generated, Some(&mask))?,
+                    Prepared::Mask(mask) => r.sample_last_logits_gpu(sampling, &mut progress.rng, &progress.generated, Some(&mask))?,
                     Prepared::Greedy(token) => token,
                 };
-                if fsm.is_complete() && next == tok.special.im_end { break; }
-                if !fsm.advance_bytes(&bytes[next as usize]) {
+                if progress.fsm.is_complete() && next == tok.special.im_end { break; }
+                if !progress.fsm.advance_bytes(&bytes[next as usize]) {
                     bail!("FSM rejected sampled token {next}");
                 }
-                generated.push(next);
-                if !fsm.is_terminal() {
+                progress.record_sampled(logical, next)?;
+                if !progress.fsm.is_terminal() {
                     // The accepted token fixes the next grammar state.
                     // Build its exact mask while the graph computes logits.
                     // Pausing drops the local mask without consuming RNG.
-                    let mask = || fsm.build_token_bitmask_indexed(bytes, index, Some(tok.special.im_end));
-                    if generated.len() == budget {
+                    let mask = || progress.fsm.build_token_bitmask_indexed(bytes, index, Some(tok.special.im_end));
+                    if progress.generated.len() == budget {
                         r.forward_tokens_graphed_noread(&[next], task, false, &cv, lora)?;
-                    } else if greedy && fsm.supports_plain_string_mtp(index, 1) {
+                    } else if greedy && progress.fsm.supports_plain_string_mtp(index, 1) {
                         // The string has room for any ordinary token. Its
                         // exit and escape tokens still use the full mask.
-                        let id = r.advance_greedy_branch(next, task, lora, sampling, generated, mask)?;
+                        let id = r.advance_greedy_branch(next, task, lora, sampling, &progress.generated, mask)?;
                         prepared = Some(Prepared::Greedy(id));
                     } else {
                         r.forward_token_overlapped(next, task, false, &cv, lora, || {
@@ -791,7 +819,7 @@ impl LivingBrain {
                     }
                 }
             }
-            anyhow::ensure!(fsm.is_complete(), "incomplete structured generation");
+            anyhow::ensure!(progress.fsm.is_complete(), "incomplete structured generation");
             Ok(true)
         };
         let complete = if cached {
@@ -2905,5 +2933,51 @@ print("OK")
             aux_res.generated_tokens
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(not(cpu_only))]
+    #[test]
+    fn branch_progress_repeat_breaker_persists_across_yields_and_returns_err() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["subtitle"],
+            "additionalProperties": false,
+            "properties": { "subtitle": { "type": "string" } }
+        });
+        let mut progress = BranchProgress::new(&schema, 42).unwrap();
+        // Slice 1 before preemption: forced JSON skeleton + 10 repeating 4-gram cycles.
+        progress.record_forced("subtitle", &[100, 101, 102]).unwrap();
+        for i in 0..10u32 {
+            for tok in [11, 22, 33, 44, 500 + i] {
+                progress.record_sampled("subtitle", tok).unwrap();
+            }
+        }
+        // Slice 2 after resume: same BranchProgress retains repeat counts across yields.
+        for i in 10..15u32 {
+            for tok in [11, 22, 33, 44, 500 + i] {
+                progress.record_sampled("subtitle", tok).unwrap();
+            }
+        }
+        progress.record_sampled("subtitle", 11).unwrap();
+        progress.record_sampled("subtitle", 22).unwrap();
+        progress.record_sampled("subtitle", 33).unwrap();
+        let err = progress
+            .record_sampled("subtitle", 44)
+            .expect_err("16th 4-gram occurrence across resumed slices must return Err");
+        assert!(
+            err.to_string().contains("infinite repeat loop"),
+            "unexpected error: {err}"
+        );
+
+        // Forced skeleton tokens also feed the breaker and trip with Err on runaway loops.
+        let mut forced_prog = BranchProgress::new(&schema, 7).unwrap();
+        let mut loop_tokens = Vec::new();
+        for _ in 0..20 {
+            loop_tokens.extend_from_slice(&[7, 8, 9, 10]);
+        }
+        let forced_err = forced_prog
+            .record_forced("act", &loop_tokens)
+            .expect_err("forced skeleton loop must trip repeat breaker with Err");
+        assert!(forced_err.to_string().contains("infinite repeat loop"));
     }
 }

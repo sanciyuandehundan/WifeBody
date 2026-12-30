@@ -14,6 +14,7 @@ use wife_infer::grammar::JsonSchemaFsm;
 use wife_infer::qwen4_runner::Qwen4GpuRunner;
 use wife_infer::sampler::{LogitTelemetry, LogitTelemetryAccumulator, SamplerRng};
 use wife_infer::vram_guard::{GAME_MAX_ACTIVE_TOKENS, GAME_SLOT_CTX};
+use wife_infer::RepeatLoopBreaker;
 use wife_mind::brain::{BrainClient, SamplingParams, TurnRequest};
 
 use crate::engines::traits::{ImageSemantic, RgbFrame, TextCondenser, TextLlm};
@@ -614,10 +615,19 @@ impl BrainClient for WifeBrainKernel {
         if let Some(mut cur_tok) = first {
             let mut emitted = 0usize;
             let mut costs = DecodeCosts::default();
+            let mut repeat_breaker = RepeatLoopBreaker::default();
             let eos = |t| t == tokenizer.special.im_end || t == tokenizer.special.ple_eos;
             while emitted < budget {
                 if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
                 if cur_tok == tokenizer.special.im_end || cur_tok == tokenizer.special.ple_eos {
+                    break;
+                }
+                if repeat_breaker.push(cur_tok) {
+                    tracing::warn!(
+                        emitted,
+                        task = %logical_task,
+                        "native MTP decode stopped by repeat loop circuit-breaker"
+                    );
                     break;
                 }
                 let rem_budget = budget.saturating_sub(emitted);
@@ -755,6 +765,7 @@ impl BrainClient for WifeBrainKernel {
                 living.stream.append_segment(ContextLayer::L5Sensory, &committed);
                 drop(living);
                 let mut hit_eos = false;
+                let mut hit_repeat = false;
                 let mut visible_extra = 0usize;
                 for id in extra_accepted {
                     if eos(id) {
@@ -766,11 +777,22 @@ impl BrainClient for WifeBrainKernel {
                     visible_extra += 1;
                     let piece = decoder.push_token(&tokenizer, id);
                     if !piece.is_empty() { on_piece(&piece); }
+                    if repeat_breaker.push(id) {
+                        hit_repeat = true;
+                    }
                 }
                 let elapsed = started.elapsed();
                 costs.host += elapsed.saturating_sub(compute_time);
                 let path = if pair { &mut costs.pair } else { &mut costs.single };
                 path.record(1 + visible_extra, elapsed);
+                if hit_repeat {
+                    tracing::warn!(
+                        emitted,
+                        task = %logical_task,
+                        "native MTP decode stopped by repeat loop circuit-breaker"
+                    );
+                    break;
+                }
                 if hit_eos { break; }
                 cur_tok = next;
             }
@@ -790,6 +812,7 @@ impl BrainClient for WifeBrainKernel {
             };
             let mut mask = fsm.as_ref().map(build_mask);
             let mut index = 0usize;
+            let mut repeat_breaker = RepeatLoopBreaker::default();
             while index < budget {
                 if cancel.load(Ordering::Acquire){return Err("cancelled".into());}
                 let emitted_toks: Vec<u32> = {
@@ -891,11 +914,23 @@ impl BrainClient for WifeBrainKernel {
                         vec![tok]
                     }
                 };
+                let mut hit_repeat = false;
                 for tok in emitted_toks {
                     history.push(tok);
                     index += 1;
                     let piece = decoder.push_token(&tokenizer, tok);
                     if !piece.is_empty() { on_piece(&piece); }
+                    if repeat_breaker.push(tok) {
+                        hit_repeat = true;
+                    }
+                }
+                if hit_repeat {
+                    tracing::warn!(
+                        emitted = index,
+                        task = %logical_task,
+                        "native decode stopped by repeat loop circuit-breaker"
+                    );
+                    break;
                 }
                 if fsm.as_ref().is_some_and(JsonSchemaFsm::is_terminal) { break; }
                 if self.brain.lock().gpu_runner.as_ref().is_some_and(|r| r.seq_pos >= r.context_limit()) { break; }

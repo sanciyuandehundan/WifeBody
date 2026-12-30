@@ -514,50 +514,86 @@ pub enum SpatiotemporalCue {
     SemanticObservation { text: String },
 }
 
+fn st_span(her: &HerLocale<'_>, mins: u32) -> PromptText {
+    let key = if mins < 45 {
+        PromptKey::SpanMedium
+    } else {
+        PromptKey::SpanVeryLong
+    };
+    her.text(key)
+}
+
+fn st_freq(her: &HerLocale<'_>, count: u32) -> PromptText {
+    let key = if count >= 3 {
+        PromptKey::FreqMany
+    } else {
+        PromptKey::FreqFew
+    };
+    her.text(key)
+}
+
+/// Render a qualitative return-after-away cue strictly through `HerLocale`.
+pub fn render_back_after(her: &HerLocale<'_>, secs: u32) -> PromptText {
+    let span_key = if secs < 300 {
+        PromptKey::AwaySpanShort
+    } else if secs < 1800 {
+        PromptKey::AwaySpanMedium
+    } else {
+        PromptKey::AwaySpanLong
+    };
+    her.fmt_slot_back_after(her.text(span_key).as_str())
+}
+
 /// Render a structured `SpatiotemporalCue` strictly through `HerLocale`.
 pub fn render_spatiotemporal_cue(her: &HerLocale<'_>, cue: &SpatiotemporalCue) -> String {
     match cue {
-        SpatiotemporalCue::AmbientDarkening { mins } => {
-            her.fmt_spatiotemporal_ambient_darkening(*mins).into_string()
-        }
+        SpatiotemporalCue::AmbientDarkening { mins } => her
+            .fmt_spatiotemporal_ambient_darkening(st_span(her, *mins).as_str())
+            .into_string(),
         SpatiotemporalCue::ProlongedStillPosture { mins } => her
-            .fmt_spatiotemporal_prolonged_still_posture(*mins)
+            .fmt_spatiotemporal_prolonged_still_posture(st_span(her, *mins).as_str())
             .into_string(),
-        SpatiotemporalCue::ScreenStagnation { mins } => {
-            her.fmt_spatiotemporal_screen_stagnation(*mins).into_string()
-        }
+        SpatiotemporalCue::ScreenStagnation { mins } => her
+            .fmt_spatiotemporal_screen_stagnation(st_span(her, *mins).as_str())
+            .into_string(),
         SpatiotemporalCue::DesktopContinuousDwell { mins } => her
-            .fmt_spatiotemporal_desktop_continuous_dwell(*mins)
+            .fmt_spatiotemporal_desktop_continuous_dwell(st_span(her, *mins).as_str())
             .into_string(),
-        SpatiotemporalCue::PcAudioLoop { mins } => {
-            her.fmt_spatiotemporal_pc_audio_loop(*mins).into_string()
-        }
+        SpatiotemporalCue::PcAudioLoop { mins } => her
+            .fmt_spatiotemporal_pc_audio_loop(st_span(her, *mins).as_str())
+            .into_string(),
         SpatiotemporalCue::PcAudioProlongedSilence { mins } => her
-            .fmt_spatiotemporal_pc_audio_prolonged_silence(*mins)
+            .fmt_spatiotemporal_pc_audio_prolonged_silence(st_span(her, *mins).as_str())
             .into_string(),
         SpatiotemporalCue::AmbientPersistence { mins } => her
-            .fmt_spatiotemporal_ambient_persistence(*mins)
+            .fmt_spatiotemporal_ambient_persistence(st_span(her, *mins).as_str())
             .into_string(),
         SpatiotemporalCue::AmbientVocalFatigue { count, mins } => her
-            .fmt_spatiotemporal_ambient_vocal_fatigue(*count, *mins)
+            .fmt_spatiotemporal_ambient_vocal_fatigue(
+                st_freq(her, *count).as_str(),
+                st_span(her, *mins).as_str(),
+            )
             .into_string(),
         SpatiotemporalCue::VoiceFatiguePersistence { count, mins } => her
-            .fmt_spatiotemporal_voice_fatigue_persistence(*count, *mins)
+            .fmt_spatiotemporal_voice_fatigue_persistence(
+                st_freq(her, *count).as_str(),
+                st_span(her, *mins).as_str(),
+            )
             .into_string(),
-        SpatiotemporalCue::MobileDarkRoom { mins } => {
-            her.fmt_spatiotemporal_mobile_dark_room(*mins).into_string()
-        }
-        SpatiotemporalCue::MobileHrDrift { mins } => {
-            her.fmt_spatiotemporal_mobile_hr_drift(*mins).into_string()
-        }
+        SpatiotemporalCue::MobileDarkRoom { mins } => her
+            .fmt_spatiotemporal_mobile_dark_room(st_span(her, *mins).as_str())
+            .into_string(),
+        SpatiotemporalCue::MobileHrDrift { mins } => her
+            .fmt_spatiotemporal_mobile_hr_drift(st_span(her, *mins).as_str())
+            .into_string(),
         SpatiotemporalCue::MobileProlongedPosture { mins } => her
-            .fmt_spatiotemporal_mobile_prolonged_posture(*mins)
+            .fmt_spatiotemporal_mobile_prolonged_posture(st_span(her, *mins).as_str())
             .into_string(),
-        SpatiotemporalCue::GameStuckDwell { mins } => {
-            her.fmt_spatiotemporal_game_stuck_dwell(*mins).into_string()
-        }
+        SpatiotemporalCue::GameStuckDwell { mins } => her
+            .fmt_spatiotemporal_game_stuck_dwell(st_span(her, *mins).as_str())
+            .into_string(),
         SpatiotemporalCue::GameMarathonDwell { mins } => her
-            .fmt_spatiotemporal_game_marathon_dwell(*mins)
+            .fmt_spatiotemporal_game_marathon_dwell(st_span(her, *mins).as_str())
             .into_string(),
         SpatiotemporalCue::SemanticObservation { text } => text.trim().to_string(),
     }
@@ -873,7 +909,20 @@ pub fn render_slot_value(her: &HerLocale<'_>, value: &SlotValue) -> PromptText {
             mins,
             secs,
             switches,
-        } => her.fmt_slot_pc_rhythm(*mins, *secs, *switches),
+        } => {
+            let k = if *switches >= 8 {
+                PromptKey::PcRhythmRestless
+            } else if *mins >= 30 && *secs >= 10 {
+                PromptKey::PcRhythmLongFocusPause
+            } else if *mins >= 30 {
+                PromptKey::PcRhythmLongFocus
+            } else if *secs >= 10 {
+                PromptKey::PcRhythmBriefPause
+            } else {
+                PromptKey::PcRhythmSteady
+            };
+            her.fmt_slot_pc_rhythm(her.text(k).as_str())
+        }
         SlotValue::AmbientSounds(list) => {
             let sep = her.text(PromptKey::DetailListSep);
             let joined = list
@@ -948,13 +997,24 @@ pub fn render_slot_value(her: &HerLocale<'_>, value: &SlotValue) -> PromptText {
             her.fmt_slot_micro_expr(her.text(k).as_str())
         }
         SlotValue::Hr(level) => her.fmt_slot_hr(her.text(level.prompt_key()).as_str()),
-        SlotValue::SleepRest { hours } => her.fmt_slot_sleep_rest(*hours),
-        SlotValue::Steps { steps, activity } => {
+        SlotValue::SleepRest { hours } => {
+            let k = if *hours < 5.0 {
+                PromptKey::SleepBandVeryShort
+            } else if *hours < 6.5 {
+                PromptKey::SleepBandShort
+            } else if *hours <= 9.0 {
+                PromptKey::SleepBandNormal
+            } else {
+                PromptKey::SleepBandLong
+            };
+            her.fmt_slot_sleep_rest(her.text(k).as_str())
+        }
+        SlotValue::Steps { activity, .. } => {
             let k = match activity {
                 StepsActivity::Active => PromptKey::StepsActive,
                 StepsActivity::Sedentary => PromptKey::StepsSedentary,
             };
-            her.fmt_slot_steps(her.text(k).as_str(), *steps)
+            her.fmt_slot_steps(her.text(k).as_str())
         }
         SlotValue::Workout { mins, kind } => {
             let k = match kind {
@@ -969,7 +1029,14 @@ pub fn render_slot_value(her: &HerLocale<'_>, value: &SlotValue) -> PromptText {
                 WorkoutKind::BallSport => PromptKey::WorkoutBallSport,
                 WorkoutKind::Other => PromptKey::WorkoutOther,
             };
-            her.fmt_slot_workout(her.text(k).as_str(), *mins)
+            let span_k = if *mins < 20 {
+                PromptKey::WorkoutSpanLight
+            } else if *mins < 50 {
+                PromptKey::WorkoutSpanModerate
+            } else {
+                PromptKey::WorkoutSpanLong
+            };
+            her.fmt_slot_workout(her.text(k).as_str(), her.text(span_k).as_str())
         }
         SlotValue::AudioExposureLoud => her.text(PromptKey::SlotAudioExposureLoud),
         SlotValue::Motion(kind) => {
@@ -984,7 +1051,16 @@ pub fn render_slot_value(her: &HerLocale<'_>, value: &SlotValue) -> PromptText {
         }
         SlotValue::HeadPosture { posture, secs } => {
             let k = posture_key(*posture);
-            her.fmt_slot_head_posture(her.text(k).as_str(), *secs)
+            let span_k = if *secs < 600 {
+                PromptKey::SpanShort
+            } else if *secs < 1800 {
+                PromptKey::SpanMedium
+            } else if *secs < 3600 {
+                PromptKey::SpanLong
+            } else {
+                PromptKey::SpanVeryLong
+            };
+            her.fmt_slot_head_posture(her.text(k).as_str(), her.text(span_k).as_str())
         }
         SlotValue::HeadGesture(kind) => {
             let k = match kind {
@@ -1011,8 +1087,22 @@ pub fn render_slot_value(her: &HerLocale<'_>, value: &SlotValue) -> PromptText {
             };
             her.fmt_slot_head_micro(her.text(k).as_str())
         }
-        SlotValue::MovingAway { meters } => her.fmt_slot_moving_away(*meters),
-        SlotValue::StairsClimbed { floors } => her.fmt_slot_stairs_climbed(*floors),
+        SlotValue::MovingAway { meters } => {
+            let k = if *meters < 5.0 {
+                PromptKey::DistanceNear
+            } else {
+                PromptKey::DistanceFar
+            };
+            her.fmt_slot_moving_away(her.text(k).as_str())
+        }
+        SlotValue::StairsClimbed { floors } => {
+            let k = if *floors <= 2 {
+                PromptKey::StairsSpanFew
+            } else {
+                PromptKey::StairsSpanMany
+            };
+            her.fmt_slot_stairs_climbed(her.text(k).as_str())
+        }
         SlotValue::PhonePowerFocus(state) => {
             her.fmt_slot_phone_power_focus(her.text(phone_key(*state)).as_str())
         }
@@ -1072,7 +1162,7 @@ pub fn render_slot_value(her: &HerLocale<'_>, value: &SlotValue) -> PromptText {
             her.fmt_slot_intimate_phase(her.text(ek).as_str(), her.text(pk).as_str())
         }
         SlotValue::ClimateWarm => her.text(PromptKey::SlotClimateWarm),
-        SlotValue::SleepCompanion { mins, sound, phase } => {
+        SlotValue::SleepCompanion { sound, phase, .. } => {
             let sk = match sound {
                 SleepVoiceMode::Breath => PromptKey::SleepBreath,
                 SleepVoiceMode::Whisper => PromptKey::SleepWhisper,
@@ -1083,10 +1173,10 @@ pub fn render_slot_value(her: &HerLocale<'_>, value: &SlotValue) -> PromptText {
                 SleepPhaseKind::P2 => PromptKey::SleepP2,
                 SleepPhaseKind::P3 => PromptKey::SleepP3,
             };
-            her.fmt_slot_sleep_companion(*mins, her.text(pk).as_str(), her.text(sk).as_str())
+            her.fmt_slot_sleep_companion(her.text(pk).as_str(), her.text(sk).as_str())
         }
         SlotValue::InterruptedUnsaid { words } => her.fmt_slot_interrupted_unsaid(words),
-        SlotValue::BackAfter { secs } => her.fmt_slot_back_after(*secs),
+        SlotValue::BackAfter { secs } => render_back_after(her, *secs),
         SlotValue::ExternalContext { source, content } => {
             let k = match source {
                 ExternalSourceKind::Addon => PromptKey::ExternalAddon,

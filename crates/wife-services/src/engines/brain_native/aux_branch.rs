@@ -9,6 +9,7 @@ use wife_infer::engine::VramMode;
 use wife_infer::grammar::JsonSchemaFsm;
 use wife_infer::sampler::{SamplerRng, SamplingConfig};
 use wife_infer::w4m::{TaskFamily, TaskId};
+use wife_infer::RepeatLoopBreaker;
 use wife_mind::brain::TurnRequest;
 
 use super::assets::resolve_mask_key;
@@ -224,6 +225,7 @@ impl WifeBrainKernel {
                         return Ok(false);
                     }
                     let mut generated_history: Vec<u32> = Vec::new();
+                    let mut repeat_breaker = RepeatLoopBreaker::new();
                     let budget = wife_infer::generation_budget(req.max_tokens, r.seq_pos, r.context_limit());
                     if budget == 0 { anyhow::bail!("no generation context remains"); }
                     for _ in 0..budget {
@@ -231,6 +233,14 @@ impl WifeBrainKernel {
                         let tok = r.sample_last_logits_gpu(&sampling, &mut rng, &generated_history, None)?;
                         if tok == tokenizer.special.im_end || tok == tokenizer.special.ple_eos {
                             break;
+                        }
+                        if repeat_breaker.push(tok) {
+                            tracing::warn!(
+                                emitted = generated_history.len(),
+                                task = %logical_task,
+                                "aux free-branch decode stopped by repeat loop circuit-breaker"
+                            );
+                            anyhow::bail!("infinite repeat loop detected in aux branch generation");
                         }
                         generated_history.push(tok);
                         let piece = decoder.push_token(&tokenizer, tok);
@@ -252,6 +262,7 @@ impl WifeBrainKernel {
             runner
                 .with_task_branch(&logical_task, &mask_key, &lora, &suffix_tokens, boundary, &cancelled, |r| {
                     let mut generated_history: Vec<u32> = Vec::new();
+                    let mut repeat_breaker = RepeatLoopBreaker::new();
                     let budget = wife_infer::generation_budget(req.max_tokens, r.seq_pos, r.context_limit());
                     if budget == 0 { anyhow::bail!("no generation context remains"); }
                     for _ in 0..budget {
@@ -259,6 +270,14 @@ impl WifeBrainKernel {
                         let tok = r.sample_last_logits_gpu(&sampling, &mut rng, &generated_history, None)?;
                         if tok == tokenizer.special.im_end || tok == tokenizer.special.ple_eos {
                             break;
+                        }
+                        if repeat_breaker.push(tok) {
+                            tracing::warn!(
+                                emitted = generated_history.len(),
+                                task = %logical_task,
+                                "aux free-branch decode stopped by repeat loop circuit-breaker"
+                            );
+                            anyhow::bail!("infinite repeat loop detected in aux branch generation");
                         }
                         generated_history.push(tok);
                         let piece = decoder.push_token(&tokenizer, tok);
