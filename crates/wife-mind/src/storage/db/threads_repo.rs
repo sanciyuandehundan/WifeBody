@@ -429,11 +429,12 @@ impl Database {
         if summary.is_empty() || !req.follow_up_at.is_finite() || req.follow_up_at < req.now {
             return None;
         }
-        let saved = self.with_conn(|conn| {
-            let tx = conn.unchecked_transaction().ok()?;
-            self.verified_owner_event(req.source_event_id)?;
-            let (prior_owner, prior_wake, weight, prior_source) = tx
-                .query_row(
+        self.in_transaction(|tx_db| {
+            if tx_db.verified_owner_event(req.source_event_id).is_none() {
+                anyhow::bail!("unverified source event");
+            }
+            let (prior_owner, prior_wake, weight, prior_source) = tx_db.with_conn(|conn| {
+                conn.query_row(
                     "SELECT owner, wake, weight, source_event_id FROM threads \
                      WHERE id=?1 AND status='open' AND created_at<=?2 \
                        AND (source_event_id IS NULL OR source_event_id<?3)",
@@ -447,12 +448,12 @@ impl Database {
                         ))
                     },
                 )
-                .ok()?;
+            })?;
             if prior_source
-                .and_then(|id| self.event(id))
+                .and_then(|id| tx_db.event(id))
                 .is_some_and(|e| !e.reliable())
             {
-                return None;
+                anyhow::bail!("unreliable prior source event");
             }
             let owner = req.owner_override.unwrap_or(&prior_owner);
             let wake = req.wake_override.unwrap_or(&prior_wake);
@@ -460,42 +461,36 @@ impl Database {
                 || !matches!(wake, "" | "once" | "daily")
                 || (owner == "her" && !wake.is_empty())
             {
-                return None;
+                anyhow::bail!("invalid owner or wake override");
             }
-            tx.execute(
-                "INSERT INTO threads(subject,summary,status,weight,follow_up_at,follow_up_until,due_at, \
-                                     created_at,updated_at,source_event_id,owner,wake) \
-                 VALUES(?1,?2,'open',?3,?4,?5,?4,?6,?6,?7,?8,?9)",
-                params![
-                    format!("E{}", req.source_event_id),
-                    summary,
-                    weight,
-                    req.follow_up_at,
-                    req.follow_up_at + req.over_after_secs,
-                    req.now,
-                    req.source_event_id,
-                    owner,
-                    wake
-                ],
-            )
-            .ok()?;
-            if tx
-                .execute(
+            tx_db.with_conn(|conn| -> anyhow::Result<()> {
+                conn.execute(
+                    "INSERT INTO threads(subject,summary,status,weight,follow_up_at,follow_up_until,due_at, \
+                                         created_at,updated_at,source_event_id,owner,wake) \
+                     VALUES(?1,?2,'open',?3,?4,?5,?4,?6,?6,?7,?8,?9)",
+                    params![
+                        format!("E{}", req.source_event_id),
+                        summary,
+                        weight,
+                        req.follow_up_at,
+                        req.follow_up_at + req.over_after_secs,
+                        req.now,
+                        req.source_event_id,
+                        owner,
+                        wake
+                    ],
+                )?;
+                let closed = conn.execute(
                     "UPDATE threads SET status='closed', updated_at=?1 WHERE id=?2 AND status='open'",
                     params![req.now, req.thread_id],
-                )
-                .ok()?
-                != 1
-            {
-                return None;
-            }
-            tx.commit().ok()?;
-            Some(!wake.is_empty() || owner == "her")
-        });
-        if saved.is_some() {
-            self.notify_changed();
-        }
-        saved
+                )?;
+                anyhow::ensure!(closed == 1, "prior thread already closed");
+                Ok(())
+            })?;
+            tx_db.notify_changed();
+            Ok(!wake.is_empty() || owner == "her")
+        })
+        .ok()
     }
 }
 

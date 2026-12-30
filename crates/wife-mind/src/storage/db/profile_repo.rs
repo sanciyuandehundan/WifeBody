@@ -612,36 +612,52 @@ impl Database {
             return Ok(false);
         }
         let evidence = serde_json::to_string(&merged.evidence_ids)?;
-        {
-            let conn = self.conn.lock();
-            let tx = conn.unchecked_transaction()?;
-            let written = tx.execute(
-                "UPDATE user_understanding SET facet=?,content=?,status=?,evidence_ids=?,seen_count=?,updated_at=?
-                WHERE id=? AND locked=0 AND status!='retired' AND updated_at=?",
-                params![
-                    merged.facet,
-                    merged.content,
-                    merged.status,
-                    evidence,
-                    merged.seen_count,
-                    merged.updated_at,
-                    keep.id,
-                    keep.updated_at
-                ],
-            )?;
-            if written != 1
-                || tx.execute(
-                    "UPDATE user_understanding SET status='retired',updated_at=?
-                WHERE id=? AND locked=0 AND status!='retired' AND updated_at=?",
-                    params![merged.updated_at, drop_row.id, drop_row.updated_at],
-                )? != 1
-            {
-                return Ok(false);
+        #[derive(Debug)]
+        struct MergeConflict;
+        impl std::fmt::Display for MergeConflict {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("understanding merge conflict")
             }
-            tx.commit()?;
         }
-        self.notify_changed();
-        Ok(true)
+        impl std::error::Error for MergeConflict {}
+
+        match self.in_transaction(|tx_db| {
+            let written = tx_db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE user_understanding SET facet=?,content=?,status=?,evidence_ids=?,seen_count=?,updated_at=?
+                    WHERE id=? AND locked=0 AND status!='retired' AND updated_at=?",
+                    params![
+                        merged.facet,
+                        merged.content,
+                        merged.status,
+                        evidence,
+                        merged.seen_count,
+                        merged.updated_at,
+                        keep.id,
+                        keep.updated_at
+                    ],
+                )
+            })?;
+            if written != 1 {
+                return Err(anyhow::Error::new(MergeConflict));
+            }
+            let retired = tx_db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE user_understanding SET status='retired',updated_at=?
+                    WHERE id=? AND locked=0 AND status!='retired' AND updated_at=?",
+                    params![merged.updated_at, drop_row.id, drop_row.updated_at],
+                )
+            })?;
+            if retired != 1 {
+                return Err(anyhow::Error::new(MergeConflict));
+            }
+            tx_db.notify_changed();
+            Ok(true)
+        }) {
+            Ok(ok) => Ok(ok),
+            Err(err) if err.is::<MergeConflict>() => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Removes a deleted/deactivated evidence ID (e.g. `M12` or `P5`) from non-locked

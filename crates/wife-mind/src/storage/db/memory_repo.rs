@@ -1180,49 +1180,47 @@ impl Database {
     /// Atomic bi-temporal revision: expires `old_id` at `req.now` and inserts a successor row
     /// with `revision_of = old_id`.
     pub fn revise_memory_tx(&self, req: &MemoryReviseTx<'_>) -> anyhow::Result<Option<i64>> {
-        let _write = self.memory_write.lock();
-        let inserted_id = {
-            let conn = self.conn.lock();
-            let tx = conn.unchecked_transaction()?;
-            let closed = tx.execute(
-                "UPDATE memories SET valid_until=?1 \
-                 WHERE id=?2 AND (valid_until IS NULL OR valid_until>?1)",
-                params![req.now, req.old_id],
-            )?;
-            if closed != 1 {
-                return Ok(None);
+        self.in_transaction(|tx_db| {
+            let inserted = tx_db.with_conn(|conn| -> rusqlite::Result<Option<i64>> {
+                let closed = conn.execute(
+                    "UPDATE memories SET valid_until=?1 \
+                     WHERE id=?2 AND (valid_until IS NULL OR valid_until>?1)",
+                    params![req.now, req.old_id],
+                )?;
+                if closed != 1 {
+                    return Ok(None);
+                }
+                conn.execute(
+                    "INSERT INTO memories(kind, content, created_at, updated_at, source_event_id, \
+                     source_event_ids, embedding, source_channel, scene_context, emotion_peak, \
+                     emotion_name, felt_note, valid_from, valid_until, revision_of, entities, trigger_cues) \
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?)",
+                    params![
+                        req.kind,
+                        req.new_content,
+                        req.now,
+                        req.now,
+                        req.source_event_id,
+                        req.source_event_ids_json,
+                        req.embedding,
+                        req.source_channel,
+                        req.scene_context,
+                        req.emotion_peak,
+                        req.emotion_name,
+                        req.felt_note,
+                        req.now,
+                        req.old_id,
+                        req.entities_json,
+                        req.trigger_cues,
+                    ],
+                )?;
+                Ok(Some(conn.last_insert_rowid()))
+            })?;
+            if inserted.is_some() {
+                tx_db.notify_changed();
             }
-            tx.execute(
-                "INSERT INTO memories(kind, content, created_at, updated_at, source_event_id, \
-                 source_event_ids, embedding, source_channel, scene_context, emotion_peak, \
-                 emotion_name, felt_note, valid_from, valid_until, revision_of, entities, trigger_cues) \
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?)",
-                params![
-                    req.kind,
-                    req.new_content,
-                    req.now,
-                    req.now,
-                    req.source_event_id,
-                    req.source_event_ids_json,
-                    req.embedding,
-                    req.source_channel,
-                    req.scene_context,
-                    req.emotion_peak,
-                    req.emotion_name,
-                    req.felt_note,
-                    req.now,
-                    req.old_id,
-                    req.entities_json,
-                    req.trigger_cues,
-                ],
-            )?;
-            let new_id = tx.last_insert_rowid();
-            tx.commit()?;
-            new_id
-        };
-        drop(_write);
-        self.notify_changed();
-        Ok(Some(inserted_id))
+            Ok(inserted)
+        })
     }
 
     pub fn get_memory_link_target(&self, target_id: i64) -> Option<MemoryLinkCandidateRow> {
@@ -1373,27 +1371,29 @@ impl Database {
     pub fn commit_episodic_archive(&self, req: &CommitEpisodicArchiveRow<'_>) -> anyhow::Result<()> {
         let entities_json = serde_json::to_string(req.entities)?;
         let threads_json = serde_json::to_string(req.open_threads)?;
-        let conn = self.conn.lock();
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO episodic_bridges(epoch_id, her_lang, bridge_text, entities, open_threads, cut_event_id, created_at) \
-             VALUES(?,?,?,?,?,?,?)",
-            params![
-                req.epoch_id,
-                req.her_lang,
-                req.bridge_text,
-                entities_json,
-                threads_json,
-                req.cut_event_id,
-                req.now
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO kv(key, value) VALUES('context_epoch_state', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![req.epoch_state_json],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.in_transaction(|tx_db| {
+            tx_db.with_conn(|conn| -> rusqlite::Result<()> {
+                conn.execute(
+                    "INSERT INTO episodic_bridges(epoch_id, her_lang, bridge_text, entities, open_threads, cut_event_id, created_at) \
+                     VALUES(?,?,?,?,?,?,?)",
+                    params![
+                        req.epoch_id,
+                        req.her_lang,
+                        req.bridge_text,
+                        entities_json,
+                        threads_json,
+                        req.cut_event_id,
+                        req.now
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO kv(key, value) VALUES('context_epoch_state', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![req.epoch_state_json],
+                )?;
+                Ok(())
+            })?;
+            Ok(())
+        })
     }
 
     pub fn latest_episodic_bridge(&self, her_lang: &str) -> Option<String> {
@@ -1417,17 +1417,19 @@ impl Database {
         }
         let w = edge.weight.clamp(0.0, 1.0);
         let rel = normalize_rel_type(edge.rel_type);
-        let conn = self.conn.lock();
-        let guard = conn.unchecked_transaction()?;
-        let sql = "INSERT INTO memory_links(src_id, dst_id, weight, rel_type, created_at) \
-                   VALUES(?, ?, ?, ?, ?) \
-                   ON CONFLICT(src_id, dst_id) DO UPDATE SET \
-                   weight = max(weight, excluded.weight), \
-                   rel_type = CASE WHEN excluded.weight >= weight THEN excluded.rel_type ELSE rel_type END, \
-                   created_at = excluded.created_at";
-        guard.execute(sql, params![edge.src_id, edge.dst_id, w, rel, edge.now])?;
-        guard.execute(sql, params![edge.dst_id, edge.src_id, w, rel, edge.now])?;
-        guard.commit()
+        self.in_rusqlite_tx(|tx_db| {
+            tx_db.with_conn(|conn| {
+                let sql = "INSERT INTO memory_links(src_id, dst_id, weight, rel_type, created_at) \
+                           VALUES(?, ?, ?, ?, ?) \
+                           ON CONFLICT(src_id, dst_id) DO UPDATE SET \
+                           weight = max(weight, excluded.weight), \
+                           rel_type = CASE WHEN excluded.weight >= weight THEN excluded.rel_type ELSE rel_type END, \
+                           created_at = excluded.created_at";
+                conn.execute(sql, params![edge.src_id, edge.dst_id, w, rel, edge.now])?;
+                conn.execute(sql, params![edge.dst_id, edge.src_id, w, rel, edge.now])?;
+                Ok(())
+            })
+        })
     }
 
     /// Directed typed upsert into `memory_links` (used for directed `"supersedes"` revisions).
@@ -1474,28 +1476,30 @@ impl Database {
         links: &[(i64, f64, &str)],
         now: f64,
     ) -> rusqlite::Result<()> {
-        let conn = self.conn.lock();
-        let guard = conn.unchecked_transaction()?;
-        guard.execute(
-            "DELETE FROM memory_links WHERE (src_id=? OR dst_id=?) AND rel_type<>'supersedes'",
-            params![memory_id, memory_id],
-        )?;
-        let sql = "INSERT INTO memory_links(src_id, dst_id, weight, rel_type, created_at) \
-                   VALUES(?, ?, ?, ?, ?) \
-                   ON CONFLICT(src_id, dst_id) DO UPDATE SET \
-                   weight = max(weight, excluded.weight), \
-                   rel_type = CASE WHEN rel_type='supersedes' THEN rel_type WHEN excluded.weight >= weight THEN excluded.rel_type ELSE rel_type END, \
-                   created_at = excluded.created_at";
-        for &(other_id, weight, raw_rel) in links {
-            if other_id == memory_id || !weight.is_finite() || weight <= 0.0 {
-                continue;
-            }
-            let w = weight.clamp(0.0, 1.0);
-            let rel = normalize_rel_type(raw_rel);
-            guard.execute(sql, params![memory_id, other_id, w, rel, now])?;
-            guard.execute(sql, params![other_id, memory_id, w, rel, now])?;
-        }
-        guard.commit()
+        self.in_rusqlite_tx(|tx_db| {
+            tx_db.with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM memory_links WHERE (src_id=? OR dst_id=?) AND rel_type<>'supersedes'",
+                    params![memory_id, memory_id],
+                )?;
+                let sql = "INSERT INTO memory_links(src_id, dst_id, weight, rel_type, created_at) \
+                           VALUES(?, ?, ?, ?, ?) \
+                           ON CONFLICT(src_id, dst_id) DO UPDATE SET \
+                           weight = max(weight, excluded.weight), \
+                           rel_type = CASE WHEN rel_type='supersedes' THEN rel_type WHEN excluded.weight >= weight THEN excluded.rel_type ELSE rel_type END, \
+                           created_at = excluded.created_at";
+                for &(other_id, weight, raw_rel) in links {
+                    if other_id == memory_id || !weight.is_finite() || weight <= 0.0 {
+                        continue;
+                    }
+                    let w = weight.clamp(0.0, 1.0);
+                    let rel = normalize_rel_type(raw_rel);
+                    conn.execute(sql, params![memory_id, other_id, w, rel, now])?;
+                    conn.execute(sql, params![other_id, memory_id, w, rel, now])?;
+                }
+                Ok(())
+            })
+        })
     }
 
     /// Replaces all outgoing/incoming `memory_links` for `memory_id` with bidirectional edges.
@@ -1634,111 +1638,107 @@ impl Database {
             now_secs()
         };
 
-        let _write = self.memory_write.lock();
-        let stats = {
-            let conn = self.conn.lock();
-            let tx = conn.unchecked_transaction()?;
-
-            let prev_kv: Option<String> = tx
-                .query_row(
-                    "SELECT value FROM kv WHERE key='memory_strength'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let mut strength: HashMap<String, f64> = prev_kv
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_default();
-            for &id in &uniq {
-                let entry = strength.entry(id.to_string()).or_insert(1.0);
-                *entry = ((*entry + str_step).min(str_max) * 1000.0).round() / 1000.0;
-            }
-            let encoded_strength = serde_json::to_string(&strength)?;
-            tx.execute(
-                "INSERT INTO kv(key, value) VALUES('memory_strength', ?1) \
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![encoded_strength],
-            )?;
-
-            let mut valid_ids = Vec::with_capacity(uniq.len());
-            let mut out = ReconsolidationDbStats::default();
-
-            for &id in &uniq {
-                let row: Option<(f64, Option<f64>, f64)> = tx
+        let stats = self.in_transaction(|tx_db| {
+            let out = tx_db.with_conn(|conn| -> anyhow::Result<ReconsolidationDbStats> {
+                let prev_kv: Option<String> = conn
                     .query_row(
-                        "SELECT salience_boost, last_recalled_at, updated_at FROM memories WHERE id=?1",
-                        [id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        "SELECT value FROM kv WHERE key='memory_strength'",
+                        [],
+                        |r| r.get(0),
                     )
                     .optional()?;
-                let Some((prev_sal, last_at, updated_at)) = row else {
-                    continue;
-                };
-                valid_ids.push(id);
-                let dt = (now - last_at.unwrap_or(updated_at)).max(0.0);
-                let prev_clean = if prev_sal.is_finite() {
-                    prev_sal.clamp(0.0, max_sal)
-                } else {
-                    0.0
-                };
-                let decayed = prev_clean * 2.0f64.powf(-dt / sal_hl);
-                let delta = sal_step * eff_gain * (1.0 - decayed / max_sal).max(0.0);
-                let next_sal = (((decayed + delta).clamp(0.0, max_sal)) * 10000.0).round() / 10000.0;
-                tx.execute(
-                    "UPDATE memories SET salience_boost=?1, recall_count=recall_count+1, last_recalled_at=?2 WHERE id=?3",
-                    params![next_sal, now, id],
-                )?;
-                out.memories_boosted += 1;
-                if next_sal > out.max_salience_after {
-                    out.max_salience_after = next_sal;
+                let mut strength: HashMap<String, f64> = prev_kv
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                for &id in &uniq {
+                    let entry = strength.entry(id.to_string()).or_insert(1.0);
+                    *entry = ((*entry + str_step).min(str_max) * 1000.0).round() / 1000.0;
                 }
-            }
+                let encoded_strength = serde_json::to_string(&strength)?;
+                conn.execute(
+                    "INSERT INTO kv(key, value) VALUES('memory_strength', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![encoded_strength],
+                )?;
 
-            let pair_cap = req.max_co_recall_ids.max(2).min(valid_ids.len());
-            let co_ids = &valid_ids[..pair_cap];
-            for i in 0..co_ids.len() {
-                for j in (i + 1)..co_ids.len() {
-                    let a = co_ids[i];
-                    let b = co_ids[j];
-                    let prev: Option<(f64, i64, f64)> = tx
+                let mut valid_ids = Vec::with_capacity(uniq.len());
+                let mut out = ReconsolidationDbStats::default();
+
+                for &id in &uniq {
+                    let row: Option<(f64, Option<f64>, f64)> = conn
                         .query_row(
-                            "SELECT weight, co_recall_count, updated_at FROM memory_associations WHERE src_id=?1 AND dst_id=?2",
-                            params![a, b],
+                            "SELECT salience_boost, last_recalled_at, updated_at FROM memories WHERE id=?1",
+                            [id],
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
                         .optional()?;
-                    let (decayed_w, next_count) = match prev {
-                        Some((w, cnt, prev_at)) => {
-                            let dt = (now - prev_at).max(0.0);
-                            let w_clean = if w.is_finite() { w.clamp(0.0, max_w) } else { 0.0 };
-                            (w_clean * 2.0f64.powf(-dt / assoc_hl), cnt.saturating_add(1))
-                        }
-                        None => (0.0, 1),
+                    let Some((prev_sal, last_at, updated_at)) = row else {
+                        continue;
                     };
-                    let delta = assoc_step * eff_gain * (1.0 - decayed_w / max_w).max(0.0);
-                    let next_w = (((decayed_w + delta).clamp(0.0, max_w)) * 10000.0).round() / 10000.0;
-                    let upsert_sql = "INSERT INTO memory_associations(src_id, dst_id, weight, co_recall_count, updated_at) \
-                                      VALUES(?1, ?2, ?3, ?4, ?5) \
-                                      ON CONFLICT(src_id, dst_id) DO UPDATE SET \
-                                      weight=excluded.weight, co_recall_count=excluded.co_recall_count, updated_at=excluded.updated_at";
-                    tx.execute(upsert_sql, params![a, b, next_w, next_count, now])?;
-                    tx.execute(upsert_sql, params![b, a, next_w, next_count, now])?;
-                    out.association_pairs_updated += 1;
-                    if next_w > out.max_edge_weight_after {
-                        out.max_edge_weight_after = next_w;
+                    valid_ids.push(id);
+                    let dt = (now - last_at.unwrap_or(updated_at)).max(0.0);
+                    let prev_clean = if prev_sal.is_finite() {
+                        prev_sal.clamp(0.0, max_sal)
+                    } else {
+                        0.0
+                    };
+                    let decayed = prev_clean * 2.0f64.powf(-dt / sal_hl);
+                    let delta = sal_step * eff_gain * (1.0 - decayed / max_sal).max(0.0);
+                    let next_sal = (((decayed + delta).clamp(0.0, max_sal)) * 10000.0).round() / 10000.0;
+                    conn.execute(
+                        "UPDATE memories SET salience_boost=?1, recall_count=recall_count+1, last_recalled_at=?2 WHERE id=?3",
+                        params![next_sal, now, id],
+                    )?;
+                    out.memories_boosted += 1;
+                    if next_sal > out.max_salience_after {
+                        out.max_salience_after = next_sal;
                     }
                 }
-            }
 
-            tx.commit()?;
-            out
-        };
-        drop(_write);
-        if stats.memories_boosted > 0 {
-            self.hot_index_gen.fetch_add(1, Ordering::Release);
-            self.notify_changed();
-        }
+                let pair_cap = req.max_co_recall_ids.max(2).min(valid_ids.len());
+                let co_ids = &valid_ids[..pair_cap];
+                for i in 0..co_ids.len() {
+                    for j in (i + 1)..co_ids.len() {
+                        let a = co_ids[i];
+                        let b = co_ids[j];
+                        let prev: Option<(f64, i64, f64)> = conn
+                            .query_row(
+                                "SELECT weight, co_recall_count, updated_at FROM memory_associations WHERE src_id=?1 AND dst_id=?2",
+                                params![a, b],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .optional()?;
+                        let (decayed_w, next_count) = match prev {
+                            Some((w, cnt, prev_at)) => {
+                                let dt = (now - prev_at).max(0.0);
+                                let w_clean = if w.is_finite() { w.clamp(0.0, max_w) } else { 0.0 };
+                                (w_clean * 2.0f64.powf(-dt / assoc_hl), cnt.saturating_add(1))
+                            }
+                            None => (0.0, 1),
+                        };
+                        let delta = assoc_step * eff_gain * (1.0 - decayed_w / max_w).max(0.0);
+                        let next_w = (((decayed_w + delta).clamp(0.0, max_w)) * 10000.0).round() / 10000.0;
+                        let upsert_sql = "INSERT INTO memory_associations(src_id, dst_id, weight, co_recall_count, updated_at) \
+                                          VALUES(?1, ?2, ?3, ?4, ?5) \
+                                          ON CONFLICT(src_id, dst_id) DO UPDATE SET \
+                                          weight=excluded.weight, co_recall_count=excluded.co_recall_count, updated_at=excluded.updated_at";
+                        conn.execute(upsert_sql, params![a, b, next_w, next_count, now])?;
+                        conn.execute(upsert_sql, params![b, a, next_w, next_count, now])?;
+                        out.association_pairs_updated += 1;
+                        if next_w > out.max_edge_weight_after {
+                            out.max_edge_weight_after = next_w;
+                        }
+                    }
+                }
+                Ok(out)
+            })?;
+            if out.memories_boosted > 0 {
+                tx_db.hot_index_gen.fetch_add(1, Ordering::Release);
+                tx_db.notify_changed();
+            }
+            Ok(out)
+        })?;
         Ok(stats)
     }
 
@@ -1850,12 +1850,10 @@ impl Database {
         } else {
             0.02
         };
-        let _write = self.memory_write.lock();
-        let changed = self
-            .with_conn(|conn| -> rusqlite::Result<usize> {
-                let tx = conn.unchecked_transaction()?;
+        self.in_transaction(|tx_db| {
+            let touched = tx_db.with_conn(|conn| -> rusqlite::Result<usize> {
                 let rows: Vec<(i64, i64, f64, f64)> = {
-                    let mut stmt = tx.prepare(
+                    let mut stmt = conn.prepare(
                         "SELECT src_id, dst_id, weight, updated_at FROM memory_associations WHERE updated_at < ?1",
                     )?;
                     let collected = stmt
@@ -1877,27 +1875,26 @@ impl Database {
                     };
                     let next_w = ((w_clean * 2.0f64.powf(-dt / hl)) * 10000.0).round() / 10000.0;
                     if next_w < floor {
-                        touched += tx.execute(
+                        touched += conn.execute(
                             "DELETE FROM memory_associations WHERE src_id=?1 AND dst_id=?2",
                             params![src_id, dst_id],
                         )?;
                     } else if (next_w - weight).abs() >= 1e-4 {
-                        touched += tx.execute(
+                        touched += conn.execute(
                             "UPDATE memory_associations SET weight=?1, updated_at=?2 WHERE src_id=?3 AND dst_id=?4",
                             params![next_w, eff_now, src_id, dst_id],
                         )?;
                     }
                 }
-                tx.commit()?;
                 Ok(touched)
-            })
-            .unwrap_or(0);
-        drop(_write);
-        if changed > 0 {
-            self.hot_index_gen.fetch_add(1, Ordering::Release);
-            self.notify_changed();
-        }
-        changed
+            })?;
+            if touched > 0 {
+                tx_db.hot_index_gen.fetch_add(1, Ordering::Release);
+                tx_db.notify_changed();
+            }
+            Ok(touched)
+        })
+        .unwrap_or(0)
     }
 
     pub fn hot_index_revision(&self) -> (i64, i64, u64) {

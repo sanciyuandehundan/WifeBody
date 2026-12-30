@@ -206,45 +206,46 @@ impl Database {
         }
         meta.insert("msg_id".into(), json!(id));
         let encoded = serde_json::to_string(&meta)?;
-        let conn = self.conn.lock();
-        let tx = conn.unchecked_transaction()?;
-        let old = tx
-            .query_row(
-                "SELECT id,text,json_extract(meta,'$.input_type'),json_extract(meta,'$.content_id') FROM events
-                 WHERE kind='user' AND json_valid(meta) AND json_extract(meta,'$.msg_id')=?1
-                 AND json_extract(meta,'$.channel')=json_extract(?2,'$.channel')
-                 AND json_extract(meta,'$.session') IS json_extract(?2,'$.session') LIMIT 1",
-                params![id, encoded],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if let Some((eid, previous, kind, content)) = old {
-            anyhow::ensure!(
-                previous == text
-                    && kind.as_deref() == meta["input_type"].as_str()
-                    && content
-                        .as_deref()
-                        .is_none_or(|old| Some(old) == meta["content_id"].as_str()),
-                "message ID reused with different content"
-            );
-            return Ok((eid, false));
-        }
-        tx.execute(
-            "INSERT INTO events(at,kind,speaker,text,meta) VALUES(?,'user','master',?,?)",
-            params![at, text, encoded],
-        )?;
-        let eid = tx.last_insert_rowid();
-        tx.commit()?;
-        drop(conn);
-        self.notify_changed();
-        Ok((eid, true))
+        self.in_transaction(|tx_db| {
+            let old = tx_db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT id,text,json_extract(meta,'$.input_type'),json_extract(meta,'$.content_id') FROM events
+                     WHERE kind='user' AND json_valid(meta) AND json_extract(meta,'$.msg_id')=?1
+                     AND json_extract(meta,'$.channel')=json_extract(?2,'$.channel')
+                     AND json_extract(meta,'$.session') IS json_extract(?2,'$.session') LIMIT 1",
+                    params![id, encoded],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+            })?;
+            if let Some((eid, previous, kind, content)) = old {
+                anyhow::ensure!(
+                    previous == text
+                        && kind.as_deref() == meta["input_type"].as_str()
+                        && content
+                            .as_deref()
+                            .is_none_or(|old| Some(old) == meta["content_id"].as_str()),
+                    "message ID reused with different content"
+                );
+                return Ok((eid, false));
+            }
+            let eid = tx_db.with_conn(|conn| -> rusqlite::Result<i64> {
+                conn.execute(
+                    "INSERT INTO events(at,kind,speaker,text,meta) VALUES(?,'user','master',?,?)",
+                    params![at, text, encoded],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })?;
+            tx_db.notify_changed();
+            Ok((eid, true))
+        })
     }
 
     pub fn message_reply(&self, event_id: i64) -> anyhow::Result<Option<String>> {
@@ -544,49 +545,46 @@ impl Database {
     /// Pure SQLite transaction marking a voice transcript misheard and disabling derived rows.
     /// Cross-table domain cascades (daily slices & portrait recheck) run in Layer 3 (`listening`).
     pub(crate) fn mark_misheard_db_rows(&self, source: i64, correction: &EventRow) -> bool {
-        let _write = self.memory_write.lock();
-        let result = self.with_conn(|conn| -> rusqlite::Result<bool> {
-            let tx = conn.unchecked_transaction()?;
-            if self.verified_owner_event(correction.id).is_none() {
+        let result = self.in_transaction(|tx_db| {
+            if tx_db.verified_owner_event(correction.id).is_none() {
                 return Ok(false);
             }
-            let marked = tx.execute(
-                "UPDATE events SET meta=json_set(meta,'$.misheard',?1)
-                 WHERE id=?2 AND kind='user' AND speaker='master'
-                 AND coalesce(json_extract(meta,'$.misheard'),0)=0",
-                params![correction.id, source],
-            )?;
+            let marked = tx_db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE events SET meta=json_set(meta,'$.misheard',?1)
+                     WHERE id=?2 AND kind='user' AND speaker='master'
+                     AND coalesce(json_extract(meta,'$.misheard'),0)=0",
+                    params![correction.id, source],
+                )
+            })?;
             if marked != 1 {
                 return Ok(false);
             }
-            tx.execute(
-                "UPDATE threads SET status='closed',updated_at=?1 WHERE status='open' AND source_event_id=?2",
-                params![correction.at, source],
-            )?;
-            tx.execute(
-                "UPDATE memories SET valid_until=?1 WHERE source_event_id=?2
-                 AND (valid_until IS NULL OR valid_until>?1)",
-                params![correction.at, source],
-            )?;
-            tx.execute(
-                "UPDATE preferences SET
-                    active=CASE WHEN settings_json='{}' THEN 0 ELSE active END,
-                    proposal_json=NULL, settings_state=CASE WHEN settings_state IN (0,3) THEN 1 ELSE settings_state END
-                 WHERE active=1 AND (source_event_id=?1
-                 OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(source_ids) THEN source_ids ELSE '[]' END)
-                            WHERE value=?1))",
-                [source],
-            )?;
-            tx.commit()?;
+            tx_db.with_conn(|conn| -> rusqlite::Result<()> {
+                conn.execute(
+                    "UPDATE threads SET status='closed',updated_at=?1 WHERE status='open' AND source_event_id=?2",
+                    params![correction.at, source],
+                )?;
+                conn.execute(
+                    "UPDATE memories SET valid_until=?1 WHERE source_event_id=?2
+                     AND (valid_until IS NULL OR valid_until>?1)",
+                    params![correction.at, source],
+                )?;
+                conn.execute(
+                    "UPDATE preferences SET
+                        active=CASE WHEN settings_json='{}' THEN 0 ELSE active END,
+                        proposal_json=NULL, settings_state=CASE WHEN settings_state IN (0,3) THEN 1 ELSE settings_state END
+                     WHERE active=1 AND (source_event_id=?1
+                     OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(source_ids) THEN source_ids ELSE '[]' END)
+                                WHERE value=?1))",
+                    [source],
+                )?;
+                Ok(())
+            })?;
+            tx_db.notify_changed();
             Ok(true)
         });
-        drop(_write);
-        if matches!(result, Ok(true)) {
-            self.notify_changed();
-            true
-        } else {
-            false
-        }
+        matches!(result, Ok(true))
     }
 
     pub fn previous_dialogue_event_before(&self, before_id: i64) -> Option<EventRow> {

@@ -39,6 +39,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread::ThreadId;
 
 pub use crate::core_types::clock::now_secs;
 pub use crate::core_types::policy::{DesktopPolicy, PreferenceRow, SettingsState};
@@ -320,13 +321,26 @@ fn ensure_column(
 
 pub type ChangedCallback = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Debug, Default, Clone, Copy)]
+struct TxNotifyFrame {
+    changed: bool,
+    requirement_changed: bool,
+}
+
+#[derive(Debug, Default)]
+struct TxNotifyState {
+    owner: Option<ThreadId>,
+    frames: Vec<TxNotifyFrame>,
+}
+
 pub struct Database {
     pub path: PathBuf,
     media_root: Option<PathBuf>,
     pub(super) conn: ReentrantMutex<Connection>,
     changed: Mutex<Option<ChangedCallback>>,
     requirement_changed: Mutex<Option<ChangedCallback>>,
-    pub(crate) memory_write: Mutex<()>,
+    tx_notify: Mutex<TxNotifyState>,
+    pub(crate) memory_write: ReentrantMutex<()>,
     pub(super) hot_index_gen: AtomicU64,
     tx_savepoint_seq: AtomicU64,
     pub desktop: parking_lot::RwLock<DesktopPolicy>,
@@ -442,7 +456,8 @@ impl Database {
             desktop: Default::default(),
             changed: Mutex::new(None),
             requirement_changed: Mutex::new(None),
-            memory_write: Mutex::new(()),
+            tx_notify: Mutex::new(TxNotifyState::default()),
+            memory_write: ReentrantMutex::new(()),
             hot_index_gen: AtomicU64::new(1),
             tx_savepoint_seq: AtomicU64::new(1),
         })
@@ -453,10 +468,16 @@ impl Database {
     }
 
     pub fn request_settings(&self) {
-        let notify = self.requirement_changed.lock().clone();
-        if let Some(cb) = notify {
-            cb();
+        {
+            let mut state = self.tx_notify.lock();
+            if state.owner == Some(std::thread::current().id()) {
+                if let Some(frame) = state.frames.last_mut() {
+                    frame.requirement_changed = true;
+                    return;
+                }
+            }
         }
+        self.fire_requirement_changed_now();
     }
 
     pub fn set_changed(&self, cb: Option<ChangedCallback>) {
@@ -464,8 +485,28 @@ impl Database {
     }
 
     pub fn notify_changed(&self) {
+        {
+            let mut state = self.tx_notify.lock();
+            if state.owner == Some(std::thread::current().id()) {
+                if let Some(frame) = state.frames.last_mut() {
+                    frame.changed = true;
+                    return;
+                }
+            }
+        }
+        self.fire_changed_now();
+    }
+
+    fn fire_changed_now(&self) {
         let callback = self.changed.lock().clone();
         if let Some(cb) = callback {
+            cb();
+        }
+    }
+
+    fn fire_requirement_changed_now(&self) {
+        let notify = self.requirement_changed.lock().clone();
+        if let Some(cb) = notify {
             cb();
         }
     }
@@ -486,7 +527,8 @@ impl Database {
             desktop: parking_lot::RwLock::new(self.desktop.read().clone()),
             changed: Mutex::new(None),
             requirement_changed: Mutex::new(None),
-            memory_write: Mutex::new(()),
+            tx_notify: Mutex::new(TxNotifyState::default()),
+            memory_write: ReentrantMutex::new(()),
             hot_index_gen: AtomicU64::new(1),
             tx_savepoint_seq: AtomicU64::new(1),
         })
@@ -503,13 +545,30 @@ impl Database {
     }
 
     /// Executes `f` inside an atomic SQLite transaction without exposing `rusqlite` types.
-    /// Re-entrant and nesting-safe: top-level calls open `BEGIN IMMEDIATE`; nested calls use
-    /// unique `SAVEPOINT`s so inner errors roll back cleanly without poisoning outer transactions.
+    /// Guarantees universal lock order `memory_write -> conn`, supports nested `SAVEPOINT`s,
+    /// rolls back automatically on error or panic, and defers `notify_changed()` /
+    /// `request_settings()` until strictly AFTER top-level commit and lock release.
     pub fn in_transaction<F, R>(&self, f: F) -> anyhow::Result<R>
     where
         F: FnOnce(&Database) -> anyhow::Result<R>,
     {
+        self.run_tx_inner(f)
+    }
+
+    pub(super) fn in_rusqlite_tx<F, R>(&self, f: F) -> rusqlite::Result<R>
+    where
+        F: FnOnce(&Database) -> rusqlite::Result<R>,
+    {
+        self.run_tx_inner(f)
+    }
+
+    fn run_tx_inner<E, F, R>(&self, f: F) -> Result<R, E>
+    where
+        E: From<rusqlite::Error>,
+        F: FnOnce(&Database) -> Result<R, E>,
+    {
         struct TxGuard<'a> {
+            db: &'a Database,
             conn: parking_lot::ReentrantMutexGuard<'a, Connection>,
             savepoint: Option<String>,
             committed: bool,
@@ -521,37 +580,79 @@ impl Database {
                     return;
                 }
                 if let Some(ref sp) = self.savepoint {
-                    let _ = self
-                        .conn
-                        .execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"));
+                    let _ = self.conn.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"
+                    ));
                 } else {
                     let _ = self.conn.execute_batch("ROLLBACK;");
+                }
+                let mut state = self.db.tx_notify.lock();
+                let _ = state.frames.pop();
+                if state.frames.is_empty() {
+                    state.owner = None;
                 }
             }
         }
 
-        let conn = self.conn.lock();
-        let savepoint = if conn.is_autocommit() {
-            conn.execute_batch("BEGIN IMMEDIATE;")?;
-            None
-        } else {
-            let seq = self.tx_savepoint_seq.fetch_add(1, Ordering::Relaxed);
-            let sp = format!("wife_sp_{seq}");
-            conn.execute_batch(&format!("SAVEPOINT {sp};"))?;
-            Some(sp)
+        // Universal lock order: ALWAYS `memory_write` BEFORE `conn`.
+        // `_write_guard` is declared first so it drops strictly AFTER `TxGuard` (and `conn`).
+        let _write_guard = self.memory_write.lock();
+        let (out, fire_changed, fire_req) = {
+            let conn = self.conn.lock();
+            let savepoint = if conn.is_autocommit() {
+                conn.execute_batch("BEGIN IMMEDIATE;")?;
+                None
+            } else {
+                let seq = self.tx_savepoint_seq.fetch_add(1, Ordering::Relaxed);
+                let sp = format!("wife_sp_{seq}");
+                conn.execute_batch(&format!("SAVEPOINT {sp};"))?;
+                Some(sp)
+            };
+            {
+                let mut state = self.tx_notify.lock();
+                if state.frames.is_empty() {
+                    state.owner = Some(std::thread::current().id());
+                }
+                state.frames.push(TxNotifyFrame::default());
+            }
+            let mut guard = TxGuard {
+                db: self,
+                conn,
+                savepoint,
+                committed: false,
+            };
+            let out = f(self)?;
+            if let Some(ref sp) = guard.savepoint {
+                guard
+                    .conn
+                    .execute_batch(&format!("RELEASE SAVEPOINT {sp};"))?;
+            } else {
+                guard.conn.execute_batch("COMMIT;")?;
+            }
+            guard.committed = true;
+
+            let (fire_changed, fire_req) = {
+                let mut state = self.tx_notify.lock();
+                let popped = state.frames.pop().unwrap_or_default();
+                if let Some(parent) = state.frames.last_mut() {
+                    parent.changed |= popped.changed;
+                    parent.requirement_changed |= popped.requirement_changed;
+                    (false, false)
+                } else {
+                    state.owner = None;
+                    (popped.changed, popped.requirement_changed)
+                }
+            };
+            (out, fire_changed, fire_req)
         };
-        let mut guard = TxGuard {
-            conn,
-            savepoint,
-            committed: false,
-        };
-        let out = f(self)?;
-        if let Some(ref sp) = guard.savepoint {
-            guard.conn.execute_batch(&format!("RELEASE SAVEPOINT {sp};"))?;
-        } else {
-            guard.conn.execute_batch("COMMIT;")?;
+        drop(_write_guard);
+
+        if fire_changed {
+            self.fire_changed_now();
         }
-        guard.committed = true;
+        if fire_req {
+            self.fire_requirement_changed_now();
+        }
         Ok(out)
     }
 
@@ -816,5 +917,158 @@ mod tests {
         assert_eq!(db.get_kv("tx_outer_ok"), Some(json!("kept")));
         assert!(db.get_kv("tx_inner_fail").is_none());
         assert_eq!(db.get_kv("tx_inner_ok"), Some(json!("committed")));
+    }
+
+    #[test]
+    fn in_transaction_supports_nested_repo_txs_and_panic_rollback() {
+        let db = Database::open(":memory:").unwrap();
+        let now = 1_770_000_000.0;
+        let m1 = db
+            .insert_daily_slice_memory("experience", "coffee", now, None)
+            .unwrap();
+        let m2 = db
+            .insert_daily_slice_memory("experience", "book", now + 1.0, None)
+            .unwrap();
+
+        // Nested repo transactions inside in_transaction (links, revise, reconsolidation)
+        let revised_id = db
+            .in_transaction(|tx_db| {
+                tx_db.upsert_memory_link(m1, m2, 0.75, now + 2.0)?;
+                let rev = tx_db
+                    .revise_memory_tx(&MemoryReviseTx {
+                        old_id: m1,
+                        kind: "experience",
+                        new_content: "hot coffee",
+                        now: now + 3.0,
+                        source_event_id: None,
+                        source_event_ids_json: "[]",
+                        embedding: None,
+                        source_channel: "daily_slices",
+                        scene_context: "",
+                        emotion_peak: 0.2,
+                        emotion_name: "",
+                        felt_note: "",
+                        entities_json: "[]",
+                        trigger_cues: "",
+                    })?
+                    .expect("revise succeeds");
+                let stats = tx_db.reinforce_associations_tx(&ReconsolidationDbUpdate {
+                    memory_ids: &[rev, m2],
+                    assoc_step: 0.25,
+                    assoc_max_weight: 1.0,
+                    assoc_half_life_secs: 86400.0,
+                    salience_step: 0.1,
+                    salience_max_boost: 0.6,
+                    salience_half_life_secs: 86400.0,
+                    strength_step: 0.2,
+                    strength_max: 4.0,
+                    feedback_gain: 1.0,
+                    max_co_recall_ids: 6,
+                    now: now + 4.0,
+                })?;
+                assert_eq!(stats.association_pairs_updated, 1);
+                Ok(rev)
+            })
+            .unwrap();
+        assert_eq!(db.memory_links_for_seeds(&[m1]).len(), 2);
+        assert_eq!(db.memory_associations_for_seeds(&[revised_id]).len(), 1);
+
+        // Top-level panic triggers automatic rollback
+        let top_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = db.in_transaction(|tx_db| -> anyhow::Result<()> {
+                tx_db.set_kv("panic_top", &json!("should_rollback"));
+                panic!("boom top");
+            });
+        }));
+        assert!(top_panic.is_err());
+        assert!(db.get_kv("panic_top").is_none());
+
+        // Nested savepoint panic rolls back ONLY inner savepoint; outer commits cleanly
+        db.in_transaction(|outer| {
+            outer.set_kv("panic_outer_kept", &json!("kept"));
+            let inner_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = outer.in_transaction(|inner| -> anyhow::Result<()> {
+                    inner.set_kv("panic_inner_reverted", &json!("reverted"));
+                    panic!("boom inner");
+                });
+            }));
+            assert!(inner_panic.is_err());
+            assert!(outer.get_kv("panic_inner_reverted").is_none());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.get_kv("panic_outer_kept"), Some(json!("kept")));
+        assert!(db.get_kv("panic_inner_reverted").is_none());
+    }
+
+    #[test]
+    fn deferred_notifications_fire_once_after_commit_with_locks_released_and_never_on_rollback_or_panic() {
+        use std::sync::atomic::AtomicUsize;
+
+        let db = Arc::new(Database::open(":memory:").unwrap());
+        let changed_count = Arc::new(AtomicUsize::new(0));
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let observed_count = Arc::new(AtomicUsize::new(0));
+
+        let db_cb = Arc::clone(&db);
+        let cc = Arc::clone(&changed_count);
+        let oc = Arc::clone(&observed_count);
+        db.set_changed(Some(Arc::new(move || {
+            cc.fetch_add(1, Ordering::SeqCst);
+            // Callback re-enters DB across thread boundary to prove BOTH memory_write and conn are released!
+            let db_bg = Arc::clone(&db_cb);
+            let n = std::thread::spawn(move || {
+                let _w = db_bg.memory_write.lock();
+                db_bg.list_active_memories(1_770_000_100.0, 10).len()
+            })
+            .join()
+            .expect("background lock check must not deadlock");
+            oc.store(n, Ordering::SeqCst);
+        })));
+        let rc = Arc::clone(&req_count);
+        db.set_requirement_changed(Some(Arc::new(move || {
+            rc.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let now = 1_770_000_000.0;
+
+        // 1. Rolled-back transaction fires 0 callbacks
+        let _: anyhow::Result<()> = db.in_transaction(|tx_db| {
+            let _ = tx_db.insert_daily_slice_memory("experience", "rolled back", now, None)?;
+            tx_db.request_settings();
+            anyhow::bail!("rollback");
+        });
+        assert_eq!(changed_count.load(Ordering::SeqCst), 0);
+        assert_eq!(req_count.load(Ordering::SeqCst), 0);
+
+        // 2. Panicked transaction fires 0 callbacks
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = db.in_transaction(|tx_db| -> anyhow::Result<()> {
+                let _ = tx_db.insert_daily_slice_memory("experience", "panicked", now, None)?;
+                tx_db.request_settings();
+                panic!("boom");
+            });
+        }));
+        assert_eq!(changed_count.load(Ordering::SeqCst), 0);
+        assert_eq!(req_count.load(Ordering::SeqCst), 0);
+
+        // 3. Committed transaction with multiple mutations + aborted inner savepoint fires ONCE strictly AFTER commit
+        db.in_transaction(|outer| {
+            let _ = outer.insert_daily_slice_memory("experience", "first", now, None)?;
+            let _ = outer.insert_daily_slice_memory("experience", "second", now + 1.0, None)?;
+            outer.request_settings();
+            let _: anyhow::Result<()> = outer.in_transaction(|inner| {
+                let _ = inner.insert_daily_slice_memory("experience", "aborted inner", now + 2.0, None)?;
+                anyhow::bail!("abort inner");
+            });
+            // Still 0 while inside outer transaction!
+            assert_eq!(changed_count.load(Ordering::SeqCst), 0);
+            assert_eq!(req_count.load(Ordering::SeqCst), 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(changed_count.load(Ordering::SeqCst), 1);
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+        assert_eq!(observed_count.load(Ordering::SeqCst), 2);
     }
 }
