@@ -909,14 +909,24 @@ impl ContinuousMind {
             }
         }
 
-        // Gate synchronous `SyncQuery` tool round strictly on 0-VRAM `SensoryIntuition`
-        // (`Immediate::Calculate` or semantic `sync_query` prototype). Normal casual chat
-        // skips `run_sync_query_round` completely (0 blocking GPU `act` calls).
-        let should_run_sync_query = !text.trim().is_empty()
-            && !turn.cancel.load(Ordering::Acquire)
-            && self.subconscious.intuition().is_some_and(|intuition| {
-                intuition.needs_sync_query(text, &self.world.active_user_state())
-            });
+        // Single 0-VRAM `SensoryIntuition` forward pass per user turn:
+        // (1) previews immediate vector feeling onto `Emotions` + `AffectiveKernel` (`apply_input_feeling`),
+        // (2) routes structured bedtime/sleep cues into `SleepCompanionLoop` / `BedtimeStateMachine`,
+        // (3) gates synchronous `SyncQuery` tool grounding (`Immediate::Calculate` or `sync_query`).
+        let input_reading = if !text.trim().is_empty() && !turn.cancel.load(Ordering::Acquire) {
+            let eid = event_id.unwrap_or(0);
+            let reading = self
+                .subconscious
+                .absorb_user_input(text, Some(&mind.emotions), eid, now);
+            if !is_addon_interaction {
+                self.on_user_sleep_intent(text, reading.action, now);
+            }
+            reading
+        } else {
+            Default::default()
+        };
+        let should_run_sync_query =
+            !text.trim().is_empty() && !turn.cancel.load(Ordering::Acquire) && input_reading.needs_sync_query();
         let sync_query_populated = if should_run_sync_query {
             self.run_sync_query_round(&SyncQueryRequest {
                 mind: &mind,

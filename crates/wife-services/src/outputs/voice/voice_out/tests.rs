@@ -3052,3 +3052,199 @@ fn non_voiced_turn_started_interrupts_prior_voiced_turn_and_resets_duck() {
         "dropping DuckLease must restore unducked state"
     );
 }
+
+#[test]
+fn streaming_voice_out_enforces_live_endpoint_aware_spl_lock() {
+    use crate::outputs::voice::binaural_physics::{
+        HeadsetSplLock, DEFAULT_MAX_LISTENING_SPL_DB, HEADSET_NOMINAL_FULLSCALE_SPL_DB,
+    };
+
+    struct CaptureSink {
+        attenuation_db: f64,
+        pcm: Mutex<Vec<u8>>,
+    }
+    impl AudioSink for CaptureSink {
+        fn play_chunk(&self, chunk: &AudioChunk, cancel: &AtomicBool) -> anyhow::Result<bool> {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            self.pcm.lock().extend_from_slice(&chunk.pcm);
+            Ok(true)
+        }
+        fn drain(&self, _turn: i64, _cancel: &AtomicBool) -> Delivery {
+            Delivery::Played
+        }
+        fn endpoint_attenuation_db(&self) -> f64 {
+            self.attenuation_db
+        }
+        fn stop(&self) {}
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let sr = 44100u32;
+    // Full-scale 0 dBFS stereo sine wave (200 ms) to exercise SPL safety lock.
+    let hot_pcm: Vec<u8> = (0..(sr as usize / 5))
+        .flat_map(|i| {
+            let s = ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / sr as f64).sin() * 32000.0)
+                .round() as i16;
+            let b = s.to_le_bytes();
+            [b[0], b[1], b[0], b[1]]
+        })
+        .collect();
+
+    let run_with_attenuation = |attenuation_db: f64| -> f64 {
+        let pcm_clone = hot_pcm.clone();
+        let tts = TTSClient::with_mock(Arc::new(move |_, _, send| {
+            send(AudioChunk {
+                pcm: pcm_clone.clone(),
+                sample_rate: sr,
+                channels: 2,
+                spatial: None,
+                scene: None,
+            })?;
+            Ok(())
+        }));
+        let sink = Arc::new(CaptureSink {
+            attenuation_db,
+            pcm: Mutex::new(Vec::new()),
+        });
+        let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
+            output_bus: OutputBus::new(),
+            tts: Some(tts),
+            sink: Arc::clone(&sink) as Arc<dyn AudioSink>,
+            ref_audio_path: String::new(),
+            voice_dir: String::new(),
+            project_root: None,
+            head_pose: None,
+            emit_bus_replies: false,
+            sleep_ambience: None,
+            speak_enabled: Arc::new(AtomicBool::new(true)),
+            rt_handle: rt.handle().clone(),
+        });
+        let expected_lock = HeadsetSplLock::with_endpoint_attenuation(
+            DEFAULT_MAX_LISTENING_SPL_DB,
+            HEADSET_NOMINAL_FULLSCALE_SPL_DB,
+            attenuation_db,
+        );
+        assert!((pipe.live_spl_lock().fullscale_spl_db - expected_lock.fullscale_spl_db).abs() < 1e-6);
+
+        let turn = Turn::new("user", "test spl");
+        assert!(pipe.begin_turn(&turn, &Control::default()));
+        pipe.text_turn(&turn, "hello.");
+        pipe.end_turn(&turn);
+        let rx = pipe.playback(turn.id).unwrap().lock().completion();
+        let status = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert_eq!(status, "full");
+
+        let captured = sink.pcm.lock();
+        assert!(!captured.is_empty());
+        let mut frames = Vec::new();
+        pcm16le_to_stereo_f32(&captured, &mut frames);
+        frames
+            .iter()
+            .fold(0.0f64, |m, &[l, r]| m.max((l as f64).abs()).max((r as f64).abs()))
+    };
+
+    let peak_full_os = run_with_attenuation(0.0);
+    let peak_quiet_os = run_with_attenuation(-18.0);
+    // At 0 dB system volume (88 dB nominal fullscale), 72 dB RMS / 82 dB peak must attenuate strongly (< 0.30).
+    assert!(
+        peak_full_os < 0.30,
+        "SPL lock bypass detected at 0 dB OS volume: peak={peak_full_os}"
+    );
+    // When OS volume is attenuated by -18 dB, digital output retains higher amplitude safely.
+    assert!(
+        peak_quiet_os > peak_full_os * 2.5,
+        "live endpoint attenuation must adjust SPL headroom: full={peak_full_os}, quiet={peak_quiet_os}"
+    );
+}
+
+#[test]
+fn voice_out_autoloads_cue_manifest_and_reloads_on_voice_version_switch() {
+    use crate::outputs::voice::cue_manifest::CharacterCueManifest;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_cue_autoload_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let v1 = tmp.join("v1");
+    let v2 = tmp.join("v2");
+    std::fs::create_dir_all(&v1).unwrap();
+    std::fs::create_dir_all(&v2).unwrap();
+
+    let sr = 44100u32;
+    let write_tone_wav = |path: &std::path::Path, freq_hz: f64| {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let samples: Vec<i16> = (0..(sr as usize / 2))
+            .map(|i| ((2.0 * std::f64::consts::PI * freq_hz * i as f64 / sr as f64).sin() * 12000.0) as i16)
+            .collect();
+        let data_len = (samples.len() * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_len as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&sr.to_le_bytes());
+        buf.extend_from_slice(&(sr * 2).to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    };
+
+    let mut manifest_v1 = CharacterCueManifest::build_generation_plan("hana", "ja", "sig_v1", "v1", 10);
+    for scene in ["think_hold", "ear_intimate_breath"] {
+        let entry = &mut manifest_v1.scenes.get_mut(scene).unwrap()[0];
+        write_tone_wav(&v1.join(&entry.rel_wav_path), 320.0);
+        entry.ready = true;
+    }
+    manifest_v1.save(&v1).unwrap();
+
+    let mut manifest_v2 = CharacterCueManifest::build_generation_plan("hana", "ja", "sig_v2", "v2", 10);
+    let entry_v2 = &mut manifest_v2.scenes.get_mut("shy_react").unwrap()[0];
+    write_tone_wav(&v2.join(&entry_v2.rel_wav_path), 640.0);
+    entry_v2.ready = true;
+    manifest_v2.save(&v2).unwrap();
+
+    let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: OutputBus::new(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: v1.to_string_lossy().to_string(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(true)),
+        rt_handle: rt.handle().clone(),
+    });
+    assert_eq!(pipe.cue_cache().len(), 2, "from_config must autoload ready cues from manifest");
+    assert!(
+        prepare_pre_speech_mask(pipe.cue_cache(), "general", 360).is_some(),
+        "general emotion must resolve think_hold cue mask"
+    );
+    assert!(
+        prepare_pre_speech_mask(pipe.cue_cache(), "aroused", 360).is_some(),
+        "aroused emotion must resolve ear_intimate_breath cue mask"
+    );
+
+    // Switching active voice version clears v1 cues and reloads v2 manifest.
+    let reloaded = pipe.set_active_voice_dir(&v2, String::new());
+    assert_eq!(reloaded, 1);
+    assert!(prepare_pre_speech_mask(pipe.cue_cache(), "shy", 360).is_some());
+    assert!(prepare_pre_speech_mask(pipe.cue_cache(), "aroused", 360).is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

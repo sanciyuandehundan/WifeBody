@@ -392,6 +392,15 @@ pub trait AudioSink: Send + Sync {
     fn feeds_aec_reference_internally(&self) -> bool {
         false
     }
+    /// Optional render device selector (Core Audio ID or friendly name) for live WASAPI
+    /// `IAudioEndpointVolume` attenuation queries (`None` = default multimedia render endpoint).
+    fn output_device_selector(&self) -> Option<String> {
+        None
+    }
+    /// Live system render endpoint attenuation in dB (<= 0.0) read via WASAPI `IAudioEndpointVolume`.
+    fn endpoint_attenuation_db(&self) -> f64 {
+        read_render_volume(self.output_device_selector().as_deref()).attenuation_db
+    }
     fn cancel_turn(&self, _turn: i64) {}
     fn finish_turn(&self, _turn: i64, _completed: bool) {}
     fn stop(&self);
@@ -403,11 +412,24 @@ pub struct NullAudioSink {
     pub chunks_played: Mutex<usize>,
     pub total_pcm_bytes: Mutex<usize>,
     pub stopped: AtomicBool,
+    endpoint_attenuation_db: Mutex<f64>,
 }
 
 impl NullAudioSink {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_endpoint_attenuation_db(attenuation_db: f64) -> Self {
+        let s = Self::default();
+        s.set_endpoint_attenuation_db(attenuation_db);
+        s
+    }
+
+    pub fn set_endpoint_attenuation_db(&self, attenuation_db: f64) {
+        if attenuation_db.is_finite() {
+            *self.endpoint_attenuation_db.lock() = attenuation_db.min(0.0);
+        }
     }
 }
 
@@ -429,6 +451,10 @@ impl AudioSink for NullAudioSink {
         } else {
             Delivery::Played
         }
+    }
+
+    fn endpoint_attenuation_db(&self) -> f64 {
+        *self.endpoint_attenuation_db.lock()
     }
 
     fn stop(&self) {
@@ -1697,6 +1723,10 @@ impl AudioSink for WaveOutPlayer {
 
     fn feeds_aec_reference_internally(&self) -> bool {
         self.shared.0.lock().aec_ring.is_some()
+    }
+
+    fn output_device_selector(&self) -> Option<String> {
+        self.shared.0.lock().device_selector.clone()
     }
 
     fn stop(&self) {

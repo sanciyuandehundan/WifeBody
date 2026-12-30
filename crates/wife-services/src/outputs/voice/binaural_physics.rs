@@ -1,12 +1,13 @@
-//! AirPods Pro 3 in-ear binaural spatial acoustic rendering, pinna compensation and externalization, 2cm NSFW ASMR near-field coupling,
-//! unified SPL safety lock (`AirPodsSplLock`), and click-free single-stream stitcher (`ContinuousStreamStitcher`).
+//! Generic stereo headphone binaural spatial acoustic rendering (neutral default + optional sealed IEM curve),
+//! pinna externalization, 2cm NSFW ASMR near-field coupling,
+//! unified SPL safety lock (`HeadsetSplLock`), and click-free single-stream stitcher (`ContinuousStreamStitcher`).
 //!
 //! Coordinate frame centered at listener head center (meters): `+x` right, `+y` forward, `+z` up.
 //! Core acoustic chain:
 //! - Woodworth spherical-head fractional delay (ITD) and `1/r` spherical spreading
 //! - Brown & Duda frequency-dependent head shadow (ILD) plus `<30 cm` near-field contralateral shadowing
 //! - Diffuse-field equalized Iida pinna notches + Blauert front/back and elevation bands
-//! - AirPods Pro 3 silicone-tip concha bypass compensation (1.65 kHz / 3.55 kHz externalization lift + 8 kHz sibilance suppression)
+//! - Neutral stereo headphones default curve with optional sealed IEM concha-bypass compensation (1.65 kHz / 3.55 kHz lift + 8 kHz sibilance trim)
 //! - Extreme-near-field cross-ear micro-diffraction externalization (eliminates dead-vacuum in-head collapse on single-ear whispers)
 //! - Open sound field centered at head origin: preserves head diffraction with no room reflections
 //! - Unified SPL safety lock and equal-power/cos^2 cross-sentence stitching (zero sample discontinuities, zero clicks)
@@ -1688,15 +1689,15 @@ pub(crate) fn render_path_inner(
     }
 }
 
-// -- AirPods Pro 3 pinna compensation, externalization, SPL lock, and single-stream stitcher --
+// -- Headphone pinna compensation, externalization, SPL lock, and single-stream stitcher --
 
 /// Acoustic compensation profile for binaural headphone playback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HeadphoneAcousticProfile {
-    /// Flat passthrough for studio/open-back/generic headphones.
-    Neutral,
-    /// Concha bypass and ear-canal standing-wave compensation for sealed in-ear silicone tips.
+    /// Flat passthrough default for generic wired/USB/Bluetooth stereo headphones.
     #[default]
+    Neutral,
+    /// Optional concha bypass and ear-canal standing-wave compensation for sealed in-ear monitors (IEM).
     InEarSilicon,
 }
 
@@ -1943,6 +1944,15 @@ impl ContinuousStreamStitcher {
 
     pub fn default_44k1() -> Self {
         Self::new(44100, 14.0, HeadsetSplLock::default())
+    }
+
+    /// Update the active SPL lock (e.g. when live WASAPI `IAudioEndpointVolume` changes).
+    pub fn set_spl_lock(&mut self, lock: HeadsetSplLock) {
+        self.lock = lock;
+    }
+
+    pub fn spl_lock(&self) -> HeadsetSplLock {
+        self.lock
     }
 
     fn active_edge_db(samples: &[[f32; 2]], take_head: bool, window: usize) -> Option<f64> {
@@ -3237,5 +3247,42 @@ mod tests {
         // Turning head LEFT (-90 deg) moves a world-ahead source to listener RIGHT (+x).
         let rot_l = apply_listener_head_yaw(ahead, -90.0);
         assert!((rot_l[0] - 1.0).abs() < 1e-9 && rot_l[1].abs() < 1e-9);
+    }
+
+    #[test]
+    fn neutral_headphones_is_default_curve_and_iem_curve_is_optional() {
+        assert_eq!(
+            HeadphoneAcousticProfile::default(),
+            HeadphoneAcousticProfile::Neutral
+        );
+        assert_eq!(
+            HeadsetSplLock::default().profile,
+            HeadphoneAcousticProfile::Neutral
+        );
+        let sr = 44100;
+        let tone: Vec<[f64; 2]> = (0..2048)
+            .map(|i| {
+                let v = 0.08 * (2.0 * PI * 3550.0 * i as f64 / sr as f64).sin();
+                [v, v]
+            })
+            .collect();
+        let neutral_out = finish_with_spl_lock(&tone, sr, &HeadsetSplLock::default());
+        let iem_lock = HeadsetSplLock {
+            profile: HeadphoneAcousticProfile::InEarSilicon,
+            ..HeadsetSplLock::default()
+        };
+        let iem_out = finish_with_spl_lock(&tone, sr, &iem_lock);
+        let rms = |buf: &[[f32; 2]]| {
+            (buf.iter()
+                .map(|&[l, r]| 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2)))
+                .sum::<f64>()
+                / buf.len() as f64)
+                .sqrt()
+        };
+        // IEM curve lifts 3.55 kHz concha-bypass band relative to Neutral flat default.
+        assert!(
+            rms(&iem_out[512..]) > rms(&neutral_out[512..]) * 1.05,
+            "optional IEM curve must boost 3.55 kHz relative to neutral default"
+        );
     }
 }

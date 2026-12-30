@@ -15,6 +15,7 @@ use crate::drivers::waveout_sink::Delivery;
 use crate::models::tts_zonos3::{AudioChunk, TtsOptions};
 use crate::outputs::voice::binaural_physics::{
     stereo_f32_to_pcm16, write_stereo_pcm16, ContinuousStreamStitcher, HeadsetSplLock,
+    DEFAULT_MAX_LISTENING_SPL_DB, HEADSET_NOMINAL_FULLSCALE_SPL_DB,
 };
 use parking_lot::Mutex;
 use serde_json::json;
@@ -764,7 +765,24 @@ impl VoiceOutPipeline {
             let done_guard = AudioDoneGuard(phase_play);
             let mut speech_guard = None;
             let duplex_spec = VoiceDuplexSpec::global();
-            let spl_lock = HeadsetSplLock { limit_spl_db: 0.0, ..HeadsetSplLock::default() };
+            let mut last_vol_poll = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut spl_lock = HeadsetSplLock::with_endpoint_attenuation(
+                DEFAULT_MAX_LISTENING_SPL_DB,
+                HEADSET_NOMINAL_FULLSCALE_SPL_DB,
+                sink.endpoint_attenuation_db(),
+            );
+            let mut refresh_spl_lock = |lock: &mut HeadsetSplLock| {
+                if last_vol_poll.elapsed() >= std::time::Duration::from_millis(250) {
+                    last_vol_poll = std::time::Instant::now();
+                    *lock = HeadsetSplLock::with_endpoint_attenuation(
+                        DEFAULT_MAX_LISTENING_SPL_DB,
+                        HEADSET_NOMINAL_FULLSCALE_SPL_DB,
+                        sink.endpoint_attenuation_db(),
+                    );
+                }
+            };
             let mut stitcher: Option<(u32, ContinuousStreamStitcher)> = None;
             let mut duck_env: Option<(u32, BackchannelDuckEnvelope)> = None;
             let mut frames = Vec::new();
@@ -901,15 +919,18 @@ impl VoiceOutPipeline {
                             && mask_chunk.pcm.len() >= 4
                         {
                             let sr = mask_chunk.sample_rate.max(8000);
+                            refresh_spl_lock(&mut spl_lock);
                             if stitcher.as_ref().is_none_or(|(prev_sr, _)| *prev_sr != sr) {
                                 stitcher = Some((
                                     sr,
                                     ContinuousStreamStitcher::new(
                                         sr,
                                         duplex_spec.cross_clause_crossfade_ms,
-                                        HeadsetSplLock { limit_spl_db: 0.0, ..HeadsetSplLock::default() },
+                                        spl_lock,
                                     ),
                                 ));
+                            } else if let Some((_, ref mut st)) = stitcher {
+                                st.set_spl_lock(spl_lock);
                             }
                             pcm16le_to_stereo_f32(&mask_chunk.pcm, &mut frames);
                             if let Some((_, ref mut st)) = stitcher {
@@ -1126,8 +1147,12 @@ impl VoiceOutPipeline {
                 let voice_share = speech_guard.as_ref().map(|g| g.voice_share).unwrap_or(1.0);
                 let play_chunk = if chunk.channels == 2 && chunk.pcm.len() >= 4 {
                     let sr = chunk.sample_rate.max(8000);
+                    refresh_spl_lock(&mut spl_lock);
                     let st = match stitcher {
-                        Some((prev_sr, ref mut s)) if prev_sr == sr => s,
+                        Some((prev_sr, ref mut s)) if prev_sr == sr => {
+                            s.set_spl_lock(spl_lock);
+                            s
+                        }
                         _ => {
                             if let Some((prev_sr, mut prev_s)) = stitcher.take() {
                                 let tail = prev_s.flush();
@@ -1152,7 +1177,7 @@ impl VoiceOutPipeline {
                                 ContinuousStreamStitcher::new(
                                     sr,
                                     duplex_spec.cross_clause_crossfade_ms,
-                                    HeadsetSplLock { limit_spl_db: 0.0, ..HeadsetSplLock::default() },
+                                    spl_lock,
                                 ),
                             ));
                             &mut stitcher.as_mut().unwrap().1
@@ -1185,6 +1210,7 @@ impl VoiceOutPipeline {
                     chunk
                 } else if chunk.channels == 1 && chunk.pcm.len() >= 2 {
                     let sr = chunk.sample_rate.max(8000);
+                    refresh_spl_lock(&mut spl_lock);
                     let duck_active = backchannel_duck_play.load(Ordering::Acquire) > 0;
                     let env = match duck_env {
                         Some((prev_sr, ref mut e)) if prev_sr == sr => e,

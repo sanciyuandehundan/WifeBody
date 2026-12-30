@@ -3,7 +3,7 @@
 //! Strict oral-foley rule: **never synthesize oral foley with filtered white noise**.
 //! All oral/breath/moan actions (kiss, deep kiss, ear lick, ear bite, puff, swallow, lip smack, pant, soft moan)
 //! load real recordings or ZONOS3-Mini / fine-tuned LoRA slices strictly from tier-isolated `voice_dir/{lora_oral,foley}/`,
-//! global `{lora_oral,oral,.}/`, and physical breath pool `neural/` (`t1_sleep/`, `t2_soft/`, `t3_nsfw/`).
+//! global `{lora_oral,t1_sleep,t2_soft,t3_nsfw}/`, and physical breath pool `neural/`.
 //! Missing assets silently return an empty slice; never fall back to white-noise oral synthesis.
 
 use crate::outputs::voice::binaural_physics::{apply_biquads, interp_linear, randn_vec, resample_linear, Biquad};
@@ -879,7 +879,7 @@ pub fn heartbeat(
     if n == 0 {
         return Vec::new();
     }
-    let pool = assets.pool("oral", "heartbeat", sr);
+    let pool = assets.pool("t1_sleep", "heartbeat", sr);
     let rate = bpm.unwrap_or_else(|| rng.gen_range(54.7..55.2));
     let cycle = rng.gen_range(6.5..8.5);
     let phase = rng.gen_range(0.0..2.0 * PI);
@@ -1065,7 +1065,7 @@ fn shape_oral_clip(
             let air_tail = assets
                 .load_oral_sample(sr, rng, "contact_air", tier, voice_dir)
                 .map(|clip| vec![clip])
-                .unwrap_or_else(|| assets.pool("oral", "contact_air", sr).as_ref().clone());
+                .unwrap_or_default();
             if !air_tail.is_empty() && !buf.is_empty() {
                 let width = buf.len().min((sr as f64 * 0.10).round() as usize);
                 let tail = breath_take(&air_tail, sr, rng, width as f64 / sr as f64);
@@ -1261,7 +1261,7 @@ fn deep_kiss_with_voice_dir(
     let air_tail = assets
         .load_oral_sample(sr, rng, "contact_air", tier, voice_dir)
         .map(|clip| vec![clip])
-        .unwrap_or_else(|| assets.pool("oral", "contact_air", sr).as_ref().clone());
+        .unwrap_or_default();
     if !air_tail.is_empty() && !out.is_empty() {
         let tail = breath_take(&air_tail, sr, rng, 0.14);
         let m = tail.len().min(out.len());
@@ -2232,12 +2232,28 @@ mod tests {
         let sr = 44100u32;
         let mut rng = StdRng::seed_from_u64(2026);
 
-        // Public non-character CC0, TangoFlux material, and physical breath clips load cleanly.
+        // Public non-character CC0, TangoFlux material, and physical breath clips load cleanly
+        // strictly from partitioned t1_sleep / t2_soft / t3_nsfw directories (zero unpartitioned oral/).
+        assert!(
+            !foley_root.join("oral").exists(),
+            "resources/foley/oral must be partitioned into t1_sleep/t2_soft/t3_nsfw with zero flat fallback"
+        );
         assert!(kiss(sr, &mut rng, "cheek", SfxTier::SleepSoothing, &assets).is_some());
+        assert!(swallow(sr, &mut rng, SfxTier::SleepSoothing, &assets).is_some());
+        // Strict upward-leak guard: t1_sleep must NEVER load t2_soft/t3_nsfw clips.
+        assert!(kiss(sr, &mut rng, "ear", SfxTier::SleepSoothing, &assets).is_none());
+        assert!(kiss(sr, &mut rng, "lips", SfxTier::SleepSoothing, &assets).is_none());
+        assert!(lip_smack(sr, &mut rng, SfxTier::SleepSoothing, &assets).is_none());
+        assert!(deep_kiss(sr, &mut rng, SfxTier::SleepSoothing, &assets).is_none());
+
+        assert!(kiss(sr, &mut rng, "cheek", SfxTier::SoftIntimate, &assets).is_some());
         assert!(kiss(sr, &mut rng, "ear", SfxTier::SoftIntimate, &assets).is_some());
         assert!(kiss(sr, &mut rng, "lips", SfxTier::SoftIntimate, &assets).is_some());
         assert!(lip_smack(sr, &mut rng, SfxTier::SoftIntimate, &assets).is_some());
         assert!(swallow(sr, &mut rng, SfxTier::SoftIntimate, &assets).is_some());
+        assert!(kiss(sr, &mut rng, "lips", SfxTier::ArousedNsfw, &assets).is_some());
+        assert!(kiss(sr, &mut rng, "ear", SfxTier::ArousedNsfw, &assets).is_some());
+        assert!(lip_smack(sr, &mut rng, SfxTier::ArousedNsfw, &assets).is_some());
         assert!(deep_kiss(sr, &mut rng, SfxTier::ArousedNsfw, &assets).is_some());
         assert!(!heartbeat(sr, &mut rng, 1.0, Some(60.0), &assets).is_empty());
         assert!(!breath(

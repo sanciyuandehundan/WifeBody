@@ -211,6 +211,19 @@ pub(super) fn pcm16le_to_stereo_f32(pcm: &[u8], frames: &mut Vec<[f32; 2]>) {
     }));
 }
 
+/// Map an active utterance emotion to its primary pre-speech cue scene key in the 8-scene cue pool.
+pub(super) fn pre_speech_scene_for_emotion(emotion: &str) -> &'static str {
+    match emotion.trim().to_ascii_lowercase().as_str() {
+        "aroused" | "desirous" | "nsfw" => "ear_intimate_breath",
+        "languid" | "sleepy" | "sleep" | "asmr" => "sleepy_murmur",
+        "shy" => "shy_react",
+        "aggrieved" | "sad" | "worried" => "aggrieved_whimper",
+        "affectionate" => "coquettish_cling",
+        "happy" | "excited" => "listen_ack",
+        _ => "think_hold",
+    }
+}
+
 /// Prepare a 300-380 ms pre-speech micro-vocal/foley latency mask from real pre-cached character clips.
 /// Returns `None` when no real clip is cached (never synthesizes white noise).
 pub(super) fn prepare_pre_speech_mask(
@@ -218,8 +231,10 @@ pub(super) fn prepare_pre_speech_mask(
     emotion: &str,
     max_ms: u32,
 ) -> Option<AudioChunk> {
+    let primary_scene = pre_speech_scene_for_emotion(emotion);
     let mut chunk = cue_cache
-        .get("think_hold", emotion)
+        .get(primary_scene, emotion)
+        .or_else(|| cue_cache.get("think_hold", emotion))
         .or_else(|| cue_cache.get("listen_ack", emotion))?;
     if chunk.channels != 2 || chunk.pcm.len() < 4 {
         return None;

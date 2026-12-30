@@ -136,14 +136,30 @@ pub fn stereo_f32_block_to_pcm16(frames: &[[f32; 2]]) -> Vec<u8> {
     out
 }
 
-/// Pure PCM helper: scales little-endian PCM16 samples in place by `gain`.
-pub fn scale_pcm16_le(pcm: &[u8], gain: f32) -> Vec<u8> {
-    let g = gain.clamp(0.0, 4.0);
-    let mut out = pcm.to_vec();
-    for chunk in out.chunks_exact_mut(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * g;
-        let clamped = s.clamp(i16::MIN as f32, i16::MAX as f32).round() as i16;
-        chunk.copy_from_slice(&clamped.to_le_bytes());
+/// Pure 100% float32 PCM helper: decodes little-endian PCM16 into normalized `f32`,
+/// applies linear `gain`, runs a smooth soft-knee limiter (knee `0.85`, ceiling `0.95`),
+/// and re-encodes to little-endian PCM16 (zero int16 scaling, zero hard clipping).
+pub fn apply_f32_gain_soft_limit_pcm16(pcm: &[u8], gain: f32) -> Vec<u8> {
+    let g = if gain.is_finite() {
+        gain.clamp(0.0, 4.0)
+    } else {
+        1.0
+    };
+    let knee = 0.85f32;
+    let ceiling = 0.95f32;
+    let span = ceiling - knee;
+    let mut out = Vec::with_capacity(pcm.len());
+    for chunk in pcm.chunks_exact(2) {
+        let x = (i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0) * g;
+        let ax = x.abs();
+        let limited = if ax <= knee {
+            x
+        } else {
+            let over = (ax - knee) / span;
+            (knee + span * (over / (1.0 + over))).copysign(x)
+        };
+        let encoded = (limited.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&encoded.to_le_bytes());
     }
     out
 }

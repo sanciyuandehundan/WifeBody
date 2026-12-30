@@ -12,12 +12,21 @@ use std::{
 };
 use wife_i18n::{his, ErrKey, Lang, PromptKey, UiKey};
 use wife_services::{
-    bootstrap::scale_pcm16_le,
+    bootstrap::apply_f32_gain_soft_limit_pcm16,
     drivers::waveout_sink::{AudioSink, Delivery, WaveOutPlayer},
     mind_loop::characters::language_code,
     models::tts_zonos3::{AudioChunk, TTSClient, TtsOptions},
+    outputs::voice::cue_manifest::{
+        list_voice_versions as service_list_voice_versions,
+        select_and_persist_voice_version, TtsManager, TtsManagerConfig, VoiceVersionEntry,
+        VoiceVersionIndex,
+    },
     outputs::voice::foley::load_wav_mono,
     outputs::voice::voice_ingest::{run_voice_ingest, VoiceIngestConfig, VoiceIngestEngines},
+};
+
+pub use wife_services::outputs::voice::cue_manifest::{
+    VoiceVersionEntry as UiVoiceVersionEntry, VoiceVersionIndex as UiVoiceVersionIndex,
 };
 
 pub use wife_services::outputs::voice::voice_ingest::{
@@ -44,6 +53,58 @@ fn active_tts_client() -> TTSClient {
         .lock()
         .clone()
         .unwrap_or_else(TTSClient::unavailable)
+}
+
+/// Resolve the live registered `TTSClient` if ready, or lazily load an on-demand CPU-only
+/// `Zonos3Runtime` from `project_root` (0 VRAM) so voice preview and `zonos_speaker.npy`
+/// encoding work seamlessly even while the host is sleeping (`!awake`).
+pub fn resolve_or_load_cpu_tts_client(project_root: &Path) -> Option<TTSClient> {
+    let existing = active_tts_client();
+    if existing.is_ready_sync() {
+        return Some(existing);
+    }
+    let mut cfg = TtsManagerConfig::new(project_root.to_path_buf());
+    cfg.preload_all = false;
+    let mgr = TtsManager::new(cfg);
+    if !mgr.is_available() {
+        return None;
+    }
+    if let Err(err) = mgr.ensure_loaded() {
+        tracing::warn!("on-demand CPU Zonos3 load failed: {err:#}");
+        return None;
+    }
+    let client = mgr.client.clone();
+    register_tts_client(client.clone());
+    Some(client)
+}
+
+/// List persisted voice/cue version snapshots for `character_id` under `base_voice_dir`.
+pub fn list_voice_versions(base_voice_dir: &Path, character_id: &str) -> Result<VoiceVersionIndex> {
+    service_list_voice_versions(base_voice_dir, character_id)
+}
+
+/// Restore/select a persisted voice/cue version snapshot on disk, returning the selected entry
+/// and the newly active voice directory.
+pub fn restore_voice_version(
+    base_voice_dir: &Path,
+    character_id: &str,
+    version_id: &str,
+) -> Result<(VoiceVersionEntry, PathBuf)> {
+    select_and_persist_voice_version(base_voice_dir, character_id, version_id)
+}
+
+/// Select and restore a prior voice/cue snapshot for the currently open UI character and refresh
+/// the UI's voice asset view immediately.
+pub fn select_voice_version(state: &State, version_id: &str) -> Result<VoiceVersionEntry> {
+    let mut st = state.lock();
+    st.voice_work.stop();
+    let (entry, _active_dir) = restore_voice_version(
+        &st.character.voice_dir,
+        &st.character.id,
+        version_id,
+    )?;
+    st.refresh_voice_assets();
+    Ok(entry)
 }
 
 fn write_npy_f32_1d(path: &Path, values: &[f32]) -> Result<()> {
@@ -593,7 +654,7 @@ fn play_preview_clip(
     if cancel.load(Ordering::Acquire) {
         return Ok(false);
     }
-    chunk.pcm = scale_pcm16_le(&chunk.pcm, volume_gain);
+    chunk.pcm = apply_f32_gain_soft_limit_pcm16(&chunk.pcm, volume_gain);
     ensure!(player.play_chunk(&chunk, cancel)?, "{}", his().error(ErrKey::ErrorVoiceQueueFailed));
     drain_preview(player, cancel)
 }
@@ -636,6 +697,7 @@ pub fn preview(state: &State, path: &Path) {
     let volume_gain = (st.devices.tts_output_volume_percent.min(100) as f32) / 100.0;
     let lang = language_code(&st.character.profile);
     let voice_dir = st.active_voice_dir();
+    let project_root = st.project_root.clone();
     let awake = st.awake;
     let custom_text = st.voice_work.preview_text.clone();
     let cache_path = voice_dir.join(&emotion).join("preview_synth.wav");
@@ -660,13 +722,18 @@ pub fn preview(state: &State, path: &Path) {
             }
         };
 
-        let client = active_tts_client();
-        let readiness = if !awake {
-            SynthReadiness::Sleeping
-        } else if rt.block_on(client.is_ready()) {
-            SynthReadiness::Ready
+        let (_, is_default_preview) = resolve_preview_text(&custom_text, &emotion, lang);
+        let registered = active_tts_client();
+        let (client, readiness) = if rt.block_on(registered.is_ready()) {
+            (registered, SynthReadiness::Ready)
+        } else if !awake && is_default_preview && cache_path.is_file() {
+            (registered, SynthReadiness::Sleeping)
+        } else if let Some(cpu_client) = resolve_or_load_cpu_tts_client(&project_root) {
+            (cpu_client, SynthReadiness::Ready)
+        } else if !awake {
+            (registered, SynthReadiness::Sleeping)
         } else {
-            SynthReadiness::AwakeNotReady
+            (registered, SynthReadiness::AwakeNotReady)
         };
 
         let plan = decide_synth_preview_plan(&SynthPreviewInput {
@@ -731,7 +798,7 @@ pub fn preview(state: &State, path: &Path) {
                             pcm_ch = chunk.channels;
                             raw_pcm.extend_from_slice(&chunk.pcm);
                         }
-                        chunk.pcm = scale_pcm16_le(&chunk.pcm, volume_gain);
+                        chunk.pcm = apply_f32_gain_soft_limit_pcm16(&chunk.pcm, volume_gain);
                         ensure!(player.play_chunk(&chunk, &cancel)?, "{}", his().error(ErrKey::ErrorVoiceQueueFailed));
                         queued = true;
                         Ok(())
@@ -854,6 +921,12 @@ pub fn preview_draft_clip(state: &State, index: usize, audio_path: &Path) {
     });
 }
 
+fn is_supported_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "wav" | "flac" | "mp3" | "ogg"))
+}
+
 fn collect_audio_inputs(files: &[PathBuf], folders: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for f in files {
@@ -861,16 +934,23 @@ fn collect_audio_inputs(files: &[PathBuf], folders: &[PathBuf]) -> Vec<PathBuf> 
             out.push(f.clone());
         }
     }
-    for dir in folders {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for ent in entries.flatten() {
-                let p = ent.path();
-                if p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "wav" | "flac" | "mp3" | "ogg"))
-                {
-                    out.push(p);
-                }
+    let mut stack: Vec<PathBuf> = folders.iter().filter(|d| d.is_dir()).cloned().collect();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() && is_supported_audio_file(&p) {
+                out.push(p);
             }
         }
     }
@@ -977,7 +1057,7 @@ pub fn analyze(state: &State, dir: &Path, _llm_url: Option<String>) {
 /// Step 3 commit: copies reference WAV and writes in-process MECT-B2 `zonos_speaker.npy`
 /// directly into `voice/<emotion>/` (zero external Python script).
 pub fn run_commit_blocking(state: &State, dir: &Path) -> Result<Vec<String>> {
-    let (candidates, _work_dir, revision) = {
+    let (candidates, _work_dir, revision, project_root) = {
         let mut st = state.lock();
         ensure!(st.active_voice_dir() == dir && st.voice_work.committing, "{}", his().error(ErrKey::ErrorVoiceRoleChanged));
         ensure!(!st.voice_work.candidates.is_empty(), "{}", his().error(ErrKey::ErrorVoiceNoPending));
@@ -987,10 +1067,11 @@ pub fn run_commit_blocking(state: &State, dir: &Path) -> Result<Vec<String>> {
             st.voice_work.candidates.clone(),
             st.voice_work.work_dir.clone(),
             st.voice_work.revision,
+            st.project_root.clone(),
         )
     };
 
-    let client = active_tts_client();
+    let client = resolve_or_load_cpu_tts_client(&project_root).unwrap_or_else(active_tts_client);
     let total = candidates.len().max(1);
     let mut committed: Vec<String> = Vec::new();
     for (idx, c) in candidates.iter().enumerate() {
@@ -1004,12 +1085,15 @@ pub fn run_commit_blocking(state: &State, dir: &Path) -> Result<Vec<String>> {
             std::fs::copy(&c.audio, &ref_dst)?;
         }
         if client.is_ready_sync() {
-            if let Ok(samples_f64) = load_wav_mono(&ref_dst, 16_000) {
-                let samples_f32: Vec<f32> = samples_f64.into_iter().map(|v| v as f32).collect();
-                if let Ok(emb) = client.embed_speaker(&samples_f32, 16_000) {
-                    write_npy_f32_1d(&emo_dir.join("zonos_speaker.npy"), &emb)?;
-                }
-            }
+            let samples_f64 = load_wav_mono(&ref_dst, 16_000)?;
+            let samples_f32: Vec<f32> = samples_f64.into_iter().map(|v| v as f32).collect();
+            let emb = client.embed_speaker(&samples_f32, 16_000)?;
+            write_npy_f32_1d(&emo_dir.join("zonos_speaker.npy"), &emb)?;
+        } else {
+            tracing::warn!(
+                emotion = %c.emotion,
+                "Zonos3 CPU model unavailable on disk; skipping zonos_speaker.npy encoding"
+            );
         }
         committed.push(c.emotion.clone());
         let mut st = state.lock();
@@ -1024,14 +1108,14 @@ pub fn generate_synth_previews_silent(state: &State, voice_dir: &Path, emotions:
     if emotions.is_empty() {
         return;
     }
-    let revision = {
+    let (revision, project_root) = {
         let mut st = state.lock();
         if st.active_voice_dir() != voice_dir {
             return;
         }
         st.voice_work.auto_preview_generating = true;
         st.voice_work.message = his().fmt_voice_ui_auto_preview_start(emotions.len() as u32).into_string();
-        st.voice_work.revision
+        (st.voice_work.revision, st.project_root.clone())
     };
 
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
@@ -1039,7 +1123,7 @@ pub fn generate_synth_previews_silent(state: &State, voice_dir: &Path, emotions:
         return;
     };
 
-    let client = active_tts_client();
+    let client = resolve_or_load_cpu_tts_client(&project_root).unwrap_or_else(active_tts_client);
     let never_cancel = AtomicBool::new(false);
     let mut written = 0usize;
     for (idx, emotion) in emotions.iter().enumerate() {
@@ -1635,5 +1719,102 @@ mod tests {
         assert_eq!(cov.missing_emotions.len(), 13);
         assert_eq!(cov.duplicate_emotions, vec!["general".to_string()]);
         assert!((cov.coverage_ratio - (3.0 / 16.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn collect_audio_inputs_scans_nested_subdirectories_recursively() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_ui_recursive_voice_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let form_a = tmp.join("form_a").join("excited");
+        let form_b = tmp.join("form_b").join("asmr").join("deep");
+        std::fs::create_dir_all(&form_a).unwrap();
+        std::fs::create_dir_all(&form_b).unwrap();
+        let a_wav = form_a.join("clip1.wav");
+        let b_flac = form_b.join("clip2.flac");
+        let b_txt = form_b.join("readme.txt");
+        std::fs::write(&a_wav, b"RIFF").unwrap();
+        std::fs::write(&b_flac, b"fLaC").unwrap();
+        std::fs::write(&b_txt, b"ignore").unwrap();
+
+        let found = collect_audio_inputs(&[], &[tmp.clone()]);
+        assert_eq!(found.len(), 2, "must recursively discover nested audio files: {found:?}");
+        assert!(found.contains(&a_wav));
+        assert!(found.contains(&b_flac));
+        assert!(!found.contains(&b_txt));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn f32_gain_soft_limiter_prevents_hard_clipping_and_voice_version_restore_roundtrips() {
+        let hot: Vec<u8> = [30_000i16, -30_000, 16_384, -16_384]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let limited = apply_f32_gain_soft_limit_pcm16(&hot, 2.0);
+        let samples: Vec<i16> = limited
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        // Ceiling is 0.95 -> max sample strictly under 31_135 (no int16 +/-32767 hard clipping).
+        assert!(
+            samples.iter().all(|&s| s.abs() < 31_135),
+            "expected smooth f32 soft-knee limiting under 0.95 ceiling: {samples:?}"
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_ui_ver_restore_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut idx = UiVoiceVersionIndex::new("hana");
+        idx.register_version(
+            UiVoiceVersionEntry {
+                version_id: "v1".into(),
+                label: "Take 1".into(),
+                engine: "zonos3-mini".into(),
+                snapshot_rel_dir: "versions/v1".into(),
+                pace_scale: 1.0,
+                preview_text: "test".into(),
+                preview_rel_wav: None,
+                created_at: "2026-12-30".into(),
+                pinned: true,
+                notes: String::new(),
+            },
+            true,
+        )
+        .unwrap();
+        idx.register_version(
+            UiVoiceVersionEntry {
+                version_id: "v2".into(),
+                label: "Take 2".into(),
+                engine: "zonos3-mini".into(),
+                snapshot_rel_dir: ".".into(),
+                pace_scale: 0.96,
+                preview_text: "test2".into(),
+                preview_rel_wav: None,
+                created_at: "2026-12-30".into(),
+                pinned: false,
+                notes: String::new(),
+            },
+            true,
+        )
+        .unwrap();
+        idx.save(&tmp).unwrap();
+
+        let listed = list_voice_versions(&tmp, "hana").unwrap();
+        assert_eq!(listed.active_version_id, "v2");
+        assert_eq!(listed.versions.len(), 2);
+
+        let (restored, active_dir) = restore_voice_version(&tmp, "hana", "v1").unwrap();
+        assert_eq!(restored.version_id, "v1");
+        assert_eq!(active_dir, tmp.join("versions/v1"));
+        assert_eq!(list_voice_versions(&tmp, "hana").unwrap().active_version_id, "v1");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -61,7 +61,7 @@ use crate::mind_loop::proactive_arbiter::ProactiveArbiter;
 use crate::mind_loop::schedulers::{
     OfflineMemoryScheduler, SubconsciousPump, ThinkingScheduler,
 };
-use crate::mind_loop::subconscious::SubconsciousAttention;
+use crate::mind_loop::subconscious::{AudioIntuitionMode, PhoneSampleKind, SubconsciousAttention};
 use crate::models::asr_qwen3::{HighAccuracyAsrEngine, Qwen3AsrOnnx, Qwen3AsrResult};
 use crate::models::asr_sensevoice::SenseVoiceOrt;
 use crate::models::audio_ced::CedAudioTagger;
@@ -106,7 +106,10 @@ use crate::outputs::voice::companionship_beds::{
     ClingingBreathConfig, ClingingBreathContext, ClingingBreathPlayer, SilenceKeeper,
     SleepAmbienceRunner,
 };
-use crate::outputs::voice::cue_manifest::{TtsManager, TtsManagerConfig};
+use crate::outputs::voice::cue_manifest::{
+    list_voice_versions, select_and_persist_voice_version, TtsManager, TtsManagerConfig,
+    VoiceVersionEntry, VoiceVersionIndex,
+};
 use crate::outputs::voice::foley::FoleyAssetPool;
 use crate::outputs::voice::sleep_ambience_dsp::SleepAmbience;
 use crate::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline};
@@ -130,7 +133,7 @@ use crate::senses::screen::{ScreenSense, ScreenSenseConfig, VisionPipeline};
 use crate::senses::world_state::{FrameSource, LiveWorld};
 use crate::senses::SenseRegistry;
 
-pub use crate::models::traits::{scale_pcm16_le, stereo_f32_block_to_pcm16};
+pub use crate::models::traits::{apply_f32_gain_soft_limit_pcm16, stereo_f32_block_to_pcm16};
 
 fn unix_now() -> f64 {
     SystemTime::now()
@@ -601,11 +604,18 @@ impl InboundSenseSink for BootstrapInboundSink {
         opts.input_kind = InputKind::Photo;
         opts.visual_requested = true;
         opts.extra_images.push(frame);
+        let photo_now = unix_now();
+        let _ = self.mind.subconscious().absorb_phone_sample(
+            &opts.route.session,
+            &bytes,
+            PhoneSampleKind::Camera,
+            photo_now,
+        );
         let utterance = VerifiedOwnerUtterance::from_verified_mobile(
             MobileOwnerChannel::PairedPhoto,
             &opts.route.session,
             caption,
-            unix_now(),
+            photo_now,
         )
         .map_err(|e| (400, format!("invalid_mobile_photo_utterance: {e}")))?;
         let outcome = self
@@ -663,6 +673,18 @@ impl InboundSenseSink for BootstrapInboundSink {
             .get("third_person")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if !third_person {
+            let session_id = body
+                .get("session")
+                .and_then(Value::as_str)
+                .unwrap_or("mobile");
+            let _ = self.mind.subconscious().absorb_phone_sample(
+                session_id,
+                &bytes,
+                PhoneSampleKind::Camera,
+                captured_at,
+            );
+        }
         let mut input = CameraFrameInput::mobile(
             peer_id,
             frame,
@@ -701,18 +723,25 @@ impl InboundSenseSink for BootstrapInboundSink {
         let transcript = if !provided.is_empty() {
             provided
         } else {
+            let now = unix_now();
+            let session = body.get("session").and_then(Value::as_str).unwrap_or("");
+            if !bytes.is_empty() {
+                let _ = self.mind.subconscious().absorb_phone_sample(
+                    if session.is_empty() { "mobile" } else { session },
+                    &bytes,
+                    PhoneSampleKind::Audio,
+                    now,
+                );
+            }
             let pcm_f32 = decode_wav_or_pcm16_to_f32(&bytes);
-            let route = wife_mind::brain::TurnRoute::new(
-                "mobile",
-                body.get("session").and_then(Value::as_str).unwrap_or(""),
-            );
+            let route = wife_mind::brain::TurnRoute::new("mobile", session);
             let voiceprint_required = prefs.voiceprint_check;
             self.mic_voice
                 .ingest_mobile_uplink_pcm(MobileUplinkPcmRequest {
                     pcm_16k: pcm_f32,
                     route,
                     voiceprint_required,
-                    at: unix_now(),
+                    at: now,
                 })
                 .map_err(|e| (503, format!("capability_unavailable: {e}")))?
                 .unwrap_or_default()
@@ -1945,6 +1974,7 @@ impl CharacterSession {
             let trimmed = raw.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         };
+        let subconscious_audio = Arc::clone(&subconscious);
         let mic_voice = Arc::new(
             MicVoiceSense::with_config(
                 Arc::clone(&world),
@@ -2008,6 +2038,21 @@ impl CharacterSession {
                             });
                         }
                         MicAmbientPacket::NonSpeechBurst { samples_16k, at } => {
+                            if !samples_16k.is_empty() {
+                                let pcm_bytes: Vec<u8> = samples_16k
+                                    .iter()
+                                    .flat_map(|&s| {
+                                        ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                                            .to_le_bytes()
+                                    })
+                                    .collect();
+                                let wav = encode_wav_pcm16(&pcm_bytes, 16_000, 1);
+                                let _ = subconscious_audio.absorb_audio_bytes(
+                                    &wav,
+                                    AudioIntuitionMode::Background,
+                                    at,
+                                );
+                            }
                             ambient_tx.send(AmbientFrame::CedPcm16k {
                                 samples: samples_16k,
                                 at,
@@ -2918,6 +2963,29 @@ impl WifeRuntime {
 
     pub fn active_voice_dir(&self) -> String {
         self.session.read().voice_out.voice_dir()
+    }
+
+    /// List all persisted historical voice/cue snapshots for the active character.
+    pub fn list_voice_versions(&self) -> Result<VoiceVersionIndex> {
+        let session = self.session();
+        let active = session.coordinator.active_mind();
+        list_voice_versions(&active.character.voice_dir, &active.character.id)
+    }
+
+    /// Restore/select a persisted voice version snapshot by `version_id`, updating the live
+    /// `VoiceOutPipeline` directory, invalidating cached TTS voice assets, and reloading the
+    /// character's role-matched pre-speech cue pool.
+    pub fn select_voice_version(&self, version_id: &str) -> Result<VoiceVersionEntry> {
+        let session = self.session();
+        let active = session.coordinator.active_mind();
+        let (entry, active_dir) = select_and_persist_voice_version(
+            &active.character.voice_dir,
+            &active.character.id,
+            version_id,
+        )?;
+        let ref_audio = resolve_ref_audio_in_dir(&active_dir);
+        let _ = session.voice_out.set_active_voice_dir(&active_dir, ref_audio);
+        Ok(entry)
     }
 
     pub fn set_bluetooth_keepalive(&self, enabled: bool, device_id: &str) {

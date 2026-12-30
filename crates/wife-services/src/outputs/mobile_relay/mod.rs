@@ -217,6 +217,16 @@ impl AudioSink for ConfiguredAudioSink {
         device.feeds_aec_reference_internally()
     }
 
+    fn output_device_selector(&self) -> Option<String> {
+        let device = self.inner.read().clone();
+        device.output_device_selector()
+    }
+
+    fn endpoint_attenuation_db(&self) -> f64 {
+        let device = self.inner.read().clone();
+        device.endpoint_attenuation_db()
+    }
+
     fn stop(&self) {
         if self.sleep_track {
             if let Some(transport) = self.transport.read().as_ref() {

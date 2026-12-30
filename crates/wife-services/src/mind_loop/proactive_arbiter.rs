@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use wife_mind::brain::TurnRoute;
 use wife_mind::daily_slices;
 use wife_mind::policy::PolicyAuthority;
-use wife_mind::slots::{EarbudStateKind, PhoneStateKind, SenseSlotId, SlotValue};
+use wife_mind::slots::{EarbudStateKind, PhoneStateKind, SenseSlotId, SleepPhaseKind, SlotValue};
 use wife_mind::snapshot::BeatMode;
 
 use crate::senses::world_state::{Activation, LiveWorld};
@@ -33,6 +33,7 @@ pub enum WakeSource {
     RequestedErrand,
     DueThread,
     Subconscious,
+    SleepCompanion,
     ExternalAttention,
     CerebellumOverdue,
     SpontaneousTease,
@@ -48,6 +49,7 @@ impl WakeSource {
             Self::RequestedErrand => 85,
             Self::DueThread => 75,
             Self::Subconscious => 65,
+            Self::SleepCompanion => 62,
             Self::ExternalAttention => 60,
             Self::CerebellumOverdue => 55,
             Self::SpontaneousTease => 50,
@@ -84,6 +86,7 @@ impl WakeCandidate {
             WakeSource::RequestedErrand => "requested_errand",
             WakeSource::DueThread => "due_thread",
             WakeSource::Subconscious => "subconscious",
+            WakeSource::SleepCompanion => "sleep_companion",
             WakeSource::ExternalAttention => "attention",
             WakeSource::CerebellumOverdue => "cerebellum_overdue",
             WakeSource::SpontaneousTease => "spontaneous_tease",
@@ -245,12 +248,34 @@ impl ProactiveArbiter {
         let prefs = &eff.preferences;
         let is_first_meet = candidate.source == WakeSource::FirstMeet;
         let is_due_thread = candidate.source == WakeSource::DueThread;
+        let is_sleep_companion = candidate.source == WakeSource::SleepCompanion;
+
+        if is_sleep_companion {
+            match self.world.get_sense_value(SenseSlotId::SleepCompanion, now) {
+                Some(SlotValue::SleepCompanion {
+                    phase: SleepPhaseKind::P1 | SleepPhaseKind::P2,
+                    ..
+                }) => {}
+                Some(SlotValue::SleepCompanion {
+                    phase: SleepPhaseKind::P3,
+                    ..
+                }) => {
+                    if !is_silent_unvoiced {
+                        return Err(WakeVerdict::Rejected("sleep_phase3_silent"));
+                    }
+                }
+                _ => {
+                    return Err(WakeVerdict::Rejected("sleep_companion_inactive"));
+                }
+            }
+        }
 
         if !is_first_meet && !is_due_thread && !is_silent_unvoiced {
-            if self
-                .world
-                .get_sense_value(SenseSlotId::SleepCompanion, now)
-                .is_some()
+            if !is_sleep_companion
+                && self
+                    .world
+                    .get_sense_value(SenseSlotId::SleepCompanion, now)
+                    .is_some()
             {
                 return Err(WakeVerdict::Rejected("sleep_companion_active"));
             }
@@ -262,11 +287,12 @@ impl ProactiveArbiter {
             }
         }
 
-        if !is_first_meet && !is_due_thread && prefs.is_dnd_at(local_hour) {
+        if !is_first_meet && !is_due_thread && !is_sleep_companion && prefs.is_dnd_at(local_hour) {
             return Err(WakeVerdict::Rejected("dnd_active"));
         }
         if !is_first_meet
             && !is_due_thread
+            && !is_sleep_companion
             && candidate.source != WakeSource::RequestedErrand
             && !prefs.proactive_enabled
         {
@@ -280,7 +306,11 @@ impl ProactiveArbiter {
         {
             return Err(WakeVerdict::Rejected("hushed_until_timeout"));
         }
-        if !is_first_meet && !is_due_thread && candidate.source != WakeSource::RequestedErrand {
+        if !is_first_meet
+            && !is_due_thread
+            && !is_sleep_companion
+            && candidate.source != WakeSource::RequestedErrand
+        {
             let user_state = self.world.active_user_state();
             let quiet_hit = prefs.quiet_modes.is_quiet_for(&user_state)
                 || (self.world.is_watching_video() && prefs.quiet_modes.is_quiet_for("video"));
@@ -1086,5 +1116,61 @@ mod tests {
             arbiter.evaluate(&tease, 20, now + 14.0),
             WakeVerdict::Rejected("third_person_privacy")
         );
+    }
+
+    #[test]
+    fn sleep_companion_allows_organic_p1_p2_continuation_and_keeps_p3_silent() {
+        let now = 8000.0;
+        let world = Arc::new(LiveWorld::new());
+        let overrides = CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+            "proactive_enabled": true,
+            "dnd_range": [22, 8]
+        }))]);
+        let policy = Arc::new(PolicyAuthority::new(
+            HardwareMasterPolicy::default(),
+            overrides,
+        ));
+        let arbiter = ProactiveArbiter::new(policy, Arc::clone(&world), 30.0);
+        let sleep_wake = WakeCandidate::new(WakeSource::SleepCompanion, "continue gentle story", 0.72);
+
+        // Inactive sleep companion rejects SleepCompanion wakes.
+        assert_eq!(
+            arbiter.evaluate(&sleep_wake, 23, now),
+            WakeVerdict::Rejected("sleep_companion_inactive")
+        );
+
+        // P1 and P2 allow organic sleep-companion continuation even during late-night DND.
+        for (phase, mins) in [
+            (wife_mind::slots::SleepPhaseKind::P1, 10),
+            (wife_mind::slots::SleepPhaseKind::P2, 35),
+        ] {
+            world.record_sleep_companion(crate::senses::world_state::SleepCompanionState {
+                mins,
+                sound: wife_mind::slots::SleepVoiceMode::Whisper,
+                phase,
+                at: now,
+            });
+            assert_eq!(
+                arbiter.evaluate(&sleep_wake, 23, now + 1.0),
+                WakeVerdict::Approved,
+                "expected {phase:?} to allow organic sleep-companion continuation"
+            );
+        }
+
+        // P3 rejects voiced SleepCompanion wakes, keeping P3 silent/interruptible.
+        world.record_sleep_companion(crate::senses::world_state::SleepCompanionState {
+            mins: 75,
+            sound: wife_mind::slots::SleepVoiceMode::Breath,
+            phase: wife_mind::slots::SleepPhaseKind::P3,
+            at: now + 2.0,
+        });
+        assert_eq!(
+            arbiter.evaluate(&sleep_wake, 23, now + 3.0),
+            WakeVerdict::Rejected("sleep_phase3_silent")
+        );
+        let mut silent_p3 = sleep_wake.clone();
+        silent_p3.beat_mode = BeatMode::Silent;
+        silent_p3.voice = false;
+        assert_eq!(arbiter.evaluate(&silent_p3, 23, now + 3.0), WakeVerdict::Approved);
     }
 }

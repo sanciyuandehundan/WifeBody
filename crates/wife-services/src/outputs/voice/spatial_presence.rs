@@ -1,5 +1,5 @@
 //! Room and near-ear pose state machine, anatomical consistency arbiter (`resolve_body_plan`),
-//! smooth 3D spatial trajectory interpolation, and NSFW / NSFW ASMR (~2cm) x AirPods Pro 3 spatial acoustic orchestration.
+//! smooth 3D spatial trajectory interpolation, and NSFW / NSFW ASMR (~2cm) stereo headphone spatial acoustic orchestration.
 //!
 //! Aligned 100% with the active `body` enum (`wife_mind::protocol`):
 //! - Strictly enforces anatomical mutual exclusion between chest hug (`chest_hug`) and lip/deep kiss (`kiss_lips`/`deep_kiss`) or ear actions (`ear_lick`/`ear_bite`/`kiss_ear`/`puff`);
@@ -2406,14 +2406,16 @@ pub fn render_scene(
 
 mod voice_renderer_impl {
     use super::*;
+    use crate::drivers::wasapi_endpoint::read_render_volume;
     use crate::models::tts_zonos3::{DryVoiceSpatializer, DryVoiceStreamRenderer, TtsOptions};
     use crate::outputs::voice::binaural_physics::{
         apply_ear_pressure, apply_listener_head_yaw, dynamic_scene, finish_window_with_reflections,
         live_listener_yaw_deg, named_scene, norm3, render_path_inner, resolve_foley_dir,
         stereo_f32_to_pcm16, BedroomEarlyReflections, BinauralScene, BinauralScratch, Biquad,
         DistanceEqProfile, HeadsetSplLock, PathRenderCtx, PathRenderParams, RenderProfile,
-        RenderWindow, StreamingDeEsser, StreamingDistanceEq, HEAD_POSE_MAX_AGE_MS, HEAD_RADIUS_M,
-        HOP, MOUTH_APERTURE_M, NFFT, SPACE, TAIL_SECONDS,
+        RenderWindow, StreamingDeEsser, StreamingDistanceEq, DEFAULT_MAX_LISTENING_SPL_DB,
+        HEADSET_NOMINAL_FULLSCALE_SPL_DB, HEAD_POSE_MAX_AGE_MS, HEAD_RADIUS_M, HOP,
+        MOUTH_APERTURE_M, NFFT, SPACE, TAIL_SECONDS,
     };
     use crate::outputs::voice::foley::FoleyAssetPool;
     use serde_json::{json, Value};
@@ -2693,6 +2695,10 @@ struct VoiceRenderer {
     scene: BinauralScene,
     trajectory: SpatialTrajectory,
     head_pose_override: Option<Arc<wife_core::config::SharedListenerHeadPose>>,
+    endpoint_device: Option<String>,
+    endpoint_attenuation_override: Option<f64>,
+    cached_spl_lock: HeadsetSplLock,
+    last_vol_poll: std::time::Instant,
     pressure: Option<f64>,
     voice_air: bool,
     filter: Biquad,
@@ -2752,10 +2758,36 @@ impl VoiceRenderer {
                 [0.0; 2],
             )
         });
+        let endpoint_device = opts
+            .motion
+            .as_ref()
+            .and_then(|m| m.get("output_device"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let endpoint_attenuation_override = opts
+            .motion
+            .as_ref()
+            .and_then(|m| m.get("endpoint_attenuation_db"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .map(|v| v.min(0.0));
+        let initial_attenuation = endpoint_attenuation_override
+            .unwrap_or_else(|| read_render_volume(endpoint_device.as_deref()).attenuation_db);
+        let cached_spl_lock = HeadsetSplLock::with_endpoint_attenuation(
+            DEFAULT_MAX_LISTENING_SPL_DB,
+            HEADSET_NOMINAL_FULLSCALE_SPL_DB,
+            initial_attenuation,
+        );
         Self {
             scene,
             trajectory,
             head_pose_override: opts.head_pose.clone(),
+            endpoint_device,
+            endpoint_attenuation_override,
+            cached_spl_lock,
+            last_vol_poll: std::time::Instant::now(),
             pressure: resolve_ear_pressure(opts),
             voice_air,
             filter: Biquad::highpass(sr, 50.0, 0.70710678),
@@ -2853,10 +2885,21 @@ impl VoiceRenderer {
             self.pressure,
         );
         if cancel.load(Ordering::Acquire) { return Vec::new(); }
+        if self.endpoint_attenuation_override.is_none()
+            && self.last_vol_poll.elapsed() >= std::time::Duration::from_millis(250)
+        {
+            self.last_vol_poll = std::time::Instant::now();
+            let att = read_render_volume(self.endpoint_device.as_deref()).attenuation_db;
+            self.cached_spl_lock = HeadsetSplLock::with_endpoint_attenuation(
+                DEFAULT_MAX_LISTENING_SPL_DB,
+                HEADSET_NOMINAL_FULLSCALE_SPL_DB,
+                att,
+            );
+        }
         let mut finished = finish_window_with_reflections(
             &shaped,
             sr,
-            &HeadsetSplLock::default(),
+            &self.cached_spl_lock,
             self.emitted..end,
             Some(&mut self.reflections),
         );
@@ -3856,5 +3899,42 @@ mod tests {
             None,
         ).unwrap();
         assert_eq!(dk_from_beside.head, "beside");
+    }
+
+    #[test]
+    fn voice_renderer_honors_endpoint_attenuation_in_spl_lock() {
+        use crate::models::tts_zonos3::{DryVoiceSpatializer, TtsOptions};
+        use std::sync::atomic::AtomicBool;
+
+        let spatializer = BinauralVoiceSpatializer;
+        let dry: Vec<f32> = (0..12_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / ZONOS3_SAMPLE_RATE as f32).sin() * 0.9)
+            .collect();
+        let cancel = AtomicBool::new(false);
+
+        let render_peak = |attenuation_db: f64| -> f64 {
+            let mut opts = TtsOptions::default();
+            opts.scene = "asmr_ear_right".into();
+            opts.motion = Some(serde_json::json!({
+                "endpoint_attenuation_db": attenuation_db
+            }));
+            let mut renderer = spatializer.create_renderer(&opts, false);
+            let pcm = renderer.render_packet(&dry, true, &cancel);
+            assert!(!pcm.is_empty());
+            pcm.chunks_exact(2)
+                .map(|b| (i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0).abs())
+                .fold(0.0f64, f64::max)
+        };
+
+        let peak_0db = render_peak(0.0);
+        let peak_neg18db = render_peak(-18.0);
+        assert!(
+            peak_0db < 0.35,
+            "VoiceRenderer at 0 dB OS volume must cap output under 72 dB RMS / 82 dB peak: {peak_0db}"
+        );
+        assert!(
+            peak_neg18db > peak_0db * 2.0,
+            "VoiceRenderer must scale SPL lock headroom with endpoint attenuation: 0dB={peak_0db}, -18dB={peak_neg18db}"
+        );
     }
 }

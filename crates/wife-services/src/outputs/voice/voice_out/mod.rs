@@ -29,8 +29,9 @@ use crate::drivers::waveout_sink::AudioSink;
 use crate::models::tts_zonos3::{AudioChunk, TTSClient, TtsOptions};
 use crate::outputs::voice::binaural_physics::{
     stereo_f32_to_pcm16, ContinuousStreamStitcher, HeadsetSplLock, VoiceSidechainBus,
+    DEFAULT_MAX_LISTENING_SPL_DB, HEADSET_NOMINAL_FULLSCALE_SPL_DB,
 };
-use crate::outputs::voice::cue_manifest::CueAudioCache;
+use crate::outputs::voice::cue_manifest::{CharacterCueManifest, CueAudioCache};
 use crate::outputs::voice::sleep_ambience_dsp::SleepAmbience;
 use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Value};
@@ -402,6 +403,16 @@ impl VoiceOutPipeline {
         if let Some(ref ambience) = sleep_ambience {
             ambience.set_sidechain(Arc::clone(&voice_sidechain));
         }
+        let cue_cache = Arc::new(CueAudioCache::new());
+        if !voice_dir.trim().is_empty() {
+            let vdir_path = std::path::Path::new(voice_dir.trim());
+            if let Ok(Some(manifest)) = CharacterCueManifest::load(vdir_path) {
+                let loaded = cue_cache.load_from_cue_manifest(vdir_path, &manifest);
+                if loaded > 0 {
+                    tracing::info!(loaded, voice_dir = %voice_dir, "loaded character pre-speech cue pool");
+                }
+            }
+        }
         Self {
             service_gate: Arc::new(ServiceGate::default()),
             output_bus,
@@ -412,7 +423,7 @@ impl VoiceOutPipeline {
             project_root: Mutex::new(project_root),
             speak_enabled,
             cue_sink: Mutex::new(cue_sink),
-            cue_cache: Arc::new(CueAudioCache::new()),
+            cue_cache,
             cue_cancel: Mutex::new(None),
             policy: Mutex::new(Arc::new(PolicyAuthority::default())),
             sleep_ambience: Mutex::new(sleep_ambience),
@@ -529,6 +540,43 @@ impl VoiceOutPipeline {
 
     pub fn cue_cache(&self) -> &Arc<CueAudioCache> {
         &self.cue_cache
+    }
+
+    /// Reload the character's 8-scene pre-speech/backchannel cue pool from `voice_dir/cue_pool/cue_manifest.json`.
+    pub fn reload_cue_pool(&self) -> usize {
+        self.cue_cache.clear();
+        let vdir = self.voice_dir();
+        if vdir.trim().is_empty() {
+            return 0;
+        }
+        let path = std::path::Path::new(vdir.trim());
+        match CharacterCueManifest::load(path) {
+            Ok(Some(manifest)) => self.cue_cache.load_from_cue_manifest(path, &manifest),
+            _ => 0,
+        }
+    }
+
+    /// Switch the active character voice directory (e.g. after rolling back `VoiceVersionIndex`),
+    /// invalidate cached TTS voice assets, and reload the role-matched cue pool.
+    pub fn set_active_voice_dir(&self, voice_dir: &std::path::Path, ref_audio_path: String) -> usize {
+        *self.voice_dir.lock() = voice_dir.to_string_lossy().to_string();
+        *self.ref_audio_path.lock() = ref_audio_path;
+        self.clear_turn_audio();
+        if let Some(ref tts) = self.tts {
+            tts.invalidate_voice();
+        }
+        self.reload_cue_pool()
+    }
+
+    /// Build a live system-volume-aware `HeadsetSplLock` (72 dB RMS / 82 dB peak) anchored to
+    /// the active render sink's WASAPI `IAudioEndpointVolume` attenuation.
+    pub(crate) fn live_spl_lock(&self) -> HeadsetSplLock {
+        let attenuation_db = self.sink.endpoint_attenuation_db();
+        HeadsetSplLock::with_endpoint_attenuation(
+            DEFAULT_MAX_LISTENING_SPL_DB,
+            HEADSET_NOMINAL_FULLSCALE_SPL_DB,
+            attenuation_db,
+        )
     }
 
     pub fn set_on_held_back(&self, cb: HeldBackCallback) {
@@ -926,7 +974,7 @@ impl VoiceOutPipeline {
                                 ContinuousStreamStitcher::new(
                                     sr,
                                     crossfade_ms,
-                                    HeadsetSplLock { limit_spl_db: 0.0, ..HeadsetSplLock::default() },
+                                    self.live_spl_lock(),
                                 ),
                             ));
                             &mut stitcher.as_mut().unwrap().1

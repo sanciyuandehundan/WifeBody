@@ -2128,7 +2128,7 @@ mod tests {
             .iter()
             .find(|e| e.slot.0 == "foley_pack")
             .unwrap();
-        assert_eq!(foley.files.len(), 64);
+        assert_eq!(foley.files.len(), 75);
         assert!(!foley.files.iter().any(|f| f.rel_path == "manifest.json"));
         for forbidden in ["puff_intimate", "puff_subtle", "moan_soft", "contact_air"] {
             assert!(

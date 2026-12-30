@@ -57,8 +57,9 @@ use wife_mind::provenance::{
     AddonInteraction, DesktopOwnerChannel, MobileOwnerChannel, VerifiedOwnerUtterance,
 };
 use wife_mind::slots::{
-    ExperienceLevel, InputKind as SlotInputKind, IntimacyPhaseKind, SenseSlotId, SleepPhaseKind,
-    SleepVoiceMode, SlotValue, SomaticKind,
+    ExperienceLevel, HrLevel, InputKind as SlotInputKind, IntimacyPhaseKind, PhoneStateKind,
+    PostureKind, SensePayload, SenseSlotId, SleepPhaseKind, SleepVoiceMode, SlotValue, SomaticKind,
+    SpatiotemporalCue,
 };
 use wife_mind::snapshot::BeatMode;
 use wife_mind::steering::{self, ControlVectorEntry, CANONICAL_EMOTIONS_16};
@@ -78,7 +79,8 @@ use crate::outputs::voice::companionship_beds::{
     ClingingBreathContext, ClingingBreathPlayer, SleepAmbienceRunner,
 };
 use crate::outputs::voice::sleep_ambience_dsp::{
-    BedtimePhase, BedtimeSignals, BedtimeStateMachine,
+    BedtimePhase, BedtimeSignals, BedtimeStateMachine, SleepCompanionLoop, SleepCompanionPhase,
+    SleepSignals, BEDTIME_FADE_IN_SECS,
 };
 use crate::outputs::voice::spatial_presence::Presence;
 use crate::outputs::voice::voice_out::{RemotePlaybackReceipt, VoiceOutPipeline};
@@ -604,6 +606,7 @@ pub struct ContinuousMind {
     busy: Arc<AtomicBool>,
     mind_phase: Arc<AtomicMindPhase>,
     cerebellum: Arc<CerebellumRuntime>,
+    sleep_companion: SleepCompanionLoop,
     sleep_runner: Option<Arc<SleepAmbienceRunner>>,
     clinging_breath: Option<Arc<ClingingBreathPlayer>>,
     livekit_turn: Option<Arc<LiveKitTurnOrt>>,
@@ -673,6 +676,7 @@ impl ContinuousMind {
             busy: Arc::new(AtomicBool::new(false)),
             mind_phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
             cerebellum: Arc::new(CerebellumRuntime::new_default(init_epoch)),
+            sleep_companion: SleepCompanionLoop::new(),
             sleep_runner: cfg.extras.sleep_runner,
             clinging_breath: cfg.extras.clinging_breath,
             livekit_turn: cfg.extras.livekit_turn,
@@ -1819,6 +1823,7 @@ impl ContinuousMind {
         let eff_policy = self.policy.snapshot();
         if req.beat_mode != BeatMode::Silent
             && req.reason != "first_meet"
+            && req.reason != "sleep_companion"
             && !eff_policy.preferences.proactive_enabled
         {
             return Ok(TurnOutcome {
@@ -1853,8 +1858,13 @@ impl ContinuousMind {
             req.beat_mode = BeatMode::Silent;
             req.voice = false;
         }
+        let is_sleep_turn = req.reason == "sleep_companion";
         let prepared = self.prepare_proactive_turn(&owner, req, now)?;
-        self.execute_turn_stream(prepared)
+        let outcome = self.execute_turn_stream(prepared)?;
+        if is_sleep_turn && !outcome.reply.trim().is_empty() && self.sleep_companion.is_active() {
+            self.sleep_companion.record_segment(&outcome.reply, unix_now());
+        }
+        Ok(outcome)
     }
 
     /// Submit a subconscious wake candidate strictly through `ProactiveArbiter`.
@@ -1878,9 +1888,83 @@ impl ContinuousMind {
         Ok(out)
     }
 
-    /// Real bedtime readiness evaluation stepping `BedtimeStateMachine`, updating `SlotId::SleepCompanion`,
-    /// and coordinating `SleepAmbienceRunner`.
+    pub fn sleep_companion(&self) -> &SleepCompanionLoop {
+        &self.sleep_companion
+    }
+
+    fn sync_sleep_companion_slot(&self, at: f64) {
+        let snap = self.sleep_companion.snapshot_at(at);
+        if !snap.active && !self.sleep_companion.is_expired() {
+            return;
+        }
+        let (phase, sound) = match snap.phase {
+            SleepCompanionPhase::Phase1 => (SleepPhaseKind::P1, SleepVoiceMode::Story),
+            SleepCompanionPhase::Phase2 => (SleepPhaseKind::P2, SleepVoiceMode::Whisper),
+            SleepCompanionPhase::Phase3 => (SleepPhaseKind::P3, SleepVoiceMode::Breath),
+        };
+        let (phase, sound) = if snap.voice_silenced || self.sleep_companion.is_expired() {
+            (SleepPhaseKind::P3, SleepVoiceMode::Breath)
+        } else {
+            (phase, sound)
+        };
+        self.world.record_sleep_companion(SleepCompanionState {
+            mins: snap.elapsed_mins,
+            sound,
+            phase,
+            at,
+        });
+    }
+
+    /// Handle structured sleep/bedtime cues detected from a user utterance (`Immediate::*`),
+    /// allowing natural organic start, continuation, or immediate soft interruption at any phase.
+    pub fn on_user_sleep_intent(
+        &self,
+        user_text: &str,
+        cue: wife_mind::intuition::Immediate,
+        at: f64,
+    ) {
+        use wife_mind::intuition::Immediate;
+        let ambience = self.sleep_runner.as_ref().map(|r| r.ambience.as_ref());
+        if cue == Immediate::CancelBedtime {
+            self.state.lock().bedtime.cancel(at);
+            self.sleep_companion.on_user_interrupt(user_text, cue, at, ambience);
+            self.world.clear_sense_slot(SenseSlotId::SleepCompanion);
+            return;
+        }
+        if self.sleep_companion.is_active() || self.sleep_companion.is_expired() {
+            self.sleep_companion.on_user_interrupt(user_text, cue, at, ambience);
+            if self.sleep_companion.is_active() {
+                self.state.lock().bedtime.enter_accompanying(at);
+                self.sync_sleep_companion_slot(at);
+                if let Some(runner) = self.sleep_runner.as_ref() {
+                    runner.ensure_playing();
+                }
+            }
+            return;
+        }
+        if matches!(
+            cue,
+            Immediate::Bedtime
+                | Immediate::ContinueBedtime
+                | Immediate::Sleepy
+                | Immediate::Settled
+                | Immediate::Acknowledge
+        ) {
+            let _ = self.bedtime_tick_with_intent(at, cue);
+        }
+    }
+
+    /// Real 1-2h 3-phase bedtime readiness & sleep-companion tick stepping `BedtimeStateMachine`
+    /// and `SleepCompanionLoop` strictly from live Sense Slots (posture / HR / ambient light / time).
     pub fn bedtime_tick(&self, at: f64) -> BedtimePhase {
+        self.bedtime_tick_with_intent(at, wife_mind::intuition::Immediate::Other)
+    }
+
+    fn bedtime_tick_with_intent(
+        &self,
+        at: f64,
+        user_intent: wife_mind::intuition::Immediate,
+    ) -> BedtimePhase {
         let (mind, prev_phase, in_cooldown) = {
             let st = self.state.lock();
             (
@@ -1901,37 +1985,81 @@ impl ContinuousMind {
             });
         let hour = local_dt.hour() as u8;
 
+        let phone_power = self.world.get_sense_value(SenseSlotId::PhonePowerFocus, at);
+        let phone_night = self.world.get_sense_value(SenseSlotId::PhoneNight, at);
         let charging = matches!(
-            self.world.get_sense_value(SenseSlotId::PhonePowerFocus, at),
+            phone_power,
             Some(SlotValue::PhonePowerFocus(
-                wife_mind::slots::PhoneStateKind::Charging
+                PhoneStateKind::Charging | PhoneStateKind::PluggedIn
+            ))
+        ) || matches!(
+            phone_night,
+            Some(SlotValue::PhoneNight(PhoneStateKind::PluggedIn))
+        );
+        let phone_settled_or_dark = matches!(
+            phone_night,
+            Some(SlotValue::PhoneNight(
+                PhoneStateKind::Settled | PhoneStateKind::DarkRoom | PhoneStateKind::PluggedIn
             ))
         );
-        let low_screen_activity = self.world.get_sense_value(SenseSlotId::PhoneNight, at).is_some()
-            || self.world.get_sense_value(SenseSlotId::PcRhythm, at).is_none();
-        let hr_calming = match self.world.get_sense_value(SenseSlotId::Hr, at) {
-            Some(SlotValue::Hr(wife_mind::slots::HrLevel::Calm)) => Some(true),
-            Some(SlotValue::Hr(_)) => Some(false),
-            _ => None,
+        let desktop_active = self.world.get_sense_value(SenseSlotId::PcRhythm, at).is_some()
+            || self.world.is_user_active(at);
+        let low_screen_activity = phone_settled_or_dark || !desktop_active;
+
+        let lying_still_secs = match self.world.get_sense_value(SenseSlotId::HeadPosture, at) {
+            Some(SlotValue::HeadPosture {
+                posture: PostureKind::Lying | PostureKind::LyingSide | PostureKind::LyingBack,
+                secs,
+            }) => f64::from(secs),
+            _ => match self.world.get_sense_payload(SenseSlotId::MobileTrend, at) {
+                Some(SensePayload::Trend(SpatiotemporalCue::MobileProlongedPosture { mins })) => {
+                    f64::from(mins) * 60.0
+                }
+                _ => match self.world.get_sense_payload(SenseSlotId::CameraTrend, at) {
+                    Some(SensePayload::Trend(SpatiotemporalCue::ProlongedStillPosture { mins })) => {
+                        f64::from(mins) * 60.0
+                    }
+                    _ => 0.0,
+                },
+            },
+        };
+
+        let dark_room = matches!(
+            phone_night,
+            Some(SlotValue::PhoneNight(PhoneStateKind::DarkRoom))
+        ) || matches!(
+            self.world.get_sense_payload(SenseSlotId::CameraTrend, at),
+            Some(SensePayload::Trend(SpatiotemporalCue::AmbientDarkening { .. }))
+        ) || matches!(
+            self.world.get_sense_payload(SenseSlotId::MobileTrend, at),
+            Some(SensePayload::Trend(SpatiotemporalCue::MobileDarkRoom { .. }))
+        ) || self
+            .world
+            .live_frame(FrameSource::Camera, at)
+            .is_some_and(|frame| crate::senses::camera::CameraSense::is_dark_rgb_frame(&frame));
+
+        let (hr_calming, resting_hr_bpm) = match self.world.get_sense_value(SenseSlotId::Hr, at) {
+            Some(SlotValue::Hr(HrLevel::Calm)) => (Some(true), Some(58.0)),
+            Some(SlotValue::Hr(HrLevel::Steady)) => (Some(false), Some(72.0)),
+            Some(SlotValue::Hr(HrLevel::Elevated)) => (Some(false), Some(92.0)),
+            Some(SlotValue::Hr(HrLevel::Spike)) => (Some(false), Some(115.0)),
+            _ => (None, None),
         };
         let current_activity = match self.world.get_sense_value(SenseSlotId::FgWindow, at) {
-            Some(SlotValue::FgWindow { app, .. }) => app,
-            _ => "idle".into(),
+            Some(SlotValue::FgWindow { app, .. }) if !app.trim().is_empty() => app,
+            _ => self.world.active_user_state(),
         };
+
         let signals = BedtimeSignals {
             current_phase: prev_phase,
             in_cooldown,
             hour,
-            lying_still_secs: if low_screen_activity && (hour >= 22 || hour <= 5) {
-                600.0
-            } else {
-                0.0
-            },
-            dark_room: hour >= 22 || hour <= 5,
+            lying_still_secs,
+            dark_room,
             charging,
             low_screen_activity,
             hr_calming,
-            user_intent: wife_mind::intuition::Immediate::Other,
+            user_intent,
             current_activity,
             user_cancelled: false,
         };
@@ -1941,38 +2069,94 @@ impl ContinuousMind {
             st.bedtime.evaluate_and_step(&signals, at)
         };
 
-        if readiness.should_start_accompanying || readiness.next_phase == BedtimePhase::Accompanying
-        {
-            self.world.record_sleep_companion(SleepCompanionState {
-                mins: 0,
-                sound: SleepVoiceMode::Whisper,
-                phase: SleepPhaseKind::P1,
-                at,
-            });
-            if let Some(runner) = self.sleep_runner.as_ref() {
-                runner.ambience.set_playing(true);
-                runner.ensure_playing();
-            }
-        } else if readiness.next_phase == BedtimePhase::AsleepQuiet {
-            self.world.record_sleep_companion(SleepCompanionState {
-                mins: 30,
-                sound: SleepVoiceMode::Whisper,
-                phase: SleepPhaseKind::P3,
-                at,
-            });
-            if let Some(runner) = self.sleep_runner.as_ref() {
-                runner.ambience.fade_out_over(20.0);
-            }
-        } else if readiness.should_cancel_with_cooldown {
+        if readiness.should_cancel_with_cooldown {
+            self.sleep_companion.stop();
             self.world.clear_sense_slot(SenseSlotId::SleepCompanion);
             if let Some(runner) = self.sleep_runner.as_ref() {
                 runner.ambience.set_playing(false);
             }
+            return readiness.next_phase;
+        }
+
+        let mut just_started = false;
+        if readiness.should_start_accompanying
+            || (readiness.next_phase == BedtimePhase::Accompanying
+                && !self.sleep_companion.is_active()
+                && !self.sleep_companion.is_expired())
+        {
+            self.sleep_companion.start(at);
+            just_started = true;
+            if let Some(runner) = self.sleep_runner.as_ref() {
+                runner.ambience.fade_in_over(BEDTIME_FADE_IN_SECS);
+                runner.ensure_playing();
+            }
+        }
+
+        if self.sleep_companion.is_active() {
+            let user_just_interacted =
+                just_started || user_intent != wife_mind::intuition::Immediate::Other;
+            if !user_just_interacted {
+                let phone_locked = if phone_settled_or_dark && !desktop_active {
+                    Some(true)
+                } else if matches!(
+                    phone_night,
+                    Some(SlotValue::PhoneNight(
+                        PhoneStateKind::LateWake | PhoneStateKind::AboveFace
+                    ))
+                ) || desktop_active
+                {
+                    Some(false)
+                } else {
+                    None
+                };
+                let sleep_signals = SleepSignals {
+                    headset_still_secs: (lying_still_secs > 0.0).then_some(lying_still_secs),
+                    phone_locked,
+                    resting_hr_bpm,
+                    hr_baseline_bpm: None,
+                };
+                let ambience = self.sleep_runner.as_ref().map(|r| r.ambience.as_ref());
+                let entered_asleep =
+                    self.sleep_companion
+                        .evaluate_sleep_signals(&sleep_signals, at, ambience);
+                if entered_asleep
+                    || self.sleep_companion.is_voice_silenced()
+                    || self.sleep_companion.is_expired()
+                {
+                    self.state.lock().bedtime.mark_asleep(at);
+                }
+            }
+            self.sync_sleep_companion_slot(at);
+
+            let snap = self.sleep_companion.snapshot_at(at);
+            if snap.active
+                && !snap.voice_silenced
+                && matches!(
+                    snap.phase,
+                    SleepCompanionPhase::Phase1 | SleepCompanionPhase::Phase2
+                )
+                && self.sleep_companion.should_speak_next(at)
+            {
+                let mut candidate = WakeCandidate::new(
+                    WakeSource::SleepCompanion,
+                    snap.format_snapshot_line(),
+                    0.72,
+                );
+                candidate.reason = "sleep_companion".into();
+                candidate.expected_owner = Some(self.activation());
+                self.proactive_arbiter.enqueue_candidate(candidate);
+            }
+            return self.state.lock().bedtime.phase();
+        }
+
+        if readiness.next_phase == BedtimePhase::AsleepQuiet {
+            self.sync_sleep_companion_slot(at);
         }
         readiness.next_phase
     }
 
-    /// Synchronize explicit mobile sleep start/stop into `BedtimeStateMachine`, `LiveWorld`, and `SleepAmbienceRunner`.
+    /// Synchronize explicit mobile sleep start/stop into `BedtimeStateMachine`, `SleepCompanionLoop`,
+    /// `LiveWorld`, and `SleepAmbienceRunner`.
     pub fn sync_mobile_sleep(&self, session: &str, active: bool, at: f64) {
         {
             let st = self.state.lock();
@@ -1983,18 +2167,15 @@ impl ContinuousMind {
             }
         }
         if active {
-            self.world.record_sleep_companion(SleepCompanionState {
-                mins: 0,
-                sound: SleepVoiceMode::Whisper,
-                phase: SleepPhaseKind::P1,
-                at,
-            });
+            self.sleep_companion.start(at);
+            self.sync_sleep_companion_slot(at);
             if let Some(runner) = self.sleep_runner.as_ref() {
-                runner.ambience.set_playing(true);
+                runner.ambience.fade_in_over(BEDTIME_FADE_IN_SECS);
                 runner.ensure_playing();
             }
             tracing::debug!(session, "mobile sleep companion activated");
         } else {
+            self.sleep_companion.stop();
             self.world.clear_sense_slot(SenseSlotId::SleepCompanion);
             if let Some(runner) = self.sleep_runner.as_ref() {
                 runner.ambience.set_playing(false);
@@ -2174,5 +2355,197 @@ mod reload_tests {
         assert!(own_calls.load(Ordering::Relaxed) >= 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bedtime_tick_uses_live_sense_slots_all_three_phases_and_10min_rain_fade() {
+        use crate::outputs::voice::sleep_ambience_dsp::{
+            SleepAmbience, ASLEEP_RAIN_FADE_OUT_SECS, SLEEP_STORY_MEMO_MAX_CHARS,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let db = Arc::new(wife_mind::db::Database::open(":memory:").unwrap());
+        let policy = Arc::new(PolicyAuthority::default());
+        let emotions = Arc::new(wife_mind::emotions::Emotions::new(
+            Arc::clone(&db),
+            Arc::new(|| true),
+            Arc::new(wife_mind::emotions::Leanings::default),
+        ));
+        let memory = Arc::new(wife_mind::memory::Memory::new(Arc::clone(&db), None, true));
+        let threads = Arc::new(wife_mind::threads::Threads::new(Arc::clone(&db), 0));
+        let character = wife_core::character::Character {
+            id: "sleep_test".into(),
+            name: "SleepTest".into(),
+            address: "Master".into(),
+            initial_address: "Master".into(),
+            intimate_address: "Master".into(),
+            primary_language: "ja".into(),
+            profile_path: PathBuf::from("nonexistent"),
+            state_dir: PathBuf::from("."),
+            voice_dir: PathBuf::from("."),
+            profile: json!({}),
+        };
+        let mind = Arc::new(Mind {
+            character,
+            db,
+            policy,
+            memory,
+            emotions,
+            threads,
+            tz: FixedOffset::east_opt(0).unwrap(),
+        });
+        let output_bus = OutputBus::new();
+        let sleep_amb = Arc::new(SleepAmbience::new(true));
+        let sleep_runner = Arc::new(SleepAmbienceRunner::new(
+            Arc::clone(&sleep_amb),
+            Arc::new(NullAudioSink::new()),
+        ));
+        let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+            output_bus: output_bus.clone(),
+            tts: None,
+            sink: Arc::new(NullAudioSink::new()),
+            ref_audio_path: String::new(),
+            voice_dir: String::new(),
+            project_root: None,
+            head_pose: None,
+            emit_bus_replies: false,
+            sleep_ambience: Some(Arc::clone(&sleep_amb)),
+            speak_enabled: Arc::new(AtomicBool::new(false)),
+            rt_handle: rt.handle().clone(),
+        }));
+        let cm = ContinuousMind::with_client_and_extras(ContinuousMindClientConfig {
+            mind,
+            brain: Arc::new(DummyBrain),
+            voice_out,
+            output_bus,
+            rt_handle: rt.handle().clone(),
+            extras: ContinuousMindExtras {
+                sleep_runner: Some(Arc::clone(&sleep_runner)),
+                ..Default::default()
+            },
+        });
+
+        // 1. Late-night timestamp (23:00 UTC) WITHOUT lying/darkroom/HR slots must stay Awake
+        //    (no hardcoded fake lying_still_secs=600 or dark_room=hour>=22!).
+        let t0 = 1_767_222_000.0; // 2025-12-31 23:00:00 UTC
+        cm.world().set_active_user_state("idle");
+        cm.world().record_user_activity(false, t0);
+        assert_eq!(cm.bedtime_tick(t0), BedtimePhase::Awake);
+
+        // 2. Real live Sense Slots (lying still + dark room + charging + calm HR) trigger PreludeOffer.
+        cm.world().set_sense_value(
+            SenseSlotId::HeadPosture,
+            SlotValue::HeadPosture {
+                posture: PostureKind::Lying,
+                secs: 360,
+            },
+            t0 + 10.0,
+        );
+        cm.world().set_sense_value(
+            SenseSlotId::PhoneNight,
+            SlotValue::PhoneNight(PhoneStateKind::DarkRoom),
+            t0 + 10.0,
+        );
+        cm.world().set_sense_value(
+            SenseSlotId::PhonePowerFocus,
+            SlotValue::PhonePowerFocus(PhoneStateKind::Charging),
+            t0 + 10.0,
+        );
+        cm.world().set_sense_value(
+            SenseSlotId::Hr,
+            SlotValue::Hr(HrLevel::Calm),
+            t0 + 10.0,
+        );
+        assert_eq!(cm.bedtime_tick(t0 + 10.0), BedtimePhase::PreludeOffer);
+
+        // 3. User settles in -> enters Accompanying (P1) and starts SleepCompanionLoop.
+        cm.on_user_sleep_intent("settled in", wife_mind::intuition::Immediate::Settled, t0 + 20.0);
+        assert!(cm.sleep_companion().is_active());
+        assert_eq!(
+            cm.world().get_sense_value(SenseSlotId::SleepCompanion, t0 + 20.0),
+            Some(SlotValue::SleepCompanion {
+                mins: 0,
+                sound: SleepVoiceMode::Story,
+                phase: SleepPhaseKind::P1,
+            })
+        );
+
+        // Record story segments -> memo stays <= 150 chars.
+        for i in 0..6 {
+            cm.sleep_companion().record_segment(
+                &format!("soft bedtime story chapter {i} under warm starlight beside the quiet sea"),
+                t0 + 25.0 + (i as f64) * 10.0,
+            );
+        }
+        assert!(cm.sleep_companion().sleep_story_memo().chars().count() <= SLEEP_STORY_MEMO_MAX_CHARS);
+
+        // 4. Advance 30 min -> P2 (25-60m) with active PhoneNight::AboveFace (still awake) -> enqueues SleepCompanion wake!
+        let t_p2 = t0 + 20.0 + 30.0 * 60.0;
+        cm.world().set_sense_value(
+            SenseSlotId::PhoneNight,
+            SlotValue::PhoneNight(PhoneStateKind::AboveFace),
+            t_p2,
+        );
+        assert_eq!(cm.bedtime_tick(t_p2), BedtimePhase::Accompanying);
+        assert_eq!(
+            cm.world().get_sense_value(SenseSlotId::SleepCompanion, t_p2),
+            Some(SlotValue::SleepCompanion {
+                mins: 30,
+                sound: SleepVoiceMode::Whisper,
+                phase: SleepPhaseKind::P2,
+            })
+        );
+        let queued = cm.proactive_arbiter().pop_pending().expect("expected P2 SleepCompanion wake");
+        assert_eq!(queued.source, WakeSource::SleepCompanion);
+
+        // 5. Advance 65 min -> P3 (60-120m) stays quiet (does NOT enqueue voiced SleepCompanion wake).
+        let t_p3 = t0 + 20.0 + 65.0 * 60.0;
+        cm.world().set_sense_value(
+            SenseSlotId::PhoneNight,
+            SlotValue::PhoneNight(PhoneStateKind::AboveFace),
+            t_p3,
+        );
+        assert_eq!(cm.bedtime_tick(t_p3), BedtimePhase::Accompanying);
+        assert_eq!(
+            cm.world().get_sense_value(SenseSlotId::SleepCompanion, t_p3),
+            Some(SlotValue::SleepCompanion {
+                mins: 65,
+                sound: SleepVoiceMode::Breath,
+                phase: SleepPhaseKind::P3,
+            })
+        );
+        assert!(cm.proactive_arbiter().pop_pending().is_none(), "P3 must remain silent");
+
+        // 6. Sleep detected (lying >= 600s + dark room + calm HR + inactive) -> silences voice & fades rain over 600s (10 min)!
+        let t_asleep = t_p3 + 60.0;
+        cm.world().record_user_activity(false, t_asleep);
+        cm.world().set_sense_value(
+            SenseSlotId::HeadPosture,
+            SlotValue::HeadPosture {
+                posture: PostureKind::Lying,
+                secs: 720,
+            },
+            t_asleep,
+        );
+        cm.world().set_sense_value(
+            SenseSlotId::PhoneNight,
+            SlotValue::PhoneNight(PhoneStateKind::DarkRoom),
+            t_asleep,
+        );
+        cm.world().set_sense_value(
+            SenseSlotId::Hr,
+            SlotValue::Hr(HrLevel::Calm),
+            t_asleep,
+        );
+        assert_eq!(cm.bedtime_tick(t_asleep), BedtimePhase::AsleepQuiet);
+        assert!(cm.sleep_companion().is_voice_silenced());
+        assert!(
+            (sleep_amb.fade_out_secs() - ASLEEP_RAIN_FADE_OUT_SECS).abs() < 1e-3,
+            "rain fade after sleep detection must be 600s (10 min), got {}",
+            sleep_amb.fade_out_secs()
+        );
+
+        // 7. Interruptible anytime: user wakes & speaks -> immediately un-silences!
+        cm.on_user_sleep_intent("still awake", wife_mind::intuition::Immediate::ContinueBedtime, t_asleep + 30.0);
+        assert!(!cm.sleep_companion().is_voice_silenced());
     }
 }

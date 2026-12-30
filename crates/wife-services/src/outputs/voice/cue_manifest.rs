@@ -47,6 +47,12 @@ impl CueAudioCache {
         }
     }
 
+    pub fn clear(&self) {
+        self.clips.lock().clear();
+        self.bags.lock().clear();
+        self.last_picked.lock().clear();
+    }
+
     pub fn insert(&self, cue: impl Into<String>, emotion: impl Into<String>, chunk: AudioChunk) {
         let key = (cue.into(), emotion.into());
         self.clips.lock().insert(key.clone(), vec![chunk]);
@@ -103,7 +109,13 @@ impl CueAudioCache {
         } else if let Some(v) = map.get(&(cue.to_string(), "general".to_string())) {
             ((cue.to_string(), "general".to_string()), v)
         } else {
-            return None;
+            let mut matched: Vec<(&String, &Vec<AudioChunk>)> = map
+                .iter()
+                .filter_map(|((c, e), v)| (c == cue && !v.is_empty()).then_some((e, v)))
+                .collect();
+            matched.sort_by(|a, b| a.0.cmp(b.0));
+            let (emo_key, v) = matched.into_iter().next()?;
+            ((cue.to_string(), emo_key.clone()), v)
         };
         if list.is_empty() {
             return None;
@@ -478,6 +490,38 @@ impl VoiceVersionIndex {
             _ => base_voice_dir.to_path_buf(),
         }
     }
+}
+
+/// Load the character's persisted `VoiceVersionIndex` (or an empty index when none exists).
+pub fn list_voice_versions(voice_dir: &Path, character_id: &str) -> Result<VoiceVersionIndex> {
+    VoiceVersionIndex::load_or_default(voice_dir, character_id)
+}
+
+/// Select and persist a historical voice/cue snapshot version by `version_id`, returning the
+/// chosen `VoiceVersionEntry` and the resolved active voice directory on disk.
+pub fn select_and_persist_voice_version(
+    voice_dir: &Path,
+    character_id: &str,
+    version_id: &str,
+) -> Result<(VoiceVersionEntry, PathBuf)> {
+    let mut index = VoiceVersionIndex::load_or_default(voice_dir, character_id)?;
+    let selected = index.select_version(version_id)?.clone();
+    index.save(voice_dir)?;
+    let active_dir = index.resolved_active_voice_dir(voice_dir);
+    Ok((selected, active_dir))
+}
+
+/// Register and persist a voice snapshot entry in `VoiceVersionIndex` (respecting `pinned` guards).
+pub fn register_and_persist_voice_version(
+    voice_dir: &Path,
+    character_id: &str,
+    entry: VoiceVersionEntry,
+    make_active: bool,
+) -> Result<VoiceVersionIndex> {
+    let mut index = VoiceVersionIndex::load_or_default(voice_dir, character_id)?;
+    index.register_version(entry, make_active)?;
+    index.save(voice_dir)?;
+    Ok(index)
 }
 
 #[cfg(test)]

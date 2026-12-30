@@ -1315,3 +1315,95 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
         "MicVoiceSense::stop() must drop active RAII DuckLease back to 0"
     );
 }
+
+#[test]
+fn solo_confirmed_tracks_single_speaker_and_revokes_on_third_person_or_voices() {
+    use wife_mind::slots::AmbientSoundKind;
+
+    struct StaticEmbedder(Vec<f32>);
+    impl SpeakerEmbedder for StaticEmbedder {
+        fn embed_speaker(&self, _samples_16k: &[f32]) -> Result<Vec<f32>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_solo_confirm_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let world = Arc::new(LiveWorld::new());
+    let master_emb = vec![1.0f32, 0.0, 0.0, 0.0];
+    let sense = MicVoiceSense::with_config(
+        Arc::clone(&world),
+        MicVoiceEngines {
+            speaker: Some(SpeakerBackend::Generic(Arc::new(StaticEmbedder(
+                master_emb.clone(),
+            )))),
+            ..Default::default()
+        },
+        MicVoiceConfig {
+            paths: MicVoicePaths {
+                speaker_dir: Some(tmp.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    // Enroll one master prototype so verification & auto-collect paths execute.
+    sense
+        .core
+        .desktop_verifier
+        .lock()
+        .enroll_embedding(&tmp, "master", &master_emb)
+        .unwrap();
+
+    let t0 = 5_000.0;
+    // Before any verified master utterance, solo_confirmed is false.
+    assert!(!sense.core.is_solo_confirmed(t0));
+
+    // Verified master utterance in quiet solo room -> solo_confirmed becomes true and auto-collects.
+    let pcm = vec![0.2f32; ASR_SAMPLE_RATE * 2];
+    let ok = sense.core.verify_speaker_channel(SpeakerVerifyRequest {
+        samples_16k: &pcm,
+        embedding: Some(Ok((vec![0.88, 0.47, 0.0, 0.0], 2.0))),
+        channel: VoiceChannel::Desktop,
+        voiceprint_required: true,
+        at: t0,
+    });
+    assert!(ok);
+    assert!(
+        sense.core.is_solo_confirmed(t0 + 1.0),
+        "verified master in solo room must enable solo_confirmed"
+    );
+
+    // Background voices immediately revoke solo_confirmed.
+    world.set_sense_value(
+        SenseSlotId::AmbientSound,
+        SlotValue::AmbientSounds(vec![AmbientSoundKind::Voices]),
+        t0 + 2.0,
+    );
+    assert!(!sense.core.is_solo_confirmed(t0 + 3.0));
+    world.clear_sense_slot(SenseSlotId::AmbientSound);
+    assert!(sense.core.is_solo_confirmed(t0 + 4.0));
+
+    // Third-person presence immediately revokes solo_confirmed.
+    world.mark_third_person_present(60.0, t0 + 5.0);
+    assert!(!sense.core.is_solo_confirmed(t0 + 10.0));
+
+    // Rejected non-master speaker revokes solo_confirmed for the quiet window.
+    let rej = sense.core.verify_speaker_channel(SpeakerVerifyRequest {
+        samples_16k: &pcm,
+        embedding: Some(Ok((vec![0.0, 0.0, 1.0, 0.0], 2.0))),
+        channel: VoiceChannel::Desktop,
+        voiceprint_required: true,
+        at: t0 + 100.0,
+    });
+    assert!(!rej);
+    assert!(!sense.core.is_solo_confirmed(t0 + 120.0));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

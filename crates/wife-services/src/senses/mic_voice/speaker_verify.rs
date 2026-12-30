@@ -2,10 +2,12 @@
 //! calibration, and barge-in tail verification for desktop and phone audio paths.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
+use wife_mind::slots::{AmbientSoundKind, SenseSlotId, SlotValue};
 
 use crate::models::audio_dsp::trim_voice;
 use crate::models::speaker_campplus::{
@@ -16,6 +18,9 @@ use crate::models::traits::{ServicesSpec, ASR_SAMPLE_RATE};
 use crate::senses::world_state::SensoryPulse;
 
 use super::{mic_unix_now, MicAmbientPacket, MicVoiceCore, MicVoiceSense, SpeakerBackend};
+
+/// Minimum seconds after any non-master voice rejection before `solo_confirmed` can become true.
+const SOLO_CONFIRM_QUIET_SECS: f64 = 180.0;
 
 /// Pending voiceprint enrollment request submitted by UI / `VoiceInputController`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +203,30 @@ impl MicVoiceCore {
         }
     }
 
+    /// Determine from live single-speaker and privacy context whether the user is confirmed solo
+    /// (no visual/audio third-person presence, no background voices, no recent other-speaker
+    /// rejection, and at least one confirmed master utterance).
+    pub(super) fn is_solo_confirmed(&self, at: f64) -> bool {
+        if self.world.third_person_present(at) {
+            self.consecutive_master_turns.store(0, Ordering::Release);
+            return false;
+        }
+        if matches!(
+            self.world.get_sense_value(SenseSlotId::AmbientSound, at),
+            Some(SlotValue::AmbientSounds(list)) if list.contains(&AmbientSoundKind::Voices)
+        ) {
+            return false;
+        }
+        if self
+            .last_other_speaker_at
+            .lock()
+            .is_some_and(|t| at - t < SOLO_CONFIRM_QUIET_SECS)
+        {
+            return false;
+        }
+        self.consecutive_master_turns.load(Ordering::Acquire) >= 1
+    }
+
     pub(super) fn verify_speaker_channel(&self, req: SpeakerVerifyRequest<'_>) -> bool {
         if !self.has_any_speaker_embedder() {
             return true;
@@ -251,6 +280,7 @@ impl MicVoiceCore {
         });
 
         if detail.accepted {
+            self.consecutive_master_turns.fetch_add(1, Ordering::AcqRel);
             let _ = calibrator_lock
                 .lock()
                 .record_verified_similarity(detail.similarity);
@@ -263,6 +293,7 @@ impl MicVoiceCore {
                 self.paths.speaker_dir.as_deref()
             };
             if let Some(dir) = speaker_dir {
+                let solo_confirmed = self.is_solo_confirmed(req.at);
                 let mut last_at = self.last_auto_vp_collect_at.lock();
                 if req.at - *last_at >= spec.auto_vp_collect_cooldown_secs {
                     let mut v = verifier_lock.lock();
@@ -272,7 +303,7 @@ impl MicVoiceCore {
                         accepted: detail.accepted,
                         sim: detail.similarity,
                         source: detail.source,
-                        solo_confirmed: false,
+                        solo_confirmed,
                         threshold,
                     };
                     if v.should_auto_collect(&probe)
@@ -291,6 +322,8 @@ impl MicVoiceCore {
             return true;
         }
 
+        self.consecutive_master_turns.store(0, Ordering::Release);
+        *self.last_other_speaker_at.lock() = Some(req.at);
         !req.voiceprint_required
     }
 
