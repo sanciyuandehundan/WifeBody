@@ -97,21 +97,19 @@ struct WifeStandBySharedState: Codable, Equatable, Sendable {
     var updatedAt: TimeInterval
 
     static func load() -> WifeStandBySharedState? {
-        let defaults = UserDefaults(suiteName: appGroupId) ?? UserDefaults.standard
-        guard let data = defaults.data(forKey: storageKey) else { return nil }
+        guard let defaults = UserDefaults(suiteName: appGroupId),
+              let data = defaults.data(forKey: storageKey) else { return nil }
         return try? JSONDecoder().decode(WifeStandBySharedState.self, from: data)
     }
 
     func save() {
-        let defaults = UserDefaults(suiteName: Self.appGroupId) ?? UserDefaults.standard
-        if let data = try? JSONEncoder().encode(self) {
-            defaults.set(data, forKey: Self.storageKey)
-        }
+        guard let defaults = UserDefaults(suiteName: Self.appGroupId),
+              let data = try? JSONEncoder().encode(self) else { return }
+        defaults.set(data, forKey: Self.storageKey)
     }
 
     static func clear() {
-        let defaults = UserDefaults(suiteName: appGroupId) ?? UserDefaults.standard
-        defaults.removeObject(forKey: storageKey)
+        UserDefaults(suiteName: appGroupId)?.removeObject(forKey: storageKey)
     }
 }
 
@@ -121,8 +119,6 @@ struct WifeStandBySharedState: Codable, Equatable, Sendable {
 enum WifeSharedAvatarStore {
     static let appGroupId = WifeStandBySharedState.appGroupId
     private static let directoryName = "SharedAvatars"
-    private static let fallbackKeyPref = "wife.shared.avatar.key.v1"
-    private static let fallbackDataPref = "wife.shared.avatar.jpeg.v1"
 
     static func sanitizedKey(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -222,51 +218,23 @@ enum WifeSharedAvatarStore {
                 }
             }
         }
-
-        if let defaults = UserDefaults(suiteName: appGroupId) {
-            defaults.set(cleanKey, forKey: fallbackKeyPref)
-            defaults.set(jpeg, forKey: fallbackDataPref)
-        }
         return (cleanKey, jpeg)
     }
 
     static func loadImage(forKey rawKey: String) -> UIImage? {
         let cleanKey = sanitizedKey(rawKey)
-        guard !cleanKey.isEmpty else { return nil }
-
-        if let dir = sharedDirectoryURL() {
-            let fileURL = dir.appendingPathComponent("avatar_\(cleanKey).jpg")
-            if let image = UIImage(contentsOfFile: fileURL.path) {
-                return image
-            }
-        }
-
-        if let defaults = UserDefaults(suiteName: appGroupId),
-           defaults.string(forKey: fallbackKeyPref) == cleanKey,
-           let data = defaults.data(forKey: fallbackDataPref),
-           let image = UIImage(data: data) {
-            return image
-        }
-
-        if let standByData = WifeStandBySharedState.load()?.avatarJPEG,
-           let image = UIImage(data: standByData) {
-            return image
-        }
-        return nil
+        guard !cleanKey.isEmpty, let dir = sharedDirectoryURL() else { return nil }
+        let fileURL = dir.appendingPathComponent("avatar_\(cleanKey).jpg")
+        return UIImage(contentsOfFile: fileURL.path)
     }
 
     static func clear() {
-        if let dir = sharedDirectoryURL() {
-            let fm = FileManager.default
-            if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                for file in existing {
-                    try? fm.removeItem(at: file)
-                }
+        guard let dir = sharedDirectoryURL() else { return }
+        let fm = FileManager.default
+        if let existing = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for file in existing {
+                try? fm.removeItem(at: file)
             }
-        }
-        if let defaults = UserDefaults(suiteName: appGroupId) {
-            defaults.removeObject(forKey: fallbackKeyPref)
-            defaults.removeObject(forKey: fallbackDataPref)
         }
     }
 

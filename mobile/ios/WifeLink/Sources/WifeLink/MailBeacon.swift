@@ -200,7 +200,7 @@ public enum MailBeacon {
     }
 }
 
-enum MailFailure: Error { case transport, invalidResponse, rejected, missing }
+enum MailFailure: Error { case transport, invalidResponse, rejected, missing, noDraftsMailbox }
 
 final class MailReader {
     private let send: (Data) throws -> Void
@@ -217,8 +217,8 @@ final class MailReader {
         "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
-    static func drafts(_ lines: [String]) -> String {
-        var fallback = "INBOX"
+    static func drafts(_ lines: [String]) -> String? {
+        var namedDrafts: String?
         for line in lines where line.uppercased().hasPrefix("* LIST (") {
             guard let end = line.range(of: ") ") else { continue }
             let flags = line[..<end.lowerBound].dropFirst(8).lowercased().split(separator: " ")
@@ -228,9 +228,9 @@ final class MailReader {
                 .replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\")
             if flags.contains("\\drafts") { return name }
             let low = name.lowercased()
-            if low == "drafts" || low.hasSuffix("/drafts") { fallback = name }
+            if low == "drafts" || low.hasSuffix("/drafts") { namedDrafts = name }
         }
-        return fallback
+        return namedDrafts
     }
 
     private func more() throws {
@@ -285,7 +285,9 @@ final class MailReader {
         guard try line().uppercased().hasPrefix("* OK") else { throw MailFailure.invalidResponse }
         _ = try command("LOGIN \(Self.quote(config.user)) \(Self.quote(config.password))")
         defer { _ = try? command("LOGOUT") }
-        let folder = Self.drafts(try command("LIST \"\" \"*\"").lines)
+        guard let folder = Self.drafts(try command("LIST \"\" \"*\"").lines) else {
+            throw MailFailure.noDraftsMailbox
+        }
         _ = try command("EXAMINE " + Self.quote(folder))
         let search = try command("SEARCH UNDELETED SUBJECT \"[WifeLink] \(Crypto.b64(dev))\"")
         let ids = search.lines.filter { $0.uppercased().hasPrefix("* SEARCH ") }

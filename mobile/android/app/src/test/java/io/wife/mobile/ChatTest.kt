@@ -101,14 +101,18 @@ class ChatTest {
     @Test
     fun chatsAreKeptPerCharacterWithMonotonicTimes() {
         val roles = File(temporary.root, "characters")
-        val first = File(roles, Chat.characterKey(samples.getString("role_id"), samples.getString("role_name"))!!)
+        val first = File(roles, Chat.characterKey(samples.getString("role_id"))!!)
         assertEquals(samples.getString("role_key"), first.name)
+        assertEquals(null, Chat.characterKey(""))
+        assertEquals(null, Chat.characterKey("   "))
         val chat = Chat(first)
         assertTrue(chat.items.isEmpty())
         chat.add(Item("from-her", false, 2000, "text", samples.getString("from_her")))
         chat.add(Item("from-him", true, 1990, "text", samples.getString("from_him")))
+        val emptyIdFailure = runCatching { chat.add(Item("   ", true, 2010, "text", "bad")) }.exceptionOrNull()
+        assertTrue(emptyIdFailure is IllegalArgumentException)
         assertEquals(listOf("from-her", "from-him"), Chat(first).items.map { it.id })
         assertEquals(2001L, Chat(first).items.last().t)
-        assertTrue(Chat(File(roles, Chat.characterKey("second", samples.getString("role_name"))!!)).items.isEmpty())
+        assertTrue(Chat(File(roles, Chat.characterKey("second")!!)).items.isEmpty())
     }
 }

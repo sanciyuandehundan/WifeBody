@@ -1,5 +1,4 @@
 import AVFoundation
-import CoreBluetooth
 import Foundation
 import HealthKit
 import WifeLink
@@ -14,15 +13,14 @@ struct HeartRateReading {
     let tsMs: Int64
 }
 
-/// Generic HealthKit + BLE 0x180D heart-rate monitor: starts an iOS 26+ .mindAndBody HKWorkoutSession only while
-/// Bluetooth audio headphones are connected to wake optical sensors, ends and discards immediately on disconnect (zero ring pollution),
-/// and provides a standard BLE 0x180D fallback.
-final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    private static let hrServiceUUID = CBUUID(string: "180D")
-    private static let hrCharUUID = CBUUID(string: "2A37")
+/// HealthKit heart-rate monitor: starts an iOS 26+ .mindAndBody HKWorkoutSession only while
+/// Bluetooth audio headphones are connected to wake optical sensors, ends and discards immediately on disconnect (zero ring pollution).
+/// Fails closed on HealthKit unavailability, denial, or authorization error.
+final class HeartRateMonitor {
     private static let bpmUnit = HKUnit.count().unitDivided(by: .minute())
 
     var onReading: ((HeartRateReading) -> Void)?
+    var onUnavailable: ((String) -> Void)?
 
     private let store = HKHealthStore()
     private var active = false
@@ -30,11 +28,6 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     private var query: HKAnchoredObjectQuery?
     private var workoutDriver: AnyObject?
     private var routeObserver: NSObjectProtocol?
-    private var healthKitGotSample = false
-    private var fallbackTimer: DispatchWorkItem?
-
-    private var central: CBCentralManager?
-    private var peripheral: CBPeripheral?
 
     private var baseline: Double?
     private var recent: [Double] = []
@@ -50,10 +43,10 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     func start() {
         guard !active else { return }
         active = true
-        healthKitGotSample = false
         guard HKHealthStore.isHealthDataAvailable(),
               let hrType = HKQuantityType.quantityType(forIdentifier: .heartRate) else {
-            startBLEFallback()
+            stop()
+            onUnavailable?(L("health.unavailable"))
             return
         }
         let read: Set<HKObjectType> = [hrType]
@@ -63,9 +56,9 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
                 guard let self, self.active else { return }
                 if granted && error == nil {
                     self.startHealthKit(hrType: hrType)
-                    self.scheduleBLEFallback()
                 } else {
-                    self.startBLEFallback()
+                    self.stop()
+                    self.onUnavailable?(L("health.unavailable"))
                 }
             }
         }
@@ -74,8 +67,6 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     func stop() {
         active = false
         authorizedHRType = nil
-        fallbackTimer?.cancel()
-        fallbackTimer = nil
         if let routeObserver {
             NotificationCenter.default.removeObserver(routeObserver)
             self.routeObserver = nil
@@ -85,8 +76,6 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
             self.query = nil
         }
         stopWorkoutDriver()
-        stopBLE()
-        healthKitGotSample = false
         baseline = nil
         recent.removeAll()
         lastSentAt = -100
@@ -132,8 +121,6 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
             let driver = WorkoutDriver(store: store, hrType: hrType) { [weak self] bpm, tsMs in
                 DispatchQueue.main.async {
                     guard let self, self.active else { return }
-                    self.healthKitGotSample = true
-                    self.stopBLE()
                     self.ingest(bpm: bpm, source: "bluetooth_audio_healthkit", quality: "good", tsMs: tsMs)
                 }
             }
@@ -167,89 +154,8 @@ final class HeartRateMonitor: NSObject, CBCentralManagerDelegate, CBPeripheralDe
             } else {
                 source = "healthkit"
             }
-            self.healthKitGotSample = true
-            self.stopBLE()
             self.ingest(bpm: bpm, source: source, quality: "good", tsMs: tsMs)
         }
-    }
-
-    // MARK: - BLE 0x180D fallback
-
-    private func scheduleBLEFallback() {
-        fallbackTimer?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self, self.active, !self.healthKitGotSample else { return }
-            self.startBLEFallback()
-        }
-        fallbackTimer = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: item)
-    }
-
-    private func startBLEFallback() {
-        guard active, central == nil else { return }
-        central = CBCentralManager(delegate: self, queue: .main)
-    }
-
-    private func stopBLE() {
-        fallbackTimer?.cancel()
-        fallbackTimer = nil
-        if let central {
-            central.stopScan()
-            if let peripheral { central.cancelPeripheralConnection(peripheral) }
-            central.delegate = nil
-        }
-        peripheral?.delegate = nil
-        peripheral = nil
-        central = nil
-    }
-
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        guard central === self.central, active, central.state == .poweredOn else { return }
-        let connected = central.retrieveConnectedPeripherals(withServices: [Self.hrServiceUUID])
-        // Use only a single already-connected heart-rate peripheral; never auto-claim nearby strangers' broadcasts.
-        if connected.count == 1, let first = connected.first { connect(first) }
-    }
-
-    private func connect(_ target: CBPeripheral) {
-        peripheral = target
-        target.delegate = self
-        central?.connect(target, options: nil)
-    }
-
-    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        guard central === self.central, active, peripheral === self.peripheral else { return }
-        peripheral.discoverServices([Self.hrServiceUUID])
-    }
-
-    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        guard central === self.central, peripheral === self.peripheral else { return }
-        self.peripheral = nil
-    }
-
-    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard error == nil, let service = peripheral.services?.first(where: { $0.uuid == Self.hrServiceUUID }) else { return }
-        peripheral.discoverCharacteristics([Self.hrCharUUID], for: service)
-    }
-
-    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard error == nil, let char = service.characteristics?.first(where: { $0.uuid == Self.hrCharUUID }) else { return }
-        peripheral.setNotifyValue(true, for: char)
-    }
-
-    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard active, error == nil, characteristic.uuid == Self.hrCharUUID, let data = characteristic.value, data.count >= 2 else { return }
-        let flags = data[0]
-        let is16Bit = (flags & 0x01) != 0
-        let rawBpm: Double
-        if is16Bit {
-            guard data.count >= 3 else { return }
-            rawBpm = Double(UInt16(data[1]) | (UInt16(data[2]) << 8))
-        } else {
-            rawBpm = Double(data[1])
-        }
-        let contactBits = (flags >> 1) & 0x03
-        let quality = contactBits == 0x02 ? "low" : "good"
-        ingest(bpm: rawBpm, source: "ble_hrm", quality: quality, tsMs: Crypto.now())
     }
 
     // MARK: - Baseline, trend, and throttle (15 s or |delta| >= 8 bpm)

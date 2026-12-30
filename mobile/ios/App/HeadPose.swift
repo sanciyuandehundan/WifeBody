@@ -6,26 +6,14 @@ import WifeLink
 final class HeadPose {
     static let shared = HeadPose()
 
-    enum Profile: String, CaseIterable {
-        case desk = "desk"
-        case bed = "bed"
-
-        var displayName: String {
-            switch self {
-            case .desk: return L("posture.desk")
-            case .bed: return L("posture.bed")
-            }
-        }
-    }
     enum FollowMode: String { case chase, stay }
 
     var onMotionSample: ((CMDeviceMotion) -> Void)?
     var onMovingAwayChanged: ((Bool, Float) -> Void)?
     var onHeadPoseUpdate: ((_ yawDeg: Float, _ pitchDeg: Float, _ rollDeg: Float, _ tsMs: Int64) -> Void)?
     var spatialTrackingEnabled: Bool = true
-    /// Pluggable Route 2 (ARKit 6DoF room world anchor) provider; nil keeps Route 1 (headphone motion gyro + iPhone compass) running with zero camera overhead.
-    var route2Provider: SpatialWorldAnchorProvider?
 
+    private static let compassKey = "relayRoomWorldYaw"
     private var lastPoseEmitAt: TimeInterval = 0
 
     private let motion = CMHeadphoneMotionManager()
@@ -55,12 +43,10 @@ final class HeadPose {
     private var anchorLagOffset = SIMD3<Float>.zero
     private var springVelocity = SIMD3<Float>.zero
     private var lastPhysicsAt: TimeInterval = -100
-    var profile: Profile = .desk { didSet { load() } }
     private var anchor = WorldAnchor()
     private var gestureBaselineYaw: Float?
 
-    var activeRoute: Int { route2Provider?.isTracking6DoF == true ? 2 : 1 }
-    var hasRoomAnchor: Bool { anchor.roomWorldYaw != nil || route2Provider?.hasPersistedRoomAnchor == true }
+    var hasRoomAnchor: Bool { anchor.roomWorldYaw != nil }
     var isAudioActive: Bool { audioActive }
     var isWalking: Bool { isWalkingAway || activityWalking }
     /// Horizontal yaw relative to the forward anchor in degrees: looking right (+x) is positive ("right"), looking left (-x) is negative ("left").
@@ -68,9 +54,6 @@ final class HeadPose {
         let now = ProcessInfo.processInfo.systemUptime
         guard motion.isDeviceMotionAvailable, now - received < 0.40, let reading else {
             return nil
-        }
-        if let provider = route2Provider, provider.isTracking6DoF {
-            return Self.relativeYawDegrees(from: orientation)
         }
         if anchor.hasHeadOffset {
             return Self.relativeYawDegrees(from: anchor.orientation(head: reading))
@@ -90,10 +73,8 @@ final class HeadPose {
 
     init() { load() }
 
-    private var compassKey: String { "relayRoomWorldYaw-" + profile.rawValue }
-
     private func load() {
-        let saved = UserDefaults.standard.object(forKey: compassKey) as? NSNumber
+        let saved = UserDefaults.standard.object(forKey: Self.compassKey) as? NSNumber
         anchor = WorldAnchor(roomWorldYaw: saved?.floatValue)
         listenerPosition = .zero
         resetGaitAndLag()
@@ -232,10 +213,9 @@ final class HeadPose {
         now - phoneYawAt < 3 ? phoneYaw : nil
     }
 
-    /// Anchor current orientation and position as the room forward origin (captures Route 2 6DoF origin when mounted and tracking, keeping Route 1 compass fallback).
+    /// Anchor current orientation as the blank-space forward origin.
     func calibrate() -> Bool {
-        let route2Captured = route2Provider?.isTracking6DoF == true ? (route2Provider?.captureRoomOrigin() ?? false) : false
-        guard tracking, let reading else { return route2Captured }
+        guard tracking, let reading else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         requestCompassWindow(seconds: 3)
         samplePhoneCompass(now: now)
@@ -243,16 +223,13 @@ final class HeadPose {
         resetGaitAndLag()
         anchor.anchorRoom(headYaw: WorldAnchor.horizontalYaw(reading), phoneWorldYaw: worldYaw)
         if let saved = anchor.roomWorldYaw {
-            UserDefaults.standard.set(saved, forKey: compassKey)
+            UserDefaults.standard.set(saved, forKey: Self.compassKey)
         }
         return true
     }
 
-    /// Re-align headphones or device back to the anchored room (tries Route 2 relocation first, otherwise Route 1 phone compass alignment).
+    /// Re-align headphones back to the anchored forward heading using phone magnetic north.
     func alignToRoom() -> Bool {
-        if let provider = route2Provider, provider.isTracking6DoF, provider.relocateToRoomOrigin() {
-            return true
-        }
         guard tracking, let reading else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         requestCompassWindow(seconds: 3)
@@ -331,7 +308,6 @@ final class HeadPose {
 
     func stop() {
         audioActive = false
-        route2Provider?.stopAnchorSession()
         stopPhoneCompass()
         reading = nil
         received = -100
@@ -398,14 +374,8 @@ final class HeadPose {
             anchor.resetHeadOffset()
         }
         let target: simd_quatf
-        let targetPos: SIMD3<Float>
-        if let provider = route2Provider, provider.isTracking6DoF,
-           let pose6 = provider.samplePose(headphoneAttitude: headsetTracking ? reading : nil) {
-            tracking = true
-            anchor.updatePosition(pose6.position)
-            target = pose6.orientation
-            targetPos = pose6.position
-        } else if headsetTracking, let reading {
+        let targetPos: SIMD3<Float> = .zero
+        if headsetTracking, let reading {
             tracking = true
             let headYaw = WorldAnchor.horizontalYaw(reading)
             if !anchor.hasHeadOffset {
@@ -415,11 +385,9 @@ final class HeadPose {
                 anchor.seedIfNeeded(headYaw: headYaw, phoneWorldYaw: freshPhoneYaw(now: now))
             }
             target = anchor.orientation(head: reading)
-            targetPos = .zero
         } else {
             tracking = false
             target = identity
-            targetPos = .zero
         }
         orientation = simd_slerp(orientation, target, 0.14)
         let dt: Float = lastPhysicsAt > 0 ? Float(min(0.1, max(0.004, now - lastPhysicsAt))) : 0.016

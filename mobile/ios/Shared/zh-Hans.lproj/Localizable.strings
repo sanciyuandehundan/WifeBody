@@ -106,8 +106,6 @@
 
 /* 耳机中转与空间声效 */
 "relay.toggle_usb" = "把电脑声音转到耳机（USB）";
-"posture.desk" = "坐着";
-"posture.bed" = "躺着";
 "relay.via.bluetooth" = "蓝牙";
 "relay.via.wireless" = "无线";
 "relay.via.usb" = "有线";
@@ -135,7 +133,7 @@
 "mic.format_failed" = "麦克风格式暂不支持（%@）";
 "audio.in_use" = "另一项声音正在使用中";
 "audio.builtin_mic_failed" = "没能切到手机内置麦克风";
-"health.motion_denied" = "没有运动与健身权限：请在 iPhone 设置里给 Wife 打开「运动与健身」";
+"health.unavailable" = "健康数据不可用：请在 iPhone 设置里给 Wife 打开「健康」权限";
 "location.denied" = "未授予系统定位权限，请在 iPhone 设置中开启定位";
 "location.prefix" = "已定位：%@";
 "location.coords" = "已定位：%.4f, %.4f";

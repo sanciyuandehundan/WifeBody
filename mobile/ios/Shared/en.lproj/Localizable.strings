@@ -106,8 +106,6 @@
 
 /* Relay & Spatial Audio */
 "relay.toggle_usb" = "Route PC audio to headphones over USB";
-"posture.desk" = "Seated";
-"posture.bed" = "Lying Down";
 "relay.via.bluetooth" = "Bluetooth";
 "relay.via.wireless" = "Wi-Fi";
 "relay.via.usb" = "USB";
@@ -135,7 +133,7 @@
 "mic.format_failed" = "Unsupported microphone format (%@)";
 "audio.in_use" = "Audio is already in use by another feature";
 "audio.builtin_mic_failed" = "Could not switch to the built-in iPhone microphone";
-"health.motion_denied" = "Motion & Fitness permission is off. Enable it for Wife in iPhone Settings.";
+"health.unavailable" = "HealthKit access is unavailable. Enable Health access for Wife in iPhone Settings.";
 "location.denied" = "Location permission is off. Enable Location for Wife in iPhone Settings.";
 "location.prefix" = "Location: %@";
 "location.coords" = "Location: %.4f, %.4f";

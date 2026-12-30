@@ -80,7 +80,7 @@ async def test_photo_with_non_empty_vlm_description_formats_clean_seen(tmp_path)
     phone = Device(b"w15epho1", "iPhone", b"k" * 32, 0)
     link = make_session()
     her.connected(link, phone)
-    link.on_message({"type": "photo", "id": "p_non_empty", "t": 1, "jpeg": "AAAA", "text": _FIX["caption_pretty"]})
+    link.on_message({"type": "photo", "id": "p_non_empty", "t": 1, "character": "char_a", "jpeg": "AAAA", "text": _FIX["caption_pretty"]})
     await wait_settle()
 
     photo_calls = [body for method, body in her.client.asked if method == "mobile.photo"]
@@ -99,11 +99,12 @@ async def test_photo_with_empty_or_sanitized_vlm_return_has_zero_dangling_colon(
     her = Her(tmp_path / "chat")
     her.client = FakeWifeVlm()
     her.awake = True
+    her.character = "char_b"
 
     phone = Device(b"w15epho2", "iPhone", b"k" * 32, 0)
     link = make_session()
     her.connected(link, phone)
-    link.on_message({"type": "photo", "id": f"p_cap_{len(caption)}", "t": 2, "jpeg": "AAAA", "text": caption})
+    link.on_message({"type": "photo", "id": f"p_cap_{len(caption)}", "t": 2, "character": "char_b", "jpeg": "AAAA", "text": caption})
     await wait_settle()
 
     photo_calls = [body for method, body in her.client.asked if method == "mobile.photo"]
@@ -116,11 +117,12 @@ async def test_photo_when_see_raises_wife_error_preserves_unavailable_fallback_w
     her = Her(tmp_path / "chat")
     her.client = FakeWifeVlm(raise_error=True)
     her.awake = True
+    her.character = "char_c"
 
     phone = Device(b"w15epho3", "iPhone", b"k" * 32, 0)
     link = make_session()
     her.connected(link, phone)
-    link.on_message({"type": "photo", "id": "p_err", "t": 3, "jpeg": "AAAA", "text": ""})
+    link.on_message({"type": "photo", "id": "p_err", "t": 3, "character": "char_c", "jpeg": "AAAA", "text": ""})
     await wait_settle()
 
     photo_calls = [body for method, body in her.client.asked if method == "mobile.photo"]

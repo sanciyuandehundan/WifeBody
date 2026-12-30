@@ -31,6 +31,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.core.content.ContextCompat
@@ -107,6 +108,7 @@ class AndroidSensors(
     private var lastHrSampleEpochMs = 0L
     private var lastLocation: Location? = null
     private var lastLocationEmitMs = 0L
+    private var geocoderLocale: Locale = HostLocale.resolvedLocale(HostLocale.loadPersisted(context))
     private var homeGeofenceLat: Double? = null
     private var homeGeofenceLon: Double? = null
     private var homeGeofenceRadiusM: Float = 250f
@@ -229,6 +231,7 @@ class AndroidSensors(
             val listener = spatializerListener as? Spatializer.OnSpatializerStateChangedListener
             if (sp != null && listener != null) {
                 runCatching { sp.removeOnSpatializerStateChangedListener(listener) }
+                    .onFailure { Log.w(TAG, "Failed to remove spatializer listener", it) }
             }
             spatializerListener = null
         }
@@ -245,6 +248,10 @@ class AndroidSensors(
             HapticFeedbackConstants.KEYBOARD_TAP
         }
         view?.performHapticFeedback(flag)
+    }
+
+    fun setHostUiLang(raw: String?) {
+        geocoderLocale = HostLocale.resolvedLocale(raw.orEmpty())
     }
 
     fun setHomeGeofence(lat: Double, lon: Double, radiusM: Float = 250f) {
@@ -281,7 +288,7 @@ class AndroidSensors(
                     runCatching {
                         sp.addOnSpatializerStateChangedListener(context.mainExecutor, listener)
                         spatializerListener = listener
-                    }
+                    }.onFailure { Log.w(TAG, "Failed to add spatializer listener", it) }
                 }
             }
         }
@@ -473,6 +480,7 @@ class AndroidSensors(
     private fun stopDeviceReceiver() {
         if (deviceReceiverRegistered) {
             runCatching { context.unregisterReceiver(deviceReceiver) }
+                .onFailure { Log.w(TAG, "Failed to unregister device receiver", it) }
             deviceReceiverRegistered = false
         }
     }
@@ -521,7 +529,7 @@ class AndroidSensors(
                 lm.requestLocationUpdates(provider, 120_000L, 150f, locationListener, Looper.getMainLooper())
                 locationActive = true
                 registerHomeProximityAlert()
-            }
+            }.onFailure { Log.w(TAG, "Failed to start location updates", it) }
         } else if ((!locationEnabled || !permitted) && locationActive) {
             stopLocation()
         }
@@ -535,20 +543,26 @@ class AndroidSensors(
         val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
         if (!fine) return
-        proximityPendingIntent?.let { runCatching { lm.removeProximityAlert(it) } }
+        proximityPendingIntent?.let { pi ->
+            runCatching { lm.removeProximityAlert(pi) }
+                .onFailure { Log.w(TAG, "Failed to clear prior proximity alert", it) }
+        }
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
         val pi = PendingIntent.getBroadcast(context, 4102, Intent(ACTION_HOME_GEOFENCE).setPackage(context.packageName), flags)
         proximityPendingIntent = pi
         runCatching { lm.addProximityAlert(lat, lon, homeGeofenceRadiusM, -1L, pi) }
+            .onFailure { Log.w(TAG, "Failed to add home proximity alert", it) }
     }
 
     private fun stopLocation() {
         if (locationActive) {
             runCatching { locationManager?.removeUpdates(locationListener) }
+                .onFailure { Log.w(TAG, "Failed to remove location updates", it) }
             locationActive = false
         }
         proximityPendingIntent?.let { pi ->
             runCatching { locationManager?.removeProximityAlert(pi) }
+                .onFailure { Log.w(TAG, "Failed to remove proximity alert", it) }
             proximityPendingIntent = null
         }
     }
@@ -570,7 +584,7 @@ class AndroidSensors(
             var country = ""
             if (Geocoder.isPresent()) {
                 runCatching {
-                    val geocoder = Geocoder(context, Locale.getDefault())
+                    val geocoder = Geocoder(context, geocoderLocale)
                     @Suppress("DEPRECATION")
                     val list = geocoder.getFromLocation(loc.latitude, loc.longitude, 1)
                     val addr = list?.firstOrNull()
@@ -580,7 +594,7 @@ class AndroidSensors(
                         adminArea = (addr.adminArea ?: "").trim()
                         country = (addr.countryName ?: "").trim()
                     }
-                }
+                }.onFailure { Log.w(TAG, "Reverse geocoding failed", it) }
             }
             sendTelemetry(
                 JSONObject()
@@ -665,7 +679,7 @@ class AndroidSensors(
                         }
                     }
                 }
-            }
+            }.onFailure { Log.w(TAG, "Health Connect heart rate query failed", it) }
 
             val hrvReq = ReadRecordsRequestUsingFilters.Builder(HeartRateVariabilityRmssdRecord::class.java)
                 .setTimeRangeFilter(
@@ -690,7 +704,7 @@ class AndroidSensors(
                         )
                     }
                 }
-            }
+            }.onFailure { Log.w(TAG, "Health Connect HRV query failed", it) }
         }
 
         if (sleepEnabled) {
@@ -758,11 +772,12 @@ class AndroidSensors(
                             .put("sleep", sleepObj),
                     )
                 }
-            }
+            }.onFailure { Log.w(TAG, "Health Connect sleep query failed", it) }
         }
     }
 
     companion object {
+        private const val TAG = "AndroidSensors"
         const val ACTION_HOME_GEOFENCE = "io.wife.mobile.ACTION_HOME_GEOFENCE"
     }
 }

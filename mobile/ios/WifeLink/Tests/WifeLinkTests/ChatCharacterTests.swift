@@ -10,24 +10,17 @@ final class ChatCharacterTests: XCTestCase {
         return try! JSONSerialization.jsonObject(with: data) as! [String: String]
     }()
 
-    func testCharacterKeysAreSafeAndStable() throws {
+    func testCharacterKeysRequireCanonicalIdAndRejectEmpty() throws {
         let traversal = try XCTUnwrap(cases["traversal_character"])
-        let oldName = try XCTUnwrap(cases["old_name"])
-        let newName = try XCTUnwrap(cases["new_name"])
         let expectedKey = try XCTUnwrap(cases["expected_traversal_key"])
         let charB = try XCTUnwrap(cases["character_b"])
-        let roleA = try XCTUnwrap(cases["role_a"])
-        let roleB = try XCTUnwrap(cases["role_b"])
 
-        let key = try XCTUnwrap(ChatCharacter.key(character: traversal, name: oldName))
+        let key = try XCTUnwrap(ChatCharacter.key(character: traversal))
         XCTAssertEqual(key, expectedKey)
         XCTAssertEqual(key.count, 16)
         XCTAssertTrue(key.allSatisfy { $0.isHexDigit && !$0.isUppercase })
-        XCTAssertEqual(key, ChatCharacter.key(character: traversal, name: newName))
-        XCTAssertNotEqual(key, ChatCharacter.key(character: charB, name: oldName))
-        XCTAssertNotEqual(key, ChatCharacter.key(character: "", name: traversal))
-        XCTAssertNotEqual(ChatCharacter.key(character: "", name: roleA), ChatCharacter.key(character: "", name: roleB))
-        XCTAssertEqual(ChatCharacter.key(character: "", name: roleA), ChatCharacter.key(character: "", name: roleA))
-        XCTAssertNil(ChatCharacter.key(character: "", name: ""))
+        XCTAssertNotEqual(key, ChatCharacter.key(character: charB))
+        XCTAssertNil(ChatCharacter.key(character: ""))
+        XCTAssertNil(ChatCharacter.key(character: "   "))
     }
 }

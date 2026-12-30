@@ -106,8 +106,6 @@
 
 /* イヤホン中継と空間オーディオ */
 "relay.toggle_usb" = "PC 音声をイヤホンへ中継（USB）";
-"posture.desk" = "座る";
-"posture.bed" = "横になる";
 "relay.via.bluetooth" = "Bluetooth";
 "relay.via.wireless" = "Wi-Fi";
 "relay.via.usb" = "USB";
@@ -135,7 +133,7 @@
 "mic.format_failed" = "非対応のマイク形式です（%@）";
 "audio.in_use" = "別の機能が音声を使用中です";
 "audio.builtin_mic_failed" = "iPhone 内蔵マイクへ切り替えられませんでした";
-"health.motion_denied" = "モーションとフィットネス権限がありません。iPhone の設定で Wife をオンにしてね。";
+"health.unavailable" = "ヘルスケアを利用できません。iPhone の設定で Wife のヘルスケア権限をオンにしてね。";
 "location.denied" = "位置情報権限がありません。iPhone の設定でオンにしてね。";
 "location.prefix" = "現在地：%@";
 "location.coords" = "現在地：%.4f, %.4f";

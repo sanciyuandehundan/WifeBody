@@ -207,7 +207,7 @@ def _parse_imap_list_row(row: bytes) -> tuple[bytes, bytes] | None:
 
 
 def drafts(rows):
-    fallback = None
+    named_drafts = None
     for row in rows:
         if isinstance(row, tuple):
             header, literal = row
@@ -225,8 +225,10 @@ def drafts(rows):
         if b"\\drafts" in flag_words:
             return name
         if name.lower() in ("drafts", "[gmail]/drafts"):
-            fallback = name
-    return fallback or "INBOX"
+            named_drafts = name
+    if named_drafts is None:
+        raise imaplib.IMAP4.error(_MSG["no_drafts_mailbox"])
+    return named_drafts
 
 
 def _ok(result):

@@ -30,7 +30,12 @@ final class Chat {
     private(set) var items: [Item] = []
     private(set) var key: String
     private let root: URL
-    private var folder: URL { root.appendingPathComponent("characters/\(Self.safeName(key))", isDirectory: true) }
+    private var folder: URL {
+        guard let safe = Self.safeName(key) else {
+            preconditionFailure("Chat character key must be non-empty")
+        }
+        return root.appendingPathComponent("characters/\(safe)", isDirectory: true)
+    }
     private var index: URL { folder.appendingPathComponent("chat.json") }
     private let pictures = NSCache<NSString, UIImage>()
 
@@ -41,29 +46,34 @@ final class Chat {
     }
 
     private init(root: URL, key: String) {
+        guard let safe = Self.safeName(key) else {
+            preconditionFailure("Chat character key must be non-empty")
+        }
         self.root = root
-        self.key = key
+        self.key = safe
         load()
     }
 
-    private static func safeName(_ raw: String) -> String {
+    private static func safeName(_ raw: String) -> String? {
         let cleaned = raw.replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "\\", with: "_")
             .replacingOccurrences(of: "..", with: "_")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "unknown" : String(cleaned.prefix(96))
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(96))
     }
 
     func switchCharacter(key: String) {
-        guard key != self.key else { return }
-        self.key = key
+        guard let safe = Self.safeName(key), safe != self.key else { return }
+        self.key = safe
         pictures.removeAllObjects()
         load()
     }
 
-    func store(for key: String?) -> Chat {
-        guard let key, key != self.key else { return self }
-        return Chat(root: root, key: key)
+    func store(for key: String?) -> Chat? {
+        guard let key, let safe = Self.safeName(key) else { return nil }
+        guard safe != self.key else { return self }
+        return Chat(root: root, key: safe)
     }
 
     private var historyReadable = false
@@ -93,9 +103,9 @@ final class Chat {
 
     @discardableResult
     func add(_ item: Item, voice: Data? = nil, photo: Data? = nil) -> Bool {
-        guard historyReadable else { return false }
-        let voiceURL = file(item.id, "opus")
-        let photoURL = file(item.id, "jpg")
+        guard historyReadable,
+              let voiceURL = file(item.id, "opus"),
+              let photoURL = file(item.id, "jpg") else { return false }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             if let voice { try voice.write(to: voiceURL, options: .atomic) }
@@ -120,8 +130,8 @@ final class Chat {
 
     @discardableResult
     func update(_ id: String, voice: Data? = nil, _ change: (inout Item) -> Void) -> Bool {
-        guard let at = items.firstIndex(where: { $0.id == id }) else { return false }
-        let voiceURL = file(id, "opus")
+        guard let voiceURL = file(id, "opus"),
+              let at = items.firstIndex(where: { $0.id == id }) else { return false }
         let previousVoice = voice != nil ? (try? Data(contentsOf: voiceURL)) : nil
         if let voice {
             do {
@@ -147,8 +157,8 @@ final class Chat {
         return true
     }
 
-    func voice(_ id: String) -> Data? { try? Data(contentsOf: file(id, "opus")) }
-    func photo(_ id: String) -> Data? { try? Data(contentsOf: file(id, "jpg")) }
+    func voice(_ id: String) -> Data? { file(id, "opus").flatMap { try? Data(contentsOf: $0) } }
+    func photo(_ id: String) -> Data? { file(id, "jpg").flatMap { try? Data(contentsOf: $0) } }
 
     func picture(_ id: String) -> UIImage? {
         if let kept = pictures.object(forKey: id as NSString) { return kept }
@@ -157,8 +167,9 @@ final class Chat {
         return image
     }
 
-    private func file(_ id: String, _ kind: String) -> URL {
-        folder.appendingPathComponent("\(Self.safeName(id)).\(kind)")
+    private func file(_ id: String, _ kind: String) -> URL? {
+        guard let safe = Self.safeName(id) else { return nil }
+        return folder.appendingPathComponent("\(safe).\(kind)")
     }
 
     @discardableResult

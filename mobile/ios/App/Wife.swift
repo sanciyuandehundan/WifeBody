@@ -364,7 +364,7 @@ final class Wife: ObservableObject {
     private var sharedAvatarKey = ""
     private var sharedAvatarJPEG: Data?
     private var avatarFile: URL {
-        let key = ChatCharacter.key(character: avatarID, name: "") ?? "none"
+        let key = ChatCharacter.key(character: avatarID) ?? "none"
         return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("wife-avatar-\(key).jpg")
     }
@@ -423,7 +423,7 @@ final class Wife: ObservableObject {
         let title = name.isEmpty ? L("her.default_name") : name
         let nameChanged = (her != title)
         if nameChanged { her = title }
-        let key = ChatCharacter.key(character: character, name: name) ?? "unassigned"
+        let key = ChatCharacter.key(character: character) ?? "unassigned"
         if key != chat.key {
             clearCaption()
             chat.switchCharacter(key: key)
@@ -464,6 +464,7 @@ final class Wife: ObservableObject {
         guard normalized != hostUiLang else { return }
         L10n.setHostUiLang(normalized)
         hostUiLang = normalized
+        locationMonitor.setHostUiLang(normalized)
         if rawHerName.isEmpty {
             let title = L("her.default_name")
             if her != title { her = title }
@@ -475,8 +476,8 @@ final class Wife: ObservableObject {
 
     private func rememberRole(_ message: [String: Any]) {
         let name = message["name"] as? String ?? ""
-        let character = message["character"] as? String ?? ""
-        guard !name.isEmpty || !character.isEmpty else { return }
+        let character = (message["character"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !character.isEmpty else { return }
         let saved = keep.load()
         let id = message["avatar_id"] as? String ?? ""
         if saved["her"] as? String != name || saved["character"] as? String != character || saved["avatar_id"] as? String != id {
@@ -490,8 +491,8 @@ final class Wife: ObservableObject {
         selectAvatar(id)
     }
 
-    private func chatStore(for message: [String: Any]) -> Chat {
-        guard let key = ChatCharacter.key(character: message["character"] as? String ?? "", name: message["her"] as? String ?? "") else { return chat }
+    private func chatStore(for message: [String: Any]) -> Chat? {
+        guard let key = ChatCharacter.key(character: message["character"] as? String ?? "") else { return nil }
         return chat.store(for: key)
     }
 
@@ -933,7 +934,7 @@ final class Wife: ObservableObject {
         case "her":
             herSaid(message)
         case "input_wait":
-            guard chatStore(for: message) === chat else { return }
+            guard let store = chatStore(for: message), store === chat else { return }
             let speech = L("input.wait_stt")
             let text = L("input.wait_text")
             if message["waiting"] as? Bool == true {
@@ -942,16 +943,16 @@ final class Wife: ObservableObject {
                 note = ""
             }
         case "input_error":
-            guard let id = message["id"] as? String else { return }
-            let store = chatStore(for: message)
+            guard let id = message["id"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let store = chatStore(for: message) else { return }
             let reason = message["message"] as? String ?? L("input.rejected")
             store.update(id) { $0.pending = false; $0.deliveryError = reason }
             sentItems.remove(id)
             sentItemsAt.removeValue(forKey: id)
             if store === chat { items = chat.items; note = reason }
         case "heard":
-            guard let id = message["id"] as? String else { return }
-            let store = chatStore(for: message)
+            guard let id = message["id"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let store = chatStore(for: message) else { return }
             store.update(id) {
                 $0.text = message["text"] as? String ?? ""
                 $0.heard = message["ok"] as? Bool ?? true
@@ -963,7 +964,7 @@ final class Wife: ObservableObject {
                 healthLifeMonitor.acknowledgeSleep(nightKey: key)
             }
         case "got":
-            let store = chatStore(for: message)
+            guard let store = chatStore(for: message) else { return }
             for id in message["ids"] as? [String] ?? [] {
                 store.update(id) { $0.pending = false }
                 sentItems.remove(id)
@@ -1181,7 +1182,7 @@ final class Wife: ObservableObject {
     }
 
     private func handleVoicePart(_ message: [String: Any]) {
-        guard chatStore(for: message) === chat else { return }
+        guard let store = chatStore(for: message), store === chat else { return }
         guard let turn = (message["turn"] as? NSNumber)?.int64Value,
               let part = (message["part"] as? NSNumber)?.intValue,
               let opus = message["opus"] as? String,
@@ -1318,13 +1319,14 @@ final class Wife: ObservableObject {
     }
 
     private func herSaid(_ message: [String: Any]) {
-        guard let id = message["id"] as? String else { return }
+        guard let id = message["id"] as? String,
+              !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let store = chatStore(for: message) else { return }
         let voice = (message["opus"] as? String).flatMap(Crypto.unb64)
         let ms = (message["ms"] as? NSNumber)?.intValue ?? 0
         let turn = (message["turn"] as? NSNumber)?.int64Value
         let stream = (message["relay_stream"] as? NSNumber)?.uint64Value
         let rev = (message["rev"] as? NSNumber)?.intValue ?? (voice == nil ? 1 : 2)
-        let store = chatStore(for: message)
         let isVoiced = (message["voiced"] as? Bool) ?? (voice != nil)
 
         if var existing = bufferedHers[id] {
@@ -1556,6 +1558,12 @@ final class Wife: ObservableObject {
                 "ts_ms": reading.tsMs,
             ])
         }
+        heartRateMonitor.onUnavailable = { [weak self] reason in
+            guard let self, self.heartRateEnabled else { return }
+            self.heartRateEnabled = false
+            self.note = reason
+        }
+        locationMonitor.setHostUiLang(hostUiLang)
         healthLifeMonitor.onHealth = { [weak self] payload in
             guard let self, self.connected, self.healthSleepEnabled, self.hostAllows("health_sleep") else { return }
             self.send(payload)

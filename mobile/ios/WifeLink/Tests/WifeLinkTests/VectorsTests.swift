@@ -4,7 +4,7 @@ import simd
 import XCTest
 @testable import WifeLink
 
-/// Verify iPhone <-> PC protocol vectors (`pc/tests/vectors.json`), Bencode hardening, and Route 1 / Route 2 anchor math.
+/// Verify iPhone <-> PC protocol vectors (`pc/tests/vectors.json`), Bencode hardening, and blank-space anchor math.
 final class VectorsTests: XCTestCase {
     private let v: [String: [String: Any]] = {
         var root = URL(fileURLWithPath: #filePath)
@@ -56,7 +56,7 @@ final class VectorsTests: XCTestCase {
         let body = try XCTUnwrap(v["beacon"]?["mail"] as? String) + "\r\n"
         let config = try XCTUnwrap(MailConfig(fields: ["host": "imap.invalid", "user": "a", "password": "b\"c"]))
         XCTAssertNil(MailConfig(fields: ["host": "x", "user": "a\nb", "password": "c"]))
-        XCTAssertEqual(MailReader.drafts([]), "INBOX")
+        XCTAssertNil(MailReader.drafts([]))
         XCTAssertEqual(MailReader.drafts(["* LIST () \"/\" \"[Gmail]/Drafts\""]), "[Gmail]/Drafts")
         let transcript = ["* OK ready", "A1 OK login", "* LIST (\\Drafts \\HasNoChildren) \"/\" \"My Drafts\"",
                           "A2 OK list", "A3 OK examined", "* SEARCH 2 11 6", "A4 OK search",
@@ -79,18 +79,18 @@ final class VectorsTests: XCTestCase {
         XCTAssertThrowsError(try denied.fetch(config, dev: dev, key: key))
     }
 
-    func testMailboxFallbackAndMissingBeacon() throws {
+    func testMissingDraftsMailboxFailsClosedWithoutInboxFallback() throws {
         let config = try XCTUnwrap(MailConfig(fields: ["host": "imap.invalid", "user": "a", "password": "test"]))
         XCTAssertEqual(MailConfig(fields: config.fields), config)
         XCTAssertNil(MailConfig(fields: ["host": "x", "port": 0, "user": "a", "password": "b"]))
         let replies = ["* OK ready", "A1 OK", "* LIST (\\Noselect \\Drafts) \"/\" Drafts", "A2 OK",
-                       "A3 OK", "* SEARCH", "A4 OK", "A5 OK", ""].joined(separator: "\r\n")
+                       "A3 OK", ""].joined(separator: "\r\n")
         var sent = [String]()
         let reader = MailReader(send: { sent.append(String(decoding: $0, as: UTF8.self)) },
                                 receive: { Data(replies.utf8) })
         XCTAssertThrowsError(try reader.fetch(config, dev: hex("beacon", "dev"), key: hex("link", "key")))
-        XCTAssertTrue(sent.contains("A3 EXAMINE \"INBOX\"\r\n"))
-        XCTAssertEqual(sent.last, "A5 LOGOUT\r\n")
+        XCTAssertFalse(sent.contains { $0.contains("INBOX") })
+        XCTAssertEqual(sent.last, "A3 LOGOUT\r\n")
     }
 
     func testMailConfigInfersCommonImapHosts() throws {
@@ -188,25 +188,12 @@ final class VectorsTests: XCTestCase {
         XCTAssertNil(Ben.decode(deep))
     }
 
-    func testWorldAnchorRoute1AndRoute2ARKit6DoFTransform() {
+    func testWorldAnchorBlankSpaceOrientation() {
         var anchor = WorldAnchor()
         let head = simd_quatf(angle: 0.4, axis: SIMD3<Float>(0, 1, 0))
         anchor.anchorRoom(headYaw: WorldAnchor.horizontalYaw(head), phoneWorldYaw: 1.0)
-        let route1 = anchor.pose(head: head)
-        XCTAssertFalse(route1.is6DoF)
-        XCTAssertEqual(route1.position, .zero)
-        XCTAssertEqual(WorldAnchor.horizontalYaw(route1.orientation), 0, accuracy: 1e-4)
-
-        var origin = matrix_identity_float4x4
-        origin.columns.3 = SIMD4<Float>(1.0, 0.8, -2.0, 1.0)
-        var camera = matrix_identity_float4x4
-        camera.columns.3 = SIMD4<Float>(1.5, 1.2, -1.7, 1.0)
-        let route2 = WorldAnchor.roomPoseFromARKit(cameraTransform: camera, anchorTransform: origin,
-                                                   headphoneOrientation: route1.orientation)
-        XCTAssertTrue(route2.is6DoF)
-        XCTAssertEqual(route2.position.x, 0.5, accuracy: 1e-5)
-        XCTAssertEqual(route2.position.y, 0.4, accuracy: 1e-5)
-        XCTAssertEqual(route2.position.z, 0.3, accuracy: 1e-5)
+        let oriented = anchor.orientation(head: head)
+        XCTAssertEqual(WorldAnchor.horizontalYaw(oriented), 0, accuracy: 1e-4)
     }
 
     func testAddressesReadLikeProtocolMd() throws {

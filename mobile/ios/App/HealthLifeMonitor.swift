@@ -1,10 +1,8 @@
-import CoreMotion
 import Foundation
 import HealthKit
 import UIKit
 
-/// Read-only life monitor for iPhone + connected headphones (sleep, steps/activity, workouts, headphone audio exposure).
-/// Uses HealthKit when available and automatically falls back to CoreMotion (free Apple ID sideload friendly).
+/// Read-only HealthKit life monitor for iPhone + connected headphones (sleep, steps/activity, workouts, headphone audio exposure, vitals).
 /// Strictly queries only while `UIApplication.shared.isProtectedDataAvailable` is true (unlocked).
 final class HealthLifeMonitor {
     private static let sleepNightDefaultsKey = "healthLastSleepNightKey"
@@ -16,17 +14,8 @@ final class HealthLifeMonitor {
     var onUnavailable: ((String) -> Void)?
 
     private let store = HKHealthStore()
-    private let pedometer = CMPedometer()
-    private let activityManager = CMMotionActivityManager()
-    private let motionQueue: OperationQueue = {
-        let q = OperationQueue()
-        q.name = "wife.health.motion"
-        q.maxConcurrentOperationCount = 1
-        return q
-    }()
     private var active = false
     private var authorized = false
-    private var useCoreMotionFallback = false
     private var inFlight = false
     private var unlockObserver: NSObjectProtocol?
     private var timer: DispatchSourceTimer?
@@ -53,45 +42,30 @@ final class HealthLifeMonitor {
     func start() {
         guard !active else { return }
         active = true
-        useCoreMotionFallback = false
         guard HKHealthStore.isHealthDataAvailable() else {
-            startCoreMotionFallback()
+            stop()
+            onUnavailable?(L("health.unavailable"))
             return
         }
         let readTypes = Self.readObjectTypes()
         guard !readTypes.isEmpty else {
-            startCoreMotionFallback()
+            stop()
+            onUnavailable?(L("health.unavailable"))
             return
         }
         store.requestAuthorization(toShare: nil, read: readTypes) { [weak self] granted, error in
             DispatchQueue.main.async {
                 guard let self, self.active else { return }
                 if granted && error == nil {
-                    self.useCoreMotionFallback = false
                     self.authorized = true
                     self.installObserversAndTimer()
                     self.refreshNow()
-                } else if error != nil {
-                    self.startCoreMotionFallback()
                 } else {
-                    self.authorized = false
+                    self.stop()
+                    self.onUnavailable?(L("health.unavailable"))
                 }
             }
         }
-    }
-
-    private func startCoreMotionFallback() {
-        guard active else { return }
-        let status = CMPedometer.authorizationStatus()
-        guard CMPedometer.isStepCountingAvailable(), status != .denied, status != .restricted else {
-            stop()
-            onUnavailable?(L("health.motion_denied"))
-            return
-        }
-        useCoreMotionFallback = true
-        authorized = true
-        installObserversAndTimer()
-        refreshNow()
     }
 
     private var pendingSleepNightKey: String?
@@ -100,7 +74,6 @@ final class HealthLifeMonitor {
     func stop() {
         active = false
         authorized = false
-        useCoreMotionFallback = false
         inFlight = false
         pendingSleepNightKey = nil
         pendingSleepPayload = nil
@@ -213,67 +186,48 @@ final class HealthLifeMonitor {
         var audioEventUUID: String?
         var vitalsBlock: [String: Any]?
 
-        if useCoreMotionFallback {
-            group.enter()
-            querySleepFallback(now: now, lastNightKey: knownSleepKey) { block in
-                DispatchQueue.main.async {
-                    sleepBlock = block
-                    group.leave()
-                }
+        group.enter()
+        querySleep(now: now, lastNightKey: knownSleepKey) { block in
+            DispatchQueue.main.async {
+                sleepBlock = block
+                group.leave()
             }
+        }
 
-            group.enter()
-            queryActivityFallback(now: now, uptime: uptime) { block, steps in
-                DispatchQueue.main.async {
-                    activityBlock = block
-                    activitySteps = steps
-                    group.leave()
-                }
+        group.enter()
+        queryActivity(now: now, uptime: uptime) { block, steps in
+            DispatchQueue.main.async {
+                activityBlock = block
+                activitySteps = steps
+                group.leave()
             }
-        } else {
-            group.enter()
-            querySleep(now: now, lastNightKey: knownSleepKey) { block in
-                DispatchQueue.main.async {
-                    sleepBlock = block
-                    group.leave()
-                }
-            }
+        }
 
+        group.enter()
+        queryRecentWorkout(now: now, reported: knownWorkouts) { block, uuid in
+            DispatchQueue.main.async {
+                workoutBlock = block
+                workoutUUID = uuid
+                group.leave()
+            }
+        }
+
+        if uptime - lastAudioAlertAt >= 10_800 {
             group.enter()
-            queryActivity(now: now, uptime: uptime) { block, steps in
+            queryAudioExposure(now: now, lastEventUUID: knownAudioEventUUID) { block, eventUUID in
                 DispatchQueue.main.async {
-                    activityBlock = block
-                    activitySteps = steps
+                    audioBlock = block
+                    audioEventUUID = eventUUID
                     group.leave()
                 }
             }
+        }
 
-            group.enter()
-            queryRecentWorkout(now: now, reported: knownWorkouts) { block, uuid in
-                DispatchQueue.main.async {
-                    workoutBlock = block
-                    workoutUUID = uuid
-                    group.leave()
-                }
-            }
-
-            if uptime - lastAudioAlertAt >= 10_800 {
-                group.enter()
-                queryAudioExposure(now: now, lastEventUUID: knownAudioEventUUID) { block, eventUUID in
-                    DispatchQueue.main.async {
-                        audioBlock = block
-                        audioEventUUID = eventUUID
-                        group.leave()
-                    }
-                }
-            }
-
-            group.enter()
-            queryVitals(now: now) { block in
-                DispatchQueue.main.async {
-                    vitalsBlock = block
-                    group.leave()
-                }
+        group.enter()
+        queryVitals(now: now) { block in
+            DispatchQueue.main.async {
+                vitalsBlock = block
+                group.leave()
             }
         }
 
@@ -645,139 +599,6 @@ final class HealthLifeMonitor {
                 }
             }
             completion(block, newEvent?.uuid.uuidString)
-        }
-    }
-
-    // MARK: - CoreMotion Fallback Queries (Free Apple ID / No HealthKit Entitlement)
-
-    private func queryActivityFallback(now: Date, uptime: TimeInterval, completion: @escaping ([String: Any]?, Int) -> Void) {
-        let today = Self.dayKey(now)
-        let sameDay = today == lastActivityDay
-        if sameDay && uptime - lastActivitySentAt < 1200 {
-            completion(nil, lastStepsSent)
-            return
-        }
-        let dayStart = Calendar.current.startOfDay(for: now)
-        pedometer.queryPedometerData(from: dayStart, to: now) { [weak self] data, error in
-            DispatchQueue.main.async {
-                guard let self else { completion(nil, 0); return }
-                if error != nil {
-                    let st = CMPedometer.authorizationStatus()
-                    if st == .denied || st == .restricted {
-                        self.stop()
-                        self.onUnavailable?(L("health.motion_denied"))
-                    }
-                    completion(nil, self.lastStepsSent)
-                    return
-                }
-                guard let data else {
-                    completion(nil, self.lastStepsSent)
-                    return
-                }
-                let steps = data.numberOfSteps.intValue
-                let baselineSteps = sameDay && steps >= self.lastStepsSent ? self.lastStepsSent : 0
-                let delta = steps - baselineSteps
-                let firstOfDay = !sameDay && steps >= 500
-                guard firstOfDay || delta >= 1000 else {
-                    completion(nil, steps)
-                    return
-                }
-                var block: [String: Any] = ["steps": steps]
-                if let dist = data.distance?.doubleValue, dist > 0 {
-                    block["distance_m"] = Int(dist.rounded())
-                }
-                completion(block, steps)
-            }
-        }
-    }
-
-    private func querySleepFallback(now: Date, lastNightKey: String, completion: @escaping ([String: Any]?) -> Void) {
-        guard CMMotionActivityManager.isActivityAvailable() else {
-            completion(nil)
-            return
-        }
-        let auth = CMMotionActivityManager.authorizationStatus()
-        guard auth != .denied && auth != .restricted else {
-            completion(nil)
-            return
-        }
-        let queryStart = now.addingTimeInterval(-20 * 3600)
-        activityManager.queryActivityStarting(from: queryStart, to: now, to: motionQueue) { activities, error in
-            guard error == nil, let items = activities, !items.isEmpty else {
-                completion(nil)
-                return
-            }
-            let sorted = items.sorted { $0.startDate < $1.startDate }
-            var stillRuns: [(Date, Date)] = []
-            var runStart: Date?
-            var runEnd: Date?
-
-            for i in 0..<sorted.count {
-                let item = sorted[i]
-                let segStart = max(item.startDate, queryStart)
-                let nextStart = i + 1 < sorted.count ? sorted[i + 1].startDate : now
-                let segEnd = min(nextStart, now)
-                guard segEnd > segStart else { continue }
-                let isStill = item.stationary && !item.walking && !item.running && !item.automotive && !item.cycling
-                if isStill {
-                    if runStart == nil { runStart = segStart }
-                    runEnd = segEnd
-                } else if let s = runStart, let e = runEnd {
-                    stillRuns.append((s, e))
-                    runStart = nil
-                    runEnd = nil
-                }
-            }
-            if let s = runStart, let e = runEnd {
-                stillRuns.append((s, e))
-            }
-
-            let windows = SleepSchedule.shared.recentSleepWindows(around: now)
-            var bestStart: Date?
-            var bestEnd: Date?
-            var bestDuration: TimeInterval = 0
-
-            if !windows.isEmpty {
-                for (s, e) in stillRuns {
-                    for (winStart, winEnd) in windows {
-                        let cs = max(s, winStart)
-                        let ce = min(e, winEnd)
-                        let dur = ce.timeIntervalSince(cs)
-                        if dur >= 3 * 3600 && now.timeIntervalSince(ce) <= 18 * 3600 && dur > bestDuration {
-                            bestDuration = dur
-                            bestStart = cs
-                            bestEnd = ce
-                        }
-                    }
-                }
-            } else {
-                // No synced or learned sleep schedule yet: accept the longest continuous stationary rest bout (>= 3h) ending within 18h.
-                for (s, e) in stillRuns {
-                    let dur = e.timeIntervalSince(s)
-                    if dur >= 3 * 3600 && now.timeIntervalSince(e) <= 18 * 3600 && dur > bestDuration {
-                        bestDuration = dur
-                        bestStart = s
-                        bestEnd = e
-                    }
-                }
-            }
-
-            guard let bedStart = bestStart, let wakeDate = bestEnd else {
-                completion(nil)
-                return
-            }
-            let nightKey = Self.dayKey(wakeDate)
-            if nightKey == lastNightKey {
-                completion(nil)
-                return
-            }
-            let block: [String: Any] = [
-                "night_key": nightKey,
-                "bed_start_ts": bedStart.timeIntervalSince1970,
-                "wake_ts": wakeDate.timeIntervalSince1970,
-                "in_bed_min": Int((bestDuration / 60).rounded()),
-            ]
-            completion(block)
         }
     }
 

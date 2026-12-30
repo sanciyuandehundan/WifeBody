@@ -232,7 +232,7 @@ class Link:
             try:
                 current = config or self.store.mail_config
                 client = MailBeaconClient(**current)
-                folder = await asyncio.to_thread(client.publish, devices, here)
+                await asyncio.to_thread(client.publish, devices, here)
                 if config is None and self.store.find != "mail":
                     return False
                 due = time.time() + 6 * 3600
@@ -246,8 +246,6 @@ class Link:
             note = _MSG["mail_verified"] if not devices else _MSG["mail_updated"]
             if not here["away"]:
                 note += _MSG["mail_no_away"]
-            if folder == "INBOX":
-                note += _MSG["mail_inbox_fallback"]
             self.on_mail(note)
             return True
 

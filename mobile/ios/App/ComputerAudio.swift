@@ -10,7 +10,6 @@ final class ComputerAudio: ObservableObject {
     @Published private(set) var tracking = false
     @Published private(set) var roomAnchored = false
     @Published private(set) var settling = false
-    @Published var profile = HeadPose.Profile.desk { didSet { mixer.pose.profile = profile } }
     @Published var mediaVolume = 0.8 { didSet { mixer.mediaGain = Float(mediaVolume) } }
     @Published var wifeVolume = 0.8 { didSet { mixer.wifeGain = Float(wifeVolume) } }
     @Published var bedVolume = 0.6 { didSet { mixer.bedGain = Float(bedVolume) } }
@@ -183,7 +182,7 @@ final class ComputerAudio: ObservableObject {
     func calibrate() {
         if mixer.pose.calibrate() {
             roomAnchored = mixer.pose.hasRoomAnchor
-            if let active { send(active, "calibrate", info: ["position": profile.rawValue]) }
+            if let active { send(active, "calibrate") }
         } else {
             status = L("relay.status.turn_head")
         }

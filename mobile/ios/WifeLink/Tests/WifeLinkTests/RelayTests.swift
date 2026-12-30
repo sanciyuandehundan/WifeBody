@@ -5,7 +5,7 @@ import XCTest
 import WifeLink
 
 final class RelayTests: XCTestCase {
-    func testPalmFollowsNearEarAndIgnoresRoomEffects() throws {
+    func testPalmFollowsNearEarAndRejectsMalformedPositions() throws {
         var fields: [String: Any] = [
             "rate": 48000, "start": 0, "frames": 960, "voiceFrames": 960, "moveFrames": 480,
             "positions": [[0.11, 0, 0], [1.0, 0, 0]], "reverb": 1, "roomMeters": "unused",
@@ -14,14 +14,17 @@ final class RelayTests: XCTestCase {
         func script() throws -> RoomScript {
             try JSONDecoder().decode(RoomScript.self, from: JSONSerialization.data(withJSONObject: fields))
         }
-        XCTAssertFalse(try script().cupEar)
-        for key in ["cupEar", "cup_ear"] {
-            fields[key] = true
-            let room = try script()
-            XCTAssertTrue(room.cupEar)
-            XCTAssertEqual(room.palmGain(at: 0), 1)
-            XCTAssertEqual(room.palmGain(at: 480), 0)
-            fields.removeValue(forKey: key)
+        XCTAssertFalse(try script().cup_ear)
+        fields["cup_ear"] = true
+        let room = try script()
+        XCTAssertTrue(room.cup_ear)
+        XCTAssertEqual(room.palmGain(at: 0), 1)
+        XCTAssertEqual(room.palmGain(at: 480), 0)
+
+        for badPositions in [[], [[0.1, 0.2]], [[0.1, 0.2, 0.3, 0.4]]] as [[[Float]]] {
+            var bad = fields
+            bad["positions"] = badPositions
+            XCTAssertThrowsError(try JSONDecoder().decode(RoomScript.self, from: JSONSerialization.data(withJSONObject: bad)))
         }
     }
 

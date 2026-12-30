@@ -120,7 +120,6 @@
     "mail_verified": "外出邮箱验证通过",
     "mail_updated": "已更新外出邮箱信标",
     "mail_no_away": "；当前暂无可发布的外出远程地址",
-    "mail_inbox_fallback": "；未找到草稿箱，已回退使用 INBOX 收件箱保存信标",
     "dht_published": "已为 %s 发布 DHT 连接地址（%d 个节点已保存）",
     "pairing_started": "已开启配对会话：%s",
     "pair_reject_no_code": "拒绝配对（%s）：当前未开启配对窗口",
@@ -142,7 +141,8 @@
     "wrong_phone": "邮箱信标对应的手机标识不匹配",
     "bad_format": "邮箱信标内容格式无效",
     "param_newline": "邮箱参数不能包含换行符",
-    "imap_failed": "连接 IMAP 邮箱失败"
+    "imap_failed": "连接 IMAP 邮箱失败",
+    "no_drafts_mailbox": "未找到可用的草稿箱，无法保存外出信标"
   },
   "net": {
     "read_adapter_failed": "读取网络适配器信息失败：%s"
@@ -162,9 +162,9 @@
     "endpoint_disconnected_note": "所选音频输出设备已断开，接力已暂停"
   },
   "relay_capture": {
-    "endpoint_not_found": "未找到指定的音频输出设备",
     "endpoint_no_response": "音频输出设备未响应",
-    "capture_failed": "音频捕获失败"
+    "capture_failed": "音频捕获失败",
+    "process_loopback_required": "进程隔离音频捕获不可用，已拒绝回退到全系统回环"
   },
   "usbmux": {
     "invalid_data": "USB 通道返回的数据格式无效",

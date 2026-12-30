@@ -45,7 +45,6 @@ def test_device_and_channel_binding():
     ([b'() "/" "[Gmail]/Drafts"'], "[Gmail]/Drafts"),
     ([b'() "/" Drafts'], "Drafts"),
     ([(b'(\\Drafts) "/" {9}', b'My Drafts')], "My Drafts"),
-    ([b'(\\Noselect \\Drafts) "/" Drafts'], "INBOX"),
 ])
 def test_verified_tls_append_then_targeted_cleanup(monkeypatch, rows, folder):
     factory = MagicMock()
@@ -86,6 +85,23 @@ def test_verified_tls_append_then_targeted_cleanup(monkeypatch, rows, folder):
     assert box.uid.call_count == 1
 
 
+def test_missing_drafts_mailbox_fails_closed_without_inbox_fallback(monkeypatch):
+    with pytest.raises(imaplib.IMAP4.error):
+        mail.drafts([b'(\\Noselect \\Drafts) "/" Drafts'])
+    with pytest.raises(imaplib.IMAP4.error):
+        mail.drafts([b'() "/" "INBOX"'])
+
+    factory = MagicMock()
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", factory)
+    box = factory.return_value.__enter__.return_value
+    box.login.return_value = ("OK", [])
+    box.list.return_value = ("OK", [b'(\\Noselect \\Drafts) "/" Drafts'])
+    with pytest.raises(imaplib.IMAP4.error):
+        mail.MailBeaconClient(**CONFIG).publish([DEV], HERE)
+    box.select.assert_not_called()
+    box.append.assert_not_called()
+
+
 async def test_mail_schedule_dpapi_and_session(tmp_path, monkeypatch):
     store = Store(tmp_path)
     store.add(DEV.dev, DEV.name, DEV.key)
@@ -94,10 +110,10 @@ async def test_mail_schedule_dpapi_and_session(tmp_path, monkeypatch):
     link = Link(store, on_mail=notes.append)
     here = HERE.copy()
     monkeypatch.setattr(link, "here", lambda **kwargs: here.copy())
-    publish = MagicMock(return_value="INBOX")
+    publish = MagicMock(return_value="Drafts")
     monkeypatch.setattr(mail.MailBeaconClient, "publish", publish)
     assert await link.publish_mail(CONFIG)
-    assert "INBOX" in notes[-1]
+    assert "INBOX" not in notes[-1]
     assert Store(tmp_path).mail_config == CONFIG
     saved = (tmp_path / "settings.json").read_text(encoding="utf-8")
     assert all(value not in saved for value in (CONFIG["password"], CONFIG["user"], CONFIG["host"]))

@@ -178,31 +178,20 @@ async def test_usb_wins_and_switch_clears_old_stream_before_releasing_desktop(mo
     await relay._switch(None)
 
 
-def test_capture_only_mirrors_the_selected_output():
+@pytest.mark.asyncio
+async def test_capture_fails_closed_without_full_system_loopback_fallback():
     from io import BytesIO
-    from contextlib import nullcontext
 
-    samples = np.tile([1.1, -1.1], (480, 1))
-    blocks = iter([samples])
-
-    def record(numframes):
-        assert numframes == 480
-        return next(blocks)
-
-    def recorder(samplerate, channels, blocksize):
-        assert (samplerate, channels, blocksize) == (48000, 2, 480)
-        return nullcontext(SimpleNamespace(record=record))
-
-    devices = [SimpleNamespace(id="fixed", isloopback=False), SimpleNamespace(id="other", isloopback=True)]
-    output = BytesIO()
-    _m = json.loads((Path(__file__).resolve().parent.parent / "mobile" / "messages.json").read_text(encoding="utf-8"))
-    with pytest.raises(OSError) as exc_info:
-        relay_capture._mirror(devices, "fixed", output)
-    assert str(exc_info.value) == _m["relay_capture"]["endpoint_not_found"]
-    devices.append(SimpleNamespace(id="fixed", isloopback=True, recorder=recorder))
-    with pytest.raises(StopIteration):
-        relay_capture._mirror(devices, "fixed", output)
-    assert output.getvalue() == b"OK" + b"\xff\x7f\x00\x80" * 480
+    with pytest.raises(OSError):
+        relay_capture._process_loopback_exclude_pid(0, BytesIO())
+    proc = await asyncio.create_subprocess_exec(
+        *relay_capture.COMMAND, "unused-endpoint", "--exclude-pid", "0",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await asyncio.wait_for(proc.communicate(), 5)
+    assert proc.returncode != 0
+    assert out == b""
+    assert err.strip()
 
 
 def test_public_wireless_requires_explicit_permission():
@@ -615,7 +604,7 @@ async def test_ble_chat_survives_rejected_audio_request(tmp_path, monkeypatch):
     monkeypatch.setattr(relay_capture, "stop", stop)
     relay.open_capture = capture
     her.client = Addon()
-    her._sync_health({"name": _FIX["role_new"], "avatar_id": "image"}, her._state())
+    her._sync_health({"name": _FIX["role_new"], "character": "role_new", "avatar_id": "image"}, her._state())
     await her._avatar_task
     pending = {"type": "her", "id": "saved", "t": 1, "text": _FIX["pending_msg"]}
     her._keep(pending, list(her.phones.values()))
@@ -636,16 +625,16 @@ async def test_ble_chat_survives_rejected_audio_request(tmp_path, monkeypatch):
         assert relay.active is None
         conn.phone_message({"type": "hello", "app": "open"}, 1)
         await conn.until(lambda: pending in conn.received_messages)
-        assert conn.received_messages[0] == {"type": "state", "name": _FIX["role_new"], "character": "", "avatar_id": "image",
+        assert conn.received_messages[0] == {"type": "state", "name": _FIX["role_new"], "character": "role_new", "avatar_id": "image",
                                               "awake": True, "away": False, "voiceprint": 0, "sleep": False,
                                               "gates": dict(Her._DEFAULT_DENY_GATES)}
         assert {"type": "avatar", "id": "image", "jpeg": "-_8"} in conn.received_messages
 
         conn.phone_message({"type": "got", "ids": [{"id": pending["id"], "rev": pending.get("rev", 1)}]}, 2)
-        conn.phone_message({"type": "say", "id": "say", "t": 2, "text": _FIX["say_home"]}, 3)
+        conn.phone_message({"type": "say", "id": "say", "t": 2, "character": "role_new", "text": _FIX["say_home"]}, 3)
         await conn.until(lambda: any(m.get("text") == _FIX["reply_welcome"] for m in conn.received_messages))
         assert any(m["type"] == "reply" and m["text"] == _FIX["reply_welcome_short"] for m in conn.received_messages)
-        assert {"type": "got", "ids": ["say"]} in conn.received_messages
+        assert {"type": "got", "ids": ["say"], "character": "role_new"} in conn.received_messages
         assert pending not in phone.outbox.waiting()
 
         route = relay.paths[0].route

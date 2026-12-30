@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -162,12 +163,23 @@ class MainActivity : ComponentActivity() {
         val owner = photoOwner
         photoOwner = null
         shot = null
-        if (taken && file != null && owner != null) Wife.sendPhoto(file.readBytes(), owner)
+        if (taken && file != null && owner != null) {
+            runCatching { Wife.sendPhoto(file.readBytes(), owner) }
+                .onFailure {
+                    Log.w("MainActivity", "Failed to read captured photo", it)
+                    Wife.note(localizedString(R.string.note_photo_unreadable))
+                }
+        }
         file?.delete()
     }
 
     private val cameraAllowed = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted && photoOwner != null) takePhoto() else photoOwner = null
+        if (granted && photoOwner != null) {
+            takePhoto()
+        } else {
+            photoOwner = null
+            Log.w("MainActivity", "Camera permission denied")
+        }
     }
 
     private val gallery = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -354,6 +366,7 @@ private fun CompanionScreen(
         if (typingOpen) {
             delay(120)
             runCatching { focusRequester.requestFocus() }
+                .onFailure { Log.w("MainActivity", "Failed to focus text input", it) }
         }
     }
 

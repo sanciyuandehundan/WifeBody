@@ -1,4 +1,4 @@
-"""System audio mirroring via WASAPI (Win11 prefers Process Loopback excluding Wife.exe tree to avoid duplicating her voice)."""
+"""System audio mirroring via Windows 11 WASAPI Process Loopback excluding Wife.exe tree (fails closed; never falls back to full-system loopback)."""
 from __future__ import annotations
 
 import asyncio
@@ -10,8 +10,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-
-import numpy as np
 
 _MSG = json.loads(Path(__file__).with_name("messages.json").read_text(encoding="utf-8"))["relay_capture"]
 
@@ -329,67 +327,63 @@ def _process_loopback_exclude_pid(pid: int, output) -> None:
             ole32.CoUninitialize()
 
 
-def _mirror(devices, endpoint, output):
-    device = next((d for d in devices if d.isloopback and d.id == endpoint), None)
-    if device is None:
-        raise OSError(_MSG["endpoint_not_found"])
-    with device.recorder(samplerate=RATE, channels=2, blocksize=FRAME) as reader:
-        output.write(b"OK")
-        output.flush()
-        while True:
-            block = reader.record(numframes=FRAME)
-            output.write(np.clip(block * 32768, -32768, 32767).astype("<i2").tobytes())
-
-
 async def capture(endpoint, exclude_pid: int | None = None):
     args = [*COMMAND, endpoint]
     if exclude_pid is not None and exclude_pid > 0:
         args.extend(["--exclude-pid", str(exclude_pid)])
     process = await asyncio.create_subprocess_exec(
         *args, stdout=asyncio.subprocess.PIPE,
-        stderr=subprocess.DEVNULL, limit=BYTES * 3, creationflags=NO_WINDOW,
+        stderr=asyncio.subprocess.PIPE, limit=BYTES * 3, creationflags=NO_WINDOW,
     )
     try:
         if await asyncio.wait_for(process.stdout.readexactly(2), 5) != b"OK":
             raise OSError(_MSG["endpoint_no_response"])
     except (OSError, EOFError, asyncio.TimeoutError, asyncio.CancelledError) as exc:
-        await stop(process)
+        err_text = await stop(process)
         if isinstance(exc, asyncio.CancelledError):
             raise
-        raise OSError(_MSG["capture_failed"]) from exc
+        detail = f": {err_text}" if err_text else ""
+        raise OSError(f"{_MSG['capture_failed']}{detail}") from exc
     return process
 
 
-async def stop(process):
+async def stop(process) -> str:
     if process.returncode is None:
         try:
             process.kill()
         except ProcessLookupError:
             pass
     # Drain the bounded pipe so Windows can deliver process exit even on a blocked reader.
-    await process.communicate()
+    _out, err = await process.communicate()
+    if isinstance(err, (bytes, bytearray)) and err:
+        return err.decode("utf-8", errors="replace").strip()
+    return ""
 
 
 if __name__ == "__main__":
-    import soundcard
-
     if len(sys.argv) == 1:
+        import soundcard
+
         print(json.dumps([(d.id, d.name) for d in soundcard.all_speakers()]))
     else:
-        endpoint_id = sys.argv[1]
-        pid_arg = None
         if "--exclude-pid" in sys.argv[2:]:
             idx = sys.argv.index("--exclude-pid")
+            target_pid = None
             if idx + 1 < len(sys.argv):
                 try:
-                    pid_arg = int(sys.argv[idx + 1])
+                    parsed_pid = int(sys.argv[idx + 1])
+                    if parsed_pid > 0:
+                        target_pid = parsed_pid
                 except ValueError:
-                    pid_arg = None
-        target_pid = pid_arg if pid_arg and pid_arg > 0 else find_wife_pid()
-        if target_pid:
-            try:
-                _process_loopback_exclude_pid(target_pid, sys.stdout.buffer)
-                sys.exit(0)
-            except OSError:
-                pass
-        _mirror(soundcard.all_microphones(include_loopback=True), endpoint_id, sys.stdout.buffer)
+                    target_pid = None
+        else:
+            target_pid = find_wife_pid()
+        if not target_pid:
+            sys.stderr.write(_MSG["process_loopback_required"] + "\n")
+            sys.exit(1)
+        try:
+            _process_loopback_exclude_pid(target_pid, sys.stdout.buffer)
+            sys.exit(0)
+        except OSError as exc:
+            sys.stderr.write(f"{_MSG['process_loopback_required']}: {exc}\n")
+            sys.exit(1)

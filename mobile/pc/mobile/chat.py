@@ -36,9 +36,10 @@ class Outbox:
 
     def put(self, item: dict) -> None:
         """Her item, or the same id again with her voice added."""
-        if "her" not in item:
+        name = item.get("id")
+        if "her" not in item or not isinstance(name, str) or not name or not name.replace("-", "").replace("_", "").isalnum():
             raise ValueError(_MSG["invalid_message_id"])
-        path = self.folder / f"{item['id']}.json"
+        path = self.folder / f"{name}.json"
         if "rev" not in item and path.exists():
             try:
                 prev = json.loads(path.read_text(encoding="utf-8"))

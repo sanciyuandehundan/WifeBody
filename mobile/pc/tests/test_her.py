@@ -73,6 +73,7 @@ def session():
 async def her(tmp_path):
     her = Her(tmp_path / "chat")
     her.client, her.awake = Wife(), True
+    her.character = "char_default"
     yield her
 
 
@@ -139,7 +140,7 @@ async def test_reconnect_pull_and_message_refresh_the_role_before_input(her):
         her.stop()
 
 
-async def test_avatar_cache_switch_and_real_jpeg_fallback(her):
+async def test_avatar_cache_follows_host_only_without_local_override(her):
     import av
     import base64
     from mobile.crypto import unb64
@@ -149,36 +150,26 @@ async def test_avatar_cache_switch_and_real_jpeg_fallback(her):
     encoder.pix_fmt = "yuvj420p"
     jpeg = bytes(encoder.encode(av.VideoFrame(160, 160, "yuvj420p"))[0])
     assert jpeg.startswith(b"\xff\xd8")
-    health = {"character": "a", "name": _FIX["role_a"], "awake": True}
-    her.store = NS(settings={})
-    her.store.set = her.store.settings.update
+    health = {"character": "a", "name": _FIX["role_a"], "awake": True, "avatar_id": "host"}
+    her.store = NS(settings={"avatars": {"a": {"type": "avatar", "id": "stale-local", "jpeg": "AA=="}}})
     her.client.health = health.copy
+    her.client.request = lambda *a, **kw: {"avatar_id": "host", "jpeg": base64.b64encode(jpeg).decode()}
     link = session()
     her.connected(link, Device(b"avatar01", "phone", bytes(32), 0))
     link.on_message({"type": "hello"})
-    her.set_avatar("a", jpeg)
-    await her._poll
-    local = link.sent[-1]
-    assert local["type"] == "avatar" and local["id"] == link.sent[-2]["avatar_id"]
-    assert unb64(local["jpeg"]) == jpeg
-    health.update(avatar_id="host")
-    her.client.request = lambda *a, **kw: {"avatar_id": "host", "jpeg": base64.b64encode(jpeg).decode()}
     await her._refresh()
     await her._avatar_task
-    assert link.sent[-1] == {**local, "id": "host"}
+    host_msg = link.sent[-1]
+    assert host_msg["type"] == "avatar" and host_msg["id"] == "host"
+    assert unb64(host_msg["jpeg"]) == jpeg
     link.on_message({"type": "hello", "avatar_id": "host"})
     assert link.sent[-1]["type"] == "state"
     link.on_message({"type": "state", "avatar_id": ""})
     assert link.sent[-1]["id"] == "host"
-    health.update(avatar_id="", character="b", name=_FIX["role_b"])
+    health.update(avatar_id="", character="a", name=_FIX["role_a"])
     await her._refresh()
+    # Stale local settings["avatars"] must never override an empty host avatar_id.
     assert link.sent[-1]["avatar_id"] == "" and her.avatar is None
-    health.update(character="a", name=_FIX["role_a"])
-    await her._refresh()
-    assert link.sent[-1] == local
-    her.set_avatar("a", None)
-    await her._poll
-    assert link.sent[-1]["avatar_id"] == ""
 
 
 async def test_slow_avatar_cannot_block_chat_or_replace_a_new_role(her):
@@ -311,15 +302,35 @@ async def test_what_he_types_reaches_her_once_and_her_answer_waits_until_his_pho
     phone, link = Device(b"1" * 8, "iPhone", b"k" * 32, 0), session()
     her.connected(link, phone)
     link.on_message({"type": "hello", "app": "open"})
-    said = {"type": "say", "id": "a1", "t": 1, "text": _FIX["im_home"]}
+    orig_request = her.client.request
+    turns = iter([101, 102])
+
+    def request_with_turn(method, body=None, *, upload=None, timeout=None):
+        resp = orig_request(method, body, upload=upload, timeout=timeout)
+        if method == "input":
+            turn = next(turns)
+            resp["turn_id"] = turn
+            if body.get("voice"):
+                her.loop.call_soon_threadsafe(her._audio_start, {"stream_id": turn, "turn_id": turn, "sample_rate": 32000, "channels": 1})
+                her.loop.call_soon_threadsafe(her._audio_chunk, turn, np.full(16000, 100, dtype=np.int16).tobytes())
+                her.loop.call_soon_threadsafe(her._audio_end, turn, True)
+                her.loop.call_soon_threadsafe(her._speech_done, turn)
+        return resp
+
+    her.client.request = request_with_turn
+    said = {"type": "say", "id": "a1", "t": 1, "character": her.character, "text": _FIX["im_home"]}
     link.on_message(said)
     await settle()
     answer = next(m for m in link.sent if m["type"] == "her")
     assert answer["text"] == _FIX["welcome_back"] and "opus" not in answer                 # typed: she types back
-    link.on_message({"type": "say", "id": "a2", "t": 2, "text": _FIX["speak_to_me"], "voice": True})
+    link.on_message({"type": "say", "id": "a2", "t": 2, "character": her.character, "text": _FIX["speak_to_me"], "voice": True})
     await settle()
+    if her._voice_tasks:
+        await asyncio.gather(*her._voice_tasks)
+    await asyncio.sleep(0)
     assert [m for m in link.sent if m["type"] == "her"][-1]["ms"] == 500        # unless he asked for her voice
-    assert {"type": "got", "ids": ["a1"]} in link.sent
+    assert not any(m == "tts" for m, _ in her.client.asked)
+    assert {"type": "got", "ids": ["a1"], "character": her.character} in link.sent
     link.on_message(said)                                                       # sent again: only confirmed
     await settle()
     assert [m for m, _ in her.client.asked].count("input") == 2
@@ -335,34 +346,50 @@ async def test_what_he_types_reaches_her_once_and_her_answer_waits_until_his_pho
 async def test_his_voice_message_is_answered_with_her_voice_but_not_if_it_is_not_his_voice(her):
     phone, link = Device(b"2" * 8, "iPhone", b"k" * 32, 0), session()
     her.connected(link, phone)
+    orig_request = her.client.request
+
+    def request_with_pcm(method, body=None, *, upload=None, timeout=None):
+        resp = orig_request(method, body, upload=upload, timeout=timeout)
+        if method == "input":
+            resp["turn_id"] = 201
+            her.loop.call_soon_threadsafe(her._audio_start, {"stream_id": 201, "turn_id": 201, "sample_rate": 32000, "channels": 1})
+            her.loop.call_soon_threadsafe(her._audio_chunk, 201, np.full(16000, 100, dtype=np.int16).tobytes())
+            her.loop.call_soon_threadsafe(her._audio_end, 201, True)
+            her.loop.call_soon_threadsafe(her._speech_done, 201)
+        return resp
+
+    her.client.request = request_with_pcm
     recording = encode_her(np.zeros(16000, dtype=np.int16), 16000)[0]
-    link.on_message({"type": "voice", "id": "v1", "t": 1, "ms": 1000, "opus": recording})
+    link.on_message({"type": "voice", "id": "v1", "t": 1, "character": her.character, "ms": 1000, "opus": recording})
     await settle()
+    if her._voice_tasks:
+        await asyncio.gather(*her._voice_tasks)
+    await asyncio.sleep(0)
     heard = next(m for m in link.sent if m["type"] == "heard")
-    assert heard == {"type": "heard", "id": "v1", "text": _FIX["im_home"], "ok": True}
-    assert ("input", {"text": _FIX["im_home"], "msg_id": "v1", "t": 1, "session": phone.dev.hex(), "input_type": "voice", "present": False, "voice": True, "wait": True}) \
+    assert heard == {"type": "heard", "id": "v1", "text": _FIX["im_home"], "ok": True, "character": her.character, "her": ""}
+    assert ("input", {"text": _FIX["im_home"], "msg_id": "v1", "t": 1, "session": phone.dev.hex(), "character": her.character, "input_type": "voice", "present": False, "voice": True, "wait": True}) \
         in her.client.asked
     answers = [m for m in link.sent if m["type"] == "her"]
     assert answers[0]["text"] == _FIX["welcome_back"] and answers[-1]["id"] == answers[0]["id"] and answers[-1]["ms"] == 500
-    tts = next(body for method, body in her.client.asked if method == "tts")
-    assert tts["text"] == _FIX["welcome_back"] and tts["emotion"] == "happy" and tts["request_id"] and tts["deadline"] > 0
+    assert not any(method == "tts" for method, _ in her.client.asked)
     her.client.master = False                                                   # someone else's voice
-    link.on_message({"type": "voice", "id": "v2", "t": 2, "ms": 1000, "opus": recording})
+    link.on_message({"type": "voice", "id": "v2", "t": 2, "character": her.character, "ms": 1000, "opus": recording})
     await settle()
-    assert {"type": "heard", "id": "v2", "text": _FIX["im_home"], "ok": False} in link.sent
-    assert {"type": "got", "ids": ["v2"]} in link.sent and [m for m, _ in her.client.asked].count("input") == 1
+    assert {"type": "heard", "id": "v2", "text": _FIX["im_home"], "ok": False, "character": her.character, "her": ""} in link.sent
+    assert {"type": "got", "ids": ["v2"], "character": her.character} in link.sent and [m for m, _ in her.client.asked].count("input") == 1
 
 
 async def test_a_photo_is_described_to_her(her):
     phone, link = Device(b"3" * 8, "iPhone", b"k" * 32, 0), session()
     her.connected(link, phone)
-    link.on_message({"type": "photo", "id": "p1", "t": 1, "jpeg": "AAAA", "text": _FIX["my_dinner"]})
+    link.on_message({"type": "photo", "id": "p1", "t": 1, "character": her.character, "jpeg": "AAAA", "text": _FIX["my_dinner"]})
     await settle()
     # Direct raw photo upload via mobile.photo avoids secondary see -> input round-trips and keeps pixels intact.
     method, body = her.client.asked[-1]
     assert method == "mobile.photo"
     assert body["text"] == _FIX["photo_dinner"]
     assert body["msg_id"] == "p1"
+    assert body["character"] == her.character
     assert body["input_type"] == "photo"
     assert ("mobile.photo", b"\x00\x00\x00") in her.client.uploads
     assert not any(m == "see" for m, _ in her.client.asked)
@@ -399,7 +426,7 @@ async def test_her_answer_as_she_writes_it_goes_to_the_phone_that_asked(her):
     her.connected(link, phone)
     her._asking = her.phones[phone.dev]
     her._reply({"turn_id": 9, "text": _FIX["welcome"], "source": ADDON_ID}, False)
-    assert link.sent[-1] == {"type": "reply", "turn": 9, "text": _FIX["welcome"], "final": False, "character": ""}
+    assert link.sent[-1] == {"type": "reply", "turn": 9, "text": _FIX["welcome"], "final": False, "character": her.character}
 
 
 async def test_silent_text_never_restarts_audio_on_the_phone(her):
@@ -416,7 +443,7 @@ async def test_silent_text_never_restarts_audio_on_the_phone(her):
         return result
 
     her.client.request = silent
-    await her._answer(phone, {"type": "say", "text": "a", "voice": True, "id": "1", "t": 1})
+    await her._answer(phone, {"type": "say", "text": "a", "character": her.character, "voice": True, "id": "1", "t": 1})
     her._reply({"turn_id": 8, "text": "b", "source": "desktop", "voiced": False,
                 "voice_allowed": False}, True)
     await asyncio.sleep(0)
@@ -516,7 +543,7 @@ async def test_bedtime_goes_to_one_phone_as_stereo_then_drains(her, kind):
     link.on_message({"type": "hello", "app": "open", "sleep": True})
     her.client.heard = _FIX["put_me_to_sleep"]
     her.client.sleeping = kind != "sleep"  # Decided by host; do not parse input in the mobile bridge
-    item = {"type": kind, "id": "user", "t": 1}
+    item = {"type": kind, "id": "user", "t": 1, "character": her.character}
     if kind == "say":
         item["text"] = _FIX["put_me_to_sleep"]
     elif kind == "voice":
@@ -593,7 +620,7 @@ async def test_mobile_sensory_uplinks_forward_camera_and_biometrics(her):
     })
     link.on_message({
         "type": "biometrics",
-        "source": "airpods_healthkit",
+        "source": "bluetooth_audio_healthkit",
         "bpm": 78.5,
         "baseline_bpm": 70.0,
         "delta_bpm": 8.5,
@@ -601,10 +628,14 @@ async def test_mobile_sensory_uplinks_forward_camera_and_biometrics(her):
         "quality": "good",
         "ts_ms": 1733580001234,
     })
+    # Incomplete biometrics (missing source/trend/quality/ts_ms) and missing camera ts must be rejected fail-closed.
+    link.on_message({"type": "biometrics", "bpm": 80.0})
+    link.on_message({"type": "camera_frame", "trigger": "speech", "facing": "front", "jpeg": b64(raw_jpeg)})
     await settle()
 
     assert ("mobile.camera", {
         "session": phone.dev.hex(),
+        "character": her.character,
         "ts": 1733580000.123,
         "trigger": "speech",
         "facing": "front",
@@ -612,7 +643,8 @@ async def test_mobile_sensory_uplinks_forward_camera_and_biometrics(her):
     assert ("mobile.camera", raw_jpeg) in her.client.uploads
     assert ("mobile.biometrics", {
         "session": phone.dev.hex(),
-        "source": "airpods_healthkit",
+        "character": her.character,
+        "source": "bluetooth_audio_healthkit",
         "bpm": 78.5,
         "baseline_bpm": 70.0,
         "delta_bpm": 8.5,
@@ -620,6 +652,7 @@ async def test_mobile_sensory_uplinks_forward_camera_and_biometrics(her):
         "quality": "good",
         "timestamp": 1733580001.234,
     }) in her.client.asked
+    assert len(her.client.asked) == 2
 
 
 async def test_health_ack_requires_the_night_to_have_reached_the_current_role(her):
@@ -643,7 +676,7 @@ async def test_voiceprint_match_is_not_an_empty_transcript_success(her):
     device, link = Device(b"asrempty", "phone", bytes(32), 0), session()
     her.client.heard = ""
     her.connected(link, device)
-    await her._answer(her.phones[device.dev], {"id":"v1","type":"voice","opus":_encode_phone_opus()})
+    await her._answer(her.phones[device.dev], {"id": "v1", "type": "voice", "character": her.character, "opus": _encode_phone_opus()})
     receipt = next(m for m in link.sent if m["type"]=="heard")
     assert receipt["reason"] == "empty" and not receipt["ok"]
     assert [m for m, _ in her.client.asked] == ["stt"]
@@ -674,12 +707,14 @@ async def test_mobile_health_and_life_state_forward_non_empty_sections(her):
     assert her.client.asked == [
         ("mobile.health", {
             "session": phone.dev.hex(),
+            "character": her.character,
             "ts": 1733600000.5,
             "sleep": {"night_key": "2026-12-08", "in_bed_min": 420},
             "activity": {"steps": 5200, "distance_m": 3800},
         }),
         ("mobile.life_state", {
             "session": phone.dev.hex(),
+            "character": her.character,
             "ts": 1733600002.25,
             "motion": {"activity": "walking", "confidence": "high", "since_ts": 1733599950.0},
             "head": {"gesture": "nod", "turn_dir": "left", "yaw_deg": -24},
@@ -757,6 +792,7 @@ async def test_mobile_life_state_forwards_moving_away_and_micro_presence(her):
     assert her.client.asked == [
         ("mobile.life_state", {
             "session": phone.dev.hex(),
+            "character": her.character,
             "ts": 1733601000.0,
             "motion": {"moving_away": True, "distance_m": 2.4},
             "device": {"earbud_connected": True, "late_night_wake": True},
@@ -868,7 +904,7 @@ async def test_life_state_forwards_micro_motions_device_cues_stairs_and_tolerate
     link.on_message({
         "type": "life_state",
         "ts": 1733602000.0,
-        "head": {"micro_motion": "chair_lean_back"},
+        "head": {"micro_motion": "rhythmic_bob"},
         "device": {
             "dark_room_screen": True,
             "single_earbud_off": True,
@@ -881,7 +917,7 @@ async def test_life_state_forwards_micro_motions_device_cues_stairs_and_tolerate
     link.on_message({
         "type": "life_state",
         "ts": "not-a-timestamp",
-        "head": {"micro_motion": "bed_tossing"},
+        "head": {"micro_motion": "rhythmic_bob"},
         "device": {
             "dark_room_screen": "yes",
             "single_earbud_off": 1,
@@ -902,8 +938,9 @@ async def test_life_state_forwards_micro_motions_device_cues_stairs_and_tolerate
     assert her.client.asked == [
         ("mobile.life_state", {
             "session": phone.dev.hex(),
+            "character": her.character,
             "ts": 1733602000.0,
-            "head": {"micro_motion": "chair_lean_back"},
+            "head": {"micro_motion": "rhythmic_bob"},
             "device": {
                 "dark_room_screen": True,
                 "single_earbud_off": True,
@@ -914,7 +951,8 @@ async def test_life_state_forwards_micro_motions_device_cues_stairs_and_tolerate
         }),
         ("mobile.life_state", {
             "session": phone.dev.hex(),
-            "head": {"micro_motion": "bed_tossing"},
+            "character": her.character,
+            "head": {"micro_motion": "rhythmic_bob"},
             "device": {"phone_above_face": True},
         }),
     ]
@@ -1020,12 +1058,12 @@ async def test_regular_message_skips_mobile_sleep_rpc(her):
     her.sleep_supported = True
     her.connected(link, phone)
     link.on_message({"type": "hello", "app": "open", "sleep": True})
-    link.on_message({"type": "say", "id": "r1", "t": 1, "text": _FIX["what_to_eat"]})
+    link.on_message({"type": "say", "id": "r1", "t": 1, "character": her.character, "text": _FIX["what_to_eat"]})
     await settle()
     assert not any(method == "mobile.sleep" for method, _ in her.client.asked)
     assert any(method == "input" and body["text"] == _FIX["what_to_eat"] for method, body in her.client.asked)
 
-    link.on_message({"type": "say", "id": "r2", "t": 2, "text": _FIX["put_me_to_sleep"]})
+    link.on_message({"type": "say", "id": "r2", "t": 2, "character": her.character, "text": _FIX["put_me_to_sleep"]})
     await settle()
     try:
         assert not any(m == "mobile.sleep" for m, _ in her.client.asked)
@@ -1049,7 +1087,10 @@ async def test_voice_synthesis_runs_in_background_without_blocking_next_message(
         if method == "tts":
             her.loop.call_soon_threadsafe(tts_started.set)
             tts_release.wait(5)
-        return original_request(method, body, **kwargs)
+        resp = original_request(method, body, **kwargs)
+        if method == "input":
+            resp["turn_id"] = 401 if body["msg_id"] == "q1" else 402
+        return resp
 
     def capture(msg):
         link.sent.append(msg)
@@ -1059,8 +1100,10 @@ async def test_voice_synthesis_runs_in_background_without_blocking_next_message(
     her.client.request = slow_tts
     link.message = capture
 
-    link.on_message({"type": "say", "id": "q1", "t": 1, "text": _FIX["clause_1"], "voice": True})
-    link.on_message({"type": "say", "id": "q2", "t": 2, "text": _FIX["clause_2"]})
+    link.on_message({"type": "say", "id": "q1", "t": 1, "character": her.character, "text": _FIX["clause_1"], "voice": True})
+    link.on_message({"type": "say", "id": "q2", "t": 2, "character": her.character, "text": _FIX["clause_2"]})
+    await settle()
+    her._speech_done(401)
     try:
         await asyncio.wait_for(tts_started.wait(), 3)
         await asyncio.wait_for(second_got.wait(), 3)
@@ -1251,6 +1294,7 @@ async def test_life_state_location_sanitizes_valid_and_blocks_invalid_coordinate
     assert her.client.asked == [
         ("mobile.life_state", {
             "session": phone.dev.hex(),
+            "character": her.character,
             "ts": 1733603000.5,
             "location": {
                 "lat": 30.2741,
@@ -1265,6 +1309,7 @@ async def test_life_state_location_sanitizes_valid_and_blocks_invalid_coordinate
         }),
         ("mobile.life_state", {
             "session": phone.dev.hex(),
+            "character": her.character,
             "ts": 1733603010.0,
             "location": {
                 "lat": -90.0,
@@ -1274,6 +1319,7 @@ async def test_life_state_location_sanitizes_valid_and_blocks_invalid_coordinate
         }),
         ("mobile.life_state", {
             "session": phone.dev.hex(),
+            "character": her.character,
             "ts": 1733603030.0,
             "device": {"charging": True},
         }),
@@ -1344,7 +1390,7 @@ async def test_usb_relay_streams_mobile_input_and_archives_same_pcm_without_seco
         return resp
 
     her.client.request = input_with_stream
-    link.on_message({"type": "say", "id": "u-usb-1", "text": _FIX["listening"]})
+    link.on_message({"type": "say", "id": "u-usb-1", "character": her.character, "text": _FIX["listening"]})
     await settle()
     if her._voice_tasks:
         await asyncio.gather(*her._voice_tasks)
@@ -1381,7 +1427,7 @@ async def test_his_message_gets_immediate_got_receipt_before_reply_finishes(her)
 
     her.client.request = slow_input
     link.message = capture
-    link.on_message({"type": "say", "id": "m-ack-1", "t": 1, "text": _FIX["there"]})
+    link.on_message({"type": "say", "id": "m-ack-1", "t": 1, "character": her.character, "text": _FIX["there"]})
     try:
         await asyncio.wait_for(got_event.wait(), 2)
         assert not [m for m in link.sent if m.get("type") == "her"]
@@ -1771,5 +1817,20 @@ async def test_ui_lang_syncs_from_health_and_live_desktop_event(her):
     her._sync_health({"name": _FIX["her"], "ui_lang": "en"}, her._state())
     assert link.sent[-1]["type"] == "state"
     assert link.sent[-1]["ui_lang"] == "en"
+
+
+async def test_messages_without_canonical_character_or_id_are_rejected_fail_closed(her):
+    phone, link = Device(b"strict01", "iPhone", b"k" * 32, 0), session()
+    her.name = _FIX["char_a"]
+    her.character = "char_canonical"
+    her.connected(link, phone)
+
+    # Missing character even when name matches, blank character, and blank id must all be rejected.
+    link.on_message({"type": "say", "id": "m1", "t": 1, "her": _FIX["char_a"], "text": _FIX["hi"]})
+    link.on_message({"type": "say", "id": "m2", "t": 2, "character": "   ", "her": _FIX["char_a"], "text": _FIX["hi"]})
+    link.on_message({"type": "say", "id": "   ", "t": 3, "character": "char_canonical", "text": _FIX["hi"]})
+    await settle()
+    assert her.client.asked == []
+    assert not any(m["type"] == "got" for m in link.sent)
 
 

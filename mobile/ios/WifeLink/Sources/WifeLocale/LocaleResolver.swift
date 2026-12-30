@@ -1,10 +1,11 @@
 import Foundation
 
 /// Deterministic localization identifier resolver for iOS app and widget extension bundles.
-/// Supports desktop UI language synchronization (`zh`, `ja`, `en`) and always resolves any
-/// `zh*` preference or host language to Simplified Chinese (`zh-Hans`), never Traditional
-/// Chinese and never falling back to `en` when Simplified Chinese exists.
+/// Syncs strictly from PC-synced `ui_lang` (`zh-Hans`, `ja`, `en`), never drifting to device
+/// locale or silently falling back to `en` or Traditional Chinese.
 public enum LocaleResolver {
+    public static let defaultLocalization = "zh-Hans"
+
     /// Normalizes a desktop host UI language tag to a canonical code (`"zh"`, `"ja"`, `"en"`),
     /// or returns `""` when empty or unsupported.
     public static func normalizeHostUiLang(_ raw: String?) -> String {
@@ -19,15 +20,32 @@ public enum LocaleResolver {
         }
     }
 
-    /// Resolves the best matching localization identifier from `availableLocalizations`,
-    /// prioritizing a synced desktop `hostUiLang` over device `preferredLanguages`.
+    /// Maps PC-synced `ui_lang` to its canonical iOS localization identifier (`zh-Hans`, `ja`, `en`).
+    public static func canonicalLocalization(for hostUiLang: String?) -> String {
+        switch normalizeHostUiLang(hostUiLang) {
+        case "zh":
+            return "zh-Hans"
+        case "ja":
+            return "ja"
+        case "en":
+            return "en"
+        default:
+            return defaultLocalization
+        }
+    }
+
+    /// Returns a `Locale` strictly matching PC-synced `ui_lang` (`zh-Hans`, `ja`, `en`).
+    public static func locale(forHostUiLang raw: String?) -> Locale {
+        Locale(identifier: canonicalLocalization(for: raw))
+    }
+
+    /// Resolves the canonical `.lproj` localization identifier inside `availableLocalizations`
+    /// strictly from PC-synced `hostUiLang` (`zh-Hans`, `ja`, `en`).
     public static func resolveLocalization(
         hostUiLang: String?,
-        preferredLanguages: [String],
         availableLocalizations: [String]
     ) -> String {
         var canonicalMap: [String: String] = [:]
-        var nonBaseOrdered: [String] = []
         for loc in availableLocalizations {
             let trimmed = loc.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
@@ -35,57 +53,27 @@ public enum LocaleResolver {
             guard normalized != "base" else { continue }
             if canonicalMap[normalized] == nil {
                 canonicalMap[normalized] = trimmed
-                nonBaseOrdered.append(trimmed)
             }
         }
 
-        if let host = hostUiLang,
-           let matched = resolveCandidate(host, canonicalMap: canonicalMap) {
+        let target = canonicalLocalization(for: hostUiLang)
+        if let matched = resolveCandidate(target, canonicalMap: canonicalMap) {
             return matched
         }
-
-        for preferred in preferredLanguages {
-            if let matched = resolveCandidate(preferred, canonicalMap: canonicalMap) {
-                return matched
-            }
-        }
-
-        if let english = canonicalMap["en"] {
-            return english
-        }
-        return nonBaseOrdered.first ?? "en"
+        return target
     }
 
-    /// Resolves the best matching localization identifier from `availableLocalizations`
-    /// for the ordered `preferredLanguages` list when no host UI language override is set.
-    public static func resolveLocalization(
-        preferredLanguages: [String],
-        availableLocalizations: [String]
-    ) -> String {
-        resolveLocalization(
-            hostUiLang: nil,
-            preferredLanguages: preferredLanguages,
-            availableLocalizations: availableLocalizations
-        )
-    }
-
-    /// Resolves the localized sub-bundle (`.lproj`) inside `baseBundle` for the optional
-    /// synced desktop `hostUiLang` and device `preferredLanguages`.
+    /// Resolves the single localized `.lproj` bundle inside `baseBundle` for PC-synced `hostUiLang`.
     public static func localizedBundle(
         baseBundle: Bundle,
-        hostUiLang: String? = nil,
-        preferredLanguages: [String] = Locale.preferredLanguages
+        hostUiLang: String? = nil
     ) -> Bundle {
         let localization = resolveLocalization(
             hostUiLang: hostUiLang,
-            preferredLanguages: preferredLanguages,
             availableLocalizations: baseBundle.localizations
         )
-        if let path = baseBundle.path(forResource: localization, ofType: "lproj"),
-           let subBundle = Bundle(path: path) {
-            return subBundle
-        }
-        return baseBundle
+        return baseBundle.path(forResource: localization, ofType: "lproj")
+            .flatMap(Bundle.init(path:)) ?? baseBundle
     }
 
     private static func resolveCandidate(
@@ -96,19 +84,11 @@ public enum LocaleResolver {
         guard let primary = subtags.first else { return nil }
 
         if primary == "zh" {
-            if let hans = canonicalMap["zh-hans"] { return hans }
-            if let exactZh = canonicalMap["zh"] { return exactZh }
-            return nil
+            return canonicalMap["zh-hans"] ?? canonicalMap["zh"]
         }
 
         let joined = subtags.joined(separator: "-")
-        if let exact = canonicalMap[joined] {
-            return exact
-        }
-        if let base = canonicalMap[primary] {
-            return base
-        }
-        return nil
+        return canonicalMap[joined] ?? canonicalMap[primary]
     }
 
     private static func splitSubtags(_ raw: String) -> [String] {

@@ -43,13 +43,15 @@ object HostLocale {
         else -> null
     }
 
+    fun resolvedLocale(hostUiLang: String): Locale = toLocale(hostUiLang) ?: Locale.SIMPLIFIED_CHINESE
+
     fun loadPersisted(context: Context): String {
         val raw = context.getSharedPreferences("wife", Context.MODE_PRIVATE).getString(PREF_KEY, "")
         return normalizeHostUiLang(raw)
     }
 
     fun applyToContext(base: Context, hostUiLang: String): Context {
-        val locale = toLocale(hostUiLang) ?: return base
+        val locale = resolvedLocale(hostUiLang)
         val config = Configuration(base.resources.configuration)
         config.setLocale(locale)
         config.setLocales(LocaleList(locale))

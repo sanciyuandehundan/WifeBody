@@ -1,5 +1,6 @@
 import CoreLocation
 import Foundation
+import WifeLocale
 
 /// Accuracy-aware location, visit, significant-change, and home-geofence monitor (CoreLocation + CLGeocoder).
 /// - Respects dual-gate privacy: never requests permission, starts updates, or sends data while disabled.
@@ -16,7 +17,7 @@ final class LocationMonitor: NSObject, CLLocationManagerDelegate {
     var geocodeIntervalSecs: TimeInterval = 300.0
     var minDisplacementMeters: CLLocationDistance = 25.0
     var minEmitIntervalSecs: TimeInterval = 20.0
-    var preferredLocale: Locale = .current
+    var preferredLocale: Locale = LocaleResolver.locale(forHostUiLang: L10n.currentHostUiLang())
     var requestAlwaysForGeofence: Bool = true
 
     private let manager = CLLocationManager()
@@ -54,6 +55,10 @@ final class LocationMonitor: NSObject, CLLocationManagerDelegate {
         stop()
     }
 
+    func setHostUiLang(_ raw: String?) {
+        preferredLocale = LocaleResolver.locale(forHostUiLang: raw)
+    }
+
     func configure(
         homeLat: Double?,
         homeLon: Double?,
@@ -64,7 +69,7 @@ final class LocationMonitor: NSObject, CLLocationManagerDelegate {
         minEmitIntervalSecs: TimeInterval? = nil
     ) {
         if let localeIdentifier, !localeIdentifier.isEmpty {
-            preferredLocale = Locale(identifier: localeIdentifier)
+            preferredLocale = LocaleResolver.locale(forHostUiLang: localeIdentifier)
         }
         if let geocodeIntervalSecs, geocodeIntervalSecs >= 30 {
             self.geocodeIntervalSecs = geocodeIntervalSecs

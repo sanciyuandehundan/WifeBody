@@ -26,10 +26,16 @@ data class Item(
         .put("deliveryError", deliveryError)
 
     companion object {
-        fun of(o: JSONObject) = Item(o.getString("id"), o.getBoolean("his"), o.getLong("t"), o.getString("kind"),
-                                     o.optString("text"), o.optInt("ms"), o.optBoolean("pending"),
-                                     if (o.isNull("heard")) null else o.getBoolean("heard"),
-                                      o.optString("link"), o.optString("deliveryError"))
+        fun of(o: JSONObject): Item {
+            val id = o.getString("id").trim()
+            require(id.isNotEmpty()) { "Message id must not be empty" }
+            return Item(
+                id, o.getBoolean("his"), o.getLong("t"), o.getString("kind"),
+                o.optString("text"), o.optInt("ms"), o.optBoolean("pending"),
+                if (o.isNull("heard")) null else o.getBoolean("heard"),
+                o.optString("link"), o.optString("deliveryError"),
+            )
+        }
     }
 }
 
@@ -60,13 +66,15 @@ class Chat(private val folder: File) {
     @Synchronized fun has(id: String) = list.any { it.id == id }
 
     private fun safeFile(id: String, ext: String): File {
-        val safe = id.replace('/', '_').replace('\\', '_').replace("..", "_").take(96).ifEmpty { "unknown" }
+        val safe = id.replace('/', '_').replace('\\', '_').replace("..", "_").trim().take(96)
+        require(safe.isNotEmpty()) { "Message id must not be empty" }
         return File(folder, "$safe.$ext")
     }
 
     @Synchronized
     fun add(item: Item, voice: ByteArray? = null, photo: ByteArray? = null): Item {
         readError?.let { throw it }
+        require(item.id.trim().isNotEmpty()) { "Message id must not be empty" }
         folder.mkdirs()
         voice?.let { safeFile(item.id, "opus").writeBytes(it) }
         photo?.let { safeFile(item.id, "jpg").writeBytes(it) }
@@ -84,6 +92,7 @@ class Chat(private val folder: File) {
 
     @Synchronized
     fun update(id: String, voice: ByteArray? = null, change: (Item) -> Item) {
+        if (id.isBlank()) return
         val at = list.indexOfFirst { it.id == id }
         if (at < 0) return
         voice?.let { safeFile(id, "opus").writeBytes(it) }
@@ -91,8 +100,8 @@ class Chat(private val folder: File) {
         save()
     }
 
-    fun voice(id: String): ByteArray? = safeFile(id, "opus").takeIf { it.exists() }?.readBytes()
-    fun photo(id: String): ByteArray? = safeFile(id, "jpg").takeIf { it.exists() }?.readBytes()
+    fun voice(id: String): ByteArray? = if (id.isBlank()) null else safeFile(id, "opus").takeIf { it.exists() }?.readBytes()
+    fun photo(id: String): ByteArray? = if (id.isBlank()) null else safeFile(id, "jpg").takeIf { it.exists() }?.readBytes()
 
     private fun save() {
         val file = File(folder, "chat.json.new")
@@ -101,9 +110,10 @@ class Chat(private val folder: File) {
     }
 
     companion object {
-        fun characterKey(character: String, name: String): String? {
-            if (character.isEmpty() && name.isEmpty()) return null
-            val identity = if (character.isEmpty()) "name:$name" else "id:$character"
+        fun characterKey(character: String): String? {
+            val trimmed = character.trim()
+            if (trimmed.isEmpty()) return null
+            val identity = "id:$trimmed"
             return MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
         }
     }

@@ -195,6 +195,7 @@ object Wife {
         val hostUiLang = HostLocale.normalizeHostUiLang(prefs.getString(HostLocale.PREF_KEY, ""))
         localizedApp = HostLocale.applyToContext(app, hostUiLang)
         HostLocale.applyApplicationLocales(app, hostUiLang)
+        sensors?.setHostUiLang(hostUiLang)
         val voiceMode = VoiceMode.fromKey(prefs.getString("voiceMode", VoiceMode.ALWAYS.key))
         val outputDevice = OutputDevice.fromKey(prefs.getString("outputDevice", OutputDevice.HEADPHONES.key))
         screen.update {
@@ -231,7 +232,7 @@ object Wife {
         screen.update { it.copy(paired = saved.has("key"), computer = here.optString("name")) }
     }
 
-    private fun avatarFile(id: String) = File(app.cacheDir, "wife-avatar-${Chat.characterKey(id, "")}.jpg")
+    private fun avatarFile(id: String) = File(app.cacheDir, "wife-avatar-${Chat.characterKey(id) ?: "none"}.jpg")
 
     fun localizedContext(base: Context = app): Context =
         HostLocale.applyToContext(base, screen.value.hostUiLang)
@@ -254,6 +255,7 @@ object Wife {
         editor.apply()
         localizedApp = HostLocale.applyToContext(app, normalized)
         HostLocale.applyApplicationLocales(app, normalized)
+        sensors?.setHostUiLang(normalized)
         screen.update { cur ->
             cur.copy(
                 hostUiLang = normalized,
@@ -266,7 +268,7 @@ object Wife {
     private fun showRole(name: String, character: String, avatarId: String) {
         this.character = character
         this.rawHerName = name
-        val key = Chat.characterKey(character, name) ?: "unassigned"
+        val key = Chat.characterKey(character) ?: "unassigned"
         val changed = key != chat.key
         if (changed) {
             chat = Chat(File(characters, key))
@@ -295,9 +297,9 @@ object Wife {
 
     private fun rememberRole(message: JSONObject) {
         val name = message.optString("name")
-        val character = message.optString("character")
+        val character = message.optString("character").trim()
         val avatarId = message.optString("avatar_id")
-        Chat.characterKey(character, name) ?: return
+        Chat.characterKey(character) ?: return
         val saved = keep.load()
         if (saved.optString("her") != name || saved.optString("character") != character || saved.optString("avatar_id") != avatarId) {
             keep.update {
@@ -307,8 +309,8 @@ object Wife {
         showRole(name, character, avatarId)
     }
 
-    private fun chatStore(message: JSONObject): Chat {
-        val key = Chat.characterKey(message.optString("character"), message.optString("her")) ?: return chat
+    private fun chatStore(message: JSONObject): Chat? {
+        val key = Chat.characterKey(message.optString("character")) ?: return null
         return if (key == chat.key) chat else Chat(File(characters, key))
     }
 
@@ -604,21 +606,26 @@ object Wife {
                 note(str(R.string.note_chat_io_failed))
             }
             "input_wait" -> {
-                if (chatStore(message) !== chat) return
+                val store = chatStore(message) ?: return
+                if (store !== chat) return
                 val speech = str(R.string.input_wait_speech)
                 val text = str(R.string.input_wait_text)
                 if (message.optBoolean("waiting")) note(if (message.optString("reason") == "stt") speech else text)
                 else if (screen.value.note == speech || screen.value.note == text) note("")
             }
             "input_error" -> {
-                val store = chatStore(message)
+                val store = chatStore(message) ?: return
+                val id = message.optString("id").trim()
+                if (id.isEmpty()) return
                 val reason = message.optString("message").ifBlank { str(R.string.input_error_default) }
-                store.update(message.optString("id")) { it.copy(pending = false, deliveryError = reason) }
+                store.update(id) { it.copy(pending = false, deliveryError = reason) }
                 if (store === chat) { shown(); note(reason) }
             }
             "heard" -> {
-                val store = chatStore(message)
-                store.update(message.optString("id")) {
+                val store = chatStore(message) ?: return
+                val id = message.optString("id").trim()
+                if (id.isEmpty()) return
+                store.update(id) {
                     it.copy(
                         text = message.optString("text"),
                         heard = message.optBoolean("ok", true),
@@ -629,7 +636,7 @@ object Wife {
             }
             "got" -> {
                 val ids = message.optJSONArray("ids") ?: JSONArray()
-                val store = chatStore(message)
+                val store = chatStore(message) ?: return
                 for (i in 0 until ids.length()) store.update(ids.getString(i)) { it.copy(pending = false) }
                 if (store === chat) shown()
             }
@@ -656,10 +663,10 @@ object Wife {
     }
 
     private fun herSaid(message: JSONObject) {
-        val id = message.optString("id").ifEmpty { return }
+        val id = message.optString("id").trim().ifEmpty { return }
         val text = message.optString("text")
         val voice = message.optString("opus").takeIf(String::isNotEmpty)?.let(Crypto::unb64)
-        val store = chatStore(message)
+        val store = chatStore(message) ?: return
         val new = !store.has(id)
         val newVoice = voice != null && (new || !voice.contentEquals(store.voice(id)))
         if (new) {

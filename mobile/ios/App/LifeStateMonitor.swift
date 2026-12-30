@@ -10,8 +10,8 @@ import WifeLink
 /// - Motion activity (`CMMotionActivityManager`, drops `.low`, >=45s stability before switching)
 ///   and relative-altitude stairs detection (`CMAltimeter`, +9.0m in 120s while walking)
 /// - Headphone nod/shake gestures (3s cooldown), sustained postures (>=120s, 15m cooldown), and
-///   4 continuous head micro-motions (`bed_tossing`, `chair_lean_back`, `desk_head_rest`, `rhythmic_bob`)
-///   via the shared `HeadPose` singleton (never creates a second `CMHeadphoneMotionManager`)
+///   audio rhythmic head bob (`rhythmic_bob`) via the shared `HeadPose` singleton
+///   (never creates a second `CMHeadphoneMotionManager`)
 /// - Event-driven device state (low battery, charging + bedtime/morning charger edge events, lock,
 ///   face-down, dark-room screen brightness <0.08 at night, phone-above-face posture while unlocked,
 ///   objective `single_earbud_off` route event, late-night bedtime/wake, focus, network kind).
@@ -62,22 +62,7 @@ final class LifeStateMonitor {
     // Deliberate horizontal head-turn trajectory (single source of truth in WifeLink.HeadTurnDetector)
     private var headTurnDetector = HeadTurnDetector()
 
-    // 1) bed_tossing: roll crossing +/-45 deg >= 3 times in 5m window (15m cooldown)
-    private var bedRollSide = 0
-    private var bedRollFlipTimes: [TimeInterval] = []
-    private var lastBedTossingAt: TimeInterval = -10_000
-
-    // 2) chair_lean_back: desk mode or >=20m work, pitch rises to >= +25 deg within 2s and holds >=4s (10m cooldown)
-    private var deskWorkSince: TimeInterval?
-    private var recentPitchSamples: [(t: TimeInterval, pitch: Double)] = []
-    private var leanBackHoldSince: TimeInterval?
-    private var lastChairLeanBackAt: TimeInterval = -10_000
-
-    // 3) desk_head_rest: desk mode, pitch < -55 deg and near-still >= 30s (15m cooldown)
-    private var deskRestSince: TimeInterval?
-    private var lastDeskHeadRestAt: TimeInterval = -10_000
-
-    // 4) rhythmic_bob: audio active, gentle 0.8-2.4 Hz oscillation >= 8s, non-walking (15m cooldown)
+    // rhythmic_bob: audio active, gentle 0.8-2.4 Hz oscillation >= 8s, non-walking (15m cooldown)
     private var bobLastSign = 0
     private var bobLastPeakAt: TimeInterval = -100
     private var bobStartAt: TimeInterval?
@@ -263,12 +248,6 @@ final class LifeStateMonitor {
     }
 
     private func resetMicroMotionState() {
-        bedRollSide = 0
-        bedRollFlipTimes.removeAll()
-        deskWorkSince = nil
-        recentPitchSamples.removeAll()
-        leanBackHoldSince = nil
-        deskRestSince = nil
         bobLastSign = 0
         bobLastPeakAt = -100
         bobStartAt = nil
@@ -447,82 +426,10 @@ final class LifeStateMonitor {
     }
 
     private func detectMicroMotions(_ sample: CMDeviceMotion, now: TimeInterval) {
-        let pitchDeg = sample.attitude.pitch * 180.0 / .pi
-        let rollDeg = sample.attitude.roll * 180.0 / .pi
         let rot = sample.rotationRate
-        let rotMag = sqrt(rot.x * rot.x + rot.y * rot.y + rot.z * rot.z)
         let walking = headPose.isWalking || currentActivity == "walking" || currentActivity == "running"
 
-        // 1. bed_tossing: lying zone, roll flips across +/-45 deg >= 3 times in 5m window (15m cooldown)
-        let inLyingZone = (headPose.profile == .bed
-                           || sustainedPosture == "lying_side"
-                           || sustainedPosture == "lying_back"
-                           || pitchDeg > 45.0
-                           || abs(rollDeg) > 55.0)
-        bedRollFlipTimes.removeAll { now - $0 > 300.0 }
-        if inLyingZone && !walking {
-            let newSide: Int
-            if rollDeg >= 45.0 {
-                newSide = 1
-            } else if rollDeg <= -45.0 {
-                newSide = -1
-            } else {
-                newSide = 0
-            }
-            if newSide != 0 {
-                if bedRollSide != 0 && newSide == -bedRollSide {
-                    bedRollFlipTimes.append(now)
-                    if bedRollFlipTimes.count >= 3 && now - lastBedTossingAt >= 900.0 {
-                        lastBedTossingAt = now
-                        bedRollFlipTimes.removeAll()
-                        emit(["head": ["micro_motion": "bed_tossing"]])
-                    }
-                }
-                bedRollSide = newSide
-            }
-        } else if walking {
-            bedRollSide = 0
-            bedRollFlipTimes.removeAll()
-        }
-
-        // 2. chair_lean_back: desk mode (or >=20m level/head-down work), pitch rises within 2s to >= +25 deg and holds >= 4s (10m cooldown)
-        if !walking && abs(rollDeg) < 40.0 && pitchDeg <= 15.0 {
-            if deskWorkSince == nil { deskWorkSince = now }
-        } else if walking || abs(rollDeg) >= 50.0 {
-            deskWorkSince = nil
-        }
-        recentPitchSamples.append((now, pitchDeg))
-        recentPitchSamples.removeAll { now - $0.t > 2.5 }
-
-        let deskEligible = headPose.profile == .desk || (deskWorkSince.map { now - $0 >= 1200.0 } ?? false)
-        if deskEligible && !walking && abs(rollDeg) < 40.0 && pitchDeg >= 25.0 {
-            if leanBackHoldSince == nil {
-                let roseQuickly = recentPitchSamples.contains { now - $0.t <= 2.0 && $0.pitch <= 10.0 }
-                if roseQuickly {
-                    leanBackHoldSince = now
-                }
-            } else if let since = leanBackHoldSince, rotMag < 1.2 && now - since >= 4.0 && now - lastChairLeanBackAt >= 600.0 {
-                lastChairLeanBackAt = now
-                leanBackHoldSince = nil
-                emit(["head": ["micro_motion": "chair_lean_back"]])
-            }
-        } else if pitchDeg < 22.0 || walking || abs(rollDeg) >= 45.0 {
-            leanBackHoldSince = nil
-        }
-
-        // 3. desk_head_rest: desk mode, pitch < -55 deg and near-stationary >= 30s (15m cooldown)
-        if headPose.profile == .desk && !walking && pitchDeg < -55.0 && rotMag < 0.25 {
-            if deskRestSince == nil { deskRestSince = now }
-            if let since = deskRestSince, now - since >= 30.0 && now - lastDeskHeadRestAt >= 900.0 {
-                lastDeskHeadRestAt = now
-                deskRestSince = nil
-                emit(["head": ["micro_motion": "desk_head_rest"]])
-            }
-        } else {
-            deskRestSince = nil
-        }
-
-        // 4. rhythmic_bob: audio active, gentle 0.8-2.4 Hz oscillation >= 8s, non-walking (15m cooldown)
+        // rhythmic_bob: audio active, gentle 0.8-2.4 Hz oscillation >= 8s, non-walking (15m cooldown)
         let audioActive = (headPose.isAudioActive
                            || AVAudioSession.sharedInstance().isOtherAudioPlaying
                            || (PhoneAudio.shared.mode != nil && PhoneAudio.shared.mode != .stay))

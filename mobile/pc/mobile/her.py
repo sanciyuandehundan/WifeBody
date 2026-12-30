@@ -438,12 +438,13 @@ class Her:
         return role
 
     def _matches_role(self, item: dict) -> bool:
+        if not self.character:
+            return False
         if "character_activation_epoch" in item and self.character_activation_epoch is not None:
             if item["character_activation_epoch"] != self.character_activation_epoch:
                 return False
-        if item.get("character"):
-            return item["character"] == self.character
-        return not item.get("her") or item["her"] == self.name
+        target = item.get("character")
+        return isinstance(target, str) and bool(target.strip()) and target == self.character
 
     def _tell_all(self, message: dict) -> None:
         for phone in self.phones.values():
@@ -554,7 +555,11 @@ class Her:
                 phone.ble_waiting = None
                 if phone.ble_connected and not phone.usb_connected and not phone.wireless:
                     self._send_waiting(phone)
-        elif kind in ("say", "voice", "photo") and isinstance(message.get("id"), str) and message["id"]:
+        elif kind in ("say", "voice", "photo"):
+            msg_id = message.get("id")
+            char_id = message.get("character")
+            if not (isinstance(msg_id, str) and msg_id.strip() and isinstance(char_id, str) and char_id.strip()):
+                return
             if self._connection is not None:
                 self._refresh().add_done_callback(lambda _: self._enqueue(phone, message))
             else:
@@ -584,11 +589,14 @@ class Her:
             asyncio.create_task(self._life_state(phone, {**message, "character": self.character}))
 
     def _enqueue(self, phone: Phone, message: dict) -> None:
-        if phone.outbox.seen(message["id"]) or any(item["id"] == message["id"] for item in phone.talked):
+        msg_id = message.get("id")
+        char_id = message.get("character")
+        if not (isinstance(msg_id, str) and msg_id.strip() and isinstance(char_id, str) and char_id.strip()):
+            return
+        if phone.outbox.seen(msg_id) or any(item["id"] == msg_id for item in phone.talked):
             self._receipt(phone, message)
         elif self.awake and self._matches_role(message):
-            # Pin the recipient at arrival even when sender omitted character; receipts keep original sender metadata.
-            item = {**message, "character": self.character, "her": self.name} if self.character or self.name else message
+            item = {**message, "character": self.character, "her": self.name}
             try:
                 added = phone.outbox.enqueue(item)
             except (OSError, ValueError) as exc:
@@ -770,7 +778,6 @@ class Her:
                 live = voiced = True
         turn_id = result.get("turn_id")
         state = self._text_for(phone.device.dev.hex(), turn_id)
-        wants_fallback = not live and (kind == "voice" or bool(item.get("voice")))
 
         def deliver():
             state.waiting = None
@@ -783,8 +790,7 @@ class Her:
             if not reply:
                 return
             allowed = not cancelled and state.voice_allowed and result.get("voice_allowed") is not False
-            self._post_answer(phone, role, reply, turn_id, result.get("emotion"), allowed and voiced,
-                              allowed and wants_fallback)
+            self._post_answer(phone, role, reply, turn_id, result.get("emotion"), allowed and voiced)
             state.saved = True
 
         # Wait and final share one display text; let already-arrived subtitle callbacks run first if undeclared.
@@ -794,13 +800,13 @@ class Her:
         else:
             deliver()
 
-    def _post_answer(self, phone, role, reply, turn_id, emotion, voiced, wants_fallback):
-        if not voiced and not wants_fallback:
+    def _post_answer(self, phone, role, reply, turn_id, emotion, voiced):
+        if not voiced:
             self._cancel_turn_voice(turn_id)
             self._her([phone], reply, turn=turn_id, voiced=False, **role)
             return
-        mine = self._her([phone], reply, turn=turn_id, voiced=voiced, **role)
-        if voiced and turn_id is not None:
+        mine = self._her([phone], reply, turn=turn_id, voiced=True, **role)
+        if turn_id is not None:
             if (entry := self._turns.get(turn_id)) is not None:
                 entry.item, entry.phones, entry.emotion = mine, [phone], emotion
                 if entry.missing_handle is not None:
@@ -816,8 +822,6 @@ class Her:
                     MISSING_VOICE_SECONDS, self._missing_voice, turn_id, emotion
                 )
                 self._turns[turn_id] = entry
-        elif wants_fallback:
-            self._spawn_voice(mine, [phone], emotion, turn_id)
 
     async def _sleep(self, phone, **request):
         client = self.client
@@ -1027,39 +1031,59 @@ class Her:
     async def _camera_frame(self, phone: Phone, message: dict) -> None:
         if self.client is None or not isinstance(message.get("jpeg"), str):
             return
+        raw_ts = message.get("ts")
+        trigger = message.get("trigger")
+        facing = message.get("facing")
+        if (isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float))
+                or not math.isfinite(raw_ts) or raw_ts <= 0):
+            return
+        if not (isinstance(trigger, str) and trigger.strip() and isinstance(facing, str) and facing.strip()):
+            return
         try:
             jpeg = unb64(message["jpeg"])
             if not jpeg:
                 return
-            raw_ts = float(message["ts"]) if message.get("ts") is not None else time.time()
-            ts_sec = raw_ts / 1000.0 if raw_ts > 1e12 else raw_ts
             body = {
                 "session": phone.device.dev.hex(),
                 **self._recipient(message),
-                "ts": ts_sec,
-                "trigger": str(message.get("trigger") or "periodic"),
-                "facing": str(message.get("facing") or "front"),
+                "ts": float(raw_ts) / 1000.0,
+                "trigger": trigger.strip(),
+                "facing": facing.strip(),
             }
             await asyncio.to_thread(self.client.request, "mobile.camera", body, upload=jpeg, timeout=15)
         except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
             logger.debug(_MSG["camera_failed"], exc)
 
     async def _biometrics(self, phone: Phone, message: dict) -> None:
-        if self.client is None or message.get("bpm") is None:
+        if self.client is None:
+            return
+        source = message.get("source")
+        trend = message.get("trend")
+        quality = message.get("quality")
+        raw_bpm = message.get("bpm")
+        raw_base = message.get("baseline_bpm")
+        raw_delta = message.get("delta_bpm")
+        raw_ts_ms = message.get("ts_ms")
+        if not (isinstance(source, str) and source.strip()
+                and isinstance(trend, str) and trend.strip()
+                and isinstance(quality, str) and quality.strip()):
+            return
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+               for v in (raw_bpm, raw_base, raw_delta)):
+            return
+        if isinstance(raw_ts_ms, bool) or not isinstance(raw_ts_ms, int) or raw_ts_ms <= 0:
             return
         try:
-            bpm = float(message["bpm"])
-            ts_ms = int(message["ts_ms"]) if message.get("ts_ms") is not None else now_ms()
             body = {
                 "session": phone.device.dev.hex(),
                 **self._recipient(message),
-                "source": str(message.get("source") or "healthkit"),
-                "bpm": bpm,
-                "baseline_bpm": float(message.get("baseline_bpm", bpm)),
-                "delta_bpm": float(message.get("delta_bpm", 0.0)),
-                "trend": str(message.get("trend") or "steady"),
-                "quality": str(message.get("quality") or "good"),
-                "timestamp": ts_ms / 1000.0,
+                "source": source.strip(),
+                "bpm": float(raw_bpm),
+                "baseline_bpm": float(raw_base),
+                "delta_bpm": float(raw_delta),
+                "trend": trend.strip(),
+                "quality": quality.strip(),
+                "timestamp": raw_ts_ms / 1000.0,
             }
             await asyncio.to_thread(self.client.request, "mobile.biometrics", body, timeout=5)
         except (WifeError, OSError, TimeoutError, ValueError, TypeError) as exc:
@@ -1361,16 +1385,11 @@ class Her:
             # A restarted host process may reuse turn IDs starting from 1.
             self._texts.clear()
         avatar_id = str(health.get("avatar_id") or "")
-        local = None
-        if not avatar_id and self.store:
-            local = self.store.settings.get("avatars", {}).get(self.character or self.name)
-            if local:
-                avatar_id = local["id"]
         if avatar_id != self.avatar_id:
             if self._avatar_task:
                 self._avatar_task.cancel()
                 self._avatar_task = None
-            self.avatar_id, self.avatar, self._avatar_retry = avatar_id, local, 0.
+            self.avatar_id, self.avatar, self._avatar_retry = avatar_id, None, 0.
         self._publish_state(before)
         # Host may recover on the same connection and role; successful health check resumes staged input.
         if self.awake:
@@ -1396,15 +1415,6 @@ class Her:
                 logger.debug(_MSG["avatar_unavailable"], exc)
         except (OSError, TimeoutError, ValueError, TypeError) as exc:
             logger.debug(_MSG["avatar_unavailable"], exc)
-
-    def set_avatar(self, role, jpeg):
-        avatars = dict(self.store.settings.get("avatars", {}))
-        if jpeg:
-            avatars[role] = {"type": "avatar", "id": "mobile-" + item_id(), "jpeg": b64(jpeg)}
-        else:
-            avatars.pop(role, None)
-        self.store.set(avatars=avatars)
-        self._refresh()
 
     def _subscribe(self) -> dict:
         binding = Path(__file__).resolve().parents[1] / "wife-binding.json"
@@ -1540,7 +1550,7 @@ class Her:
                     if self.call is not None:
                         self._her([target], text, turn=turn, voiced=voiced)
                     else:
-                        self._post_answer(target, self._role(), text, turn, body.get("emotion"), voiced, False)
+                        self._post_answer(target, self._role(), text, turn, body.get("emotion"), voiced)
                     state.saved = True
             return
         phones = [p for p in self.phones.values() if self.away or p.app == "open" and p.connected or
