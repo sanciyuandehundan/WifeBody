@@ -649,6 +649,35 @@ impl WifeBrainKernel {
             .map(Qwen4GpuRunner::model_metadata)
     }
 
+    /// Arm or disarm opt-in white-box internal-state telemetry (zero overhead when `None`).
+    pub fn set_whitebox_trace(
+        &self,
+        config: Option<wife_infer::qwen4_runner::WhiteboxTraceConfig>,
+    ) -> Result<(), String> {
+        let mut living = self.brain.lock();
+        match living.gpu_runner.as_mut() {
+            Some(runner) => runner.set_whitebox_trace(config).map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// Update per-turn span boundaries (`l1_token_end`, `prompt_token_end`, `step_id`, `task_id`).
+    pub fn set_whitebox_span_context(&self, ctx: wife_infer::qwen4_runner::WhiteboxSpanContext) {
+        let mut living = self.brain.lock();
+        if let Some(runner) = living.gpu_runner.as_mut() {
+            runner.set_whitebox_span_context(ctx);
+        }
+    }
+
+    /// Flush buffered white-box NDJSON telemetry records to disk.
+    pub fn flush_whitebox_trace(&self) -> Result<usize, String> {
+        let mut living = self.brain.lock();
+        match living.gpu_runner.as_mut() {
+            Some(runner) => runner.flush_whitebox_trace().map_err(|e| e.to_string()),
+            None => Ok(0),
+        }
+    }
+
     pub fn set_episodic_spill_callback(&self, cb: wife_infer::vram_guard::EpisodicSpillCallback) {
         *self.on_spill.lock() = Some(cb);
     }

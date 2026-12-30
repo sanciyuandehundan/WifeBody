@@ -8,6 +8,9 @@
 pub mod driver;
 pub mod protocol;
 
+pub use wife_infer::qwen4_runner::{
+    ContrastTokenPair, WhiteboxSpanContext, WhiteboxStepRecord, WhiteboxTraceConfig,
+};
 pub use driver::{SenseSimDriver, SimOutputSink};
 pub use protocol::{
     encode_response_line, parse_command_line, RouterStatsGroupSpec, SimAssembledSnapshot,

@@ -1640,8 +1640,14 @@ mod prefill;
 mod priming;
 #[cfg(not(cpu_only))]
 pub use priming::PrimedPrefix;
-#[cfg(not(cpu_only))]
-mod telemetry;
+pub mod telemetry;
+pub use telemetry::{
+    ConceptBank, ConceptDirectionSpec, ConceptLayerProjection, ConceptScore, ContrastDlaScore,
+    ContrastTokenPair, ExpertDlaEntry, GdnLayerDynamicsTrace, LogitLensLayerTrace,
+    LogitLensTokenProb, MoeLayerDlaTrace, NormalizedConceptDirection, QsaLayerMassTrace,
+    WhiteboxSpanContext, WhiteboxStepClock, WhiteboxStepRecord, WhiteboxTraceConfig,
+    WhiteboxTraceWriter, WHITEBOX_SCHEMA_VERSION,
+};
 
 #[cfg(not(cpu_only))]
 struct GdnDriftBuffers {
@@ -1757,6 +1763,8 @@ pub struct Qwen4GpuRunner {
     w4m_router_calibration: Option<crate::w4m::RouterCalibrationTable>,
     // Opt-in per-layer [num_experts] router softmax mass & top-k hit accumulator (zero overhead when None).
     router_stats: Option<crate::w4m::RouterStatsAccumulator>,
+    // Opt-in white-box internal-state tracer (strict zero allocations / zero overhead when None).
+    whitebox_tracer: Option<telemetry::WhiteboxTracer>,
     // Opt-in Arch-7 runtime state (SEKA, QSA L1 pin, GDN DeltaS, Memory Inception, .w4cv v2)
     arch7: crate::arch7_seka::Arch7RuntimeState,
     last_gdn_surprise_drift_bits: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -2762,6 +2770,7 @@ impl Qwen4GpuRunner {
             d_routed_scale,
             w4m_router_calibration,
             router_stats: None,
+            whitebox_tracer: None,
             arch7: crate::arch7_seka::Arch7RuntimeState::default(),
             last_gdn_surprise_drift_bits: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
                 0.0f32.to_bits(),
@@ -7198,7 +7207,11 @@ impl Qwen4GpuRunner {
             let logits = unsafe { r.d_logits.as_ptr().add(offset) };
             r.queue_one(logits, sampling, rng, history, allowed_mask)
         })?;
-        self.sample_id()
+        let tok = self.sample_id()?;
+        if self.whitebox_tracer.is_some() {
+            self.maybe_finalize_whitebox_step(tok)?;
+        }
+        Ok(tok)
     }
 
     pub fn sampling_stats(&self) -> SamplingStats { self.sampling_stats }
@@ -7220,13 +7233,17 @@ impl Qwen4GpuRunner {
         let cfg = &ext.base;
         if cfg.temperature > 0.0 && cfg.top_k != 1 && !cfg.supports_device_mtp() {
             self.sampling_stats.host_rows += 1;
-            return crate::sampler::sample_token_enhanced(
+            let tok = crate::sampler::sample_token_enhanced(
                 &self.read_last_logits()?,
                 ext,
                 rng,
                 history,
                 allowed_mask,
-            );
+            )?;
+            if self.whitebox_tracer.is_some() {
+                self.maybe_finalize_whitebox_step(tok)?;
+            }
+            return Ok(tok);
         }
         let off = self.last_m.saturating_sub(1) * self.cfg.vocab_size;
         let logits = unsafe { self.d_logits.as_ptr().add(off) };
@@ -7234,7 +7251,11 @@ impl Qwen4GpuRunner {
         self.queue_distribution_enhanced(logits, ext, u, history, allowed_mask)?;
         self.queue_read_ids(1)?;
         self.stream.sync()?;
-        self.sample_id()
+        let tok = self.sample_id()?;
+        if self.whitebox_tracer.is_some() {
+            self.maybe_finalize_whitebox_step(tok)?;
+        }
+        Ok(tok)
     }
 
     fn queue_distribution_enhanced(
@@ -7376,13 +7397,21 @@ impl Qwen4GpuRunner {
         sampling.validate()?;
         if sampling.temperature > 0.0 && sampling.top_k != 1 && !sampling.supports_device_mtp() {
             self.sampling_stats.host_rows += 1;
-            return crate::sampler::sample_token(&self.read_last_logits()?, sampling, rng, history, allowed_mask);
+            let tok = crate::sampler::sample_token(&self.read_last_logits()?, sampling, rng, history, allowed_mask)?;
+            if self.whitebox_tracer.is_some() {
+                self.maybe_finalize_whitebox_step(tok)?;
+            }
+            return Ok(tok);
         }
         let off = self.last_m.saturating_sub(1) * self.cfg.vocab_size;
         let logits = unsafe { self.d_logits.as_ptr().add(off) };
         self.queue_one(logits, sampling, rng, history, allowed_mask)?;
         self.stream.sync()?;
-        self.sample_id()
+        let tok = self.sample_id()?;
+        if self.whitebox_tracer.is_some() {
+            self.maybe_finalize_whitebox_step(tok)?;
+        }
+        Ok(tok)
     }
 
     fn sample_logits_row_gpu(
@@ -7702,6 +7731,63 @@ impl Qwen4GpuRunner {
         &mut self, tokens: &[u32], task: &str, steer: bool, cv: &[f32; 16],
         lora: &[f32; 4], read: bool, cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<f32>> {
+        if self.whitebox_tracer.is_some()
+            && tokens.len() > 1
+            && !self
+                .arch7
+                .seka
+                .as_ref()
+                .is_some_and(|s| self.seq_pos + tokens.len() - 1 < s.prefix_tokens)
+        {
+            self.check_not_poisoned()?;
+            if self.seq_pos.checked_add(tokens.len()).is_none_or(|end| end > self.capacity()) {
+                bail!("context length exceeded in prefill_tokens");
+            }
+            if tokens.iter().any(|&t| t as usize >= self.cfg.vocab_size) {
+                bail!("token outside embedding vocabulary");
+            }
+            let split = tokens.len() - 1;
+            let mut workspace = std::mem::take(&mut self.prefill_workspace);
+            let previous = self.active_hot_bytes;
+            let prefix_res = self.prefill_with_workspace(
+                &mut workspace,
+                &tokens[..split],
+                task,
+                steer,
+                cv,
+                lora,
+                false,
+                None,
+                cancel,
+            );
+            if self.has_game_offload() && split > 3 {
+                drop(workspace);
+                self.return_game_pages(previous).inspect_err(|e| {
+                    self.poisoned = Some(format!("game expert restore failed: {e:#}"));
+                })?;
+            } else if prefix_res.is_ok() {
+                self.prefill_workspace = workspace;
+            }
+            prefix_res?;
+            if cancel() {
+                return Ok(Vec::new());
+            }
+            self.forward_in_flight(
+                &tokens[split..],
+                task,
+                steer,
+                cv,
+                lora,
+                None,
+                true,
+                |_| Ok(()),
+            )?;
+            return if read {
+                self.read_last_logits()
+            } else {
+                Ok(Vec::new())
+            };
+        }
         let mut workspace = std::mem::take(&mut self.prefill_workspace);
         let previous = self.active_hot_bytes;
         let result = self.prefill_with_workspace(
@@ -9216,7 +9302,11 @@ impl Qwen4GpuRunner {
             r.queue_distribution(r.d_logits.as_ptr(), 0, sampling, 0.0, history, None, Some(&allowed))?;
             r.queue_read_ids(1)
         })?;
-        self.sample_id()
+        let tok = self.sample_id()?;
+        if self.whitebox_tracer.is_some() {
+            self.maybe_finalize_whitebox_step(tok)?;
+        }
+        Ok(tok)
     }
 
     /// Run CPU mask construction while the graph executes. No outstanding
@@ -9274,9 +9364,24 @@ impl Qwen4GpuRunner {
         }
         self.upload_step(sp)?;
 
+        // Opt-in white-box internal-state trace runs eager per-layer capture (0 overhead when None).
+        if self.whitebox_tracer.is_some() {
+            if self.promoe_offload.is_some() {
+                self.promoe_planner.clear_banks();
+            }
+            let run = self
+                .run_trunk_forward_traced(m as i32, project_logits)
+                .and_then(|_| self.enqueue_gdn_drift_host_copy(m))
+                .and_then(|_| after_launch(self));
+            let completed = self.stream.sync();
+            if let Err(err) = run.and(completed) {
+                self.poisoned = Some(format!("traced forward stream failed: {err:#}"));
+                return Err(err);
+            }
+            self.publish_last_gdn_drift();
         // Live ProMoE out-of-order overlap + HOBBIT async PCIe 4.0 DMA path for M=1 when
         // Tier-2 Pinned-RAM offload is active (cannot be captured into a static single-stream graph).
-        if m == 1 && self.has_active_promoe_overlap() {
+        } else if m == 1 && self.has_active_promoe_overlap() {
             let run = self
                 .run_trunk_forward_promoe_m1(project_logits)
                 .and_then(|_| self.enqueue_gdn_drift_host_copy(m))
@@ -10044,7 +10149,12 @@ impl Qwen4GpuRunner {
 
     /// Check whether `blk.40` MTP history is currently complete and aligned for drafting.
     pub fn mtp_can_draft(&self) -> bool {
-        if !self.has_mtp() || self.branching || self.isolated || !self.mtp_history_valid {
+        if self.whitebox_tracer.is_some()
+            || !self.has_mtp()
+            || self.branching
+            || self.isolated
+            || !self.mtp_history_valid
+        {
             return false;
         }
         self.cursor().draft_aligned()
@@ -10715,7 +10825,10 @@ impl Qwen4GpuRunner {
 
     /// Requires an aligned Daily main cursor and two free positions.
     pub fn can_sample_mtp_device(&self, cfg: &crate::sampler::SamplingConfig) -> bool {
-        cfg.supports_device_mtp() && self.can_use_post_row0_snap(2) && self.mtp_can_draft()
+        self.whitebox_tracer.is_none()
+            && cfg.supports_device_mtp()
+            && self.can_use_post_row0_snap(2)
+            && self.mtp_can_draft()
             && self.capacity().saturating_sub(self.seq_pos) >= 2
     }
 
