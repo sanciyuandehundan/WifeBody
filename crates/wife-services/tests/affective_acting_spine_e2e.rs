@@ -1,8 +1,8 @@
 //! End-to-end integration tests for R3 Flaws 1, 2, 3, 6, and 7:
 //! - Flaw 1: Single canonical 16D emotion basis (`CANONICAL_EMOTIONS_16` == `W4CV_ORDER`),
-//!   `RelationshipState::love_substrate` -> dim 0 (`"love"`), STOP-lock zeroing dim 6 (`aroused`)
-//!   AND dim 0 (`love`), ThirdPersonPrivacy clamping dim 6 (`aroused`=0), dim 3 (`shy`>=0.75),
-//!   dim 9 (`anxious`>=0.55), and `HerMood` slot indexing via canonical 16D order.
+//!   `RelationshipState::love_substrate` -> dim 0 (`"love"`), ThirdPersonPrivacy clamping dim 6
+//!   (`aroused`=0), dim 3 (`shy`>=0.75), dim 9 (`anxious`>=0.55), and `HerMood` slot indexing via
+//!   canonical 16D order.
 //! - Flaw 2: `AffectiveKernel` as sole L1-capped steering writer to GPU `EmotionStateLink`
 //!   with zero dual-writer clobbering across turn start and 20Hz cerebellum updates.
 //! - Flaw 3: Strongly-typed acting pipeline for `SyncQuery` (`run_sync_query_round`) and
@@ -401,22 +401,7 @@ fn flaw1_and_2_canonical_16d_basis_love_substrate_clamps_and_single_writer_l1_ca
         other => panic!("expected HerMood slot, got {other:?}"),
     }
 
-    // 2. STOP lock clamps BOTH dim 6 (aroused) AND dim 0 (love) to 0.0 while preserving happy (dim 2).
-    affective.set_stop_lock(true, t0 + 2.0);
-    assert_eq!(brain.read_dim(DIM_AROUSED), 0.0);
-    assert_eq!(brain.read_dim(DIM_LOVE), 0.0);
-    assert!(brain.read_dim(2) > 0.5, "non-clamped happy dim 2 must stay active");
-
-    // 20Hz cerebellum delta cannot clobber STOP lock on dim 0 or dim 6.
-    let mut fast = [0.0f32; NUM_AFFECTIVE_DIMS];
-    fast[DIM_LOVE] = 0.99;
-    fast[DIM_AROUSED] = 0.99;
-    affective.apply_cerebellum_fast(&fast, t0 + 2.05);
-    assert_eq!(brain.read_dim(DIM_LOVE), 0.0);
-    assert_eq!(brain.read_dim(DIM_AROUSED), 0.0);
-
-    // Release STOP lock, then engage ThirdPersonPrivacy: dim 6=0, dim 3>=0.75, dim 9>=0.55.
-    affective.set_stop_lock(false, t0 + 3.0);
+    // 2. Engage ThirdPersonPrivacy: dim 6=0, dim 3>=0.75, dim 9>=0.55.
     affective.engage_third_person_privacy(120.0, t0 + 4.0);
     assert_eq!(brain.read_dim(DIM_AROUSED), 0.0);
     assert!(affective.snapshot()[DIM_SHY] >= 0.75);

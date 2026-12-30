@@ -1702,7 +1702,6 @@ fn sealed_write_boundary_and_one_way_input_pipeline_end_to_end() {
         "action_need": "none",
         "feeling_impact": "praise"
     }));
-    assert!(!signals.stop_requested);
     assert_eq!(signals.sync_tool_intent, Some(SyncToolIntent::Calculate));
     assert_eq!(signals.immediate_emotion.as_deref(), Some("praise"));
 

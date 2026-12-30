@@ -25,7 +25,6 @@ use crate::mind_loop::affective_kernel::AffectiveKernel;
 use crate::mind_loop::proactive_arbiter::ProactiveArbiter;
 use crate::models::turn_livekit::LiveKitTurnOrt;
 use crate::outputs::tools::registry::ToolRegistry;
-use crate::outputs::voice::companionship_beds::ClingingBreathPlayer;
 use crate::outputs::voice::spatial_presence::BodyPlanInput;
 use crate::outputs::voice::voice_out::{PlaybackSettlement, TranslationCommit};
 use crate::senses::cerebellum::MindPhase;
@@ -35,7 +34,7 @@ use crate::senses::world_state::{Activation, HerBodyStateInput, LiveWorld};
 
 use super::post_turn::{
     schedule_epoch_compaction_with, submit_post_turn_job, EpochCompactionJob, PostTurnExecutor,
-    PostTurnJob, PostTurnPayload, PrecomputedListenResult,
+    PostTurnJob, PostTurnPayload,
 };
 use super::speculative::InterruptedThoughtContext;
 use super::turn_prepare::PreparedTurn;
@@ -127,7 +126,6 @@ pub(super) struct PendingDeliveryCommit {
     pub(super) post_turn: PostTurnExecutor,
     pub(super) tool_registry: Arc<ToolRegistry>,
     pub(super) output_bus: OutputBus,
-    pub(super) clinging_breath: Option<Arc<ClingingBreathPlayer>>,
     pub(super) his_lang: Lang,
     pub(super) turn_id: i64,
     pub(super) user_event_id: Option<i64>,
@@ -143,7 +141,6 @@ pub(super) struct PendingDeliveryCommit {
     pub(super) approx_total_tokens: usize,
     pub(super) is_proactive: bool,
     pub(super) is_addon_interaction: bool,
-    pub(super) precomputed_listen: Mutex<Option<PrecomputedListenResult>>,
     pub(super) first_event_id: Option<i64>,
     pub(super) now: f64,
     pub(super) progress: Mutex<DeliveryCommitState>,
@@ -405,7 +402,6 @@ impl PendingDeliveryCommit {
                 record_proactive_turn_companion_state(&ProactiveCompanionCommit {
                     mind: &self.mind,
                     world: &self.world,
-                    affective: &self.affective,
                     policy: &self.policy,
                     event_id: self.first_event_id,
                     now: self.now,
@@ -423,8 +419,6 @@ impl PendingDeliveryCommit {
                 tool_registry: Arc::clone(&self.tool_registry),
                 output_bus: self.output_bus.clone(),
                 world: Arc::clone(&self.world),
-                state: Arc::clone(&self.state),
-                clinging_breath: self.clinging_breath.clone(),
                 his_lang: self.his_lang,
                 payload: PostTurnPayload {
                     owner: Arc::clone(&self.owner),
@@ -434,7 +428,6 @@ impl PendingDeliveryCommit {
                     user_text: self.user_text.clone(),
                     her_reply: confirmed.to_string(),
                     is_addon_interaction: self.is_addon_interaction,
-                    precomputed_listen: self.precomputed_listen.lock().take(),
                     now: self.now,
                 },
             });
@@ -547,58 +540,20 @@ impl ContinuousMind {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         };
-        let stop_locked = self.affective.is_stop_locked();
-        let raw_tone = str_field("tone").unwrap_or_default();
-        let tone = if stop_locked && raw_tone == "aroused" {
-            String::new()
-        } else {
-            raw_tone
-        };
-        let raw_mood = str_field("mood").unwrap_or_default();
-        let mood = if stop_locked && raw_mood == "aroused" {
-            String::new()
-        } else {
-            raw_mood
-        };
+        let tone = str_field("tone").unwrap_or_default();
+        let mood = str_field("mood").unwrap_or_default();
         let pace = str_field("pace");
         let whisper_tail = body.get("whisper_tail").and_then(Value::as_bool);
-        let daily_no_body = stop_locked
-            || body_limits.first_meeting
+        let daily_no_body = body_limits.first_meeting
             || (!body_limits.doll_carrier && !body_limits.audio_intimate);
-        let raw_head = str_field("head");
-        let head = if stop_locked
-            && raw_head
-                .as_deref()
-                .is_some_and(|h| crate::outputs::voice::spatial_presence::INTIMATE_HEADS.contains(&h))
-        {
-            Some("beside".to_string())
-        } else {
-            raw_head
-        };
         let plan_in = BodyPlanInput {
-            head,
+            head: str_field("head"),
             lr: str_field("lr"),
             sector: str_field("sector"),
-            hand: if stop_locked {
-                Some("none".to_string())
-            } else {
-                str_field("hand")
-            },
-            hand_act: if stop_locked {
-                Some("none".to_string())
-            } else {
-                str_field("hand_act")
-            },
-            oral: if stop_locked {
-                Some("none".to_string())
-            } else {
-                str_field("oral")
-            },
-            contact: if stop_locked {
-                Some("none".to_string())
-            } else {
-                str_field("contact")
-            },
+            hand: str_field("hand"),
+            hand_act: str_field("hand_act"),
+            oral: str_field("oral"),
+            contact: str_field("contact"),
             tone: (!tone.is_empty()).then(|| tone.clone()),
             pace: pace.clone(),
             whisper_tail,
@@ -607,41 +562,30 @@ impl ContinuousMind {
             heartbeat_intensity: None,
             heartbeat_bpm: None,
             heartbeat_seconds: None,
-            hold: !stop_locked && body.get("hold").and_then(Value::as_bool).unwrap_or(false),
+            hold: body.get("hold").and_then(Value::as_bool).unwrap_or(false),
             adjusted: false,
             daily_no_body,
-            doll_carrier: !stop_locked && body_limits.doll_carrier,
+            doll_carrier: body_limits.doll_carrier,
             user_height_cm: self.user_height_cm(),
             doll_height_cm: self.doll_height_cm(),
             ..BodyPlanInput::default()
         };
         let motion = {
             let mut st = self.state.lock();
-            st.presence.doll_carrier = !stop_locked && body_limits.doll_carrier;
+            st.presence.doll_carrier = body_limits.doll_carrier;
             match st.presence.apply_plan(&plan_in, first_body) {
-                Ok(m) => {
-                    if stop_locked {
-                        st.presence.hand = "none".into();
-                        st.presence.hand_action = "none".into();
-                        st.presence.contact = "none".into();
-                    }
-                    m
-                }
+                Ok(m) => m,
                 Err(err) => {
                     tracing::error!(error = %err, "rejected invalid body plan enum");
                     return;
                 }
             }
         };
-        if stop_locked {
-            self.cancel_pending_body_sfx();
-        }
-        let has_sfx = !stop_locked
-            && (motion.oral != "none"
-                || motion.hand_action != "none"
-                || motion.contact != "none"
-                || motion.head != motion.from
-                || motion.pursue.as_deref() == Some("chase"));
+        let has_sfx = motion.oral != "none"
+            || motion.hand_action != "none"
+            || motion.contact != "none"
+            || motion.head != motion.from
+            || motion.pursue.as_deref() == Some("chase");
         let dispatched_pre_utterance_sfx = if has_sfx {
             if let Some(cb) = self.clinging_breath.as_ref() {
                 let vdir = {
@@ -677,9 +621,8 @@ impl ContinuousMind {
                 obj.insert("sustained_emotions".into(), json!(sustained_emotions));
             }
             // Single owner per foley action: when `ClingingBreathPlayer` already owns pre-utterance
-            // body SFX for this turn (or while STOP-locked), strip one-shot `actions` so
-            // `VoiceRenderer` never replays or leaks intimate foley.
-            if dispatched_pre_utterance_sfx || stop_locked {
+            // body SFX for this turn, strip one-shot `actions` so `VoiceRenderer` never replays them.
+            if dispatched_pre_utterance_sfx {
                 obj.insert("actions".into(), json!([]));
             }
         }
@@ -687,9 +630,8 @@ impl ContinuousMind {
             .get("sleep_mode")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let is_asmr = (!stop_locked && (matches!(motion.voice.as_str(), "whisper" | "aroused")
-            || motion.head == "ear"))
-            || (stop_locked && motion.voice == "whisper")
+        let is_asmr = matches!(motion.voice.as_str(), "whisper" | "aroused")
+            || motion.head == "ear"
             || sleep_mode;
 
         self.voice_out.update_tts_options(turn.id, |opts| {
@@ -698,7 +640,7 @@ impl ContinuousMind {
             opts.asmr_mode = opts.asmr_mode || is_asmr;
             // Keep `opts.emotion` as the sustained turn emotion (`control.tts_emotion`) so
             // `motion["mood"]` + `motion["sustained_emotions"]` drive the 0.75/0.25 blend cleanly.
-            if !stop_locked && motion.voice == "aroused" {
+            if motion.voice == "aroused" {
                 opts.emotion = "aroused".into();
             } else if motion.voice == "whisper" || sleep_mode {
                 opts.emotion = "gentle".into();
@@ -844,7 +786,6 @@ impl ContinuousMind {
             approx_total_tokens,
             is_proactive,
             is_addon_interaction,
-            precomputed_listen,
         } = prep;
 
         // Keep st.active_cancel & st.active_turn_id alive across stream_turn AND follow_beat
@@ -1256,7 +1197,6 @@ impl ContinuousMind {
                 post_turn: self.post_turn.clone(),
                 tool_registry: Arc::clone(&self.tool_registry),
                 output_bus: self.output_bus.clone(),
-                clinging_breath: self.clinging_breath.clone(),
                 his_lang,
                 turn_id: turn.id,
                 user_event_id,
@@ -1272,7 +1212,6 @@ impl ContinuousMind {
                 approx_total_tokens,
                 is_proactive,
                 is_addon_interaction,
-                precomputed_listen: Mutex::new(precomputed_listen),
                 first_event_id: first_eid,
                 now,
                 progress: Mutex::new(DeliveryCommitState {
@@ -1350,7 +1289,6 @@ impl ContinuousMind {
                     record_proactive_turn_companion_state(&ProactiveCompanionCommit {
                         mind: &mind,
                         world: &self.world,
-                        affective: &self.affective,
                         policy: &self.policy,
                         event_id: self_event_id,
                         now,
@@ -1364,7 +1302,6 @@ impl ContinuousMind {
                         user_text: turn.text.clone(),
                         her_reply: delivered_display.clone(),
                         is_addon_interaction,
-                        precomputed_listen,
                         now,
                     });
                 }

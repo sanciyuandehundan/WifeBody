@@ -12,8 +12,8 @@
 //! 1. Slow `Emotions` baseline + `RelationshipState::love_substrate` (dim 0 `"love"`),
 //! 2. Subconscious impulses (`lived_attitudes` habituation / Proust recall / `SensoryIntuition`),
 //! 3. Fast 20Hz `CerebellumRuntime` affective deltas,
-//! enforces hard acute clamps (`ThirdPersonPrivacy` -> `aroused = 0.0`, `shy >= 0.75`,
-//! `anxious >= 0.55`; `StopLock` -> `aroused = 0.0` AND `love = 0.0`) strictly AFTER fusion,
+//! enforces hard acute privacy clamp (`ThirdPersonPrivacy` -> `aroused = 0.0`, `shy >= 0.75`,
+//! `anxious >= 0.55`) strictly AFTER fusion,
 //! and applies per-unit `.w4cv` scaling + `total_l1_cap` before committing to GPU
 //! `EmotionStateLink` via `BrainClient::set_live_emotion(dim, scaled_weight)`.
 
@@ -83,7 +83,6 @@ struct AffectiveState {
     published_scales: [f32; NUM_AFFECTIVE_DIMS],
     has_published: bool,
     third_person_privacy_until: f64,
-    stop_lock_active: bool,
     last_mood_key: Vec<(FeelingId, Degree)>,
 }
 
@@ -98,7 +97,6 @@ impl Default for AffectiveState {
             published_scales: [0.0; NUM_AFFECTIVE_DIMS],
             has_published: false,
             third_person_privacy_until: f64::NEG_INFINITY,
-            stop_lock_active: false,
             last_mood_key: Vec::new(),
         }
     }
@@ -274,20 +272,6 @@ impl AffectiveKernel {
         self.recompute_and_publish(&mut st, at);
     }
 
-    /// Engage or release hard acute STOP-lock safety clamp (`aroused = 0.0` AND `love = 0.0`).
-    /// Immune to 20Hz cerebellum overwrites while active.
-    pub fn set_stop_lock(&self, active: bool, at: f64) {
-        let mut st = self.state.lock();
-        st.stop_lock_active = active;
-        if active {
-            st.baseline[DIM_AROUSED] = 0.0;
-            st.subconscious[DIM_AROUSED] = (0.0, f64::NEG_INFINITY);
-            st.baseline[DIM_LOVE] = 0.0;
-            st.subconscious[DIM_LOVE] = (0.0, f64::NEG_INFINITY);
-        }
-        self.recompute_and_publish(&mut st, at);
-    }
-
     /// Reset all affective state to neutral zero (e.g. on session teardown).
     pub fn reset(&self, at: f64) {
         let mut st = self.state.lock();
@@ -327,11 +311,6 @@ impl AffectiveKernel {
     /// Returns true if acute third-person privacy clamp is currently active at `now`.
     pub fn is_third_person_clamped(&self, now: f64) -> bool {
         now < self.state.lock().third_person_privacy_until
-    }
-
-    /// Returns true if acute STOP-lock clamp is currently active.
-    pub fn is_stop_locked(&self) -> bool {
-        self.state.lock().stop_lock_active
     }
 
     fn compute_scaled_steering(
@@ -388,12 +367,8 @@ impl AffectiveKernel {
             };
         }
 
-        // Hard acute safety & privacy clamps applied strictly AFTER fusion so 20Hz cerebellum
-        // updates can NEVER clobber them 50 ms later.
-        if st.stop_lock_active {
-            fused[DIM_AROUSED] = 0.0;
-            fused[DIM_LOVE] = 0.0;
-        }
+        // Hard acute privacy clamp applied strictly AFTER fusion so 20Hz cerebellum
+        // updates can NEVER clobber it 50 ms later.
         if at < st.third_person_privacy_until {
             fused[DIM_AROUSED] = 0.0;
             fused[DIM_SHY] = fused[DIM_SHY].max(0.75);
@@ -401,10 +376,6 @@ impl AffectiveKernel {
         }
 
         let mut scaled = self.compute_scaled_steering(&fused);
-        if st.stop_lock_active {
-            scaled[DIM_AROUSED] = 0.0;
-            scaled[DIM_LOVE] = 0.0;
-        }
         if at < st.third_person_privacy_until {
             scaled[DIM_AROUSED] = 0.0;
         }
@@ -514,42 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_lock_clamps_both_aroused_dim6_and_love_dim0_while_preserving_other_dims() {
-        let world = Arc::new(LiveWorld::new());
-        let brain = Arc::new(SpyBrain::new());
-        let kernel =
-            AffectiveKernel::new(Arc::clone(&world), Arc::clone(&brain) as Arc<dyn BrainClient>);
-
-        kernel.sync_baseline_emotions(
-            &[
-                ("love".into(), 0.85),
-                ("aroused".into(), 0.90),
-                ("worried".into(), 0.60),
-            ],
-            100.0,
-        );
-        assert!(brain.read_raw_dim(DIM_LOVE) > 1.0);
-        assert!(brain.read_raw_dim(DIM_AROUSED) > 1.0);
-        assert!(brain.read_emotion("worried") > 0.5);
-
-        kernel.set_stop_lock(true, 101.0);
-        assert_eq!(brain.read_raw_dim(DIM_LOVE), 0.0, "STOP lock must zero dim 0 love");
-        assert_eq!(brain.read_raw_dim(DIM_AROUSED), 0.0, "STOP lock must zero dim 6 aroused");
-        assert!(
-            brain.read_emotion("worried") > 0.5,
-            "STOP lock must preserve non-clamped dims"
-        );
-
-        let mut fast = [0.0f32; NUM_AFFECTIVE_DIMS];
-        fast[DIM_LOVE] = 0.99;
-        fast[DIM_AROUSED] = 0.99;
-        kernel.apply_cerebellum_fast(&fast, 101.05);
-        assert_eq!(brain.read_raw_dim(DIM_LOVE), 0.0);
-        assert_eq!(brain.read_raw_dim(DIM_AROUSED), 0.0);
-    }
-
-    #[test]
-    fn cerebellum_20hz_delta_can_never_clobber_third_person_privacy_or_stop_lock_clamps() {
+    fn cerebellum_20hz_delta_can_never_clobber_third_person_privacy_clamp() {
         let world = Arc::new(LiveWorld::new());
         let brain = Arc::new(SpyBrain::new());
         let kernel =
@@ -574,21 +510,6 @@ mod tests {
             brain.read_raw_dim(DIM_AROUSED),
             0.0,
             "20Hz cerebellum MUST NEVER clobber ThirdPersonPrivacy aroused=0.0 clamp"
-        );
-
-        // 3. Even after privacy window expires, StopLock keeps aroused and love hard-clamped at 0.0!
-        kernel.set_stop_lock(true, 300.0);
-        fast[DIM_LOVE] = 0.95;
-        kernel.apply_cerebellum_fast(&fast, 300.05);
-        assert_eq!(
-            brain.read_raw_dim(DIM_AROUSED),
-            0.0,
-            "20Hz cerebellum MUST NEVER clobber StopLock aroused=0.0 clamp"
-        );
-        assert_eq!(
-            brain.read_raw_dim(DIM_LOVE),
-            0.0,
-            "20Hz cerebellum MUST NEVER clobber StopLock love=0.0 clamp"
         );
     }
 

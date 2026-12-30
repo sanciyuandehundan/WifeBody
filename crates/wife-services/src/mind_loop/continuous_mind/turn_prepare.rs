@@ -19,7 +19,6 @@ use wife_mind::cognition::input_assembler::{InputAssembleRequest, InputAssembler
 use wife_mind::context_epoch::ContextEpochState;
 use wife_mind::core_types::spec::MindSpec;
 use wife_mind::daily_slices;
-use wife_mind::listening;
 use wife_mind::lived_attitudes::render_active_attitudes_for_locale;
 use wife_mind::memory::{
     MemoryQueryChannels, RecallRequest, SpeculativeHotRecallRequest, SpeculativeHotRecallResult,
@@ -39,12 +38,10 @@ use crate::outputs::OutputEvent;
 use crate::senses::spatiotemporal::SenseDomain;
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld};
 
-use super::post_turn::PrecomputedListenResult;
 use super::speculative::SpeculativeConsumeInput;
 use super::{
-    engage_stop_lock_inner, format_time_anchor, local_day_key_for, local_hour_for, unix_now,
-    ContinuousMind, InputKind, ProactiveTurnRequest, StopLockTargets, TurnOutcome,
-    UserInputOptions,
+    format_time_anchor, local_day_key_for, local_hour_for, unix_now, ContinuousMind, InputKind,
+    ProactiveTurnRequest, TurnOutcome, UserInputOptions,
 };
 
 pub(super) struct AssembleTurnInput<'a> {
@@ -88,7 +85,6 @@ pub(super) struct PreparedTurn {
     pub(super) approx_total_tokens: usize,
     pub(super) is_proactive: bool,
     pub(super) is_addon_interaction: bool,
-    pub(super) precomputed_listen: Option<PrecomputedListenResult>,
 }
 
 pub(super) enum PrepareUserResult {
@@ -298,7 +294,6 @@ impl ContinuousMind {
                     .world
                     .get_sense_value(SenseSlotId::PhoneNight, now)
                     .is_some());
-        let stop_locked = self.affective.is_stop_locked();
         let rel = RelationshipState::load(&mind.db);
         let stage = rel.effective_stage(policy.relationship_stage_override);
         let tz_offset = mind.tz.local_minus_utc();
@@ -316,9 +311,8 @@ impl ContinuousMind {
             .world
             .get_sense_payload(SenseSlotId::IntimatePhase, now)
             .is_some();
-        let doll_carrier_connected = !stop_locked && policy.doll_carrier;
-        let audio_intimate_active = !stop_locked
-            && !doll_carrier_connected
+        let doll_carrier_connected = policy.doll_carrier;
+        let audio_intimate_active = !doll_carrier_connected
             && (intimate_phase_active || aroused >= 0.35 || stage >= 2);
         let game_addon_active = self
             .world
@@ -808,95 +802,6 @@ impl ContinuousMind {
         })
     }
 
-    fn should_run_pre_reply_listen(&self, mind: &Mind, now: f64) -> bool {
-        if self.affective.is_stop_locked() {
-            return true;
-        }
-        if self
-            .world
-            .get_sense_value(SenseSlotId::IntimatePhase, now)
-            .is_some()
-        {
-            return true;
-        }
-        let eff = self.policy.snapshot();
-        if eff.preferences.doll_carrier {
-            return true;
-        }
-        let live_aroused = f64::from(
-            self.affective.snapshot()[crate::mind_loop::affective_kernel::DIM_AROUSED],
-        );
-        if live_aroused >= 0.35 {
-            return true;
-        }
-        let stage = RelationshipState::load(&mind.db)
-            .effective_stage(eff.preferences.relationship_stage_override);
-        let mind_aroused = mind
-            .emotions
-            .values_for_stage_with_tz(stage, Some(now), mind.tz.local_minus_utc())
-            .get(wife_mind::emotion_constants::FeelingId::Aroused.as_str())
-            .copied()
-            .unwrap_or(0.0);
-        mind_aroused >= 0.35
-    }
-
-    fn run_pre_reply_online_listen(
-        &self,
-        owner: &Arc<Activation>,
-        mind: &Mind,
-        turn: &Turn,
-        now: f64,
-    ) -> Option<PrecomputedListenResult> {
-        let his_lang = self.his_lang();
-        let locale_ctx = LocaleContext::new(his_lang);
-        let rendered = listening::render(&src, "");
-        let listen_msgs =
-            listening::feedback_messages_with_locale(&locale_ctx, his_lang, rendered, true);
-        let listen_req = AuxRequest {
-            messages: listen_msgs,
-            schema: Some(listening::schema()),
-            max_tokens: wife_mind::brain::production_max_tokens("listen"),
-            think: false,
-            think_budget: None,
-            sampling: SamplingParams::for_task("listen"),
-            adapter: "listen".into(),
-            control_vectors: Vec::new(),
-            task_id: "listen".into(),
-            images: Vec::new(),
-        };
-        let raw = self.brain.adapter_call(&listen_req, &turn.cancel).ok()?;
-        let _commit = owner.commit().ok()?;
-        let obj = listening::parse(&raw)
-            .or_else(|| listening::read_signals(&raw))
-            .or_else(|| wife_mind::protocol::task_object(&raw))?;
-        let online = listening::extract_online_turn_signals(&obj);
-        let intimate_fb = obj
-            .get("intimate_feedback")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let feeling_impact = obj
-            .get("feeling_impact")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if online.stop_requested {
-            engage_stop_lock_inner(
-                &StopLockTargets {
-                    state: &self.state,
-                    world: &self.world,
-                    affective: &self.affective,
-                    clinging_breath: self.clinging_breath.as_deref(),
-                    db: &mind.db,
-                },
-                now,
-            );
-        } else if self.affective.is_stop_locked()
-            && (intimate_fb == "mutual" || feeling_impact == "intimate")
-        {
-            self.affective.set_stop_lock(false, now);
-        }
-        Some(PrecomputedListenResult { parsed: obj })
-    }
-
     pub(super) fn prepare_user_turn(
         &self,
         req: PrepareUserTurnRequest<'_>,
@@ -965,21 +870,6 @@ impl ContinuousMind {
             (Some(eid), created)
         };
         turn.event_id = event_id;
-
-        // Synchronous Turn-N pre-reply online `listen` when intimacy or STOP-lock is active
-        // (0 cost on normal non-intimate chat!). Engages/releases STOP lock atomically BEFORE
-        // companion-state recording, capability derivation, steering sync, and prompt assembly.
-        let stop_locked_before = self.affective.is_stop_locked();
-        let precomputed_listen = if !is_addon_interaction
-            && !text.trim().is_empty()
-            && !turn.cancel.load(Ordering::Acquire)
-            && self.should_run_pre_reply_listen(&mind, now)
-        {
-            self.run_pre_reply_online_listen(owner, &mind, &turn, now)
-        } else {
-            None
-        };
-        let stop_lock_toggled = stop_locked_before != self.affective.is_stop_locked();
 
         if created && !is_addon_interaction {
             if let Some(eid) = event_id {
@@ -1053,8 +943,7 @@ impl ContinuousMind {
             && images.is_empty()
             && visual.seen.is_empty()
             && !visual.requested
-            && !sync_query_populated
-            && !stop_lock_toggled;
+            && !sync_query_populated;
         let speculative_hit = if can_reuse_speculative {
             self.try_consume_speculative_prefill(
                 SpeculativeConsumeInput {
@@ -1148,7 +1037,6 @@ impl ContinuousMind {
             approx_total_tokens: assembled.approx_total_tokens,
             is_proactive: false,
             is_addon_interaction,
-            precomputed_listen,
         }))
     }
 
@@ -1249,7 +1137,6 @@ impl ContinuousMind {
             approx_total_tokens: assembled.approx_total_tokens,
             is_proactive: true,
             is_addon_interaction: false,
-            precomputed_listen: None,
         })
     }
 }

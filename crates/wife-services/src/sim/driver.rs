@@ -145,7 +145,6 @@ pub struct SenseSimDriver {
     next_turn_id: AtomicI64,
     last_turn_full_spoken: Option<(i64, String)>,
     last_turn_beat_mode: BeatMode,
-    stop_lock_active: bool,
     last_cerebellum_action: String,
     brain_kernel: Option<Arc<dyn NativeKernel>>,
     brain_client: Option<Arc<dyn BrainClient>>,
@@ -291,7 +290,6 @@ impl SenseSimDriver {
             next_turn_id: AtomicI64::new(1),
             last_turn_full_spoken: None,
             last_turn_beat_mode: BeatMode::Single,
-            stop_lock_active: false,
             last_cerebellum_action: "continue".to_string(),
             brain_kernel,
             brain_client,
@@ -495,7 +493,6 @@ impl SenseSimDriver {
         self.world.spatiotemporal().reset_observations_and_cooldowns();
         self.last_sense_revisions.clear();
         self.last_turn_full_spoken = None;
-        self.stop_lock_active = false;
 
         let tier = match self.options.mode {
             SimMode::Daily => ContextTier::Daily131K,
@@ -1327,7 +1324,6 @@ impl SenseSimDriver {
                         error: None,
                     },
                     subtitle: None,
-                    stop_lock_active: self.stop_lock_active,
                     timing_ms: SimTimingMs::default(),
                 }),
                 state: Some(self.build_state_snapshot(Some(json!({
@@ -1444,14 +1440,6 @@ impl SenseSimDriver {
                     _ => spoken.clone(),
                 };
                 let body_val = dec.thought.get("body").cloned();
-                if body_val
-                    .as_ref()
-                    .and_then(|b| b.get("stop"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                {
-                    self.stop_lock_active = true;
-                }
                 let val = json!({
                     "inner_thought": dec.thought.get("inner_thought").cloned().unwrap_or(Value::Null),
                     "interpretation": dec.thought.get("interpretation").cloned().unwrap_or(Value::Null),
@@ -1549,7 +1537,6 @@ impl SenseSimDriver {
                 decoded: decoded_json,
                 validation,
                 subtitle: None,
-                stop_lock_active: self.stop_lock_active,
                 timing_ms: SimTimingMs {
                     prefill: ttft_ms.unwrap_or(0.0),
                     ttft: ttft_ms.unwrap_or(0.0),
@@ -1951,7 +1938,6 @@ impl SenseSimDriver {
                         error: None,
                     },
                     subtitle: None,
-                    stop_lock_active: self.stop_lock_active,
                     timing_ms: SimTimingMs::default(),
                 }),
                 state: Some(self.build_state_snapshot(Some(json!({
@@ -2036,7 +2022,6 @@ impl SenseSimDriver {
                     error: validation_err,
                 },
                 subtitle,
-                stop_lock_active: self.stop_lock_active,
                 timing_ms: SimTimingMs {
                     prefill: 0.0,
                     ttft: elapsed_ms,
@@ -2092,7 +2077,6 @@ impl SenseSimDriver {
             "slots": slot_states,
             "epoch_turns": self.epoch.turns.len(),
             "memories_count": self.mind.db.events(None, 0, 0.0, 200, None).len(),
-            "stop_lock_active": self.stop_lock_active,
         });
 
         Ok(SimResponse {
@@ -2152,7 +2136,6 @@ impl SenseSimDriver {
                 decoded,
                 validation,
                 subtitle: None,
-                stop_lock_active: self.stop_lock_active,
                 timing_ms: SimTimingMs::default(),
             }),
             state: Some(self.build_state_snapshot(None)),

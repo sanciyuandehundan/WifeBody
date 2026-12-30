@@ -428,7 +428,6 @@ pub struct SimBrainOutcome {
     pub decoded: Option<Value>,
     pub validation: SimValidationOutcome,
     pub subtitle: Option<String>,
-    pub stop_lock_active: bool,
     pub timing_ms: SimTimingMs,
 }
 

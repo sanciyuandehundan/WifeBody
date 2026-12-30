@@ -39,10 +39,9 @@ pub enum AsyncErrandIntent {
 }
 
 /// Lightweight online turn signals parsed from Listen output:
-/// `STOP` / correction / immediate emotion / `sync_tool_intent` / `async_errand_intent`.
+/// correction / immediate emotion / `sync_tool_intent` / `async_errand_intent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnlineTurnSignals {
-    pub stop_requested: bool,
     pub correction: Option<Correction>,
     pub immediate_emotion: Option<String>,
     pub sync_tool_intent: Option<SyncToolIntent>,
@@ -65,11 +64,6 @@ pub fn extract_online_turn_signals(got: &Value) -> OnlineTurnSignals {
             _ => None,
         },
     };
-    let intimate_fb = got["intimate_feedback"].as_str().unwrap_or("");
-    let stop_requested = intimate_fb == "leave"
-        || turn_signals.quiet
-        || turn_signals.left
-        || turn_signals.intervention == Some(false);
 
     let correction = if got["dispute"] == true {
         match got.get("misheard_id").and_then(Value::as_str) {
@@ -112,7 +106,6 @@ pub fn extract_online_turn_signals(got: &Value) -> OnlineTurnSignals {
     };
 
     OnlineTurnSignals {
-        stop_requested,
         correction,
         immediate_emotion,
         sync_tool_intent,
