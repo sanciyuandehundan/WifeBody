@@ -2,7 +2,6 @@ pub mod acting;
 pub mod brain;
 pub mod consolidation;
 pub mod early;
-pub mod going_on;
 pub mod input_assembler;
 pub mod life;
 pub mod listening;

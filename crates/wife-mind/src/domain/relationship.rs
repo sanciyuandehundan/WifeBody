@@ -38,18 +38,6 @@ pub enum SharedPhase {
     Aftercare,
 }
 
-impl SharedPhase {
-    pub fn cue(self) -> String {
-        let key = match self {
-            Self::Approach => wife_i18n::PromptKey::RelationshipSharedApproach,
-            Self::Mutual => wife_i18n::PromptKey::RelationshipSharedMutual,
-            Self::Slower => wife_i18n::PromptKey::RelationshipSharedSlower,
-            Self::Aftercare => wife_i18n::PromptKey::RelationshipSharedAftercare,
-        };
-        wife_i18n::global().her().text(key).into_string()
-    }
-}
-
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct SharedMoment {
     pub phase: SharedPhase,
@@ -256,71 +244,8 @@ impl RelationshipState {
         sex_override.unwrap_or(self.sex_count)
     }
 
-    /// L0-L3 sexual-experience status line: preserves all calibration keywords while reading naturally in intimate contexts.
-    pub fn render_sexual_experience_line(&self, sex_override: Option<u32>) -> String {
-        let key = match self.effective_sex_count(sex_override) {
-            0 => wife_i18n::PromptKey::RelationshipExpL0,
-            1..=2 => wife_i18n::PromptKey::RelationshipExpL1,
-            3..=5 => wife_i18n::PromptKey::RelationshipExpL2,
-            _ => wife_i18n::PromptKey::RelationshipExpL3,
-        };
-        wife_i18n::global().her().text(key).into_string()
-    }
-
     pub fn effective_stage(&self, stage_override: Option<u8>) -> u8 {
         stage_override.map(|s| s.min(4)).unwrap_or(self.stage.min(4))
-    }
-
-    pub fn render_stage_line(&self) -> String {
-        self.render_stage_line_with_override(None)
-    }
-
-    pub fn render_stage_line_with_override(&self, stage_override: Option<u8>) -> String {
-        let stage = self.effective_stage(stage_override);
-        let tier = match stage_override {
-            Some(0) => 0,
-            Some(1) => self.intimacy_tier.min(1),
-            _ => self.intimacy_tier.min(3),
-        };
-        let key = match (stage, tier) {
-            (0, 0) => wife_i18n::PromptKey::RelationshipStage00,
-            (0, _) => wife_i18n::PromptKey::RelationshipStage0Hi,
-            (1, 0) => wife_i18n::PromptKey::RelationshipStage10,
-            (1, 1) => wife_i18n::PromptKey::RelationshipStage11,
-            (1, _) => wife_i18n::PromptKey::RelationshipStage1Hi,
-            (2, 0) => wife_i18n::PromptKey::RelationshipStage20,
-            (2, 1) => wife_i18n::PromptKey::RelationshipStage21,
-            (2, _) => wife_i18n::PromptKey::RelationshipStage2Hi,
-            (3, 0 | 1) => wife_i18n::PromptKey::RelationshipStage301,
-            (3, 2) => wife_i18n::PromptKey::RelationshipStage32,
-            (3, _) => wife_i18n::PromptKey::RelationshipStage3Hi,
-            (_, 0 | 1) => wife_i18n::PromptKey::RelationshipStage401,
-            (_, 2) => wife_i18n::PromptKey::RelationshipStage42,
-            (_, _) => wife_i18n::PromptKey::RelationshipStage4Hi,
-        };
-        wife_i18n::global().her().text(key).into_string()
-    }
-
-    pub fn render_climate_line(&self, now: f64) -> String {
-        if self.warm_since.is_some_and(|since| (0.0..CLIMATE_TTL_SECS).contains(&(now - since))) {
-            wife_i18n::global()
-                .her()
-                .text(wife_i18n::PromptKey::RelationshipClimateWarm)
-                .into_string()
-        } else {
-            String::new()
-        }
-    }
-
-    pub fn shared_context(&self, now: f64, phase: Option<SharedPhase>, stage: u8) -> String {
-        if stage == 0 {
-            return String::new();
-        }
-        let mut note = self.render_climate_line(now);
-        if let Some(phase) = phase {
-            note.push_str(&phase.cue());
-        }
-        note
     }
 
     /// Picks the character card's explicit `initial_address` / `intimate_address` directly from relationship stage (no hardcoded blocklist).
@@ -446,33 +371,6 @@ mod tests {
     }
 
     #[test]
-    fn test_natural_language_has_no_numbers_codes_or_game_terms() {
-        let fx = rel_fx();
-        let mut forbidden: Vec<&str> = vec!["S0", "S1", "S2", "S3", "S4", "B0", "B1", "B2", "B3", "Lv"];
-        for term in fx["forbidden_terms"].as_array().unwrap() {
-            forbidden.push(term.as_str().unwrap());
-        }
-        for stage in 0..=4 {
-            for tier in 0..=3 {
-                let st = RelationshipState {
-                    stage,
-                    intimacy_tier: tier,
-                    ..Default::default()
-                };
-                let line = st.render_stage_line();
-                assert!(!line.is_empty());
-                assert!(
-                    !line.chars().any(|c| c.is_ascii_digit() || c.is_ascii_alphabetic()),
-                    "stage line must not contain ASCII letters/digits: {line}"
-                );
-                for word in &forbidden {
-                    assert!(!line.contains(word), "forbidden word {word} in {line}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn only_following_a_mutual_interaction_can_finish_an_encounter() {
         let db = Database::open(":memory:").unwrap();
         let t = 1_770_000_000.;
@@ -508,67 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn test_negative_climate_abolished_and_positive_climate_preserved() {
-        let mut st = RelationshipState::default();
-        let t0 = 1_770_000_000.0;
-
-        // Tense / sad turns never create negative cold-war climates
-        let mut angry_emo = HashMap::new();
-        angry_emo.insert("aggrieved".into(), 0.70);
-        let _ = st.update_turn(&angry_emo, 0.0, t0, TZ);
-        assert!(st.warm_since.is_none());
-        assert_eq!(st.render_climate_line(t0 + 60.0), "");
-
-        let mut sad_emo = HashMap::new();
-        sad_emo.insert("sad".into(), 0.70);
-        let _ = st.update_turn(&sad_emo, 0.0, t0 + 120.0, TZ);
-        assert!(st.warm_since.is_none());
-        assert_eq!(st.render_climate_line(t0 + 180.0), "");
-
-        // Positive warm climate still works and decays after CLIMATE_TTL_SECS
-        let mut sweet_emo = HashMap::new();
-        sweet_emo.insert("happy".into(), 0.70);
-        sweet_emo.insert("shy".into(), 0.50);
-        let _ = st.update_turn(&sweet_emo, 0.0, t0 + 7200.0, TZ);
-        let her = wife_i18n::global().her();
-        assert_eq!(
-            st.render_climate_line(t0 + 7260.0),
-            her.text(wife_i18n::PromptKey::RelationshipClimateWarm).as_str()
-        );
-        assert_eq!(st.render_climate_line(t0 + 7200.0 + 37.0 * 3600.0), "");
-    }
-
-    #[test]
-    fn test_s4_romantic_spark_lines_exact_contract() {
-        let s4_0 = RelationshipState { stage: 4, intimacy_tier: 0, ..Default::default() };
-        let s4_1 = RelationshipState { stage: 4, intimacy_tier: 1, ..Default::default() };
-        let s4_2 = RelationshipState { stage: 4, intimacy_tier: 2, ..Default::default() };
-        let s4_3 = RelationshipState { stage: 4, intimacy_tier: 3, ..Default::default() };
-
-        let her = wife_i18n::global().her();
-        assert_eq!(s4_0.render_stage_line(), her.text(wife_i18n::PromptKey::RelationshipStage401).as_str());
-        assert_eq!(s4_1.render_stage_line(), s4_0.render_stage_line());
-        assert_eq!(s4_2.render_stage_line(), her.text(wife_i18n::PromptKey::RelationshipStage42).as_str());
-        assert_eq!(s4_3.render_stage_line(), her.text(wife_i18n::PromptKey::RelationshipStage4Hi).as_str());
-        assert_ne!(s4_0.render_stage_line(), s4_2.render_stage_line());
-        assert_ne!(s4_2.render_stage_line(), s4_3.render_stage_line());
-    }
-
-    #[test]
-    fn test_s0_warmed_lines() {
-        let her = wife_i18n::global().her();
-        let s0_0 = RelationshipState::default();
-        assert_eq!(s0_0.render_stage_line(), her.text(wife_i18n::PromptKey::RelationshipStage00).as_str());
-        let s0_1 = RelationshipState {
-            stage: 0,
-            intimacy_tier: 1,
-            ..Default::default()
-        };
-        assert_eq!(s0_1.render_stage_line(), her.text(wife_i18n::PromptKey::RelationshipStage0Hi).as_str());
-        assert_ne!(s0_0.render_stage_line(), s0_1.render_stage_line());
-    }
-
-    #[test]
     fn test_active_days_monotonic_under_clock_skew() {
         let mut st = RelationshipState::default();
         let empty = HashMap::new();
@@ -589,30 +426,6 @@ mod tests {
         let _ = st.update_turn(&empty, 0.0, day3, TZ);
         assert_eq!(st.active_days, 2);
         assert!(st.last_active_day > d2_key);
-    }
-
-    #[test]
-    fn test_sexual_experience_l0_l3_keywords_preserved() {
-        let st = RelationshipState::default();
-        let l0 = st.render_sexual_experience_line(Some(0));
-        let l1 = st.render_sexual_experience_line(Some(1));
-        let l2 = st.render_sexual_experience_line(Some(4));
-        let l3 = st.render_sexual_experience_line(Some(8));
-        let her = wife_i18n::global().her();
-        let fx = rel_fx();
-        assert_eq!(l0, her.text(wife_i18n::PromptKey::RelationshipExpL0).as_str());
-        assert_eq!(l1, her.text(wife_i18n::PromptKey::RelationshipExpL1).as_str());
-        assert_eq!(l2, her.text(wife_i18n::PromptKey::RelationshipExpL2).as_str());
-        assert_eq!(l3, her.text(wife_i18n::PromptKey::RelationshipExpL3).as_str());
-        assert_ne!(l0, l1);
-        assert_ne!(l1, l2);
-        assert_ne!(l2, l3);
-        let leaked_virgin = fx["leaked_virgin_label"].as_str().unwrap();
-        let leaked_exp = fx["leaked_exp_label"].as_str().unwrap();
-        for line in [&l0, &l1, &l2, &l3] {
-            assert!(!line.contains(leaked_virgin), "form label leaked: {line}");
-            assert!(!line.contains(leaked_exp), "meta label leaked: {line}");
-        }
     }
 
     #[test]

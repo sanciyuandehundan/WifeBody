@@ -81,27 +81,6 @@ impl Default for SamplingParams {
     }
 }
 
-/// Record authorization while structured data is still partitioned. If character switches or permission is revoked while queued, the stale request is invalidated.
-#[derive(Debug, Clone)]
-pub struct CloudScope {
-    owner: std::sync::Weak<Database>,
-    gates: Value,
-}
-
-impl CloudScope {
-    pub fn selected(db: &Arc<Database>, gates: &Value) -> Self {
-        Self { owner: Arc::downgrade(db), gates: gates.clone() }
-    }
-
-    pub fn is_current(&self, db: &Arc<Database>, gates: &Value) -> bool {
-        self.owner.ptr_eq(&Arc::downgrade(db)) && &self.gates == gates
-    }
-
-    pub fn gates(&self) -> &Value {
-        &self.gates
-    }
-}
-
 /// Zero-copy reference to an in-memory `RgbFrame`, passed directly into the native 27-layer ViT and M-RoPE.
 #[derive(Debug, Clone)]
 pub struct BrainImageRef {
@@ -118,8 +97,6 @@ impl BrainImageRef {
 
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
-    /// Attached only to requests constructed from a filtered snapshot or an independent minimal input.
-    pub cloud_scope: Option<CloudScope>,
     pub messages: Vec<(String, String)>,
     pub schema: Option<Value>,
     pub max_tokens: usize,
@@ -287,13 +264,6 @@ pub trait BrainClient: Send + Sync {
     fn subtitle_call(&self, req: &TurnRequest, cancel: &AtomicBool) -> Result<String, String> {
         self.base_call(req, cancel)
     }
-}
-
-pub trait ReplySink: Send + Sync {
-    fn begin(&self, turn: &Turn, control: &Control) -> bool;
-    fn text(&self, turn: &Turn, piece: &str);
-    fn end(&self, turn: &Turn);
-    fn abort(&self, turn: &Turn);
 }
 
 static NEXT_TURN_ID: AtomicI64 = AtomicI64::new(1);

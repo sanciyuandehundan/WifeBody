@@ -239,7 +239,6 @@ impl PcAudioCore {
         let min_prob = ServicesSpec::global().pc_audio.ced_gate_min_prob;
         let tags = tagger.tag_pcm16k(samples_16k)?;
         let mut kind = AudioKind::Silence;
-        let mut ambient_kinds = Vec::new();
         for (label, prob) in &tags {
             if *prob < min_prob {
                 continue;
@@ -251,39 +250,13 @@ impl PcAudioCore {
                 if kind == AudioKind::Silence {
                     kind = AudioKind::Music;
                 }
-                ambient_kinds.push(AmbientSoundKind::LightMusic);
-            } else if low.contains("rain") {
+            } else if low.contains("rain") || low.contains("wind") || low.contains("thunder") {
                 kind = AudioKind::Ambient;
-                ambient_kinds.push(AmbientSoundKind::Rain);
-            } else if low.contains("wind") {
-                kind = AudioKind::Ambient;
-                ambient_kinds.push(AmbientSoundKind::Wind);
-            } else if low.contains("thunder") {
-                kind = AudioKind::Ambient;
-                ambient_kinds.push(AmbientSoundKind::Thunder);
             } else if kind == AudioKind::Silence {
                 kind = AudioKind::Sfx;
             }
         }
-        if !ambient_kinds.is_empty() {
-            ambient_kinds.sort_by_key(|k| *k as u8);
-            ambient_kinds.dedup();
-            self.world.set_sense_value(
-                SenseSlotId::AmbientSound,
-                SlotValue::AmbientSounds(ambient_kinds),
-                at,
-            );
-        }
-        if kind == AudioKind::Music {
-            self.world.set_sense_value(
-                SenseSlotId::PcAudio,
-                SlotValue::PcAudio {
-                    kind: AudioKind::Music,
-                    content: "music".into(),
-                },
-                at,
-            );
-        }
+        let _ = at;
         Ok(kind)
     }
 

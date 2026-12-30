@@ -30,25 +30,14 @@ pub struct PreferenceRow {
     pub source_event_id: Option<i64>,
 }
 
-#[derive(Clone, Default)]
-pub struct DesktopPolicy {
-    pub senses: serde_json::Value,
-    pub local: bool,
-    pub disabled_addons: Vec<String>,
-}
-
 /// Layer-0 read abstraction implemented by `storage::db::Database`.
 pub trait PreferenceStore {
     fn active_preferences_list(&self) -> Vec<PreferenceRow>;
-    fn desktop_policy_snapshot(&self) -> DesktopPolicy;
 }
 
 impl<T: PreferenceStore + ?Sized> PreferenceStore for std::sync::Arc<T> {
     fn active_preferences_list(&self) -> Vec<PreferenceRow> {
         (**self).active_preferences_list()
-    }
-    fn desktop_policy_snapshot(&self) -> DesktopPolicy {
-        (**self).desktop_policy_snapshot()
     }
 }
 
@@ -667,69 +656,8 @@ impl PreferencePolicy {
     /// Load active requirements directly from a `PreferenceStore` (such as SQLite `Database`) and compile into a `PreferencePolicy`.
     pub fn from_db(db: &impl PreferenceStore) -> Self {
         let rows = db.active_preferences_list();
-        let desktop = db.desktop_policy_snapshot();
-        let gates = &desktop.senses;
         let mut p = Self::default();
-        p.system_audio_focus_only =
-            gates["system_audio_focus_only"].as_bool().unwrap_or(false);
-        p.mask_ocr = !desktop.local;
-        p.disabled_addons = desktop.disabled_addons.clone();
-        // Settings page supplies initial values, then confirmed deltas are applied in order.
-        if let Some(lang) = gates["asr_language"]
-            .as_str()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
-        {
-            p.asr_language = lang.to_ascii_lowercase();
-        }
-        for (name, flag) in [
-            ("her_life_enabled", &mut p.her_life_enabled),
-            ("her_pc", &mut p.her_pc_enabled),
-            ("his_pc_control", &mut p.his_pc_control_allowed),
-            ("her_sandbox_install", &mut p.her_sandbox_install_allowed),
-            ("addons_acting_allowed", &mut p.addons_acting_allowed),
-            ("phone_messages_enabled", &mut p.phone_messages_enabled),
-            ("window_title_redacted", &mut p.window_title_redacted),
-            ("reply_subtitles", &mut p.reply_subtitles),
-            ("voice_subtitles", &mut p.voice_subtitles),
-            ("voice_confirm_before_send", &mut p.voice_confirm_before_send),
-            ("backchannels_enabled", &mut p.backchannels_enabled),
-            ("sees_screen", &mut p.sees_screen),
-            ("screen_text_enabled", &mut p.screen_text_enabled),
-            ("microphone_enabled", &mut p.mic_enabled),
-            ("mic_recordings_enabled", &mut p.mic_recordings_enabled),
-            ("system_audio_enabled", &mut p.ambient_audio_enabled),
-            ("voiceprint_check", &mut p.voiceprint_check),
-            ("camera", &mut p.camera_enabled),
-            ("heart_rate", &mut p.heart_rate_enabled),
-            ("health_sleep", &mut p.health_sleep_enabled),
-            ("motion_activity", &mut p.motion_activity_enabled),
-            ("device_state", &mut p.device_state_enabled),
-            ("location_enabled", &mut p.location_enabled),
-        ] {
-            if let Some(v) = gates[name].as_bool() {
-                *flag = v;
-            }
-        }
-        if let Some(enabled) = gates["doll_carrier"].as_bool() {
-            p.doll_carrier = enabled;
-        }
         p.merge(&rows);
-        // An explicitly disabled hardware master switch cannot be re-enabled by historical requests.
-        p.sees_screen &= gates["sees_screen"] != false;
-        p.screen_text_enabled &= gates["screen_text_enabled"] != false;
-        p.mic_enabled &= gates["microphone_enabled"] != false;
-        p.ambient_audio_enabled &= gates["system_audio_enabled"] != false;
-        p.voiceprint_check &= gates["voiceprint_check"] != false;
-        p.camera_enabled &= gates["camera"] != false;
-        p.doll_carrier &= gates["doll_carrier"] != false;
-        p.heart_rate_enabled &= gates["heart_rate"] != false;
-        p.health_sleep_enabled &= gates["health_sleep"] != false;
-        p.motion_activity_enabled &= gates["motion_activity"] != false;
-        p.device_state_enabled &= gates["device_state"] != false;
-        p.location_enabled &= gates["location_enabled"] != false;
-        p.screen_text_enabled &= p.sees_screen;
-        p.mic_recordings_enabled &= p.mic_enabled && gates["mic_recordings_enabled"] != false;
         p
     }
 

@@ -1411,9 +1411,6 @@ pub fn handle_ui_command(
                     };
                     if let Some(norm) = norm {
                         st.config.values.insert("vram_mode".into(), json!(norm));
-                        st.config
-                            .values
-                            .insert("game_coexist_mode".into(), json!(norm == "low"));
                     } else {
                         st.status_message = format!("unsupported vram_mode: {vm}");
                     }
@@ -1454,11 +1451,9 @@ pub fn handle_ui_command(
                     "location_enabled" => Some("location_enabled"),
                     "window_title_redacted" => Some("window_title_redacted"),
                     "her_life_enabled" => Some("her_life_enabled"),
-                    "her_pc_enabled" | "her_pc" => Some("her_pc"),
-                    "her_sandbox_install_allowed" | "her_sandbox_install" => {
-                        Some("her_sandbox_install")
-                    }
-                    "his_pc_control_allowed" | "his_pc_control" => Some("his_pc_control"),
+                    "her_pc_enabled" => Some("her_pc"),
+                    "her_sandbox_install_allowed" => Some("her_sandbox_install"),
+                    "his_pc_control_allowed" => Some("his_pc_control"),
                     "addons_acting_allowed" => Some("addons_acting_allowed"),
                     _ => None,
                 };

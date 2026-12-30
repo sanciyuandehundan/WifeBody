@@ -8,9 +8,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::outputs::addons::frame::{
-    ct_eq, is_valid_addon_id, now_ms, MOBILE_ADDON_ID,
-};
+use crate::outputs::addons::frame::{ct_eq, is_valid_addon_id, now_ms};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -312,25 +310,6 @@ impl AddonAuth {
                 return true;
             }
         }
-        // 3. WifeLink paired phone token match (`pair_token` or `device_id:pair_token`)
-        if addon_id == MOBILE_ADDON_ID {
-            let mut phones = self.paired_phones.write();
-            if let Some((dev, tok)) = token.split_once(':') {
-                if let Some(p) = phones.get_mut(dev) {
-                    if ct_eq(&p.pair_token, tok) {
-                        p.last_seen_ms = now_ms();
-                        return true;
-                    }
-                }
-            } else {
-                for p in phones.values_mut() {
-                    if ct_eq(&p.pair_token, token) {
-                        p.last_seen_ms = now_ms();
-                        return true;
-                    }
-                }
-            }
-        }
         false
     }
 
@@ -378,7 +357,7 @@ impl AddonAuth {
         if self.authenticate(&addon_id, tok) {
             return Ok(Some(addon_id));
         }
-        // Also allow matching any provisioned addon token or paired phone when addon_id wasn't in query
+        // Also allow matching any provisioned addon token when addon_id wasn't in query
         if let Some(id) = self
             .addon_tokens
             .read()
@@ -387,9 +366,6 @@ impl AddonAuth {
             .map(|(k, _)| k.clone())
         {
             return Ok(Some(id));
-        }
-        if self.authenticate(MOBILE_ADDON_ID, tok) {
-            return Ok(Some(MOBILE_ADDON_ID.to_string()));
         }
         Err(())
     }

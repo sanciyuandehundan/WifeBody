@@ -42,14 +42,6 @@ pub fn approx_token_count(text: &str) -> usize {
     count
 }
 
-pub fn addon_name(id: &str) -> &str {
-    match id {
-        "wife-mobile" => "mobile",
-        "vr-wife" => "vr",
-        other => other,
-    }
-}
-
 /// Display label derived directly from the OS process name (zero hardcoded third-party app tables).
 pub fn program_label(process: &str) -> String {
     let trimmed = process.trim();

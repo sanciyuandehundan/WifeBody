@@ -70,7 +70,7 @@ impl HerWorldConfig {
             (preferred, path)
         } else {
             let (addon_id, addon_dir) = discover_world_addon_dir(cfg, &disabled, &preferred)?;
-            let dir = ["server", "her-server-trial/server", "."]
+            let dir = ["server", "."]
                 .into_iter()
                 .map(|rel| addon_dir.join(rel))
                 .find(|dir| dir.join("server.properties").is_file())?;

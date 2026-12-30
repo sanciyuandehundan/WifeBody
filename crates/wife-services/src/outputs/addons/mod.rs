@@ -11,7 +11,6 @@ pub mod actions;
 pub mod auth;
 pub mod frame;
 pub mod lease;
-pub mod mobile_relay;
 pub mod process_mgr;
 pub mod ws_server;
 
@@ -21,7 +20,6 @@ pub use actions::*;
 pub use auth::*;
 pub use frame::*;
 pub use lease::*;
-pub use mobile_relay::*;
 pub use process_mgr::*;
 pub use ws_server::*;
 

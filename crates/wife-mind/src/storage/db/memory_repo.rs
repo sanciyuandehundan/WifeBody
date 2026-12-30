@@ -61,13 +61,6 @@ pub struct ReconsolidationDbStats {
     pub max_edge_weight_after: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct HotIndexRow {
-    pub character_epoch: u64,
-    pub built_at: f64,
-    pub payload_json: String,
-}
-
 /// Active memory summary used by UI inspector (`wife-ui/src/state.rs`) without raw SQL.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveMemorySummary {
@@ -1410,41 +1403,6 @@ impl Database {
         Ok(ConsistentRecallRead::Committed { revision, rows })
     }
 
-    /// Read-only cold warm-up helper for `memory_hot_index`: holds a single `conn` lock (zero
-    /// `memory_write` lock), verifies `pre_rev == post_rev` to prevent TOCTOU races, fetches
-    /// referenced memory & attitude embeddings, and runs `commit` while still holding `conn`
-    /// so `invalidate_hot_index` (`memory_write -> conn -> hot_index`) can never interleave.
-    pub fn load_hot_index_consistent<T, D, C>(
-        &self,
-        character_epoch: u64,
-        decode: D,
-        commit: C,
-    ) -> anyhow::Result<Option<T>>
-    where
-        D: FnOnce(&str) -> anyhow::Result<Option<(T, Vec<i64>, Vec<i64>)>>,
-        C: FnOnce((i64, i64, u64), &T, HashMap<i64, Vec<u8>>, HashMap<i64, Vec<u8>>),
-    {
-        let _conn = self.conn.lock();
-        let pre_rev = self.hot_index_revision();
-        let Some(row) = self.load_hot_index() else {
-            return Ok(None);
-        };
-        if row.character_epoch != character_epoch {
-            return Ok(None);
-        }
-        let Some((decoded, mem_ids, att_ids)) = decode(&row.payload_json)? else {
-            return Ok(None);
-        };
-        let mem_blobs = self.load_memory_embeddings_by_ids(&mem_ids);
-        let att_blobs = self.load_attitude_embeddings_by_ids(&att_ids);
-        let post_rev = self.hot_index_revision();
-        if pre_rev != post_rev {
-            return Ok(None);
-        }
-        commit(pre_rev, &decoded, mem_blobs, att_blobs);
-        Ok(Some(decoded))
-    }
-
     pub fn list_affected_evidence_ids_for_event(&self, source_event_id: i64) -> Vec<String> {
         let guard = self.conn.lock();
         let Ok(mut stmt) = guard.prepare(
@@ -1830,7 +1788,6 @@ impl Database {
                 Ok(out)
             })?;
             if out.memories_boosted > 0 {
-                tx_db.hot_index_gen.fetch_add(1, Ordering::Release);
                 tx_db.notify_changed();
             }
             Ok(out)
@@ -1985,24 +1942,11 @@ impl Database {
                 Ok(touched)
             })?;
             if touched > 0 {
-                tx_db.hot_index_gen.fetch_add(1, Ordering::Release);
                 tx_db.notify_changed();
             }
             Ok(touched)
         })
         .unwrap_or(0)
-    }
-
-    pub fn hot_index_revision(&self) -> (i64, i64, u64) {
-        let guard = self.conn.lock();
-        let gen = self.hot_index_gen.load(Ordering::Acquire);
-        let external: i64 = guard
-            .query_row("PRAGMA main.data_version", [], |r| r.get(0))
-            .unwrap_or(0);
-        let local: i64 = guard
-            .query_row("SELECT value FROM temp.hot_revision", [], |r| r.get(0))
-            .unwrap_or(0);
-        (external, local, gen)
     }
 
     pub fn load_memory_embeddings_by_ids(&self, ids: &[i64]) -> HashMap<i64, Vec<u8>> {
@@ -2033,55 +1977,6 @@ impl Database {
         .flatten()
         .filter_map(Result::ok)
         .collect()
-    }
-
-    pub fn save_hot_index(
-        &self,
-        character_epoch: u64,
-        built_at: f64,
-        payload_json: &str,
-    ) -> anyhow::Result<()> {
-        let epoch_i = character_epoch as i64;
-        let when = if built_at.is_finite() {
-            built_at
-        } else {
-            now_secs()
-        };
-        let guard = self.conn.lock();
-        guard.execute(
-            "INSERT INTO memory_hot_index(id, character_epoch, built_at, payload_json) \
-             VALUES(1, ?1, ?2, ?3) \
-             ON CONFLICT(id) DO UPDATE SET \
-             character_epoch=excluded.character_epoch, built_at=excluded.built_at, payload_json=excluded.payload_json",
-            params![epoch_i, when, payload_json],
-        )?;
-        Ok(())
-    }
-
-    pub fn load_hot_index(&self) -> Option<HotIndexRow> {
-        let guard = self.conn.lock();
-        guard
-            .query_row(
-                "SELECT character_epoch, built_at, payload_json FROM memory_hot_index WHERE id=1",
-                [],
-                |r| {
-                    Ok(HotIndexRow {
-                        character_epoch: r.get::<_, i64>(0)?.max(0) as u64,
-                        built_at: r.get(1)?,
-                        payload_json: r.get(2)?,
-                    })
-                },
-            )
-            .optional()
-            .ok()
-            .flatten()
-    }
-
-    pub fn clear_hot_index(&self) -> anyhow::Result<()> {
-        let guard = self.conn.lock();
-        guard.execute("DELETE FROM memory_hot_index WHERE id=1", [])?;
-        self.hot_index_gen.fetch_add(1, Ordering::Release);
-        Ok(())
     }
 }
 

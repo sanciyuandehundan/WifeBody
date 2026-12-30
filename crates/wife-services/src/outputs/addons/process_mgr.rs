@@ -8,10 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use crate::outputs::addons::frame::{
-    is_valid_addon_id, ADDON_MANIFEST_NAME,
-    MOBILE_ADDON_ID,
-};
+use crate::outputs::addons::frame::{is_valid_addon_id, ADDON_MANIFEST_NAME};
 
 const KEEP_ENV_KEYS: &[&str] = &[
     "systemroot",
@@ -54,8 +51,6 @@ pub struct AddonManifest {
     pub settings: Option<AddonEntrypoint>,
     pub background: Option<AddonEntrypoint>,
     pub binding_file: Option<PathBuf>,
-    pub decisions: HashMap<String, PathBuf>,
-    pub adapter: Option<PathBuf>,
     pub voice_bank: String,
 }
 
@@ -121,21 +116,6 @@ pub fn load_addon_manifest(path: &Path) -> Result<AddonManifest> {
         .filter(|s| !s.is_empty())
         .map(|s| addon_dir.join(s));
 
-    let mut decisions = HashMap::new();
-    if let Some(dec_map) = obj.get("decisions").and_then(|v| v.as_object()) {
-        for (task, rel) in dec_map {
-            if let Some(s) = rel.as_str() {
-                decisions.insert(task.clone(), addon_dir.join(s));
-            }
-        }
-    }
-
-    let adapter = obj
-        .get("adapter")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| addon_dir.join(s));
-
     let default_name = addon_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -165,8 +145,6 @@ pub fn load_addon_manifest(path: &Path) -> Result<AddonManifest> {
         settings,
         background,
         binding_file,
-        decisions,
-        adapter,
         voice_bank: obj
             .get("voice_bank")
             .and_then(|v| v.as_str())
@@ -241,9 +219,6 @@ pub fn discover_addons(search_roots: &[PathBuf], registered: &[PathBuf]) -> Disc
         }
         match load_addon_manifest(&canon) {
             Ok(manifest) => {
-                if manifest.addon_id == MOBILE_ADDON_ID
-                    || manifest.addon_id.replace(['-','_'],"").eq_ignore_ascii_case("vrwife")
-                    || manifest.name.eq_ignore_ascii_case("VRWife"){continue;}
                 if seen_ids.insert(manifest.addon_id.clone()) {
                     result.addons.push(manifest);
                 }
@@ -342,7 +317,6 @@ impl AddonProcessManager {
     }
 
     pub fn start_addon(&self, manifest: &AddonManifest, kind: LaunchKind) -> Result<u32> {
-        anyhow::ensure!(manifest.addon_id != MOBILE_ADDON_ID, "{}", wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcAddonMobileBuiltin));
         // Return existing PID if already alive
         {
             let mut map = self.children.write();

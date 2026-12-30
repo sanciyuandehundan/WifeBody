@@ -92,7 +92,6 @@ pub(crate) struct L5UserMessageInput<'a> {
     pub epoch: &'a ContextEpochState,
     pub turn: &'a CurrentTurnInput<'a>,
     pub is_epoch_head: bool,
-    pub slot_lines: &'a [String],
     pub state_anchor: &'a str,
 }
 
@@ -279,27 +278,6 @@ impl InputAssembler {
         let turn = input.turn;
         let mut l5_sections = Vec::new();
 
-        if !input.slot_lines.is_empty() {
-            let heading = if input.is_epoch_head {
-                her.text(PromptKey::SectionSnapshot)
-            } else {
-                her.text(PromptKey::SectionChanges)
-            };
-            l5_sections.push(format!(
-                "[{}]\n{}",
-                heading.as_str(),
-                input.slot_lines.join("\n")
-            ));
-        }
-
-        if !turn.transient_events.is_empty() {
-            l5_sections.push(format!(
-                "[{}]\n{}",
-                her.text(PromptKey::SectionEvents).as_str(),
-                turn.transient_events.join("\n")
-            ));
-        }
-
         let mut emitted_memory_ids = Vec::new();
         let mut recalled_lines = Vec::new();
         for (mem_id, text) in turn.recalled_memories {
@@ -323,25 +301,12 @@ impl InputAssembler {
             ));
         }
 
-        if let Some(anchor) = turn.time_anchor.map(str::trim).filter(|s| !s.is_empty()) {
-            l5_sections.push(format!(
-                "[{}] {anchor}",
-                her.text(PromptKey::SectionTime).as_str()
-            ));
-        }
-
         if !turn.user_text.is_empty() {
             l5_sections.push(format!(
                 "[{}] {}",
                 her.text(PromptKey::SectionHisWords).as_str(),
                 turn.user_text
             ));
-        }
-
-        if let Some(note) = turn.trigger_note.map(str::trim).filter(|s| !s.is_empty()) {
-            if !input.slot_lines.iter().any(|line| line == note) {
-                l5_sections.push(note.to_string());
-            }
         }
 
         let beat_line = Self::render_beat_line(her, turn.beat_mode);
@@ -410,7 +375,6 @@ impl InputAssembler {
             epoch: req.epoch,
             turn: req.turn,
             is_epoch_head,
-            slot_lines: &sense_block.lines,
             state_anchor: &state_anchor,
         });
         messages.push(("user".to_string(), l5.content.clone()));
@@ -444,15 +408,13 @@ impl InputAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cognition::snapshot::{
-        assemble_5layer_messages, Assemble5LayerRequest, CharacterCardV6View,
-    };
+    use crate::cognition::snapshot::CharacterCardV6View;
     use crate::core_types::capability::{
-        BodyCapabilityGate, BodyGateFlags, CapabilityId, TurnInputPresence,
+        BodyCapabilityGate, BodyGateFlags, TurnInputPresence,
     };
     use crate::core_types::slots::{
-        ExternalSourceKind, HrLevel, InputKind, OffReason, PostureKind, ProsodyKind, SensePayload,
-        SensorySlotStore, SlotId, SlotPowerState, SlotValue, SomaticKind, SpatiotemporalCue,
+        ExternalSourceKind, HrLevel, OffReason, ProsodyKind, SensePayload, SlotPowerState,
+        SlotValue, SomaticKind,
     };
     use crate::domain::context_epoch::{ContextTier, HistoryTurn, HistoryTurnInput};
     use wife_i18n::{Lang, LocaleContext};
@@ -780,189 +742,6 @@ mod tests {
     }
 
     #[test]
-    fn kv_prefix_stability_and_parity_with_snapshot_5layer_assembler() {
-        let ctx = LocaleContext::new(Lang::Zh);
-        let her = ctx.her();
-        let mut flags = [false; 19];
-        flags[CapabilityId::ScreenVision as usize] = true;
-        flags[CapabilityId::AmbientAudio as usize] = true;
-        flags[CapabilityId::Camera as usize] = true;
-        flags[CapabilityId::HeartRate as usize] = true;
-        flags[CapabilityId::HisPcControl as usize] = true;
-        flags[CapabilityId::MotionHead as usize] = true;
-        let caps = CapabilitySet::new(flags, empty_gate());
-
-        let mut sense_store = SenseSlotStore::from_capabilities(&caps);
-        sense_store
-            .set_payload(
-                SenseSlotId::FgWindow,
-                SensePayload::Value(SlotValue::FgWindow {
-                    app: "code.exe".into(),
-                    title: "main.rs".into(),
-                }),
-                100.0,
-            )
-            .unwrap();
-        sense_store
-            .set_payload(
-                SenseSlotId::InputMode,
-                SensePayload::Value(SlotValue::InputMode(InputKind::Voice)),
-                100.0,
-            )
-            .unwrap();
-        sense_store
-            .set_payload(
-                SenseSlotId::HeadPosture,
-                SensePayload::Value(SlotValue::HeadPosture {
-                    posture: PostureKind::Sitting,
-                    secs: 1800,
-                }),
-                100.0,
-            )
-            .unwrap();
-        sense_store
-            .set_payload(
-                SenseSlotId::CameraTrend,
-                SensePayload::Trend(SpatiotemporalCue::ProlongedStillPosture { mins: 60 }),
-                100.0,
-            )
-            .unwrap();
-
-        let mut legacy_store = SensorySlotStore::new();
-        legacy_store.set(
-            SlotId::FgWindow,
-            SlotValue::FgWindow {
-                app: "code.exe".into(),
-                title: "main.rs".into(),
-            },
-            100.0,
-        );
-        legacy_store.set(SlotId::InputMode, SlotValue::InputMode(InputKind::Voice), 100.0);
-        legacy_store.set(
-            SlotId::HeadPosture,
-            SlotValue::HeadPosture {
-                posture: PostureKind::Sitting,
-                secs: 1800,
-            },
-            100.0,
-        );
-
-        let mut epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-30".into());
-        let card = sample_card();
-        let about = vec!["prefers oolong tea".to_string()];
-        let reqs = vec!["be concise when coding".to_string()];
-        let attitudes = vec!["calm about late-night coding".to_string()];
-        let narrative = vec!["watched rain together".to_string()];
-        let memories = vec![(11i64, "talked about ramen yesterday".to_string())];
-        let turn1 = CurrentTurnInput {
-            user_text: "still coding",
-            recalled_memories: &memories,
-            transient_events: &[],
-            time_anchor: Some("22:30"),
-            beat_mode: BeatMode::Single,
-            trigger_note: None,
-            intimacy_mutual: false,
-            now: 110.0,
-        };
-
-        let mut last_revs = HashMap::new();
-        let a1 = InputAssembler::assemble(&InputAssembleRequest {
-            her: &her,
-            his_lang: Lang::Zh,
-            caps: &caps,
-            slots: &sense_store,
-            epoch: &epoch,
-            card: &card,
-            user_understanding: &about,
-            requirements_her_text: &reqs,
-            relationship_stage: 3,
-            lived_attitudes: &attitudes,
-            self_narrative: &narrative,
-            turn: &turn1,
-            last_sense_revisions: &last_revs,
-            foreground_allowlist: None,
-        });
-        let legacy1 = assemble_5layer_messages(&Assemble5LayerRequest {
-            her: &her,
-            his_lang: Lang::Zh,
-            caps: &caps,
-            slots: &legacy_store,
-            epoch: &epoch,
-            card: &card,
-            user_understanding: &about,
-            requirements_her_text: &reqs,
-            relationship_stage: 3,
-            lived_attitudes: &attitudes,
-            self_narrative: &narrative,
-            turn: &turn1,
-            attention_focus_slots: None,
-            spatiotemporal_cues: vec![SpatiotemporalCue::ProlongedStillPosture { mins: 60 }],
-        });
-
-        // 100% parity on L1, L2, L3, full system prompt, L5 content, and StateAnchor!
-        assert_eq!(a1.system_l1, legacy1.system_l1);
-        assert_eq!(a1.system_l2, legacy1.system_l2);
-        assert_eq!(a1.system_l3, legacy1.system_l3);
-        assert_eq!(a1.messages[0].1, legacy1.messages[0].1);
-        assert_eq!(a1.current_user_content, legacy1.current_user_content);
-        assert_eq!(a1.emitted_memory_ids, legacy1.emitted_memory_ids);
-        // Declarative suppression hid HeadPosture in both assemblers.
-        assert!(!a1
-            .emitted_revisions
-            .iter()
-            .any(|(id, _)| *id == SenseSlotId::HeadPosture));
-
-        // Turn 2: KV prefix (system + turn 1) stays byte-identical and delta suppresses unchanged slots & memory #11.
-        for &(id, rev) in &a1.emitted_revisions {
-            last_revs.insert(id, rev);
-        }
-        epoch.append_turn(HistoryTurn::new(HistoryTurnInput {
-            event_id: Some(1),
-            ts: 110.0,
-            user_msg_content: a1.current_user_content.clone(),
-            assistant_raw_json: r#"{"inner_thought":"ok","voice":"ok"}"#.into(),
-            memory_ids: a1.emitted_memory_ids.clone(),
-            approx_tokens: 120,
-            is_topic_boundary: false,
-            is_epoch_head: true,
-        }));
-        let memories_t2 = vec![
-            (11i64, "talked about ramen yesterday".to_string()),
-            (12i64, "bought matcha biscuits".to_string()),
-        ];
-        let turn2 = CurrentTurnInput {
-            user_text: "taking a break",
-            recalled_memories: &memories_t2,
-            beat_mode: BeatMode::Double,
-            now: 130.0,
-            ..Default::default()
-        };
-        let a2 = InputAssembler::assemble(&InputAssembleRequest {
-            her: &her,
-            his_lang: Lang::Zh,
-            caps: &caps,
-            slots: &sense_store,
-            epoch: &epoch,
-            card: &card,
-            user_understanding: &about,
-            requirements_her_text: &reqs,
-            relationship_stage: 3,
-            lived_attitudes: &attitudes,
-            self_narrative: &narrative,
-            turn: &turn2,
-            last_sense_revisions: &last_revs,
-            foreground_allowlist: None,
-        });
-        assert!(!a2.is_epoch_head);
-        assert_eq!(a2.messages[0].1, a1.messages[0].1);
-        assert_eq!(a2.messages[1].1, a1.messages[1].1);
-        assert!(a2.emitted_revisions.is_empty());
-        assert_eq!(a2.emitted_memory_ids, vec![12]);
-        assert!(a2.current_user_content.contains("bought matcha biscuits"));
-        assert!(!a2.current_user_content.contains("talked about ramen yesterday"));
-    }
-
-    #[test]
     fn intimate_phase_slot_owns_mutual_signal_in_canonical_order_with_delta_dedup() {
         let ctx = LocaleContext::new(Lang::Zh);
         let her = ctx.her();
@@ -1044,7 +823,6 @@ mod tests {
         let turn2 = CurrentTurnInput {
             user_text: "still here",
             beat_mode: BeatMode::Single,
-            intimacy_mutual: true,
             now: 110.0,
             ..Default::default()
         };

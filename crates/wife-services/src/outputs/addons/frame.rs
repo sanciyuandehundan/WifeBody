@@ -8,13 +8,11 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
 
 pub const DEFAULT_ADDON_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ADDON_PORT: u16 = 18765;
 pub const ADDON_PROTOCOL_VERSION: u32 = 1;
 pub const ADDON_WS_PATH: &str = "/v1/addon";
-pub const MOBILE_ADDON_ID: &str = "wife-mobile";
 pub const ADDON_MANIFEST_NAME: &str = "wife-addon.json";
 pub const ADDON_BINDING_NAME: &str = "wife-binding.json";
 pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -265,9 +263,6 @@ impl ExpressionSnapshot {
         }
     }
 }
-
-/// Inbound event channel into the host runtime: `(event_name, json_payload)`.
-pub type AddonInboundTx = mpsc::UnboundedSender<(String, Value)>;
 
 /// Optional callback for raw uplink audio PCM/Opus frames from WifeLink.
 pub type MobileAudioUplinkHandler = Arc<dyn Fn(&str, u64, &[u8]) + Send + Sync>;

@@ -69,11 +69,11 @@ use crate::mind_loop::continuous_mind::{
     ContinuousMind, ContinuousMindConfig, InputKind, UserInputOptions,
 };
 use crate::mind_loop::schedulers::{
-    BoundedLoopScheduler, OfflineMemoryScheduler, SubconsciousPump, ThinkingScheduler,
+    OfflineMemoryScheduler, SubconsciousPump, ThinkingScheduler,
 };
 use crate::mind_loop::subconscious::SubconsciousAttention;
 use crate::outputs::addons::frame::{
-    is_valid_addon_id, ExpressionSnapshot, SpatialAudioMeta, MOBILE_ADDON_ID,
+    is_valid_addon_id, ExpressionSnapshot, SpatialAudioMeta,
 };
 use crate::outputs::addons::process_mgr::discover_addons;
 use crate::outputs::addons::ws_server::{
@@ -324,7 +324,6 @@ fn resolve_voice_bank_dir(
         candidates.push(char_root.join("voice_bank").join(addon_id));
         candidates.push(character.voice_dir.join("voice_bank").join(addon_id));
     }
-    candidates.push(char_root.join("voice_bank").join("minecraft"));
     candidates.push(char_root.join("voice_bank"));
     candidates.push(character.voice_dir.join("voice_bank"));
     candidates.push(character.state_dir.join("voice_bank"));
@@ -567,7 +566,7 @@ impl InboundSenseSink for BootstrapInboundSink {
         } else {
             let pcm_f32 = decode_wav_or_pcm16_to_f32(&bytes);
             let route = wife_mind::brain::TurnRoute::new(
-                MOBILE_ADDON_ID,
+                "mobile",
                 body.get("session").and_then(Value::as_str).unwrap_or(""),
             );
             let voiceprint_required = body
@@ -809,30 +808,15 @@ impl InboundSenseSink for BootstrapInboundSink {
         app_context: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
         let now = unix_now();
-        let mind = self.mind.active_mind();
-        let mut actions = Vec::new();
-        let mut items = events.to_vec();
-        if items.iter().any(|e| e["danger"] == true) {
-            let mut hold = !self.policy.read().addons_acting_allowed
-                || items.iter().any(|e| e["user_forbade_intervention"] == true);
-            hold |= wife_mind::listening::intervention_blocked(&mind.db, now);
-            if hold {
-                for ev in &mut items {
-                    ev["user_forbade_intervention"] = json!(true);
-                }
-            } else {
-                actions.push(json!({ "type": "protect" }));
-            }
-        }
         let state_payload = json!({
-            "events": items,
+            "events": events,
             "app_context": app_context,
         });
         let _ = self.game_world.ingest_state(addon_id, &state_payload, now);
         Ok(json!({
             "ok": true,
             "accepted": events.len(),
-            "actions": actions,
+            "actions": [],
         }))
     }
 
@@ -1221,8 +1205,6 @@ pub struct WifeRuntime {
     pub voice_in_gate: Arc<RwLock<VoiceInputGate>>,
     pub audio_input: Arc<VoiceInputController>,
     pub thinking: Arc<ThinkingScheduler>,
-    pub going_on: Arc<BoundedLoopScheduler>,
-    pub early: Arc<BoundedLoopScheduler>,
     pub offline_memory: Arc<OfflineMemoryScheduler>,
     pub sleep_ambience: Arc<SleepAmbience>,
     pub sleep_runner: Arc<SleepAmbienceRunner>,
@@ -1532,12 +1514,10 @@ impl WifeRuntime {
             Arc::new(NullAudioSink::new())
         };
 
-        let (inbound_tx, _inbound_rx) = mpsc::unbounded_channel();
         let addon_base = AddonApiServer::with_policy(
             cfg.addon_port,
             String::new(),
             Arc::clone(&policy),
-            inbound_tx,
         );
 
         let configured_voice_sink = Arc::new(ConfiguredAudioSink::from_config(ConfiguredSinkConfig {
@@ -1936,12 +1916,6 @@ impl WifeRuntime {
         let actual_port = bound_addon_addr.port();
         let addon_roots = vec![home.root().join("addons"), home.data_dir().join("addons")];
         let _ = addon.auth().load_tokens_from_dir(home.root(), actual_port);
-        let _ = addon
-            .auth()
-            .provision_to_disk(home.root(), actual_port, MOBILE_ADDON_ID);
-        let _ = addon
-            .auth()
-            .provision_to_disk(home.root(), actual_port, "touhou-little-maid");
         for discovered in discover_addons(&addon_roots, &[]).addons {
             let _ = addon
                 .auth()
@@ -1960,14 +1934,6 @@ impl WifeRuntime {
 
         // P0-5: Start real bounded background schedulers (replacing hollow SchedulerGate)!
         let thinking = Arc::new(ThinkingScheduler::start(Arc::clone(&coordinator), true));
-        let going_on = Arc::new(BoundedLoopScheduler::start_going_on(
-            Arc::clone(&coordinator),
-            false,
-        ));
-        let early = Arc::new(BoundedLoopScheduler::start_early(
-            Arc::clone(&coordinator),
-            false,
-        ));
         let offline_memory = Arc::new(OfflineMemoryScheduler::start(Arc::clone(&coordinator)));
 
         // P1-4: Start VramModeWatcher with user config, is_busy turn guard, and ContextTier sync!
@@ -1991,8 +1957,7 @@ impl WifeRuntime {
             Arc::clone(&mic_voice_sense),
         ));
 
-        let initial_bt_keepalive = wife_cfg.get_bool("bluetooth_always_listen", false)
-            || wife_cfg.get_bool("bluetooth_keepalive", false);
+        let initial_bt_keepalive = wife_cfg.get_bool("bluetooth_always_listen", false);
         let initial_bt_device = wife_cfg.get_str("audio_output_device").to_string();
 
         let runtime = Arc::new(Self {
@@ -2009,8 +1974,6 @@ impl WifeRuntime {
             voice_in_gate,
             audio_input,
             thinking,
-            going_on,
-            early,
             offline_memory,
             sleep_ambience,
             sleep_runner,
@@ -2237,8 +2200,6 @@ impl WifeRuntime {
         // 2. Stop pump and background schedulers.
         self.subconscious_pump.stop();
         self.thinking.stop();
-        self.going_on.stop();
-        self.early.stop();
         self.offline_memory.stop();
         // 3. Stop all senses (including DesktopOsSense -> PerceptionWatcher).
         self.senses.stop_all();

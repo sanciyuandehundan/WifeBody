@@ -41,24 +41,20 @@ use crate::models::traits::Delivery;
 use crate::outputs::addons::actions::{
     ActionDispatchRequest, ActionResult, ActionStatus, AddonActions,
 };
-use crate::outputs::addons::auth::{AddonAuth, SpatialOrigin};
+use crate::outputs::addons::auth::AddonAuth;
 use crate::outputs::addons::frame::{
     analyze_pcm16_cue, encode_addon_event, encode_addon_response, encode_binary_frame,
-    is_valid_addon_id, split_binary_frame, truncate_chars, AddonInboundTx, ExpressionSnapshot,
-    SpatialAudioMeta, ADDON_PROTOCOL_VERSION, ADDON_WS_PATH, DEFAULT_ADDON_HOST, MAX_UPLOAD_BYTES,
-    MOBILE_ADDON_ID, PEER_OUTBOX_CAP, PROTOCOL_MAX_ABILITIES, PROTOCOL_MAX_IDENTIFIER_CHARS,
-    PROTOCOL_MAX_METADATA_CHARS, PROTOCOL_MAX_TEXT_CHARS,
+    is_valid_addon_id, split_binary_frame, truncate_chars, ExpressionSnapshot, SpatialAudioMeta,
+    ADDON_PROTOCOL_VERSION, ADDON_WS_PATH, DEFAULT_ADDON_HOST, MAX_UPLOAD_BYTES, PEER_OUTBOX_CAP,
+    PROTOCOL_MAX_IDENTIFIER_CHARS, PROTOCOL_MAX_TEXT_CHARS,
 };
 use crate::outputs::addons::lease::{LeaseOutcome, ListenLease};
-use crate::outputs::addons::mobile_relay::MobileBridge;
 use crate::outputs::addons::process_mgr::AddonProcessManager;
 use crate::outputs::addons::InboundSenseSink;
 use crate::outputs::{
     AddonToolDelegate, AddonToolOutcome, BusCapabilityHealth, DownlinkAudioPacket,
     DownlinkAudioTransport, OutputEvent, OutputId, OutputSink,
 };
-
-pub type AddonInboundRx = mpsc::UnboundedReceiver<(String, Value)>;
 
 const UPLOAD_TIMEOUT_SECS: u64 = 60;
 const HELLO_TIMEOUT_SECS: u64 = 5;
@@ -74,8 +70,6 @@ pub struct PeerSubscription {
     pub audio_owner: bool,
     pub hide_desktop_captions: bool,
     pub hide_desktop_transcripts: bool,
-    pub mobile_call: String,
-    pub context: Map<String, Value>,
 }
 
 impl Default for PeerSubscription {
@@ -89,28 +83,14 @@ impl Default for PeerSubscription {
             audio_owner: false,
             hide_desktop_captions: false,
             hide_desktop_transcripts: false,
-            mobile_call: String::new(),
-            context: Map::new(),
         }
     }
 }
 
 impl PeerSubscription {
     pub fn matches(&self, event: &str) -> bool {
-        self.wants_all
-            || self.events.contains("*")
-            || self.events.contains(event)
-            || (event == "sensory.gates" && self.events.contains("sensory_gates"))
+        self.wants_all || self.events.contains("*") || self.events.contains(event)
     }
-}
-
-/// Summary of connected presentation/companion surfaces.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PresentationState {
-    pub online_addons: Vec<String>,
-    pub mobile_connected: bool,
-    pub mobile_call_active: bool,
-    pub away: bool,
 }
 
 /// Typed expression-publish request keeping `publish_expression` <= 5 params.
@@ -136,24 +116,13 @@ pub struct DownlinkMetaPacket<'a> {
     pub expression: Option<ExpressionSnapshot>,
 }
 
-struct BedStream {
-    id: u64,
-    session: String,
-    relay: bool,
-}
-
 struct PeerEntry {
     peer_id: u64,
     addon_id: RwLock<String>,
     session: RwLock<String>,
-    sleep_session: RwLock<Option<String>>,
-    bed: Mutex<Option<BedStream>>,
     authenticated: AtomicBool,
     tx: mpsc::Sender<Message>,
     subs: RwLock<PeerSubscription>,
-    app_state: RwLock<Option<Value>>,
-    abilities: RwLock<Vec<String>>,
-    capabilities: RwLock<Vec<String>>,
     pending_uploads: Mutex<HashMap<u64, PendingUpload>>,
 }
 
@@ -399,28 +368,18 @@ pub fn sensory_gates(p: &PreferencePolicy) -> Value {
     })
 }
 
-fn is_valid_geo_coords(lat: f64, lon: f64) -> bool {
-    lat.is_finite()
-        && lon.is_finite()
-        && (-90.0..=90.0).contains(&lat)
-        && (-180.0..=180.0).contains(&lon)
-}
-
-/// Clean-room AddonSDKWife v1 WebSocket server with zero `Weak<ConversationCoordinator>` coupling.
+/// Clean-room AddonSDKWife WebSocket server with zero `Weak<ConversationCoordinator>` coupling.
 pub struct AddonApiServer {
     pub port: u16,
     auth: Arc<AddonAuth>,
     policy: Arc<RwLock<PreferencePolicy>>,
     actions: Arc<AddonActions>,
     listen: Arc<ListenLease>,
-    mobile: Arc<MobileBridge>,
     processes: Arc<AddonProcessManager>,
     inbound_sink: RwLock<Option<Arc<dyn InboundSenseSink>>>,
-    devices_path: RwLock<Option<PathBuf>>,
     peers: RwLock<HashMap<u64, Arc<PeerEntry>>>,
     next_peer_id: AtomicU64,
     next_stream_id: AtomicU64,
-    _inbound_tx: AddonInboundTx,
     stream_turns: Mutex<HashMap<u64, (i64, u64)>>,
     tts_pending: Mutex<HashMap<(u64, String), oneshot::Sender<()>>>,
     relay_playback: RelayPlayback,
@@ -435,26 +394,24 @@ pub struct AddonApiServer {
 
 impl AddonApiServer {
     #[cfg(test)]
-    pub fn new(port: u16, token: impl Into<String>, inbound_tx: AddonInboundTx) -> Self {
+    pub fn new(port: u16, token: impl Into<String>) -> Self {
         let policy = Arc::new(RwLock::new(PreferencePolicy::default()));
-        Self::with_policy(port, token, policy, inbound_tx)
+        Self::with_policy(port, token, policy)
     }
 
     pub fn with_policy(
         port: u16,
         token: impl Into<String>,
         policy: Arc<RwLock<PreferencePolicy>>,
-        inbound_tx: AddonInboundTx,
     ) -> Self {
         let auth = Arc::new(AddonAuth::with_loopback_token(token));
-        Self::with_components(port, auth, policy, inbound_tx)
+        Self::with_components(port, auth, policy)
     }
 
     pub fn with_components(
         port: u16,
         auth: Arc<AddonAuth>,
         policy: Arc<RwLock<PreferencePolicy>>,
-        inbound_tx: AddonInboundTx,
     ) -> Self {
         let actions = Arc::new(AddonActions::new(Arc::clone(&policy)));
         let initial_gates = sensory_gates(&policy.read());
@@ -465,14 +422,11 @@ impl AddonApiServer {
             policy,
             actions,
             listen: Arc::new(ListenLease::new()),
-            mobile: Arc::new(MobileBridge::new()),
             processes: Arc::new(AddonProcessManager::default()),
             inbound_sink: RwLock::new(None),
-            devices_path: RwLock::new(None),
             peers: RwLock::new(HashMap::new()),
             next_peer_id: AtomicU64::new(1),
             next_stream_id: AtomicU64::new(1),
-            _inbound_tx: inbound_tx,
             stream_turns: Mutex::new(HashMap::new()),
             tts_pending: Mutex::new(HashMap::new()),
             relay_playback: RelayPlayback::default(),
@@ -486,7 +440,7 @@ impl AddonApiServer {
         }
     }
 
-    /// Attach the narrow Layer-2b `InboundSenseSink` + paired-devices path during linear bootstrap.
+    /// Attach the narrow Layer-2b `InboundSenseSink` during linear bootstrap.
     pub fn with_inbound_sink(
         self,
         sink: Arc<dyn InboundSenseSink>,
@@ -498,7 +452,6 @@ impl AddonApiServer {
                 let _ = self.auth.load_paired_devices_file(p);
             }
         }
-        *self.devices_path.write() = devices_path;
         self
     }
 
@@ -512,10 +465,6 @@ impl AddonApiServer {
 
     pub fn listen(&self) -> &Arc<ListenLease> {
         &self.listen
-    }
-
-    pub fn mobile(&self) -> &Arc<MobileBridge> {
-        &self.mobile
     }
 
     pub fn processes(&self) -> &Arc<AddonProcessManager> {
@@ -549,7 +498,6 @@ impl AddonApiServer {
 
     pub fn set_away(&self, away: bool) {
         *self.away_state.write() = away;
-        self.publish("host.away", json!({ "away": away }));
         self.publish("presence", json!({ "away": away }));
     }
 
@@ -570,20 +518,6 @@ impl AddonApiServer {
         self.tts_pending.lock().insert((peer_id, request_id), cancel);
     }
 
-    fn phone_paired(&self) -> bool {
-        if self.auth.has_paired_phone() {
-            return true;
-        }
-        if let Some(ref path) = *self.devices_path.read() {
-            if path.is_file() {
-                if let Ok(n) = self.auth.load_paired_devices_file(path) {
-                    return n > 0;
-                }
-            }
-        }
-        false
-    }
-
     pub fn online_addons(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .peers
@@ -594,43 +528,6 @@ impl AddonApiServer {
         ids.sort();
         ids.dedup();
         ids
-    }
-
-    pub fn active_applications(&self) -> Vec<(String, Value)> {
-        self.peers
-            .read()
-            .values()
-            .filter_map(|p| {
-                p.app_state
-                    .read()
-                    .clone()
-                    .map(|st| (p.addon_id(), st))
-            })
-            .collect()
-    }
-
-    pub fn active_abilities(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for p in self.peers.read().values() {
-            for ab in p.abilities.read().iter() {
-                if !out.contains(ab) && out.len() < PROTOCOL_MAX_ABILITIES {
-                    out.push(ab.clone());
-                }
-            }
-        }
-        out
-    }
-
-    pub fn presentation_state(&self) -> PresentationState {
-        let online = self.online_addons();
-        let mobile_connected = online.iter().any(|id| id == MOBILE_ADDON_ID);
-        let mobile_call_active = self.mobile.active_relay().is_some();
-        PresentationState {
-            online_addons: online,
-            mobile_connected,
-            mobile_call_active,
-            away: *self.away_state.read(),
-        }
     }
 
     pub fn publish(&self, event: &str, body: Value) {
@@ -669,109 +566,6 @@ impl AddonApiServer {
         self.publish_count(req.event, body)
     }
 
-    pub fn forward_sleep_audio(&self, rate: u32, channels: u16, pcm: &[u8]) -> bool {
-        if pcm.is_empty() {
-            return false;
-        }
-        let relay = self.mobile.active_relay();
-        let peers: Vec<Arc<PeerEntry>> = self
-            .peers
-            .read()
-            .values()
-            .filter(|p| p.addon_id() == MOBILE_ADDON_ID)
-            .cloned()
-            .collect();
-        if peers.is_empty() {
-            return false;
-        }
-        let mut delivered = false;
-        for peer in peers {
-            let session = peer
-                .sleep_session
-                .read()
-                .clone()
-                .unwrap_or_else(|| peer.session());
-            let state = self.mobile.sleep_state(&session);
-            let (share, volume) = state
-                .as_ref()
-                .map(|s| (s.share, s.volume))
-                .unwrap_or((1.0, 0.75));
-            let via_relay = relay
-                .as_ref()
-                .is_some_and(|r| r.peer_id == peer.peer_id && r.phone_session == session);
-            let mut bed = peer.bed.lock();
-            if bed
-                .as_ref()
-                .is_some_and(|s| s.session != session || s.relay != via_relay)
-            {
-                if let Some(old) = bed.take() {
-                    let _ = peer.tx.try_send(Message::Text(encode_addon_event(
-                        "binary.end",
-                        json!({ "stream_id": old.id }),
-                    )));
-                }
-            }
-            if bed.is_none() {
-                let id = self.next_stream_id();
-                let kind = if via_relay { "relay-bed" } else { "sleep" };
-                let start = encode_addon_event(
-                    "binary.start",
-                    json!({
-                        "stream_id": id,
-                        "kind": kind,
-                        "session": session,
-                        "sample_rate": rate,
-                        "channels": channels,
-                        "share": share,
-                        "volume": volume,
-                        "mime": "audio/pcm",
-                        "codec": "pcm_s16le",
-                    }),
-                );
-                if peer.tx.try_send(Message::Text(start)).is_err() {
-                    continue;
-                }
-                *bed = Some(BedStream {
-                    id,
-                    session,
-                    relay: via_relay,
-                });
-            }
-            let sid = bed.as_ref().unwrap().id;
-            let mut ok = true;
-            for chunk in pcm.chunks(16384) {
-                if peer
-                    .tx
-                    .try_send(Message::Binary(encode_binary_frame(sid, chunk)))
-                    .is_err()
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                delivered = true;
-            }
-        }
-        delivered
-    }
-
-    fn finish_bed_for_peer(peer: &PeerEntry) {
-        if let Some(old) = peer.bed.lock().take() {
-            let _ = peer.tx.try_send(Message::Text(encode_addon_event(
-                "binary.end",
-                json!({ "stream_id": old.id }),
-            )));
-        }
-    }
-
-    pub fn finish_sleep_audio(&self) {
-        let peers: Vec<Arc<PeerEntry>> = self.peers.read().values().cloned().collect();
-        for peer in peers {
-            Self::finish_bed_for_peer(&peer);
-        }
-    }
-
     pub fn forward_downlink_audio_for_turn(
         &self,
         packet: &DownlinkAudioPacket<'_>,
@@ -807,7 +601,6 @@ impl AddonApiServer {
         } else {
             pkt.channel.trim()
         };
-        let relay = self.mobile.active_relay();
         let num_chunks = pkt.pcm.chunks(16384).len();
         let needed_slots = 2 + num_chunks;
         let targets: Vec<Arc<PeerEntry>> = self
@@ -816,19 +609,13 @@ impl AddonApiServer {
             .values()
             .filter(|p| {
                 let sub = p.subs.read();
-                let wants = sub.audio
-                    || sub.audio_owner
-                    || (p.addon_id() == MOBILE_ADDON_ID
-                        && (pkt.session.is_empty() || p.session() == pkt.session));
+                let wants = sub.audio || sub.audio_owner;
                 wants && (pkt.session.is_empty() || p.session() == pkt.session)
             })
             .cloned()
             .collect();
         if targets.is_empty() {
-            return (
-                0,
-                relay.is_some() || route_source == MOBILE_ADDON_ID || route_source == "mobile",
-            );
+            return (0, false);
         }
         let audio_cue = analyze_pcm16_cue(pkt.pcm, pkt.channels);
         let expression = pkt.expression.clone().unwrap_or_default();
@@ -838,8 +625,7 @@ impl AddonApiServer {
             .unwrap_or_else(|| SpatialAudioMeta::from_context(pkt.channels, None));
         let mut sent = 0usize;
         let mut last_stream_id: Option<u64> = None;
-        let mut mute_local =
-            relay.is_some() || route_source == MOBILE_ADDON_ID || route_source == "mobile";
+        let mut mute_local = false;
 
         for peer in targets {
             {
@@ -950,7 +736,7 @@ impl AddonApiServer {
         if let Some((tid, settlement)) = settled_on_close {
             if let Some(sink) = self.inbound_sink.read().clone() {
                 let _ = sink.on_audio_result(
-                    MOBILE_ADDON_ID,
+                    "addon",
                     &json!({
                         "turn_id": tid,
                         "played": settlement.delivery == Delivery::Played,
@@ -970,7 +756,7 @@ impl AddonApiServer {
                 for peer in &peers {
                     let wants = {
                         let sub = peer.subs.read();
-                        sub.audio || sub.audio_owner || peer.addon_id() == MOBILE_ADDON_ID
+                        sub.audio || sub.audio_owner
                     };
                     if wants {
                         let _ = peer.tx.try_send(Message::Text(frame.clone()));
@@ -1107,29 +893,7 @@ impl AddonApiServer {
                 peer.set_session(clean);
             }
         }
-        if let Some(arr) = src.get("abilities").and_then(Value::as_array) {
-            let list: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .take(PROTOCOL_MAX_ABILITIES)
-                .map(|s| truncate_chars(s, PROTOCOL_MAX_IDENTIFIER_CHARS))
-                .collect();
-            *peer.abilities.write() = list;
-        }
-        if let Some(arr) = src.get("capabilities").and_then(Value::as_array) {
-            let list: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .take(PROTOCOL_MAX_ABILITIES)
-                .map(|s| truncate_chars(s, PROTOCOL_MAX_IDENTIFIER_CHARS))
-                .collect();
-            *peer.capabilities.write() = list;
-        }
-        if let Some(topics) = src
-            .get("topics")
-            .or_else(|| src.get("subs"))
-            .and_then(Value::as_array)
-        {
+        if let Some(topics) = src.get("topics").and_then(Value::as_array) {
             let mut sub = peer.subs.write();
             sub.events.clear();
             sub.wants_all = false;
@@ -1283,32 +1047,24 @@ impl AddonApiServer {
             }
         };
 
-        if initial_addon_id != MOBILE_ADDON_ID
-            && self.policy().disabled_addons.contains(&initial_addon_id)
-        {
+        if self.policy().disabled_addons.contains(&initial_addon_id) {
             let _ = ws_tx.send(Message::Close(None)).await;
             return Ok(());
         }
 
         let (tx, mut rx) = mpsc::channel::<Message>(PEER_OUTBOX_CAP);
         let peer_id = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
-        let mut default_events: HashSet<String> = [
+        let default_events: HashSet<String> = [
             "reply.delta".to_string(),
             "reply.final".to_string(),
             "message".to_string(),
         ]
         .into_iter()
         .collect();
-        if initial_addon_id == MOBILE_ADDON_ID {
-            default_events.insert("sleep.state".to_string());
-            default_events.insert("ui_lang.changed".to_string());
-        }
         let peer = Arc::new(PeerEntry {
             peer_id,
             addon_id: RwLock::new(initial_addon_id),
             session: RwLock::new(format!("sess-{peer_id}")),
-            sleep_session: RwLock::new(None),
-            bed: Mutex::new(None),
             authenticated: AtomicBool::new(true),
             tx,
             subs: RwLock::new(PeerSubscription {
@@ -1316,9 +1072,6 @@ impl AddonApiServer {
                 wants_all: true,
                 ..PeerSubscription::default()
             }),
-            app_state: RwLock::new(None),
-            abilities: RwLock::new(Vec::new()),
-            capabilities: RwLock::new(Vec::new()),
             pending_uploads: Mutex::new(HashMap::new()),
         });
         if let Some(ref hello_body) = initial_hello_payload {
@@ -1340,7 +1093,7 @@ impl AddonApiServer {
 
         while let Some(Ok(msg)) = ws_rx.next().await {
             let aid = peer.addon_id();
-            if aid != MOBILE_ADDON_ID && self.policy.read().disabled_addons.contains(&aid) {
+            if self.policy.read().disabled_addons.contains(&aid) {
                 break;
             }
             match msg {
@@ -1362,9 +1115,8 @@ impl AddonApiServer {
             let addon_id = peer.addon_id();
             let mut peers = self.peers.write();
             peers.remove(&peer_id);
-            let still_online = addon_id.is_empty()
-                || addon_id == MOBILE_ADDON_ID
-                || peers.values().any(|p| p.addon_id() == addon_id);
+            let still_online =
+                addon_id.is_empty() || peers.values().any(|p| p.addon_id() == addon_id);
             (!still_online).then_some(addon_id)
         };
         let disconnected_turns = self.relay_playback.disconnect_peer(peer_id);
@@ -1372,7 +1124,7 @@ impl AddonApiServer {
         if let Some(sink) = self.inbound_sink.read().clone() {
             for (tid, samples) in disconnected_turns {
                 let _ = sink.on_audio_result(
-                    MOBILE_ADDON_ID,
+                    "addon",
                     &json!({
                         "turn_id": tid,
                         "played": false,
@@ -1382,14 +1134,12 @@ impl AddonApiServer {
                     }),
                 );
             }
-            sink.on_mobile_peer_disconnected(peer_id);
             if let Some(ref addon_id) = disconnected_addon_id {
                 sink.on_addon_disconnected(addon_id);
             }
         }
         self.actions.disconnected(peer_id);
         self.listen.release(peer_id);
-        self.mobile.release_relay_for_peer(peer_id);
         self.tts_pending
             .lock()
             .retain(|(pid, _), _| *pid != peer_id);
@@ -1436,19 +1186,7 @@ impl AddonApiServer {
     }
 
     fn is_blocking_rpc(method: &str) -> bool {
-        matches!(
-            method,
-            "input"
-                | "user.message"
-                | "mobile.text"
-                | "mobile.photo"
-                | "mobile.camera"
-                | "mobile.voice"
-                | "stt"
-                | "see"
-                | "voiceprint"
-                | "mobile.voiceprint"
-        )
+        matches!(method, "turn.submit" | "stt" | "see")
     }
 
     fn dispatch_tts_async(self: &Arc<Self>, peer: &Arc<PeerEntry>, req_id: &str, body: Value) {
@@ -1685,10 +1423,6 @@ impl AddonApiServer {
                     Self::send_rpc_result(peer, &req_id, res);
                 }
             }
-            other if !other.is_empty() => {
-                let body = obj.get("body").cloned().unwrap_or_else(|| json!({}));
-                self.dispatch_rpc_frame(peer, &req_id, other, body, None);
-            }
             _ => {}
         }
     }
@@ -1819,14 +1553,9 @@ impl AddonApiServer {
             peer_id: 0,
             addon_id: RwLock::new(addon_id.to_string()),
             session: RwLock::new("test".to_string()),
-            sleep_session: RwLock::new(None),
-            bed: Mutex::new(None),
             authenticated: AtomicBool::new(true),
             tx,
             subs: RwLock::new(PeerSubscription::default()),
-            app_state: RwLock::new(None),
-            abilities: RwLock::new(Vec::new()),
-            capabilities: RwLock::new(Vec::new()),
             pending_uploads: Mutex::new(HashMap::new()),
         });
         self.handle_rpc(&peer, event, body, upload)
@@ -1847,7 +1576,6 @@ impl AddonApiServer {
         peer: &Arc<PeerEntry>,
         body: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
-        let aid = peer.addon_id();
         let wants_presence = {
             let mut sub = peer.subs.write();
             if let Some(arr) = body.get("topics").and_then(Value::as_array) {
@@ -1884,27 +1612,6 @@ impl AddonApiServer {
             }
             if let Some(v) = body.get("hide_desktop_transcripts").and_then(Value::as_bool) {
                 sub.hide_desktop_transcripts = v;
-            }
-            if aid == MOBILE_ADDON_ID {
-                if let Some(s) = body.get("mobile_call").and_then(Value::as_str) {
-                    sub.mobile_call = s.to_string();
-                }
-            }
-            if let Some(ctx_val) = body.get("context") {
-                if ctx_val.is_null() {
-                    sub.context.clear();
-                } else if let Some(ctx) = ctx_val.as_object() {
-                    sub.context = ctx.clone();
-                }
-            }
-            if let Some(arr) = body.get("abilities").and_then(Value::as_array) {
-                *peer.abilities.write() = arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| truncate_chars(s, PROTOCOL_MAX_METADATA_CHARS))
-                    .filter(|s| !s.is_empty())
-                    .take(PROTOCOL_MAX_ABILITIES)
-                    .collect();
             }
             sub.wants_all || sub.events.contains("presence") || sub.events.contains("*")
         };
@@ -1962,109 +1669,6 @@ impl AddonApiServer {
         }
     }
 
-    fn handle_mobile_life_state(
-        &self,
-        peer: &Arc<PeerEntry>,
-        body: &Value,
-    ) -> std::result::Result<Value, (u16, String)> {
-        let aid = peer.addon_id();
-        if aid != MOBILE_ADDON_ID {
-            return Err((403, "mobile RPC requires wife-mobile peer".into()));
-        }
-        if !self.phone_paired() {
-            return Err((403, "paired phone required".into()));
-        }
-        let p = self.policy.read().clone();
-        let motion_on = p.motion_activity_enabled;
-        let device_on = p.device_state_enabled;
-        let location_on = p.location_enabled;
-        if !motion_on && !device_on && !location_on {
-            return Ok(json!({ "accepted": false, "ignored": true }));
-        }
-        let mut out = Map::new();
-        let mut has_allowed = false;
-        if motion_on {
-            for section in ["motion", "head"] {
-                if let Some(values) = body.get(section).and_then(Value::as_object) {
-                    if !values.is_empty() {
-                        out.insert(section.into(), Value::Object(values.clone()));
-                        has_allowed = true;
-                    }
-                }
-            }
-        }
-        if device_on {
-            if let Some(device) = body.get("device").and_then(Value::as_object) {
-                if !device.is_empty() {
-                    out.insert("device".into(), Value::Object(device.clone()));
-                    has_allowed = true;
-                }
-            }
-            if let Some(minutes) = body
-                .pointer("/ble_returned_room/away_minutes")
-                .and_then(Value::as_u64)
-                .and_then(|m| u32::try_from(m).ok())
-                .filter(|m| *m > 0)
-            {
-                out.insert(
-                    "ble_returned_room".into(),
-                    json!({ "away_minutes": minutes }),
-                );
-                has_allowed = true;
-            }
-            if let Some(net) = body
-                .get("network")
-                .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
-            {
-                out.insert("network".into(), net.clone());
-                has_allowed = true;
-            }
-        }
-        if location_on {
-            if let Some(loc) = body.get("location").and_then(Value::as_object) {
-                if let (Some(lat), Some(lon)) = (
-                    loc.get("lat").and_then(Value::as_f64),
-                    loc.get("lon").and_then(Value::as_f64),
-                ) {
-                    if is_valid_geo_coords(lat, lon) {
-                        out.insert("location".into(), Value::Object(loc.clone()));
-                        has_allowed = true;
-                    }
-                }
-            }
-        }
-        if !has_allowed {
-            return Ok(json!({ "accepted": false, "ignored": true }));
-        }
-        let ts = body
-            .get("ts")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let session = truncate_chars(
-            body.get("session")
-                .and_then(Value::as_str)
-                .unwrap_or(&peer.session()),
-            PROTOCOL_MAX_IDENTIFIER_CHARS,
-        );
-        out.insert("space".into(), json!(SpatialOrigin::Mobile));
-        out.insert("addon_id".into(), json!(aid));
-        out.insert("session".into(), json!(session));
-        if let Some(t) = ts {
-            out.insert("ts".into(), json!(t));
-        }
-        out.insert("isolates_desktop".into(), json!(true));
-        if let Some(ch) = body.get("character") {
-            out.insert("character".into(), ch.clone());
-        }
-        let filtered = Value::Object(out);
-        let sink = self.require_sink("mobile_life_state")?;
-        sink.on_mobile_telemetry("life_state", &filtered)?;
-        Ok(json!({
-            "accepted": true,
-            "space": SpatialOrigin::Mobile,
-        }))
-    }
-
     fn handle_rpc(
         &self,
         peer: &Arc<PeerEntry>,
@@ -2073,9 +1677,6 @@ impl AddonApiServer {
         upload: Option<Vec<u8>>,
     ) -> std::result::Result<Value, (u16, String)> {
         let current_aid = peer.addon_id();
-        if event.starts_with("mobile.") && current_aid != MOBILE_ADDON_ID {
-            return Err((403, "mobile RPC requires wife-mobile peer".into()));
-        }
         match event {
             "hello" => {
                 let requested_aid = body
@@ -2117,7 +1718,6 @@ impl AddonApiServer {
                     obj.insert("ok".into(), json!(true));
                     obj.insert("awake".into(), json!(sink.is_some()));
                     obj.insert("llm_ready".into(), json!(sink.is_some()));
-                    obj.insert("mobile_sleep".into(), json!(true));
                     obj.entry("ui_lang")
                         .or_insert_with(|| json!(wife_i18n::global().his().lang().code()));
                     obj.insert("expression".into(), json!(expr));
@@ -2145,99 +1745,10 @@ impl AddonApiServer {
                 }
                 Ok(ctx)
             }
-            "events" => {
-                let sink = self.require_sink("events")?;
-                let items: Vec<Value> = body
-                    .get("events")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter(|e| {
-                                e.get("text")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|s| !s.trim().is_empty())
-                            })
-                            .take(20)
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let app_ctx = body
-                    .get("app_context")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                if let Some(ctx_obj) = app_ctx.as_object() {
-                    if !ctx_obj.is_empty() {
-                        let mut sub = peer.subs.write();
-                        for (k, v) in ctx_obj {
-                            sub.context.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
-                sink.on_addon_events(&current_aid, &items, &app_ctx)
-            }
-            "voice-bank" => {
-                let sink = self.require_sink("voice_bank")?;
-                sink.on_voice_bank(&current_aid, body)
-            }
-            "audio-result" => {
-                let stream_id = body.get("id").and_then(Value::as_u64);
-                let played = body.get("played").and_then(Value::as_bool).unwrap_or(false);
-                let samples = body.get("samples").and_then(Value::as_u64).unwrap_or(0);
-                let is_final = body.get("final").and_then(Value::as_bool).unwrap_or(true);
-                let turn_id = body
-                    .get("turn_id")
-                    .and_then(Value::as_i64)
-                    .or_else(|| stream_id.and_then(|sid| self.turn_id_for_stream(sid)));
-                let mut effective_played = played;
-                let mut effective_samples = samples;
-                let mut effective_final = is_final;
-                if let Some(tid) = turn_id {
-                    let settlement = self.relay_playback.record_result(RemoteRelayResult {
-                        turn_id: tid,
-                        stream_id,
-                        played,
-                        samples,
-                        is_final,
-                    });
-                    effective_played = settlement.delivery == Delivery::Played;
-                    effective_samples = settlement.total_samples;
-                    effective_final = settlement.all_finalized && settlement.delivery != Delivery::Forwarded;
-                }
-                if is_final || played {
-                    if let Some(sid) = stream_id {
-                        self.stream_turns.lock().remove(&sid);
-                    }
-                }
-                let mut enriched = body.clone();
-                if let Some(obj) = enriched.as_object_mut() {
-                    if let Some(tid) = turn_id {
-                        obj.insert("turn_id".into(), json!(tid));
-                    }
-                    obj.insert("played".into(), json!(effective_played));
-                    obj.insert("samples".into(), json!(effective_samples));
-                    obj.insert("final".into(), json!(effective_final));
-                }
-                if let Some(sink) = self.inbound_sink.read().clone() {
-                    let _ = sink.on_audio_result(&current_aid, &enriched);
-                }
-                Ok(json!({ "ok": true, "turn_id": turn_id, "played": effective_played }))
-            }
-            "action-result" => {
-                let sink = self.require_sink("action_result")?;
-                sink.on_action_result(&current_aid, body)
-            }
             "stt" => {
                 let bytes = upload.unwrap_or_default();
                 if bytes.is_empty() {
                     return Err((400, "empty audio".into()));
-                }
-                let is_phone = body.get("speaker").and_then(Value::as_str) == Some("phone");
-                if is_phone
-                    && (current_aid != MOBILE_ADDON_ID
-                        || (self.auth.is_auth_required() && !self.phone_paired()))
-                {
-                    return Err((403, "paired phone required".into()));
                 }
                 let sink = self.require_sink("stt")?;
                 sink.on_stt(&current_aid, bytes, body)
@@ -2253,25 +1764,10 @@ impl AddonApiServer {
                 let sink = self.require_sink("see")?;
                 sink.on_see(&current_aid, bytes, body)
             }
-            "offline" => {
-                if current_aid != MOBILE_ADDON_ID {
-                    Err((403, "mobile bridge only".into()))
-                } else {
-                    Err((501, "offline mode disabled".into()))
-                }
-            }
             "subscribe" => self.handle_subscribe(peer, body),
             "listen" => self.handle_listen(peer, body),
-            "state.update" => {
-                *peer.app_state.write() = Some(body.clone());
-                let sink = self.require_sink("game_world")?;
-                sink.on_addon_state(&current_aid, body);
-                Ok(json!({ "stored": true }))
-            }
-            "tools.register" | "tool.declare" => {
-                self.actions.register(peer.peer_id, &current_aid, body)
-            }
-            "tools.result" | "tool.result" => self.actions.complete_result(peer.peer_id, body),
+            "tools.register" => self.actions.register(peer.peer_id, &current_aid, body),
+            "tools.result" => self.actions.complete_result(peer.peer_id, body),
             "tts.cancel" => {
                 let request_id = body
                     .get("request_id")
@@ -2292,167 +1788,11 @@ impl AddonApiServer {
                 }
                 Ok(json!({ "cancelled": cancelled }))
             }
-            "turn.cancel" | "cancel" => {
+            "turn.cancel" => {
                 let sink = self.require_sink("turn_cancel")?;
                 let turn_id = body.get("turn_id").and_then(Value::as_i64).unwrap_or(0);
                 let cancelled = sink.cancel_turn(turn_id);
                 Ok(json!({ "ok": true, "cancelled": cancelled }))
-            }
-            "character.info" => {
-                let sink = self.require_sink("character_info")?;
-                sink.character_info_snapshot()
-                    .ok_or_else(|| (503, "capability_unavailable: active_character".into()))
-            }
-            "history.get" => {
-                let sink = self.require_sink("history")?;
-                sink.query_history(body)
-            }
-            "user.message" | "mobile.text" | "input" => {
-                let sink = self.require_sink("user_message")?;
-                if current_aid == MOBILE_ADDON_ID {
-                    sink.record_mobile_activity("text");
-                }
-                let text = truncate_chars(
-                    body.get("text").and_then(Value::as_str).unwrap_or(""),
-                    PROTOCOL_MAX_TEXT_CHARS,
-                );
-                let mut payload = body.clone();
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("text".into(), json!(text));
-                }
-                sink.on_user_message(&current_aid, &payload)
-            }
-            "mobile.photo" => {
-                let sink = self.require_sink("mobile_photo")?;
-                let bytes = upload.unwrap_or_default();
-                let mut meta = body.clone();
-                if let Some(obj) = meta.as_object_mut() {
-                    let cap = truncate_chars(
-                        obj.get("text").and_then(Value::as_str).unwrap_or(""),
-                        PROTOCOL_MAX_TEXT_CHARS,
-                    );
-                    let about = truncate_chars(
-                        obj.get("about").and_then(Value::as_str).unwrap_or(""),
-                        PROTOCOL_MAX_METADATA_CHARS,
-                    );
-                    obj.insert("text".into(), json!(cap));
-                    obj.insert("about".into(), json!(about));
-                }
-                sink.on_mobile_photo(&current_aid, bytes, &meta)
-            }
-            "mobile.camera" => {
-                if !self.policy.read().camera_enabled {
-                    return Err((403, "camera_disabled_by_policy".into()));
-                }
-                let sink = self.require_sink("mobile_camera")?;
-                if self.auth.is_auth_required() && !self.phone_paired() {
-                    return Err((403, "paired phone required".into()));
-                }
-                let bytes = upload.unwrap_or_default();
-                if bytes.is_empty() {
-                    return Err((400, "empty camera frame".into()));
-                }
-                sink.on_mobile_camera_frame(bytes, body)
-            }
-            "mobile.voice" => {
-                let sink = self.require_sink("mobile_voice")?;
-                let bytes = upload.unwrap_or_default();
-                let provided = body
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if bytes.is_empty() && provided.is_empty() {
-                    return Err((400, "empty audio".into()));
-                }
-                sink.on_mobile_voice(bytes, body)
-            }
-            "mobile.voiceprint" | "voiceprint" => {
-                let sink = self.require_sink("mobile_voiceprint")?;
-                let bytes = upload.unwrap_or_default();
-                let action = body
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or(if bytes.is_empty() { "count" } else { "add" });
-                match action {
-                    "add" => {
-                        if bytes.is_empty() {
-                            return Err((400, "empty voiceprint sample".into()));
-                        }
-                    }
-                    "clear" | "count" => {}
-                    _ => return Err((400, format!("unknown voiceprint action: {action}"))),
-                }
-                let mut enriched = body.clone();
-                if let Some(obj) = enriched.as_object_mut() {
-                    obj.insert("action".into(), json!(action));
-                }
-                sink.on_mobile_voiceprint(bytes, &enriched)
-            }
-            "mobile.biometrics" => {
-                if !self.policy.read().heart_rate_enabled {
-                    return Err((403, "heart_rate_disabled_by_policy".into()));
-                }
-                let sink = self.require_sink("mobile_biometrics")?;
-                if self.auth.is_auth_required() && !self.phone_paired() {
-                    return Err((403, "paired phone required".into()));
-                }
-                sink.on_mobile_telemetry("biometrics", body)
-            }
-            "mobile.health" => {
-                if !self.policy.read().health_sleep_enabled {
-                    return Err((403, "health_sleep_disabled_by_policy".into()));
-                }
-                let sink = self.require_sink("mobile_health")?;
-                if self.auth.is_auth_required() && !self.phone_paired() {
-                    return Err((403, "paired phone required".into()));
-                }
-                sink.on_mobile_telemetry("health", body)
-            }
-            "mobile.motion" => {
-                if !self.policy.read().motion_activity_enabled {
-                    return Err((403, "motion_activity_disabled_by_policy".into()));
-                }
-                let sink = self.require_sink("mobile_motion")?;
-                sink.on_mobile_telemetry("motion", body)
-            }
-            "mobile.device" => {
-                if !self.policy.read().device_state_enabled {
-                    return Err((403, "device_state_disabled_by_policy".into()));
-                }
-                let sink = self.require_sink("mobile_device")?;
-                sink.on_mobile_telemetry("device", body)
-            }
-            "mobile.life_state" => self.handle_mobile_life_state(peer, body),
-            "mobile.relay" => {
-                let has_paired = self.phone_paired();
-                self.mobile
-                    .handle_relay(peer.peer_id, &current_aid, body, has_paired)
-            }
-            "mobile.sleep" => {
-                let (state, was_active) = self.mobile.handle_sleep(&current_aid, body)?;
-                if state.active {
-                    *peer.sleep_session.write() = Some(state.session.clone());
-                } else if peer.sleep_session.read().as_deref() == Some(state.session.as_str()) {
-                    *peer.sleep_session.write() = None;
-                    Self::finish_bed_for_peer(peer);
-                }
-                if state.active != was_active {
-                    if let Some(sink) = self.inbound_sink.read().clone() {
-                        sink.sync_mobile_sleep(&state.session, state.active);
-                    }
-                }
-                let enabled = self.policy.read().voice_reply_enabled;
-                Ok(json!({
-                    "active": state.active,
-                    "was_active": was_active,
-                    "enabled": enabled,
-                    "session": state.session,
-                    "volume": state.volume,
-                    "scene": state.scene,
-                    "share": state.share,
-                    "relay": state.relay,
-                }))
             }
             other => Err((404, format!("unknown rpc method: {other}"))),
         }
@@ -2460,8 +1800,8 @@ impl AddonApiServer {
 }
 
 impl DownlinkAudioTransport for AddonApiServer {
-    fn forward_sleep_pcm(&self, sample_rate: u32, channels: u16, pcm: &[u8]) -> bool {
-        self.forward_sleep_audio(sample_rate, channels, pcm)
+    fn forward_sleep_pcm(&self, _sample_rate: u32, _channels: u16, _pcm: &[u8]) -> bool {
+        false
     }
 
     fn forward_turn_pcm(&self, packet: &DownlinkAudioPacket<'_>) -> (usize, bool) {
@@ -2476,9 +1816,7 @@ impl DownlinkAudioTransport for AddonApiServer {
         self.finish_relay_turn(turn_id, completed);
     }
 
-    fn finish_sleep(&self) {
-        self.finish_sleep_audio();
-    }
+    fn finish_sleep(&self) {}
 
     fn publish_event_json(&self, event: &str, body: Value) {
         self.publish(event, body);
@@ -2990,160 +2328,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hello_identity_multi_chunk_uploads_mobile_relay_and_life_state() {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let sink = Arc::new(RecordingSink::new());
-        let mut policy = PreferencePolicy::default();
-        policy.camera_enabled = true;
-        policy.motion_activity_enabled = true;
-        policy.device_state_enabled = true;
-        policy.location_enabled = true;
-        let server = Arc::new(
-            AddonApiServer::with_policy(0, "loop-tok", Arc::new(RwLock::new(policy)), tx)
-                .with_inbound_sink(Arc::clone(&sink) as Arc<dyn InboundSenseSink>, None),
-        );
-        let phone = server.auth().pair_phone("dev-1", "Phone", Some("pair-secret".into()));
-        let addr = server.start().await.expect("bind");
-
-        let (mut ws, ready) = ws_connect_hello(addr, MOBILE_ADDON_ID, &phone.pair_token).await;
-        assert_eq!(ready["type"], "ready");
-        assert_eq!(ready["character"], "c1");
-        assert!(server.online_addons().contains(&MOBILE_ADDON_ID.to_string()));
-
-        // Subscribe + mobile.relay + mobile.sleep
-        let sub = ws_request(
-            &mut ws,
-            "sub-1",
-            "subscribe",
-            json!({ "topics": ["sensory_gates", "audio.downlink"], "session": "phone-sess-1" }),
-        )
-        .await;
-        assert_eq!(sub["ok"], true);
-
-        let relay = ws_request(
-            &mut ws,
-            "rel-1",
-            "mobile.relay",
-            json!({ "route": "usb", "phone": "phone-sess-1", "ready": true }),
-        )
-        .await;
-        assert_eq!(relay["ok"], true, "mobile.relay failed: {relay}");
-        assert_eq!(relay["body"]["ready"], true);
-
-        let sleep = ws_request(
-            &mut ws,
-            "slp-1",
-            "mobile.sleep",
-            json!({ "session": "phone-sess-1", "on": true }),
-        )
-        .await;
-        assert_eq!(sleep["ok"], true);
-        assert_eq!(sleep["body"]["active"], true);
-        assert_eq!(
-            *sink.sleep_syncs.lock(),
-            vec![("phone-sess-1".to_string(), true)]
-        );
-
-        // Multi-chunk binary uploads across ALL 4 mobile binary endpoints (never dropped on chunk 1!)
-        for (sid, method) in [
-            (7u64, "mobile.photo"),
-            (8u64, "mobile.camera"),
-            (9u64, "mobile.voice"),
-            (10u64, "mobile.voiceprint"),
-        ] {
-            let req_id = format!("up-{sid}");
-            ws.send(Message::Text(
-                json!({
-                    "type": "upload.start",
-                    "id": req_id,
-                    "method": method,
-                    "stream_id": sid,
-                    "body": { "text": "caption" },
-                })
-                .to_string(),
-            ))
-            .await
-            .unwrap();
-            ws.send(Message::Binary(encode_binary_frame(sid, b"chunk1-")))
-                .await
-                .unwrap();
-            ws.send(Message::Binary(encode_binary_frame(sid, b"chunk2-")))
-                .await
-                .unwrap();
-            ws.send(Message::Binary(encode_binary_frame(sid, b"chunk3")))
-                .await
-                .unwrap();
-            ws.send(Message::Text(
-                json!({ "type": "upload.end", "stream_id": sid }).to_string(),
-            ))
-            .await
-            .unwrap();
-
-            let resp = loop {
-                let Message::Text(txt) = ws.next().await.unwrap().unwrap() else {
-                    continue;
-                };
-                let v: Value = serde_json::from_str(&txt).unwrap();
-                if v.get("type").and_then(Value::as_str) == Some("response")
-                    && v.get("id").and_then(Value::as_str) == Some(req_id.as_str())
-                {
-                    break v;
-                }
-            };
-            assert_eq!(resp["ok"], true, "{method} multi-chunk upload failed: {resp}");
-        }
-        let expected = b"chunk1-chunk2-chunk3".to_vec();
-        assert_eq!(*sink.photos.lock(), vec![expected.clone()]);
-        assert_eq!(*sink.cameras.lock(), vec![expected.clone()]);
-        assert_eq!(*sink.voices.lock(), vec![expected.clone()]);
-        assert_eq!(*sink.voiceprints.lock(), vec![expected]);
-
-        // mobile.life_state & tts.cancel
-        let ls = ws_request(
-            &mut ws,
-            "ls-1",
-            "mobile.life_state",
-            json!({
-                "session": "phone-sess-1",
-                "motion": { "walking": true },
-                "device": { "battery": 82 },
-                "location": { "lat": 35.68, "lon": 139.76 },
-            }),
-        )
-        .await;
-        assert_eq!(ls["ok"], true);
-        assert_eq!(ls["body"]["accepted"], true);
-
-        let cancel = ws_request(&mut ws, "c-1", "tts.cancel", json!({ "turn_id": 99 })).await;
-        assert_eq!(cancel["ok"], true);
-        assert_eq!(cancel["body"]["cancelled"], true);
-        assert_eq!(*sink.cancelled_turns.lock(), vec![99]);
-
-        // Downlink audio routes directly to the authenticated wife-mobile peer!
-        let (sent, mute_local) = server.forward_downlink_audio_for_turn(&DownlinkAudioPacket {
-            sample_rate: 44100,
-            channels: 2,
-            pcm: &[0u8; 64],
-            turn_id: Some(55),
-            channel: MOBILE_ADDON_ID,
-            session: "phone-sess-1",
-        });
-        assert_eq!(sent, 1);
-        assert!(mute_local);
-
-        server.stop();
-    }
-
-    #[tokio::test]
     async fn tools_register_dispatch_and_tools_result_round_trip() {
-        let (tx, _rx) = mpsc::unbounded_channel();
         let mut policy = PreferencePolicy::default();
         policy.addons_acting_allowed = true;
         let server = Arc::new(AddonApiServer::with_policy(
             0,
             "loop-tok",
             Arc::new(RwLock::new(policy)),
-            tx,
         ));
         server
             .auth()
@@ -3219,77 +2410,11 @@ mod tests {
     async fn start_fails_fast_when_port_already_bound() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = occupied.local_addr().unwrap().port();
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let server = Arc::new(AddonApiServer::new(port, "tok", tx));
+        let server = Arc::new(AddonApiServer::new(port, "tok"));
         assert!(
             server.start().await.is_err(),
             "start() must fail fast when TCP port is already in use"
         );
-    }
-
-    #[tokio::test]
-    async fn ui_lang_in_ready_health_and_live_change_broadcast() {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let sink = Arc::new(RecordingSink::new());
-        let server = Arc::new(
-            AddonApiServer::with_policy(
-                0,
-                "loop-tok",
-                Arc::new(RwLock::new(PreferencePolicy::default())),
-                tx,
-            )
-            .with_inbound_sink(Arc::clone(&sink) as Arc<dyn InboundSenseSink>, None),
-        );
-        let phone = server
-            .auth()
-            .pair_phone("dev-lang", "Phone", Some("pair-lang-secret".into()));
-        let addr = server.start().await.expect("bind");
-
-        let (mut ws, ready) = ws_connect_hello(addr, MOBILE_ADDON_ID, &phone.pair_token).await;
-        assert_eq!(ready["type"], "ready");
-        let initial_lang = ready["ui_lang"].as_str().expect("ready ui_lang");
-        assert!(matches!(initial_lang, "zh" | "ja" | "en"));
-
-        let sub = ws_request(
-            &mut ws,
-            "sub-lang",
-            "subscribe",
-            json!({ "topics": ["ui_lang.changed"], "session": "phone-lang-1" }),
-        )
-        .await;
-        assert_eq!(sub["ok"], true);
-
-        let health = ws_request(&mut ws, "health-lang", "health", json!({})).await;
-        assert_eq!(health["ok"], true);
-        let health_lang = health["body"]["ui_lang"].as_str().expect("health ui_lang");
-        assert!(matches!(health_lang, "zh" | "ja" | "en"));
-
-        // Pick a target language guaranteed to differ from initial_lang so set_ui_lang broadcasts.
-        let target = if initial_lang == "ja" {
-            wife_i18n::Lang::En
-        } else {
-            wife_i18n::Lang::Ja
-        };
-        server.set_ui_lang(target);
-        // Duplicate set_ui_lang must not emit a second event.
-        server.set_ui_lang(target);
-
-        let ev = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let Message::Text(txt) = ws.next().await.unwrap().unwrap() else {
-                    continue;
-                };
-                let v: Value = serde_json::from_str(&txt).unwrap();
-                if v.get("type").and_then(Value::as_str) == Some("ui_lang.changed") {
-                    return v;
-                }
-            }
-        })
-        .await
-        .expect("timed out waiting for ui_lang.changed");
-        assert_eq!(ev["body"]["ui_lang"], target.code());
-
-        server.stop();
     }
 
     #[test]

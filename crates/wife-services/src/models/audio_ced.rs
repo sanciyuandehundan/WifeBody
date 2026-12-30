@@ -20,7 +20,7 @@ use wife_core::home::AppHome;
 use crate::models::downloader::embedded_catalog;
 use wife_core::cpu_topology::CpuLane;
 use wife_infer::onnx_simd::{NativeOnnxSession, OnnxInput};
-use crate::models::traits::{AmbientKind, AudioTagger, VocalEventKind, ASR_SAMPLE_RATE};
+use crate::models::traits::{AudioTagger, VocalEventKind, ASR_SAMPLE_RATE};
 
 pub const CED_CATALOG_SLOT: &str = "asr_audio_tagging";
 pub const CED_NUM_CLASSES: usize = 527;
@@ -95,24 +95,6 @@ impl CedEventKind {
             Self::ThroatClearing => Some(VocalEventKind::ThroatClear),
             Self::Sneeze => Some(VocalEventKind::Sneeze),
             Self::Sniff => Some(VocalEventKind::Sniff),
-            _ => None,
-        }
-    }
-
-    /// Maps to `AmbientKind` for `AmbientSoundFrontend` / `SensoryHub` routing.
-    pub const fn as_ambient_kind(self) -> Option<AmbientKind> {
-        match self {
-            Self::Laugh | Self::Chuckle => Some(AmbientKind::Laugh),
-            Self::Crying => Some(AmbientKind::Cry),
-            Self::Sigh => Some(AmbientKind::Sigh),
-            Self::Gasp | Self::Pant | Self::Snoring => Some(AmbientKind::BreathHeavy),
-            Self::Cough => Some(AmbientKind::Cough),
-            Self::Sneeze => Some(AmbientKind::Sneeze),
-            Self::Rain | Self::Thunder => Some(AmbientKind::Rain),
-            Self::Wind => Some(AmbientKind::Wind),
-            Self::Keyboard => Some(AmbientKind::Typing),
-            Self::Music | Self::Singing | Self::Humming => Some(AmbientKind::Music),
-            Self::Silence => Some(AmbientKind::Quiet),
             _ => None,
         }
     }

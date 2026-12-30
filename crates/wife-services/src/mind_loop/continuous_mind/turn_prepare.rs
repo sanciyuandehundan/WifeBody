@@ -504,7 +504,6 @@ impl ContinuousMind {
         }
         let task_id = visual.route(her_lang, &images);
         let turn_req = TurnRequest {
-            cloud_scope: None,
             messages: final_assembled.messages,
             schema: None,
             max_tokens: wife_mind::brain::production_max_tokens(&task_id),
@@ -1002,22 +1001,6 @@ fn collect_transient_events(mind: &Mind, now: f64, tz_offset: i32) -> Vec<String
     for th in mind.threads.open_threads_at(6, Some(now)) {
         if !th.summary.trim().is_empty() {
             out.push(format!("[T{}] {}", th.id, th.summary.trim()));
-        }
-    }
-    if let Some(repls) = mind
-        .db
-        .get_kv("recent_replacements")
-        .and_then(|v| v.as_array().cloned())
-    {
-        for item in repls.iter().rev().take(3) {
-            if let (Some(prev), Some(curr)) = (
-                item.get("previous").and_then(Value::as_str),
-                item.get("current").and_then(Value::as_str),
-            ) {
-                if !prev.trim().is_empty() && !curr.trim().is_empty() {
-                    out.push(format!("corrected: {} -> {}", prev.trim(), curr.trim()));
-                }
-            }
         }
     }
     out

@@ -32,13 +32,5 @@ wife-mobile = { path = "../wife-mobile" }
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
-[[bin]]
-name = "wife-render"
-path = "src/bin/wife_render.rs"
-
-[[bin]]
-name = "wife-eval"
-path = "src/bin/wife_eval.rs"
-
 [dev-dependencies]
 wife-core = { path = "../wife-core", features = ["test-workspace"] }

@@ -141,11 +141,7 @@ impl ToolDispatcher {
     }
 
     fn exec_calculate(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
-        let expr = req.args["expression"]
-            .as_str()
-            .or_else(|| req.args["expr"].as_str())
-            .unwrap_or("")
-            .trim();
+        let expr = req.args["expression"].as_str().unwrap_or("").trim();
         if expr.is_empty() {
             bail!("calculate missing expression");
         }
@@ -203,11 +199,7 @@ impl ToolDispatcher {
         let Some(search) = self.ctx.read().chrome_search.clone() else {
             bail!("chrome_search backend unavailable");
         };
-        let query = req.args["what"]
-            .as_str()
-            .or_else(|| req.args["query"].as_str())
-            .unwrap_or("")
-            .trim();
+        let query = req.args["query"].as_str().unwrap_or("").trim();
         if query.is_empty() {
             bail!("web search missing query");
         }
@@ -253,11 +245,7 @@ impl ToolDispatcher {
                     Ok::<_, anyhow::Error>((lines.join("; "), json!({ "items": items })))
                 }
                 "search" => {
-                    let kw = args["keyword"]
-                        .as_str()
-                        .or_else(|| args["query"].as_str())
-                        .unwrap_or("")
-                        .trim();
+                    let kw = args["query"].as_str().unwrap_or("").trim();
                     if kw.is_empty() {
                         bail!("bilibili_search missing keyword");
                     }
@@ -277,11 +265,7 @@ impl ToolDispatcher {
                     Ok((lines.join("; "), json!({ "keyword": kw, "items": items })))
                 }
                 "watch" => {
-                    let bvid = args["video"]
-                        .as_str()
-                        .or_else(|| args["bvid"].as_str())
-                        .unwrap_or("")
-                        .trim();
+                    let bvid = args["bvid"].as_str().unwrap_or("").trim();
                     if bvid.is_empty() {
                         bail!("bilibili_watch missing video bvid");
                     }
@@ -328,11 +312,7 @@ impl ToolDispatcher {
                 })
             }
             "open" => {
-                let target = req.args["where"]
-                    .as_str()
-                    .or_else(|| req.args["url"].as_str())
-                    .unwrap_or("")
-                    .trim();
+                let target = req.args["url"].as_str().unwrap_or("").trim();
                 if target.is_empty() {
                     bail!("her_pc_open missing target url/query");
                 }
@@ -357,7 +337,7 @@ impl ToolDispatcher {
                     payload: json!({ "item": item, "page": page }),
                 })
             }
-            "type" | "type_text" => {
+            "type" => {
                 let text = req.args["text"].as_str().unwrap_or("");
                 if text.is_empty() {
                     bail!("her_pc_type missing text");
@@ -586,11 +566,7 @@ impl ToolDispatcher {
                 })
             }
             "command" => {
-                let cmd = req.args["command"]
-                    .as_str()
-                    .or_else(|| req.args["cmd"].as_str())
-                    .unwrap_or("")
-                    .trim();
+                let cmd = req.args["command"].as_str().unwrap_or("").trim();
                 if cmd.is_empty() {
                     bail!("her_world command missing command string");
                 }
@@ -615,23 +591,6 @@ impl ToolDispatcher {
                     ok: true,
                     summary: summary.clone(),
                     payload: json!({ "command": cmd, "response": summary }),
-                })
-            }
-            "rcon" => {
-                let cmd = req.args["command"]
-                    .as_str()
-                    .or_else(|| req.args["cmd"].as_str())
-                    .unwrap_or("")
-                    .trim();
-                if cmd.is_empty() {
-                    bail!("her_world rcon missing command string");
-                }
-                let resp = hw.rcon_command(cmd)?;
-                Ok(ToolOutcome {
-                    tool_name: req.tool_name.clone(),
-                    ok: true,
-                    summary: resp.clone(),
-                    payload: json!({ "command": cmd, "response": resp }),
                 })
             }
             "status" => {
@@ -694,7 +653,7 @@ impl ToolDispatcher {
         }
         pc.set_policy(req.policy.clone());
         match sub {
-            "press_key" | "pc_press_key" => {
+            "pc_press_key" => {
                 let key = req.args["key"].as_str().unwrap_or("").trim();
                 if key.is_empty() {
                     bail!("press_key missing key");
@@ -767,7 +726,7 @@ impl ToolDispatcher {
                     payload: json!({ "key": key, "duration_ms": duration_ms }),
                 })
             }
-            "move_mouse" | "move_mouse_to" => {
+            "move_mouse" => {
                 let x = req.args["x"]
                     .as_i64()
                     .ok_or_else(|| anyhow!("move_mouse missing x"))? as i32;
@@ -851,10 +810,9 @@ impl ToolDispatcher {
                     payload: json!({ "delta": delta }),
                 })
             }
-            "volume" | "pc_volume" => {
+            "pc_volume" => {
                 let act = req.args["volume_action"]
                     .as_str()
-                    .or_else(|| req.args["action"].as_str().filter(|a| *a != "volume"))
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!("pc_volume missing volume_action"))?;
@@ -867,10 +825,9 @@ impl ToolDispatcher {
                     payload: json!({ "action": act, "steps": steps }),
                 })
             }
-            "media" | "pc_media" => {
+            "pc_media" => {
                 let act = req.args["media_action"]
                     .as_str()
-                    .or_else(|| req.args["action"].as_str().filter(|a| *a != "media"))
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow!("pc_media missing media_action"))?;
@@ -882,7 +839,7 @@ impl ToolDispatcher {
                     payload: json!({ "action": act }),
                 })
             }
-            "list_windows" | "pc_list_windows" => {
+            "pc_list_windows" => {
                 let ws = pc.list_windows()?;
                 let summary = ws
                     .iter()
@@ -897,7 +854,7 @@ impl ToolDispatcher {
                     payload: json!({ "windows": ws.iter().map(|w| json!({"hwnd": w.hwnd, "title": w.title, "process": w.process})).collect::<Vec<_>>() }),
                 })
             }
-            "focus_window" | "pc_focus_window" => {
+            "pc_focus_window" => {
                 let target = req.args["target"].as_str().unwrap_or("").trim();
                 if target.is_empty() {
                     bail!("focus_window missing target");
@@ -914,7 +871,7 @@ impl ToolDispatcher {
                     payload: json!({ "hwnd": win.hwnd, "title": win.title, "process": win.process }),
                 })
             }
-            "safe_release" | "game_stop_input" => {
+            "game_stop_input" => {
                 let n = pc.safe_release();
                 let summary = wife_i18n::global()
                     .her()
@@ -1105,20 +1062,12 @@ impl ToolExecutorBackend for ToolDispatcher {
         match req.tool_name.as_str() {
             "calculate" => self.exec_calculate(req),
             "weather" => self.exec_weather(req),
-            "look_up" | "web_search" => self.exec_lookup(req),
+            "look_up" => self.exec_lookup(req),
 
-            "bilibili" => {
-                let sub = req.args["action"].as_str().unwrap_or("");
-                self.exec_bilibili(req, sub)
-            }
             "bilibili_feed" => self.exec_bilibili(req, "feed"),
             "bilibili_search" => self.exec_bilibili(req, "search"),
             "bilibili_watch" => self.exec_bilibili(req, "watch"),
 
-            "her_pc" => {
-                let sub = req.args["action"].as_str().unwrap_or("");
-                self.exec_her_pc(req, sub)
-            }
             "her_pc_start" => self.exec_her_pc(req, "start"),
             "her_pc_stop" => self.exec_her_pc(req, "stop"),
             "her_pc_open" => self.exec_her_pc(req, "open"),
@@ -1131,10 +1080,6 @@ impl ToolExecutorBackend for ToolDispatcher {
             "her_pc_status" => self.exec_her_pc(req, "status"),
             "show_her_window" => self.exec_show_her_window(req),
 
-            "her_sandbox" => {
-                let sub = req.args["action"].as_str().unwrap_or("");
-                self.exec_her_sandbox(req, sub)
-            }
             "her_box_start" => self.exec_her_sandbox(req, "start"),
             "her_box_stop" => self.exec_her_sandbox(req, "stop"),
             "her_box_park" => self.exec_her_sandbox(req, "park"),
@@ -1145,44 +1090,21 @@ impl ToolExecutorBackend for ToolDispatcher {
             "her_box_open" => self.exec_her_sandbox(req, "open"),
             "her_box_install" => self.exec_her_sandbox(req, "install"),
             "her_box_key" => self.exec_her_sandbox(req, "key"),
-            "roguelike_move" | "roguelike_turn" | "roguelike_inspect" | "sandbox_show_window" => {
-                self.exec_her_sandbox(req, req.tool_name.as_str())
-            }
 
-            "her_world" => {
-                let sub = req.args["action"].as_str().unwrap_or("");
-                self.exec_her_world(req, sub)
-            }
             "her_world_start" => self.exec_her_world(req, "start"),
             "her_world_stop" => self.exec_her_world(req, "stop"),
             "her_world_command" => self.exec_her_world(req, "command"),
-            "her_world_rcon" => self.exec_her_world(req, "rcon"),
             "her_world_status" => self.exec_her_world(req, "status"),
             "her_world_backup" => self.exec_her_world(req, "backup"),
             "her_world_logs" => self.exec_her_world(req, "logs"),
 
-            "pc_control" => {
-                let sub = req.args["action"].as_str().unwrap_or("");
-                self.exec_pc_control(req, sub)
-            }
             "pc_volume" | "pc_media" | "pc_list_windows" | "pc_focus_window" | "pc_press_key"
             | "game_key" | "game_mouse" | "game_stop_input" | "game_exit" => {
                 self.exec_pc_control(req, req.tool_name.as_str())
             }
 
-            "addon_tool" => {
-                let addon_id = req.args["addon_id"].as_str().unwrap_or("").trim();
-                let tool_name = req.args["tool_name"].as_str().unwrap_or("").trim();
-                if addon_id.is_empty() || tool_name.is_empty() {
-                    bail!("addon_tool missing addon_id or tool_name");
-                }
-                let arguments = req.args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                self.exec_addon_tool(req, addon_id, tool_name, arguments)
-            }
-
             other => {
-                let stripped = other.strip_prefix("addon:").unwrap_or(other);
-                if let Some((addon_id, tool_name)) = stripped.split_once('/') {
+                if let Some((addon_id, tool_name)) = other.split_once('/') {
                     if !addon_id.is_empty() && !tool_name.is_empty() {
                         return self.exec_addon_tool(req, addon_id, tool_name, req.args.clone());
                     }

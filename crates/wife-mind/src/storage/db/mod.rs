@@ -19,7 +19,7 @@ pub use events_repo::{
 pub use memory_repo::{
     ActiveMemorySummary, CommitEpisodicArchiveRow, ConsistentRecallRead, EligibleRecallQuery,
     EmotionPeakDecayParams, ExistingMemoryQuery, ExistingMemorySnapshot, HabituatedDupQuery,
-    HotIndexRow, MemoryAssociationRow, MemoryBackfillRow, MemoryEditSnapshot, MemoryEditUpdate,
+    MemoryAssociationRow, MemoryBackfillRow, MemoryEditSnapshot, MemoryEditUpdate,
     MemoryHabituatedUpdate, MemoryInsertRow, MemoryLinkCandidateRow, MemoryLinkWrite,
     MemoryMergeUpdate, MemoryReviseTx, MemorySupersedeSnapshot, ProfileMemoryCursor, RecallDbRow,
     ReconsolidationDbStats, ReconsolidationDbUpdate, SurpriseRetentionUpdate,
@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::thread::ThreadId;
 
 pub use crate::core_types::clock::now_secs;
-pub use crate::core_types::policy::{DesktopPolicy, PreferenceRow, SettingsState};
+pub use crate::core_types::policy::{PreferenceRow, SettingsState};
 
 pub const VALID_REL_TYPES: [&str; 5] = ["causes", "follows", "supersedes", "about_same", "related"];
 
@@ -118,11 +118,6 @@ CREATE TABLE IF NOT EXISTS surprise_state(
     ema_valence REAL NOT NULL DEFAULT 0.0,
     sample_count INTEGER NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS memory_hot_index(
-    id INTEGER PRIMARY KEY CHECK(id = 1),
-    character_epoch INTEGER NOT NULL DEFAULT 0,
-    built_at REAL NOT NULL,
-    payload_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS lived_attitudes(
     id INTEGER PRIMARY KEY,
     target TEXT NOT NULL,
@@ -170,54 +165,6 @@ CREATE TABLE IF NOT EXISTS user_understanding(
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS user_understanding_status ON user_understanding(status, facet);
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_mem_ins AFTER INSERT ON memories BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_mem_upd AFTER UPDATE ON memories BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_mem_del AFTER DELETE ON memories BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_assoc_ins AFTER INSERT ON memory_associations BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_assoc_upd AFTER UPDATE ON memory_associations BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_assoc_del AFTER DELETE ON memory_associations BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_att_ins AFTER INSERT ON lived_attitudes BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_att_upd AFTER UPDATE ON lived_attitudes BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_att_del AFTER DELETE ON lived_attitudes BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_thr_ins AFTER INSERT ON threads BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_thr_upd AFTER UPDATE ON threads BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_thr_del AFTER DELETE ON threads BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_prof_ins AFTER INSERT ON user_understanding BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_prof_upd AFTER UPDATE ON user_understanding BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_prof_del AFTER DELETE ON user_understanding BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
-CREATE TRIGGER IF NOT EXISTS hot_idx_inval_ev_upd AFTER UPDATE ON events BEGIN
-    DELETE FROM memory_hot_index WHERE id = 1;
-END;
 ";
 
 /// Portraits and post-hoc reflection rely only on verified owner utterances. Her own lines provide context only.
@@ -249,61 +196,14 @@ pub(super) const VALID_MEMORY_AT: &str =
 const MEMORY_REVISIONS: &str = "
 CREATE TEMP TABLE recall_revision (value INTEGER NOT NULL);
 INSERT INTO recall_revision VALUES (0);
-CREATE TEMP TABLE hot_revision (value INTEGER NOT NULL);
-INSERT INTO hot_revision VALUES (0);
 CREATE TEMP TRIGGER recall_insert AFTER INSERT ON main.memories BEGIN
     UPDATE recall_revision SET value=value+1;
-    UPDATE hot_revision SET value=value+1;
 END;
 CREATE TEMP TRIGGER recall_update AFTER UPDATE ON main.memories BEGIN
     UPDATE recall_revision SET value=value+1;
-    UPDATE hot_revision SET value=value+1;
 END;
 CREATE TEMP TRIGGER recall_delete AFTER DELETE ON main.memories BEGIN
     UPDATE recall_revision SET value=value+1;
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_assoc_ins AFTER INSERT ON main.memory_associations BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_assoc_upd AFTER UPDATE ON main.memory_associations BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_assoc_del AFTER DELETE ON main.memory_associations BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_att_ins AFTER INSERT ON main.lived_attitudes BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_att_upd AFTER UPDATE ON main.lived_attitudes BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_att_del AFTER DELETE ON main.lived_attitudes BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_thr_ins AFTER INSERT ON main.threads BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_thr_upd AFTER UPDATE ON main.threads BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_thr_del AFTER DELETE ON main.threads BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_prof_ins AFTER INSERT ON main.user_understanding BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_prof_upd AFTER UPDATE ON main.user_understanding BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_prof_del AFTER DELETE ON main.user_understanding BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_ev_upd AFTER UPDATE ON main.events BEGIN
-    UPDATE hot_revision SET value=value+1;
-END;
-CREATE TEMP TRIGGER hot_idx_del AFTER DELETE ON main.memory_hot_index BEGIN
-    UPDATE hot_revision SET value=value+1;
 END;";
 
 fn ensure_column(
@@ -348,9 +248,7 @@ pub struct Database {
     requirement_changed: Mutex<Option<ChangedCallback>>,
     tx_notify: Mutex<TxNotifyState>,
     pub(crate) memory_write: ReentrantMutex<()>,
-    pub(super) hot_index_gen: AtomicU64,
     tx_savepoint_seq: AtomicU64,
-    pub desktop: parking_lot::RwLock<DesktopPolicy>,
 }
 
 impl KvStore for Database {
@@ -363,54 +261,9 @@ impl PreferenceStore for Database {
     fn active_preferences_list(&self) -> Vec<PreferenceRow> {
         self.active_preferences()
     }
-
-    fn desktop_policy_snapshot(&self) -> DesktopPolicy {
-        self.desktop.read().clone()
-    }
 }
 
 impl Database {
-    pub fn configure_desktop(&self, cfg: &wife_core::config::WifeConfig) {
-        let mut senses = serde_json::Map::new();
-        for key in [
-            "sees_screen",
-            "screen_text_enabled",
-            "microphone_enabled",
-            "mic_recordings_enabled",
-            "voiceprint_check",
-            "system_audio_enabled",
-            "camera",
-            "heart_rate",
-            "health_sleep",
-            "motion_activity",
-            "device_state",
-            "location_enabled",
-            "asr_language",
-            "system_audio_focus_only",
-            "doll_carrier",
-            "her_life_enabled",
-            "her_pc",
-            "his_pc_control",
-            "her_sandbox_install",
-            "addons_acting_allowed",
-            "phone_messages_enabled",
-            "window_title_redacted",
-            "reply_subtitles",
-            "voice_subtitles",
-            "voice_confirm_before_send",
-            "backchannels_enabled",
-        ] {
-            if let Some(v) = cfg.values.get(key) {
-                senses.insert(key.into(), v.clone());
-            }
-        }
-        *self.desktop.write() = DesktopPolicy {
-            senses: senses.into(),
-            local: true,
-            disabled_addons: cfg.get_string_list("disabled_addons"),
-        };
-    }
-
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let p = path.as_ref().to_path_buf();
         let is_mem = p.as_os_str() == ":memory:";
@@ -452,12 +305,10 @@ impl Database {
             path: p,
             media_root,
             conn: ReentrantMutex::new(conn),
-            desktop: Default::default(),
             changed: Mutex::new(None),
             requirement_changed: Mutex::new(None),
             tx_notify: Mutex::new(TxNotifyState::default()),
             memory_write: ReentrantMutex::new(()),
-            hot_index_gen: AtomicU64::new(1),
             tx_savepoint_seq: AtomicU64::new(1),
         })
     }
@@ -523,12 +374,10 @@ impl Database {
             path: PathBuf::from(":memory:"),
             media_root: self.media_root.clone(),
             conn: ReentrantMutex::new(dst),
-            desktop: parking_lot::RwLock::new(self.desktop.read().clone()),
             changed: Mutex::new(None),
             requirement_changed: Mutex::new(None),
             tx_notify: Mutex::new(TxNotifyState::default()),
             memory_write: ReentrantMutex::new(()),
-            hot_index_gen: AtomicU64::new(1),
             tx_savepoint_seq: AtomicU64::new(1),
         })
     }
@@ -784,32 +633,6 @@ mod tests {
             db.get_kv("context_epoch_state"),
             Some(serde_json::from_str(epoch_json).unwrap())
         );
-    }
-
-    #[test]
-    fn desktop_recording_gate_is_independent_of_microphone_and_refreshes() {
-        use crate::core_types::policy::PreferencePolicy;
-        let db = Database::open(":memory:").unwrap();
-        let mut cfg = wife_core::config::WifeConfig {
-            project_root: Default::default(),
-            data_dir: Default::default(),
-            logs_dir: Default::default(),
-            config_file: Default::default(),
-            values: wife_core::config::default_config_map(),
-        };
-        for (mic, recording) in [(true, false), (true, true), (false, true)] {
-            cfg.values.insert("microphone_enabled".into(), json!(mic));
-            cfg.values
-                .insert("mic_recordings_enabled".into(), json!(recording));
-            db.configure_desktop(&cfg);
-            let policy = PreferencePolicy::from_db(&db);
-            assert_eq!(policy.mic_enabled, mic);
-            assert_eq!(policy.mic_recordings_enabled, mic && recording);
-        }
-        // Pure local brain: desktop policy always configures local mode.
-        db.configure_desktop(&cfg);
-        let snap = db.desktop.read().clone();
-        assert!(snap.local);
     }
 
     #[test]

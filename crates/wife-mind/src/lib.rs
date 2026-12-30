@@ -12,12 +12,12 @@ pub mod storage;
 
 // Clean top-level module re-exports for external crates.
 pub use cognition::{
-    acting, brain, consolidation, early, going_on, input_assembler, life, listening, reflection,
+    acting, brain, consolidation, early, input_assembler, life, listening, reflection,
     sense_assembler, snapshot, thinking,
 };
 pub use core_types::{
-    ambient, capability, clock, continuous, emotion_constants, policy as preference_policy, protocol,
-    sanitize, sanitize as saying, slots, spec,
+    ambient, capability, clock, continuous, emotion_constants, policy, protocol, sanitize, slots,
+    spec,
 };
 pub use domain::{
     context_epoch, daily_slices, emotions, held_back, his_works, intuition, lived_attitudes,
@@ -38,7 +38,6 @@ mod tests {
     use chrono::{FixedOffset, TimeZone};
     use std::sync::Arc;
 
-    use crate::capability::{BodyCapabilityGate, BodyGateFlags, CapabilitySet};
     use crate::consolidation::{
         apply_consolidation_output, build_consolidation_plan, ConsolidationApplyRequest,
     };
@@ -46,12 +45,7 @@ mod tests {
     use crate::db::{expand_event_window, Database};
     use crate::lived_attitudes::{evolve_attitude, list_attitudes, match_attitudes, record_exposure, ExposureInput};
     use crate::memory::{HippocampalHints, Memory, MemoryQueryChannels, RecallRequest, SupersedeRequest};
-    use crate::protocol::{Control, Decoder, DecoderConfig};
-    use crate::slots::{SensorySlotStore, SlotId, SlotValue};
-    use crate::snapshot::{
-        ago, assemble_5layer_messages, clock_str, date_str, day_str, span, Assemble5LayerRequest,
-        BeatMode, CharacterCardV6View, CurrentTurnInput,
-    };
+    use crate::snapshot::{ago, clock_str, date_str, day_str, span};
     use wife_i18n::{Lang, LocaleContext};
 
     const TZ_SECS: i32 = 8 * 3600;
@@ -73,71 +67,6 @@ mod tests {
         assert!(!clock_str(&d).is_empty());
         assert!(!date_str(&d).is_empty());
         assert!(!day_str(&d, &d).is_empty());
-    }
-
-    #[test]
-    fn test_5layer_assembly_and_protocol_decoder() {
-        let _db = Arc::new(Database::open(":memory:").unwrap());
-        let ctx = LocaleContext::new(Lang::Zh);
-        let caps = CapabilitySet::new(
-            [false; 19],
-            BodyCapabilityGate::from_flags(BodyGateFlags::default()),
-        );
-        let mut slots = SensorySlotStore::default();
-        slots.set(
-            SlotId::FgWindow,
-            SlotValue::FgWindow {
-                app: "code.exe".into(),
-                title: "main.rs".into(),
-            },
-            100.0,
-        );
-        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-23".into());
-        let fx: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/lib.json")).unwrap();
-        let card = CharacterCardV6View {
-            name: fx["name"].as_str().unwrap().into(),
-            initial_address: fx["address"].as_str().unwrap().into(),
-            intimate_address: fx["address"].as_str().unwrap().into(),
-            personality: vec![fx["personality"].as_str().unwrap().into()],
-            ..Default::default()
-        };
-        let assembled = assemble_5layer_messages(&Assemble5LayerRequest {
-            her: &ctx.her(),
-            his_lang: ctx.his().lang(),
-            caps: &caps,
-            slots: &slots,
-            epoch: &epoch,
-            card: &card,
-            user_understanding: &[],
-            requirements_her_text: &[],
-            relationship_stage: 3,
-            lived_attitudes: &[],
-            self_narrative: &[],
-            turn: &CurrentTurnInput {
-                user_text: fx["user_text"].as_str().unwrap(),
-                beat_mode: BeatMode::Single,
-                now: 100.0,
-                ..Default::default()
-            },
-            attention_focus_slots: None,
-            spatiotemporal_cues: Vec::new(),
-        });
-        assert_eq!(assembled.messages.len(), 2);
-        assert!(assembled.messages[1].1.contains(fx["user_text"].as_str().unwrap()));
-
-        let mut dec = Decoder::new(
-            Control::default(),
-            DecoderConfig {
-                quiet: false,
-                mobile: false,
-                allow_trailing_body: true,
-                allow_follow: false,
-            },
-        );
-        dec.feed(fx["stream_json"].as_str().unwrap()).unwrap();
-        let out = dec.finish().unwrap();
-        assert_eq!(out.utterance(), fx["expected_reply"].as_str().unwrap());
     }
 
     #[test]

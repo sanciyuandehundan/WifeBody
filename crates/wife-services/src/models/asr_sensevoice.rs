@@ -320,27 +320,6 @@ fn decode_candidates(
     (out.replace(wife_infer::tokenizer::SPM_SPACE, " "), cands)
 }
 
-
-
-/// Formats a `0 ms` dual-ASR disagreement hint (omits candidate clause when none exist).
-pub fn format_asr_alt_hint(alt_text: &str, low_conf_candidates: &[String]) -> String {
-    let alt = alt_text.trim();
-    if alt.is_empty() {
-        return String::new();
-    }
-    let cands: Vec<&str> = low_conf_candidates
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if cands.is_empty() {
-        wife_i18n::global().her().fmt_asr_cue_alt(alt).into_string()
-    } else {
-        wife_i18n::global().her().fmt_asr_cue_alt_cands(alt, &cands.join(", ")).into_string()
-    }
-}
-
 /// Native in-process CPU SenseVoiceSmall ONNX recognizer (`sensevoice-onnx/model.int8.onnx`, 0 VRAM).
 pub struct SenseVoiceOrt {
     sess: NativeOnnxSession,
@@ -549,26 +528,8 @@ mod tests {
 
     #[test]
     fn test_dual_asr_preserves_alternative_and_low_conf_candidates() {
-
         let fx: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/asr_native_cjk.json")).unwrap();
-        let alt_text = fx["alt_text"].as_str().unwrap();
-        let alt_cands: Vec<String> = fx["alt_candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_string())
-            .collect();
-        // Build 0 ms supplementary hint (with and without low-confidence character candidates).
-        let her = wife_i18n::global().her();
-        assert_eq!(
-            format_asr_alt_hint(alt_text, &[]),
-            her.fmt_asr_cue_alt(alt_text).as_str()
-        );
-        assert_eq!(
-            format_asr_alt_hint(alt_text, &alt_cands),
-            her.fmt_asr_cue_alt_cands(alt_text, &alt_cands.join(", ")).as_str()
-        );
 
         // CTC low-confidence candidate extraction (vocab: [blank, tok1, tok2]).
         let tokens: Vec<String> = fx["ctc_tokens"]

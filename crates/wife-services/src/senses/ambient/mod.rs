@@ -3,11 +3,6 @@
 //! Zero heavy models, zero external dependencies; distinguishes master / roommate / narration in real time
 //! so roommate speech or media narration does not accidentally trigger conversation.
 
-mod frontend;
-pub use frontend::{
-    AmbientClassifyInput, AmbientProcessInput, AmbientSoundFrontend, AmbientTrigger,
-};
-
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};

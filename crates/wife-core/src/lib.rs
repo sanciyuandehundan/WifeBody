@@ -1,7 +1,6 @@
 pub use wife_i18n as i18n;
 
 pub mod autostart;
-pub mod bus;
 pub mod character;
 pub mod config;
 pub mod cpu_topology;
@@ -63,10 +62,6 @@ impl Drop for TestWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::time::Duration;
 
     #[test]
     fn test_privacy_redaction_levels() {
@@ -78,30 +73,5 @@ mod tests {
         assert!(!max.contains("13812345678"));
         assert!(!max.contains("192.168.1.10"));
         assert!(!max.contains("6222021234567890123"));
-    }
-
-    #[test]
-    fn test_bus_delivery() {
-        let bus = bus::Bus::new();
-        let count = Arc::new(AtomicUsize::new(0));
-        let count2 = count.clone();
-        bus.on(
-            bus::Topic::Notify,
-            Arc::new(move |v| {
-                if v.get("x") == Some(&json!(42)) {
-                    count2.fetch_add(1, Ordering::SeqCst);
-                }
-            }),
-        );
-        bus.start();
-        bus.post(bus::Topic::Notify, json!({"x": 42}));
-        for _ in 0..50 {
-            if count.load(Ordering::SeqCst) == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        bus.stop();
     }
 }
