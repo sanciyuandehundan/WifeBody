@@ -690,10 +690,6 @@ impl WifeBrainKernel {
         self.prompt_cache.lock().encode(&living, messages).ids.len()
     }
 
-    pub fn sync_control_vectors(&self, scales: &[ControlVectorScale]) {
-        self.write_control_vectors(&self.emotions, scales);
-    }
-
     fn write_control_vectors(&self, target: &EmotionStateLink, scales: &[ControlVectorScale]) {
         for i in 0..NUM_EMOTION_DIMS {
             target.set_emotion(i, 0.0);

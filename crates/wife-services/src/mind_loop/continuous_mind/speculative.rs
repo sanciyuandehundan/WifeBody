@@ -493,7 +493,6 @@ impl ContinuousMind {
             lived_attitudes: &bg.lived_attitudes,
             self_narrative: &bg.self_narrative,
         });
-        let control_vectors = self.compute_control_vectors(&mind, bg.stage, now);
         if self.is_busy() || !Arc::ptr_eq(&mind, &self.active_mind()) {
             return None;
         }

@@ -84,7 +84,6 @@ fn build_hotkey_bindings_ex(
                 st.config
                     .values
                     .insert("microphone_enabled".into(), json!(enabled));
-                crate::settings::save_policy(&mut st);
                 drop(st);
                 if let Some(ref r) = notify {
                     r();

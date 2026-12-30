@@ -164,13 +164,6 @@ pub trait InboundSenseSink: Send + Sync {
         body: &Value,
     ) -> std::result::Result<Value, (u16, String)>;
 
-    /// Forward structured mobile telemetry (biometrics/health/motion/device) into `MobileSense`.
-    fn on_mobile_telemetry(
-        &self,
-        kind: &str,
-        body: &Value,
-    ) -> std::result::Result<Value, (u16, String)>;
-
     /// Forward game/addon world state snapshot into `GameWorldSense`.
     fn on_addon_state(&self, addon_id: &str, state: &Value);
 

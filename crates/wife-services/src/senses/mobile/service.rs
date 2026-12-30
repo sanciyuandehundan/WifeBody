@@ -374,7 +374,7 @@ impl MobileHostSink for DirectMobileHostSink {
 
     fn on_telemetry(
         &self,
-        session_hex: String,
+        _session_hex: String,
         kind: &'static str,
         payload: Value,
     ) -> RelayBoxFuture<'_, Result<Value>> {
@@ -382,14 +382,6 @@ impl MobileHostSink for DirectMobileHostSink {
             let now = service_unix_now();
             if let Some(ref sense) = *self.mobile_sense.read() {
                 let _ = sense.ingest_telemetry_json(kind, &payload, now);
-            }
-            if let Some(sink) = self.inbound.read().clone() {
-                let mut body = payload.clone();
-                if let Some(obj) = body.as_object_mut() {
-                    obj.entry("session".to_owned())
-                        .or_insert_with(|| Value::from(session_hex));
-                }
-                let _ = sink.on_mobile_telemetry(kind, &body);
             }
             Ok(json!({ "ok": true }))
         })

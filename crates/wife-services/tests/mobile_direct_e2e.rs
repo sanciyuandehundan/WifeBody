@@ -21,14 +21,12 @@ use wife_services::senses::world_state::{EarbudObservation, FrameSource, LiveWor
 
 struct RecordingInboundSink {
     user_messages: Mutex<Vec<(String, Value)>>,
-    mobile_events: Mutex<Vec<(String, Value)>>,
 }
 
 impl RecordingInboundSink {
     fn new() -> Self {
         Self {
             user_messages: Mutex::new(Vec::new()),
-            mobile_events: Mutex::new(Vec::new()),
         }
     }
 }
@@ -108,13 +106,6 @@ impl InboundSenseSink for RecordingInboundSink {
         _bytes: Vec<u8>,
         _body: &Value,
     ) -> Result<Value, (u16, String)> {
-        Ok(json!({ "ok": true }))
-    }
-
-    fn on_mobile_telemetry(&self, kind: &str, body: &Value) -> Result<Value, (u16, String)> {
-        self.mobile_events
-            .lock()
-            .push((kind.to_string(), body.clone()));
         Ok(json!({ "ok": true }))
     }
 

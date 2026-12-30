@@ -29,7 +29,6 @@ use wife_mind::provenance::AddonInteraction;
 use wife_mind::relationship::RelationshipState;
 use wife_mind::slots::{PostureKind, SenseSlotId, SlotValue};
 use wife_mind::snapshot::{BeatMode, CharacterCardV6View, CurrentTurnInput};
-use wife_mind::steering;
 
 use crate::mind_loop::external_attention::AttentionSelectRequest;
 use crate::models::rgb_frame::RgbFrame;
@@ -330,19 +329,6 @@ impl ContinuousMind {
         caps
     }
 
-    pub(super) fn compute_control_vectors(
-        &self,
-        mind: &Mind,
-        stage: u8,
-        now: f64,
-    ) -> Vec<wife_mind::steering::ControlVectorScale> {
-        let tz_offset = mind.tz.local_minus_utc();
-        let feelings = mind
-            .emotions
-            .values_for_stage_with_tz(stage, Some(now), tz_offset);
-        steering::vectors_with_cap(&feelings, &self.cvec_table, self.total_l1_cap)
-    }
-
     /// Runs a grounded synchronous `SyncQuery` tool round (`calculate`, `weather`, `look_up`,
     /// `pc_list_windows`) before assembling the live reply, writing results directly into
     /// `SenseSlotId::Calculation` or `SenseSlotId::HerActivity` so her live reply contains the
@@ -369,82 +355,6 @@ impl ContinuousMind {
         if descriptors.is_empty() {
             return None;
         }
-        let locale_ctx = LocaleContext::new(self.his_lang());
-        let her = locale_ctx.her();
-        let declared: Vec<Value> = descriptors
-            .iter()
-            .map(|d| d.to_declared_json(&her))
-            .collect();
-        let tool_specs = wife_mind::acting::tools_from_descriptors(&her, &descriptors);
-        let catalog = wife_mind::acting::format_tool_catalog(&her, &tool_specs);
-        let sys_base = wife_mind::acting::system_prompt(&her, &catalog);
-        let sys_prompt = wife_mind::acting::who_she_is_with_locale(&sys_base, &mind.character, &her);
-        let schema = wife_mind::acting::schema_for_descriptors(&descriptors);
-        let rendered = wife_mind::acting::render(&wife_mind::acting::ActRenderRequest {
-            name: &mind.character.name,
-            address: &mind.character.address,
-            identity: &mind.character.id,
-            tools: &declared,
-            state: &json!({ "at": now, "mode": "sync_query" }),
-            wishes: &[],
-            recent_lines: &[],
-            trigger: user_text,
-            rounds: &[],
-            notes_map: None,
-            state_label: "live",
-        });
-        let act_req = AuxRequest {
-            messages: wife_mind::acting::messages(sys_prompt, rendered),
-            schema: Some(schema),
-            max_tokens: wife_mind::brain::production_max_tokens("act"),
-            think: false,
-            think_budget: None,
-            sampling: SamplingParams::for_task("act"),
-            adapter: "act".into(),
-            control_vectors: Vec::new(),
-            task_id: "act".into(),
-            images: Vec::new(),
-        };
-        let raw = self.brain.adapter_call(&act_req, cancel).ok()?;
-        if cancel.load(Ordering::Acquire) {
-            return None;
-        }
-        let plan = wife_mind::acting::parse_plan_for_descriptors(&raw, &descriptors)?;
-        let action = plan.get("action").and_then(Value::as_str)?;
-        if !allow_his_pc_control && action.starts_with("pc_") {
-            return None;
-        }
-        let args = plan.get("args").cloned().unwrap_or_else(|| json!({}));
-        let out = self
-            .tool_registry
-            .execute(&ToolInvocation {
-                tool_name: action.to_string(),
-                args,
-                turn_id,
-                policy: eff.preferences.clone(),
-            })
-            .ok()?;
-        if out.ok && !out.summary.trim().is_empty() {
-            let tag = if out.tool_name == "calculate" {
-                "calculated"
-            } else {
-                "searched"
-            };
-            if out.tool_name == "calculate" {
-                self.world.record_calculation(out.summary.clone(), now);
-            } else {
-                self.world
-                    .record_her_activity(format!("{tag}: {}", out.summary), now);
-            }
-            let _ = self.output_bus.emit(&OutputEvent::ToolExecuted {
-                turn_id,
-                tool_name: out.tool_name.clone(),
-                ok: out.ok,
-                summary: out.summary.clone(),
-            });
-            return Some((tag.to_string(), out.summary));
-        }
-        None
     }
 
     pub(super) fn assemble_turn_request(
@@ -679,7 +589,6 @@ impl ContinuousMind {
         let current_user_content = final_assembled.current_user_content().to_string();
         let approx_total_tokens = final_assembled.approx_total_tokens();
 
-        let control_vectors = self.compute_control_vectors(&mind, stage, now);
         let epoch_id = snap.epoch.epoch_id.max(1);
         if !read_only_speculative {
             self.epoch_counter.store(epoch_id, Ordering::Release);

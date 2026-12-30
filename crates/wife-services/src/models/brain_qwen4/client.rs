@@ -407,7 +407,6 @@ impl BrainClient for WifeBrainKernel {
         let sampling=Self::sampling_cfg(&req.sampling,now_seed());
         sampling.validate().map_err(|e|e.to_string())?;
         let mut rng=SamplerRng::new(sampling.seed);
-        self.sync_control_vectors(&req.control_vectors);
         let mask_task = resolve_mask_key(&living.union_plan, &logical_task, self.current_language().code(), self.his_language().code());
         let cv = self.emotions.snapshot_capped_scales();
         let cur_prefix_key = self.prefix_key(

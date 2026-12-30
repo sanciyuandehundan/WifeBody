@@ -31,19 +31,6 @@ mod inference_regression {
     }
 
     #[test]
-    fn scale_id_selects_manifest_key_independently_of_physical_index() {
-        let plan = load_union_plan(None, "ja", "zh", None).unwrap();
-        let living = BrainCore::new("ja", VramMode::Daily, plan, EmotionStateLink::new(7.5));
-        let kernel = WifeBrainKernel::from_core(living, DAILY_SLOT_CTX, None, vec![
-            ControlVectorEntry { emotion: "happy".into(), index: Some(1), per_unit: 1.0, max: 2.0 },
-        ]);
-        kernel.sync_control_vectors(&[ControlVectorScale { id: 0, scale: 0.25 }]);
-        let mut expected = [0.0; 16];
-        expected[2] = 0.25;
-        assert_eq!(kernel.emotions.snapshot_capped_scales(), expected);
-    }
-
-    #[test]
     fn native_camera_and_screen_are_distinct_wire_contracts() {
         let camera = crate::senses::camera::camera_observation_schema();
         let screen = screen_schema();

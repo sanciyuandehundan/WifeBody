@@ -721,16 +721,6 @@ impl InboundSenseSink for BootstrapInboundSink {
         }
     }
 
-    fn on_mobile_telemetry(
-        &self,
-        kind: &str,
-        body: &Value,
-    ) -> std::result::Result<Value, (u16, String)> {
-        let updated = self.mobile.ingest_telemetry_json(kind, body, unix_now());
-        let slots: Vec<String> = updated.iter().map(|s| format!("{s:?}")).collect();
-        Ok(json!({ "recorded": kind, "slots": slots }))
-    }
-
     fn on_addon_state(&self, addon_id: &str, state: &Value) {
         let _ = self.game_world.ingest_state(addon_id, state, unix_now());
     }

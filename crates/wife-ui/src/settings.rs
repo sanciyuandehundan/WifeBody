@@ -262,14 +262,6 @@ pub fn launch_enable_sandbox(st: &mut WifeUiState) {
         .into_string();
 }
 
-pub(crate) fn save_policy(st: &mut WifeUiState) {
-    let patch: Map<String, Value> = st.config.values.clone();
-    st.send_command(RuntimeCommand::UpdateConfigPatch {
-        patch,
-        reload_policy: true,
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

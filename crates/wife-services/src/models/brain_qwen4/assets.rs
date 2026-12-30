@@ -200,8 +200,7 @@ impl WifeBrainKernel {
 }
 
 /// Resolve any logical task name (`vision`, `vision_ja`, `calculator`, `speech_ja`, `subtitle`, etc.)
-/// to the loaded mask key in `union_plan` - supporting both 3-family masks
-/// (`think_{her}_in_{his}`, `listen_his_{his}`, `subtitle_{her}_to_{his}`) and legacy 9-task dirs.
+/// to the loaded mask key in `union_plan`.
 pub(super) fn resolve_mask_key(plan: &ActiveUnionPlan, logical_task: &str, her_lang: &str, his_lang: &str) -> String {
     if plan.task_bitmasks.contains_key(&TaskId(logical_task.to_string())) {
         return logical_task.to_string();
@@ -296,11 +295,7 @@ pub(super) fn resolve_mask_dir(
     })
 }
 
-/// Load 41-layer mask union plan for `(her_lang, his_lang)`:
-///   - Primary: 3-family masks (`think_{her}_in_{his}`, `listen_his_{his}`, and
-///     `subtitle_{her}_to_{his}` ONLY when `her_lang != his_lang`).
-///   - Compatible: legacy `masks_{her}/` directories (`speech_{her}`, `vision_{her}`, etc.),
-///     NEVER hardcoding `lang == "zh" && task == "subtitle"`.
+/// Load 41-layer mask union plan for `(her_lang, his_lang)` from `models/brains/<dir>/masks/*.mask.json`.
 pub(super) fn load_union_plan(
     mask_dir: Option<&Path>,
     her_lang: &str,
@@ -314,71 +309,33 @@ pub(super) fn load_union_plan(
     let digest = header.map(|h| &h.header_blake3);
     if let Some(root) = mask_dir {
         let mut tasks = std::collections::HashSet::new();
-        let sub = root.join(&her);
-        let dir = if sub.is_dir() { sub.as_path() } else { root };
         let think_fam_name = format!("think_{her}_in_{his}");
-        let listen_fam_name = format!("listen_his_{his}");
         let sub_fam_name = format!("subtitle_{her}_to_{his}");
         let expected_hash = digest.map(|d| d.iter().map(|v| format!("{v:02x}")).collect::<String>());
 
         let mut entries: Vec<PathBuf> = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
+        for entry in std::fs::read_dir(root)? {
             let p = entry?.path();
             if p.is_file() && p.to_string_lossy().ends_with(".mask.json") {
                 entries.push(p);
-            }
-        }
-        // Also pick up shared listen masks from parent `root` if `dir` is a per-her subdir
-        if dir != root {
-            let shared_listen = root.join(format!("{listen_fam_name}.mask.json"));
-            if shared_listen.is_file() {
-                entries.push(shared_listen);
-            } else {
-                let generic_listen = root.join("listen.mask.json");
-                if generic_listen.is_file() {
-                    entries.push(generic_listen);
-                }
             }
         }
         entries.sort();
 
         for p in entries {
             let doc: wife_infer::w4m::TaskMaskFileJson = serde_json::from_slice(&std::fs::read(&p)?)?;
-            let is_family_file = doc.task_id == think_fam_name
-                || doc.task_id == listen_fam_name
-                || doc.task_id == sub_fam_name;
             let doc_lang = doc.language.trim().to_ascii_lowercase();
             let doc_fam = TaskFamily::from_task_name(&doc.task_id);
 
-            let accept = if is_family_file {
-                match doc_fam {
-                    TaskFamily::Subtitle => !same_lang && (doc_lang.is_empty() || doc_lang == her),
-                    TaskFamily::Listen => {
-                        doc_lang.is_empty()
-                            || doc_lang == "shared"
-                            || doc_lang == his
-                            || doc_lang == her
-                    }
-                    TaskFamily::Think => doc_lang.is_empty() || doc_lang == her,
+            let accept = match doc_fam {
+                TaskFamily::Subtitle => !same_lang && (doc_lang.is_empty() || doc_lang == her),
+                TaskFamily::Listen => {
+                    doc_lang.is_empty()
+                        || doc_lang == "shared"
+                        || doc_lang == his
+                        || doc_lang == her
                 }
-            } else {
-                // Legacy task mask file filtering by family & `(her, his)`
-                match doc_fam {
-                    TaskFamily::Subtitle => {
-                        if same_lang {
-                            false // Never load subtitle when her_lang == his_lang!
-                        } else {
-                            doc_lang.is_empty() || doc_lang == her
-                        }
-                    }
-                    TaskFamily::Listen => {
-                        doc_lang.is_empty()
-                            || doc_lang == "shared"
-                            || doc_lang == his
-                            || doc_lang == her
-                    }
-                    TaskFamily::Think => doc_lang.is_empty() || doc_lang == her,
-                }
+                TaskFamily::Think => doc_lang.is_empty() || doc_lang == her,
             };
             if !accept {
                 continue;

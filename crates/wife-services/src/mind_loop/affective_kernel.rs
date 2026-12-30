@@ -23,19 +23,6 @@ use crate::senses::world_state::LiveWorld;
 
 pub const NUM_AFFECTIVE_DIMS: usize = 16;
 
-/// Map canonical emotion name to its 0..15 index in `FeelingId::ALL`.
-pub fn affective_dim_index(feeling: &str) -> Option<usize> {
-    let low = feeling.trim().to_ascii_lowercase();
-    FeelingId::ALL.iter().position(|f| f.as_str() == low)
-}
-
-fn feeling_index(id: FeelingId) -> usize {
-    FeelingId::ALL
-        .iter()
-        .position(|&f| f == id)
-        .unwrap_or(0)
-}
-
 fn intensity_to_degree(val: f32) -> Degree {
     if val >= 0.80 {
         Degree::Extreme
