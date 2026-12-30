@@ -45,6 +45,15 @@ impl SubconsciousSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct SubconsciousState {
+    attention_tension: f32,
+    third_person_reason: String,
+    last_proust_hit: Option<String>,
+    last_habituation_summary: Option<String>,
+    last_emotion_push: Option<(usize, String, f32)>,
+}
+
 /// 0-VRAM always-on Subconscious Attention module sitting between `LiveWorld` and `ContinuousMind`.
 /// Routes 100% of affective updates and acute privacy clamps strictly through `AffectiveKernel`.
 pub struct SubconsciousAttention {
@@ -52,7 +61,7 @@ pub struct SubconsciousAttention {
     affective: Arc<AffectiveKernel>,
     embedder: Option<Arc<dyn MultimodalEmbedder>>,
     intuition: Option<Arc<SensoryIntuition>>,
-    state: RwLock<SubconsciousSnapshot>,
+    state: RwLock<SubconsciousState>,
 }
 
 impl SubconsciousAttention {
@@ -67,7 +76,7 @@ impl SubconsciousAttention {
             affective,
             embedder,
             intuition,
-            state: RwLock::new(SubconsciousSnapshot::default()),
+            state: RwLock::new(SubconsciousState::default()),
         }
     }
 
@@ -75,10 +84,30 @@ impl SubconsciousAttention {
         Arc::clone(&self.affective)
     }
 
+    pub fn snapshot_at(&self, now: f64) -> SubconsciousSnapshot {
+        let privacy_guarded = self.world.third_person_present(now);
+        let st = self.state.read();
+        let third_person_reason = if privacy_guarded {
+            st.third_person_reason.clone()
+        } else {
+            String::new()
+        };
+        SubconsciousSnapshot {
+            attention_tension: st.attention_tension,
+            privacy_guarded,
+            third_person_reason,
+            last_proust_hit: st.last_proust_hit.clone(),
+            last_habituation_summary: st.last_habituation_summary.clone(),
+            last_emotion_push: st.last_emotion_push.clone(),
+            live_emotions: self.affective.snapshot(),
+        }
+    }
+
     pub fn snapshot(&self) -> SubconsciousSnapshot {
-        let mut snap = self.state.read().clone();
-        snap.live_emotions = self.affective.snapshot();
-        snap
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        self.snapshot_at(now)
     }
 
     pub fn embedder(&self) -> Option<Arc<dyn MultimodalEmbedder>> {
@@ -90,7 +119,7 @@ impl SubconsciousAttention {
     }
 
     pub fn reset(&self) {
-        *self.state.write() = SubconsciousSnapshot::default();
+        *self.state.write() = SubconsciousState::default();
         self.affective.reset(0.0);
     }
 
@@ -110,9 +139,9 @@ impl SubconsciousAttention {
         let clamped = value.clamp(0.0, 1.0);
         if let Some(dim) = emotion_dim_index(feeling) {
             self.affective.apply_subconscious_impulse(feeling, clamped, at);
+            let live = self.affective.snapshot();
             let mut st = self.state.write();
-            st.live_emotions = self.affective.snapshot();
-            st.last_emotion_push = Some((dim, feeling.to_string(), st.live_emotions[dim]));
+            st.last_emotion_push = Some((dim, feeling.to_string(), live[dim]));
         }
     }
 
@@ -135,7 +164,7 @@ impl SubconsciousAttention {
                 at,
             } => {
                 if !self.current_frame(FrameSource::Camera, frame, *at, now) {
-                    return self.snapshot();
+                    return self.snapshot_at(now);
                 }
                 if *third_person_detected {
                     self.world
@@ -178,7 +207,7 @@ impl SubconsciousAttention {
                 at,
             } => {
                 if !self.current_frame(FrameSource::Screen, frame, *at, now) {
-                    return self.snapshot();
+                    return self.snapshot_at(now);
                 }
                 let cue = format!("{process} {title} {ocr}");
                 self.evaluate_cue_text(&cue, Some(frame), db, memory, *at);
@@ -248,7 +277,7 @@ impl SubconsciousAttention {
             _ => {}
         }
 
-        self.snapshot()
+        self.snapshot_at(now)
     }
 
     fn evaluate_cue_text(

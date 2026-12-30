@@ -1272,7 +1272,7 @@ mod tests {
                 "control_vectors_file": {"path": "emotions.w4cv", "expected_bytes": cvec_bytes},
                 "total_l1_cap": 7.5,
                 "control_vectors": [
-                    {"emotion": serde_json::from_str::<serde_json::Value>(include_str!("../../tests/fixtures/models_shelf_cjk.json")).unwrap()["emotion_happy"].as_str().unwrap(), "index": 2, "per_unit": 2.0, "max": 3.5},
+                    {"emotion": "happy", "index": 2, "per_unit": 2.0, "max": 3.5},
                     {"emotion": "puzzled", "index": 14, "per_unit": 1.5, "max": 3.0},
                     {"emotion": "angry", "index": 15, "per_unit": 1.5, "max": 3.0}
                 ],
@@ -1289,8 +1289,8 @@ mod tests {
         let m = read_manifest(&path).unwrap();
         assert!(m.is_native_backend());
         assert!(m.is_qwen4_moe());
+        assert_eq!(brain_layout_error(&m, &path), None);
         assert!(brain_startable(&m, &path));
-        assert!(brain_layout_error(&m, &path).is_none());
 
         // Absolute paths inside manifest.json must be rejected fail-closed!
         let mut abs_w4m = m.clone();

@@ -1,16 +1,16 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 pub const LANGS: [&str; 3] = ["zh", "ja", "en"];
-pub const HIS_FILES: [&str; 4] = [
-    "prompt_aux.toml",
+pub const HIS_FILES: [&str; 3] = [
     "ui_main.toml",
     "ui_settings.toml",
     "errors.toml",
 ];
-pub const HER_FILES: [&str; 3] = [
+pub const HER_FILES: [&str; 4] = [
     "prompt_core.toml",
     "prompt_capabilities.toml",
     "prompt_slots.toml",
+    "prompt_aux.toml",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -168,11 +168,6 @@ pub fn load(dir: &Path) -> Result<Catalog, I18nError> {
         for file in HIS_FILES {
             let source = fs::read_to_string(folder.join(file))
                 .map_err(|e| I18nError(format!("{lang}/{file}: {e}")))?;
-            if file.starts_with("prompt_") {
-                // Fixed language/file order, length-prefixed UTF-8 to preserve file boundaries.
-                hash.update(&(source.len() as u64).to_le_bytes());
-                hash.update(source.as_bytes());
-            }
             let table = source
                 .parse::<toml::Table>()
                 .map_err(|e| I18nError(format!("{lang}/{file}: {e}")))?;

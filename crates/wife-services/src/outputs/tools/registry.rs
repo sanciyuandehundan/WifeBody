@@ -937,7 +937,10 @@ mod tests {
             let ja_text = tool.description.render(&ja);
             let en_text = tool.description.render(&en);
             assert!(!ja_text.is_empty() && !ja_text.is_ascii(), "{name} ja={ja_text}");
-            assert_ne!(ja_text, en_text, "{name} ja description must differ from en");
+            assert_eq!(
+                ja_text, en_text,
+                "{name} tool description must stay pinned to pure Japanese"
+            );
         }
     }
 

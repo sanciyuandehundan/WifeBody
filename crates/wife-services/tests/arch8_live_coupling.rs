@@ -5,33 +5,49 @@
 //! `WIFE_TEST_W4MEM_B` to run the ignored GPU integration test:
 //!   `cargo test --release -p wife-services --test arch8_live_coupling -- --ignored --nocapture`
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(not(cpu_only))]
+use std::collections::HashMap;
+#[cfg(not(cpu_only))]
 use std::path::{Path, PathBuf};
 
 use wife_infer::arch7_seka::{
-    default_axis_gcad_config, load_memory_inception_binary, load_w4cv_v2,
-    parse_memory_inception_bytes, parse_w4cv_v2_bytes, serialize_memory_inception_bytes,
-    serialize_w4cv_v2_bytes, GdnDeltaSConfig, MemoryAnchorMode, MemoryInceptionBank,
-    MemoryInceptionLayer, W4CvV2Bundle, W4CvV2Header, ANTI_ASSISTANT_AXIS,
-    DEFAULT_GCAD_MAX_ANGLE_RAD, JA_LOCK_AXIS, MEM_INCEPTION_MAX_BYTES, STEERING_MODE_ANGULAR_GCAD,
+    parse_memory_inception_bytes, serialize_memory_inception_bytes, MemoryAnchorMode,
+    MemoryInceptionBank, MemoryInceptionLayer, MEM_INCEPTION_MAX_BYTES,
+};
+#[cfg(not(cpu_only))]
+use wife_infer::arch7_seka::{
+    default_axis_gcad_config, load_memory_inception_binary, load_w4cv_v2, parse_w4cv_v2_bytes,
+    serialize_w4cv_v2_bytes, GdnDeltaSConfig, W4CvV2Bundle, W4CvV2Header, ANTI_ASSISTANT_AXIS,
+    DEFAULT_GCAD_MAX_ANGLE_RAD, JA_LOCK_AXIS, STEERING_MODE_ANGULAR_GCAD,
     W4CV_FLAG_ANGULAR_ROTATION, W4CV_FLAG_GCAD_CROPPING, W4CV_FLAG_HAS_ANTI_ASSISTANT,
     W4CV_FLAG_HAS_AXIS_META, W4CV_FLAG_HAS_JA_LOCK, W4CV_V2_CONTAINER_VERSION,
     W4CV_V2_SCHEMA_VERSION,
 };
-use wife_infer::types::{EmotionStateLink, VramMode};
+#[cfg(not(cpu_only))]
 use wife_infer::qwen4_runner::Qwen4GpuRunner;
+#[cfg(not(cpu_only))]
+use wife_infer::types::{EmotionStateLink, VramMode};
+use wife_infer::w4m::WeightCodec;
+#[cfg(not(cpu_only))]
 use wife_infer::w4m::{
-    ActiveUnionPlan, TaskMaskTable, W4mFile, WeightCodec, ARCH_ID_QWEN4_35B_A3B,
-    DEFAULT_TOTAL_L1_CAP, W4CV_MAGIC,
+    ActiveUnionPlan, TaskMaskTable, W4mFile, ARCH_ID_QWEN4_35B_A3B, DEFAULT_TOTAL_L1_CAP,
+    W4CV_MAGIC,
 };
+#[cfg(not(cpu_only))]
 use wife_infer::Qwen4Tokenizer;
+#[cfg(not(cpu_only))]
 use wife_mind::brain::BrainClient;
+#[cfg(not(cpu_only))]
 use wife_mind::steering::CANONICAL_EMOTIONS_16;
+#[cfg(not(cpu_only))]
 use wife_services::models::brain_qwen4::{BrainCore, WifeBrainKernel, DAILY_SLOT_CTX};
 
+#[cfg(not(cpu_only))]
 const ONE_GIB_BYTES: usize = 1024 * 1024 * 1024;
 const QWEN4_QSA_LAYERS: [usize; 10] = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39];
 
+#[cfg(not(cpu_only))]
 fn resolve_env_path(primary: &str, fallback: Option<&str>) -> Option<PathBuf> {
     if let Some(v) = std::env::var_os(primary).filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(v));
@@ -86,6 +102,7 @@ fn build_contrasting_memory_bank(
 }
 
 /// Deterministic 18-axis angular `.w4cv v2` bundle (16 emotions + `ja_lock` + `anti_assistant_axis`).
+#[cfg(not(cpu_only))]
 fn build_synthetic_cvec_v2_bundle(
     base_digest: [u8; 32],
     hidden_size: usize,
@@ -206,6 +223,7 @@ fn logits_jsd_nats(logits_a: &[f32], logits_b: &[f32]) -> f64 {
     jsd.max(0.0)
 }
 
+#[cfg(not(cpu_only))]
 fn top1_token(logits: &[f32]) -> usize {
     logits
         .iter()
@@ -215,6 +233,7 @@ fn top1_token(logits: &[f32]) -> usize {
         .map_or(0, |(idx, _)| idx)
 }
 
+#[cfg(not(cpu_only))]
 fn load_plan_from_optional_dir(dir: Option<&Path>) -> ActiveUnionPlan {
     if let Some(d) = dir.filter(|p| p.is_dir()) {
         if let Ok(rd) = std::fs::read_dir(d) {
@@ -260,6 +279,7 @@ fn contrasting_memory_inception_banks_and_jsd_helper_roundtrip_under_2mib() {
     assert!(diff_jsd > 0.3);
 }
 
+#[cfg(not(cpu_only))]
 #[test]
 #[ignore = "requires live Qwen4-35B .w4m + CUDA GPU (set WIFE_TEST_W4M or WIFE_W4M_PATH)"]
 fn arch8_live_qwen4_memory_inception_and_cvec_v2_coupling() {

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use wife_core::character::ensure_default_character;
+use wife_core::character::CHARACTER_SCHEMA_VERSION;
 use wife_core::config::WifeConfig;
 use wife_core::home::AppHome;
 use wife_core::output_bus::OutputBus;
@@ -306,22 +306,30 @@ fn r9_bootstrap_mic_policy_photo_provenance_and_shared_speech_models() {
     let ws = wife_core::TestWorkspace::new("r9_bootstrap_spine_e2e");
     let root = ws.path();
     let home = AppHome::from_root(&root);
-    let _ = ensure_default_character(&home).unwrap();
+    let write_test_char = |id: &str, name: &str| {
+        let dir = home.characters_dir().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = json!({
+            "schema_version": CHARACTER_SCHEMA_VERSION,
+            "her_lang": "ja",
+            "runtime_persona": {
+                "character_name": name,
+                "husband_address": "you"
+            }
+        });
+        std::fs::write(
+            dir.join("character_profile.json"),
+            serde_json::to_string_pretty(&profile).unwrap(),
+        )
+        .unwrap();
+    };
+    write_test_char("Wife", "Wife");
     let mut cfg = WifeConfig::load(&root, None).unwrap();
     cfg.values.insert("mobile_enabled".into(), json!(false));
     cfg.save().unwrap();
 
     // Provision a second character for CharacterSession switch verification.
-    let second_dir = home.characters_dir().join("Rina");
-    std::fs::create_dir_all(&second_dir).unwrap();
-    let mut second_profile: Value =
-        serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON).unwrap();
-    second_profile["runtime_persona"]["character_name"] = json!("Rina");
-    std::fs::write(
-        second_dir.join("character_profile.json"),
-        serde_json::to_string_pretty(&second_profile).unwrap(),
-    )
-    .unwrap();
+    write_test_char("Rina", "Rina");
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use wife_core::character::ensure_default_character;
+use wife_core::character::CHARACTER_SCHEMA_VERSION;
 use wife_core::config::{SharedListenerHeadPose, WifeConfig};
 use wife_core::home::AppHome;
 use wife_core::output_bus::OutputBus;
@@ -290,7 +290,22 @@ fn setup_workspace(tag: &str) -> (wife_core::TestWorkspace, AppHome, String) {
     let ws = wife_core::TestWorkspace::new(tag);
     let home = AppHome::from_root(&ws.path());
     home.bootstrap().expect("bootstrap home");
-    let profile_path = ensure_default_character(&home).expect("ensure default character");
+    let char_dir = home.characters_dir().join("Wife");
+    std::fs::create_dir_all(&char_dir).expect("create test character dir");
+    let profile_path = char_dir.join("character_profile.json");
+    let profile = json!({
+        "schema_version": CHARACTER_SCHEMA_VERSION,
+        "her_lang": "ja",
+        "runtime_persona": {
+            "character_name": "Wife",
+            "husband_address": "you"
+        }
+    });
+    std::fs::write(
+        &profile_path,
+        serde_json::to_string_pretty(&profile).expect("serialize profile"),
+    )
+    .expect("write test character profile");
     let char_id = profile_path
         .parent()
         .and_then(|p| p.file_name())

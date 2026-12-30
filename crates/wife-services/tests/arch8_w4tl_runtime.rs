@@ -14,7 +14,7 @@ use wife_continuous::kinematic::{
     W4TL_FRAME_BYTES, W4TL_HEADER_BYTES,
 };
 use wife_continuous::{ChannelId, ChannelManifest, ContinuousMindWeights, INPUT_FEATURE_DIM};
-use wife_core::character::ensure_default_character;
+use wife_core::character::CHARACTER_SCHEMA_VERSION;
 use wife_core::config::{write_text_atomic, WifeConfig};
 use wife_core::home::AppHome;
 use wife_core::output_bus::{OutputBus, OutputEvent};
@@ -112,6 +112,22 @@ impl BrainClient for SpyBrain {
     }
 }
 
+fn seed_test_character(home: &AppHome, id: &str, name: &str) -> PathBuf {
+    let dir = home.characters_dir().join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let profile = json!({
+        "schema_version": CHARACTER_SCHEMA_VERSION,
+        "her_lang": "ja",
+        "runtime_persona": {
+            "character_name": name,
+            "husband_address": "you"
+        }
+    });
+    let path = dir.join("character_profile.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&profile).unwrap()).unwrap();
+    path
+}
+
 fn boot_test_runtime(
     home: &AppHome,
     brain: Arc<dyn BrainClient>,
@@ -119,7 +135,7 @@ fn boot_test_runtime(
 ) -> Arc<WifeRuntime> {
     home.bootstrap().unwrap();
     bootstrap_continuous_dirs(home).unwrap();
-    let _ = ensure_default_character(home).unwrap();
+    let _ = seed_test_character(home, "Wife", "Wife");
     let bus = OutputBus::new();
     bus.start();
     WifeRuntime::bootstrap_with_brain(
@@ -531,7 +547,7 @@ fn disabled_config_touches_zero_disk_and_unwritable_timelines_degrades_cleanly()
     let tmp = TempPortableHome::new("readonly_and_disabled");
     let home = tmp.app_home();
     home.bootstrap().unwrap();
-    let _ = ensure_default_character(&home).unwrap();
+    let _ = seed_test_character(&home, "Wife", "Wife");
     let tokio_rt = tokio::runtime::Runtime::new().unwrap();
     let brain = Arc::new(SpyBrain::new(false));
     let bus = OutputBus::new();

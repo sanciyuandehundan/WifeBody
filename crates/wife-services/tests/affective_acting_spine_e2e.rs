@@ -644,6 +644,6 @@ fn flaw6_and_7_proactive_arbiter_cerebellum_overdue_queue_and_pure_ja_her_world_
         let ja_s = desc.description.render(&ja);
         let en_s = desc.description.render(&en);
         assert!(!ja_s.is_empty() && !ja_s.is_ascii(), "{name} must be pure JA: {ja_s}");
-        assert_ne!(ja_s, en_s);
+        assert_eq!(ja_s, en_s, "{name} tool description must stay pinned to pure JA");
     }
 }

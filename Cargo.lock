@@ -3675,7 +3675,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "parking_lot",
- "rand 0.8.8",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3708,7 +3707,6 @@ dependencies = [
  "blake3",
  "bytemuck",
  "cc",
- "crc32fast",
  "memmap2",
  "parking_lot",
  "rand 0.8.8",

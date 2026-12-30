@@ -93,9 +93,14 @@ fn setup_two_char_workspace(tag: &str, cfg_value: Value) -> PathBuf {
     for (id, name) in [("char_a", "Aoi"), ("char_b", "Hina")] {
         let dir = home.characters_dir().join(id);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut profile: Value =
-            serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON).unwrap();
-        profile["runtime_persona"]["character_name"] = json!(name);
+        let profile = json!({
+            "schema_version": wife_core::character::CHARACTER_SCHEMA_VERSION,
+            "her_lang": "ja",
+            "runtime_persona": {
+                "character_name": name,
+                "husband_address": "you"
+            }
+        });
         std::fs::write(
             dir.join("character_profile.json"),
             serde_json::to_string_pretty(&profile).unwrap(),

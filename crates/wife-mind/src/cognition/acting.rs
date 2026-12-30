@@ -744,7 +744,7 @@ mod plan_tests {
     }
 
     #[test]
-    fn ja_act_and_calc_prompts_have_zero_chinese_leak() {
+    fn ja_act_and_calc_prompts_are_pinned_to_japanese() {
         let ctx = LocaleContext::new(Lang::Zh);
         let ja_view = ctx.her();
         let zh_view = ctx.for_lang(Lang::Zh);
@@ -756,12 +756,15 @@ mod plan_tests {
         let zh_catalog = format_tool_catalog_typed(&zh_view, &zh_tools);
         let zh_sys = system_prompt(&zh_view, &zh_catalog);
         assert_eq!(sys, ja_view.fmt_aux_act(&catalog).into_string());
-        assert_ne!(sys, zh_sys);
+        assert_eq!(sys, zh_sys, "aux act prompt must stay pinned to Japanese");
         assert!(sys.contains(&catalog));
-        assert!(!sys.contains(&zh_catalog));
         let calc = calculator_messages_for_lang(Lang::Ja, "1+2", true);
         assert_eq!(calc[0].1, ja_view.text(PromptKey::AuxCalculatorCheck).into_string());
-        assert_ne!(calc[0].1, zh_view.text(PromptKey::AuxCalculatorCheck).into_string());
+        assert_eq!(
+            calc[0].1,
+            zh_view.text(PromptKey::AuxCalculatorCheck).into_string(),
+            "aux calculator prompt must stay pinned to Japanese"
+        );
         assert!(parse_plan_typed(
             &json!({"action": "unknown_tool", "args": {}}).to_string(),
             &calc_desc,
@@ -795,7 +798,7 @@ mod plan_tests {
     }
 
     #[test]
-    fn calculator_few_shots_follow_his_lang_when_her_lang_differs() {
+    fn calculator_few_shots_stay_pinned_to_japanese_aux() {
         let ctx = LocaleContext::new(Lang::Zh);
         let zh = ctx.for_lang(Lang::Zh);
         let ja = ctx.for_lang(Lang::Ja);
@@ -804,13 +807,13 @@ mod plan_tests {
         assert_eq!(first[1].1, zh.text(PromptKey::CalcShotFirstA).into_string());
         assert_eq!(first[3].1, zh.text(PromptKey::CalcShotFirstB).into_string());
         assert_eq!(first[5].1, zh.text(PromptKey::CalcShotFirstC).into_string());
-        assert_ne!(first[1].1, ja.text(PromptKey::CalcShotFirstA).into_string());
+        assert_eq!(first[1].1, ja.text(PromptKey::CalcShotFirstA).into_string());
         let second = calculator_messages_with_locale(&ctx, Lang::Zh, "300*0.7", true);
         assert_eq!(second[0].1, zh.text(PromptKey::AuxCalculatorCheck).into_string());
         assert_eq!(second[1].1, zh.text(PromptKey::CalcShotCheckA).into_string());
         assert_eq!(second[3].1, zh.text(PromptKey::CalcShotCheckB).into_string());
         assert_eq!(second[5].1, zh.text(PromptKey::CalcShotCheckC).into_string());
-        assert_ne!(second[1].1, ja.text(PromptKey::CalcShotCheckA).into_string());
+        assert_eq!(second[1].1, ja.text(PromptKey::CalcShotCheckA).into_string());
     }
 
     #[test]

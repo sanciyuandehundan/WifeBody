@@ -874,6 +874,8 @@ impl ScreenCore {
 
     fn on_policy_update(&self, effective: &EffectivePolicy) {
         let p = &effective.preferences;
+        self.world
+            .set_source_enabled(FrameSource::Screen, p.sees_screen);
         if !p.sees_screen {
             self.clear_stale_screen_state();
             return;

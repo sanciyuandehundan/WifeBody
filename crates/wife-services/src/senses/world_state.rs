@@ -756,6 +756,8 @@ impl LiveWorld {
         if enabled != slot.enabled {
             slot.invalidate();
             slot.enabled = enabled;
+        } else if !enabled && slot.latest.is_some() {
+            slot.invalidate();
         }
     }
 

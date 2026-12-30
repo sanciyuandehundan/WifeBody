@@ -292,6 +292,8 @@ impl CameraCore {
     }
 
     fn on_policy_update(&self, effective: &EffectivePolicy) {
+        self.world
+            .set_source_enabled(FrameSource::Camera, effective.preferences.camera_enabled);
         if !effective.preferences.camera_enabled {
             self.clear_stale_camera_state();
         }

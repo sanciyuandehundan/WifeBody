@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use wife_core::character::ensure_default_character;
+use wife_core::character::CHARACTER_SCHEMA_VERSION;
 use wife_core::config::{SharedListenerHeadPose, WifeConfig};
 use wife_core::home::AppHome;
 use wife_core::output_bus::{OutputBus, OutputEvent, OutputEventKind};
@@ -139,7 +139,7 @@ fn setup_workspace(tag: &str) -> (wife_core::TestWorkspace, AppHome, String) {
     let ws = wife_core::TestWorkspace::new(tag);
     let home = AppHome::from_root(&ws.path());
     home.bootstrap().expect("bootstrap home");
-    let profile_path = ensure_default_character(&home).expect("default character");
+    let profile_path = write_test_character(&home, "Wife");
     let char_id = profile_path
         .parent()
         .and_then(|p| p.file_name())
@@ -149,18 +149,28 @@ fn setup_workspace(tag: &str) -> (wife_core::TestWorkspace, AppHome, String) {
     (ws, home, char_id)
 }
 
-fn write_alt_character(home: &AppHome, name: &str) {
+fn write_test_character(home: &AppHome, name: &str) -> std::path::PathBuf {
     let dir = home.characters_dir().join(name);
-    std::fs::create_dir_all(&dir).expect("create alt char dir");
-    let mut profile: Value =
-        serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON)
-            .expect("parse default profile");
-    profile["runtime_persona"]["character_name"] = json!(name);
+    std::fs::create_dir_all(&dir).expect("create test char dir");
+    let profile = json!({
+        "schema_version": CHARACTER_SCHEMA_VERSION,
+        "her_lang": "ja",
+        "runtime_persona": {
+            "character_name": name,
+            "husband_address": "you"
+        }
+    });
+    let path = dir.join("character_profile.json");
     std::fs::write(
-        dir.join("character_profile.json"),
-        serde_json::to_string_pretty(&profile).expect("serialize alt profile"),
+        &path,
+        serde_json::to_string_pretty(&profile).expect("serialize test profile"),
     )
-    .expect("write alt profile");
+    .expect("write test profile");
+    path
+}
+
+fn write_alt_character(home: &AppHome, name: &str) {
+    let _ = write_test_character(home, name);
 }
 
 #[test]

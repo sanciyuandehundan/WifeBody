@@ -2293,9 +2293,14 @@ fn build_sim_mind(
         Arc::new(Leanings::default),
     ));
     let threads = Arc::new(Threads::new(Arc::clone(&db), tz.local_minus_utc()));
-    let default_profile: Value =
-        serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON)
-            .unwrap_or_else(|_| json!({}));
+    let default_profile: Value = json!({
+        "schema_version": wife_core::character::CHARACTER_SCHEMA_VERSION,
+        "her_lang": "ja",
+        "runtime_persona": {
+            "character_name": "SimPartner",
+            "husband_address": "you"
+        }
+    });
 
     let character = match spec {
         Some(s) => {

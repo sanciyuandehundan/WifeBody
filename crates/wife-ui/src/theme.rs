@@ -444,7 +444,6 @@ pub fn resolve_character_avatar_path(
     profile_path: &Path,
     state_dir: &Path,
     project_root: &Path,
-    _is_default_wife: bool,
 ) -> Option<PathBuf> {
     let state_avatar = state_dir.join("avatar.png");
     if state_avatar.is_file() {

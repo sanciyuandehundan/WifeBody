@@ -90,36 +90,21 @@ pub fn avatar_picture(profile: &Path, project_root: &Path) -> Option<PathBuf> {
 
 pub fn load_character(config: &WifeConfig) -> anyhow::Result<Character> {
     let selected = config.get_str("active_character_profile").trim();
-    let path = if selected.is_empty() {
-        builtin_profile(&config.project_root)?
+    if selected.is_empty() {
+        anyhow::bail!("no active_character_profile configured");
+    }
+    let p = PathBuf::from(selected);
+    let path = if p.is_absolute() {
+        p
     } else {
-        let p = PathBuf::from(selected);
-        let candidate = if p.is_absolute() {
-            p
-        } else {
-            config.project_root.join(p)
-        };
-        let default_builtin = config
-            .project_root
-            .join("data")
-            .join("characters")
-            .join("Wife")
-            .join("character_profile.json");
-        if !candidate.exists() {
-            if candidate == default_builtin {
-                builtin_profile(&config.project_root)?
-            } else {
-                anyhow::bail!(
-                    "configured active_character_profile does not exist: {}",
-                    candidate.display()
-                );
-            }
-        } else if candidate == default_builtin {
-            builtin_profile(&config.project_root)?
-        } else {
-            candidate
-        }
+        config.project_root.join(p)
     };
+    if !path.is_file() {
+        anyhow::bail!(
+            "configured active_character_profile does not exist: {}",
+            path.display()
+        );
+    }
     let text = std::fs::read_to_string(&path)?;
     let profile: Value = serde_json::from_str(text.trim_start_matches(crate::text::BOM))?;
     if let Some(hl) = profile.get("her_lang").and_then(Value::as_str) {

@@ -719,7 +719,9 @@ impl LifecycleActor {
             || patch.contains_key("vram_mode")
             || patch.contains_key("user_height_cm")
             || patch.contains_key("doll_height_cm")
-            || patch.contains_key("her_own_feelings");
+            || patch.contains_key("her_own_feelings")
+            || patch.contains_key("her_sandbox_memory_mb")
+            || patch.keys().any(|k| k.starts_with("continuous_"));
         for (k, v) in patch {
             self.wife_cfg.values.insert(k, v);
         }
@@ -1769,12 +1771,29 @@ pub fn ensure_portable_home(home: &AppHome) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn seed_test_character(home: &AppHome, id: &str, name: &str) -> PathBuf {
+        let dir = home.characters_dir().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = json!({
+            "schema_version": wife_core::character::CHARACTER_SCHEMA_VERSION,
+            "her_lang": "ja",
+            "runtime_persona": {
+                "character_name": name,
+                "husband_address": "you"
+            }
+        });
+        let path = dir.join("character_profile.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&profile).unwrap()).unwrap();
+        path
+    }
+
     #[test]
     fn lifecycle_actor_serializes_config_requirements_and_shuts_down_cleanly() {
         use std::time::Instant;
         let ws = wife_core::TestWorkspace::new("lifecycle_actor");
         let home = AppHome::from_root(&ws.path());
         ensure_portable_home(&home).unwrap();
+        seed_test_character(&home, "Wife", "Wife");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let bus = OutputBus::new();
 
@@ -1831,15 +1850,7 @@ mod tests {
 
         // Character switch persists canonical `active_character_profile` (not `character_profile`).
         let alt_dir = home.characters_dir().join("Sora");
-        std::fs::create_dir_all(&alt_dir).unwrap();
-        let mut alt_profile: Value =
-            serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON).unwrap();
-        alt_profile["runtime_persona"]["character_name"] = json!("Sora");
-        std::fs::write(
-            alt_dir.join("character_profile.json"),
-            serde_json::to_string_pretty(&alt_profile).unwrap(),
-        )
-        .unwrap();
+        seed_test_character(&home, "Sora", "Sora");
         let rev2 = desk_rx.borrow().revision;
         assert!(handle.send(RuntimeCommand::SwitchCharacter {
             char_dir: alt_dir.clone(),
@@ -1866,6 +1877,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("sleeping_ui_proj_review");
         let home = AppHome::from_root(&ws.path());
         ensure_portable_home(&home).unwrap();
+        seed_test_character(&home, "Wife", "Wife");
         let cfg = WifeConfig::load(home.root(), None).unwrap();
         let character = load_character(&cfg).unwrap();
         let db = open_character_db(&character).unwrap();
@@ -1898,16 +1910,7 @@ mod tests {
         let bus = OutputBus::new();
 
         // Persist a valid initial character profile explicitly so we can assert it is preserved.
-        let initial_dir = home.characters_dir().join("Yuki");
-        std::fs::create_dir_all(&initial_dir).unwrap();
-        let mut initial_profile: Value =
-            serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON).unwrap();
-        initial_profile["runtime_persona"]["character_name"] = json!("Yuki");
-        std::fs::write(
-            initial_dir.join("character_profile.json"),
-            serde_json::to_string_pretty(&initial_profile).unwrap(),
-        )
-        .unwrap();
+        seed_test_character(&home, "Yuki", "Yuki");
         let mut cfg0 = WifeConfig::load(home.root(), None).unwrap();
         cfg0.values.insert(
             "active_character_profile".into(),
@@ -1961,6 +1964,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("lifecycle_open_her_pc_notify");
         let home = AppHome::from_root(&ws.path());
         ensure_portable_home(&home).unwrap();
+        seed_test_character(&home, "Wife", "Wife");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let bus = OutputBus::new();
         bus.start();
@@ -2011,19 +2015,12 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("lifecycle_r7_her_pc_cancel");
         let home = AppHome::from_root(&ws.path());
         ensure_portable_home(&home).unwrap();
+        seed_test_character(&home, "Wife", "Wife");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let bus = OutputBus::new();
 
         let alt_dir = home.characters_dir().join("Mika");
-        std::fs::create_dir_all(&alt_dir).unwrap();
-        let mut alt_profile: Value =
-            serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON).unwrap();
-        alt_profile["runtime_persona"]["character_name"] = json!("Mika");
-        std::fs::write(
-            alt_dir.join("character_profile.json"),
-            serde_json::to_string_pretty(&alt_profile).unwrap(),
-        )
-        .unwrap();
+        seed_test_character(&home, "Mika", "Mika");
 
         let mut prepared = prepare_lifecycle(LifecycleConfig {
             home: home.clone(),

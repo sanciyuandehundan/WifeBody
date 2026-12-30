@@ -593,10 +593,16 @@ struct DiagnosticScene {
     contract: SpeechContract,
 }
 
-/// Diagnostics use the embedded default card and the sealed one-way InputAssembler pipeline.
+/// Diagnostics use a minimal inline V6 card and the sealed one-way InputAssembler pipeline.
 fn diagnostic_scene(input: &str) -> Result<DiagnosticScene> {
-    let profile: serde_json::Value =
-        serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON)?;
+    let profile: serde_json::Value = serde_json::json!({
+        "schema_version": wife_core::character::CHARACTER_SCHEMA_VERSION,
+        "her_lang": "ja",
+        "runtime_persona": {
+            "character_name": "diagnostic",
+            "husband_address": "you"
+        }
+    });
     let ctx = wife_i18n::LocaleContext::new(Lang::Zh);
     let caps = CapabilitySet::new(
         [false; 19],

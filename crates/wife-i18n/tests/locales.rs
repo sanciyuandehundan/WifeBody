@@ -64,16 +64,16 @@ fn domains_and_language_changes_are_independent() {
     let ui: UiText = ctx.his().text(UiKey::MainSend);
     let fx: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/locales_cjk.json")).unwrap();
-    // her_lang companion prompts are strictly Japanese only; his_lang aux prompts remain 3-way localized.
+    // All prompt files (core, capabilities, slots, aux) are pinned to Japanese only.
     assert_eq!(
         prompt.as_str(),
         ctx.for_lang(Lang::En).text(PromptKey::CoreIdentity).as_str(),
         "companion prompt_core is pinned to Japanese only"
     );
-    assert_ne!(
+    assert_eq!(
         ctx.for_lang(Lang::Zh).text(PromptKey::AuxListen).as_str(),
         ctx.for_lang(Lang::En).text(PromptKey::AuxListen).as_str(),
-        "his_lang aux prompts must remain distinct across zh/ja/en"
+        "aux prompts are pinned to Japanese only"
     );
     assert!(!prompt.as_str().is_empty());
     assert_eq!(ui.as_str(), "Send");

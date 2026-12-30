@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use wife_core::character::ensure_default_character;
+use wife_core::character::CHARACTER_SCHEMA_VERSION;
 use wife_core::config::WifeConfig;
 use wife_core::home::AppHome;
 use wife_core::output_bus::OutputBus;
@@ -436,7 +436,22 @@ async fn bootstrap_policy_revocation_task_enforces_mic_gate_on_mobile_sink_and_v
     let ws = wife_core::TestWorkspace::new("r6_bootstrap_mic_revocation");
     let home = AppHome::from_root(&ws.path());
     home.bootstrap().expect("bootstrap home");
-    let profile_path = ensure_default_character(&home).expect("default character");
+    let char_dir = home.characters_dir().join("Wife");
+    std::fs::create_dir_all(&char_dir).expect("create test character dir");
+    let profile_path = char_dir.join("character_profile.json");
+    let profile = json!({
+        "schema_version": CHARACTER_SCHEMA_VERSION,
+        "her_lang": "ja",
+        "runtime_persona": {
+            "character_name": "Wife",
+            "husband_address": "you"
+        }
+    });
+    std::fs::write(
+        &profile_path,
+        serde_json::to_string_pretty(&profile).expect("serialize profile"),
+    )
+    .expect("write test character profile");
     let char_id = profile_path
         .parent()
         .and_then(|p| p.file_name())

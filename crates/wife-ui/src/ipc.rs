@@ -266,7 +266,6 @@ fn active_avatar_url(st: &WifeUiState) -> Option<String> {
         &st.character.profile_path,
         &st.character.state_dir,
         &st.project_root,
-        false,
     );
     load_avatar_data_url(path.as_deref())
 }

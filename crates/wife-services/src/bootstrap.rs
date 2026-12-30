@@ -2196,6 +2196,10 @@ impl CharacterSession {
                 let eff = Arc::clone(&*policy_rx.borrow_and_update());
                 if policy_changed {
                     // Immediate non-blocking in-memory & sense revocations across EVERY component.
+                    world_rev
+                        .set_source_enabled(FrameSource::Camera, eff.preferences.camera_enabled);
+                    world_rev
+                        .set_source_enabled(FrameSource::Screen, eff.preferences.sees_screen);
                     pc_rev.on_policy_update(&eff);
                     desktop_os_rev.on_policy_update(&eff);
                     screen_rev.on_policy_update(&eff);
@@ -2958,6 +2962,17 @@ impl WifeRuntime {
         self.host
             .policy
             .reload_overrides_from_store(active.db.as_ref());
+        let eff_policy = self.host.policy.snapshot();
+        session
+            .world
+            .set_source_enabled(FrameSource::Camera, eff_policy.preferences.camera_enabled);
+        session
+            .world
+            .set_source_enabled(FrameSource::Screen, eff_policy.preferences.sees_screen);
+        let live_caps = session
+            .coordinator
+            .derive_live_capabilities(&eff_policy.preferences, unix_now());
+        session.world.apply_capabilities(&live_caps);
 
         // Live-propagate runtime hardware/emotion/height/mobile/VRAM settings while awake.
         self.host.her_own_feelings.store(

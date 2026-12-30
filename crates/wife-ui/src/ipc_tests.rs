@@ -189,7 +189,16 @@ fn ipc_character_create_edit_import_and_wizard_session_commands() {
         },
         false,
     );
-    let full_card = wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON.to_string();
+    let full_card = serde_json::json!({
+        "schema_version": wife_core::character::CHARACTER_SCHEMA_VERSION,
+        "her_lang": "ja",
+        "runtime_persona": {
+            "character_name": "ImportedChar",
+            "husband_address": "partner",
+            "personality": "Warm and playful"
+        }
+    })
+    .to_string();
     handle_ui_command(
         &h.state,
         UiCommand::ImportCharacterCard {
