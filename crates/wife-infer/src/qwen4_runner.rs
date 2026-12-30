@@ -2043,6 +2043,8 @@ pub struct Qwen4GpuRunner {
     d_router_bias: Option<DeviceBuffer<u16>>,
     d_router_temp: Option<DeviceBuffer<f32>>,
     d_routed_scale: Option<DeviceBuffer<f32>>,
+    // Cached `.w4m`-embedded 82-scalar fallback so `switch_task_masks` never wipes base calibration.
+    w4m_router_calibration: Option<crate::w4m::RouterCalibrationTable>,
     // Opt-in per-layer [num_experts] router softmax mass & top-k hit accumulator (zero overhead when None).
     router_stats: Option<crate::w4m::RouterStatsAccumulator>,
     // Control vectors (.w4cv): [17, 16, hidden] FP16
@@ -2151,6 +2153,32 @@ pub struct Qwen4GpuRunner {
     pub seq_pos: usize,
     last_m: usize,
     pub last_two_tokens: [i64; 2],
+}
+
+fn all_assigned_experts_resident<'a>(
+    layer_offsets: impl Iterator<Item = &'a [Option<usize>]>,
+    aligned_lens: &[Vec<usize>],
+    active_hot_bytes: usize,
+) -> bool {
+    let mut total_assigned = 0usize;
+    let mut resident = 0usize;
+    for (l, offsets) in layer_offsets.enumerate() {
+        let Some(lens) = aligned_lens.get(l) else {
+            return false;
+        };
+        for (e, slot) in offsets.iter().enumerate() {
+            let len = lens.get(e).copied().unwrap_or(0);
+            if len == 0 {
+                continue;
+            }
+            total_assigned += 1;
+            match slot {
+                Some(off) if off.saturating_add(len) <= active_hot_bytes => resident += 1,
+                _ => return false,
+            }
+        }
+    }
+    total_assigned > 0 && resident == total_assigned
 }
 
 #[cfg(not(cpu_only))]
@@ -2994,6 +3022,8 @@ impl Qwen4GpuRunner {
                 count.max(1)
             })
             .unwrap_or(1);
+        let w4m_router_calibration =
+            crate::w4m::RouterCalibrationTable::from_w4m_for_plan(w4m, union_plan)?;
         let mut runner=Self {
             cfg,
             stream,
@@ -3067,6 +3097,7 @@ impl Qwen4GpuRunner {
             d_router_bias,
             d_router_temp,
             d_routed_scale,
+            w4m_router_calibration,
             router_stats: None,
             d_cvec_f16,
             d_cvec_deltas,
@@ -4239,7 +4270,7 @@ impl Qwen4GpuRunner {
                         }
                     })
                     .and_then(|_| this.refresh_tables())
-                    .and_then(|_| if was_game && !was_nested_resident { this.bind_game_cache() } else { Ok(()) });
+                    .and_then(|_| if was_game && !was_nested_resident { this.restore_game_offload() } else { Ok(()) });
                 if let Err(rec_err) = rec {
                     this.poisoned = Some(format!("switch_plan failed ({cause:#}); rollback failed ({rec_err:#})"));
                 }
@@ -4253,9 +4284,9 @@ impl Qwen4GpuRunner {
                     ));
                 }
                 if was_game && !was_nested_resident {
-                    if let Err(rebind_err) = self.bind_game_cache() {
-                        self.poisoned = Some(format!("resize_mapped(0) failed ({err:#}); bind_game_cache rollback failed ({rebind_err:#})"));
-                        return Err(err.context(format!("bind_game_cache rollback failed: {rebind_err:#}")));
+                    if let Err(rebind_err) = self.restore_game_offload() {
+                        self.poisoned = Some(format!("resize_mapped(0) failed ({err:#}); game offload rollback failed ({rebind_err:#})"));
+                        return Err(err.context(format!("game offload rollback failed: {rebind_err:#}")));
                     }
                 }
                 return Err(err);
@@ -4539,6 +4570,8 @@ impl Qwen4GpuRunner {
                         shadows - mapped, started.elapsed() - shadows);
                 }
             } else {
+                // Drop any Daily-mode ProMoE staging before querying free VRAM so staging is not double-counted.
+                self.promoe_offload = None;
                 let (free_now, total_vram) = VmmPool::query_vram_info()?;
                 let cur_exp = self.memory.expert_pool.mapped_bytes();
                 let cur_kv = self.memory.kv_pool.mapped_bytes();
@@ -4883,7 +4916,8 @@ impl Qwen4GpuRunner {
     }
 
     /// Opt-in I2b: pin `[0, l1_token_end)` L1 prefix blocks in QSA sparse selection and apply
-    /// `+pasta_alpha` (default `+0.5`) pre-softmax QK attention bias for key positions `k < l1_token_end`.
+    /// `+pasta_alpha` (default `0.0`, opt-in via `L1PrefixPinConfig::with_alpha`) pre-softmax QK
+    /// attention bias for key positions `k < l1_token_end`.
     /// Zero CUDA Graph recaptures (`Qwen4StepParams` carries `qsa_pin_blocks`, `qsa_l1_token_end`, `qsa_pasta_alpha`).
     pub fn set_l1_prefix_pin(&mut self, cfg: crate::arch7_seka::L1PrefixPinConfig) {
         if self.branch_in_use {
@@ -4896,7 +4930,7 @@ impl Qwen4GpuRunner {
         self.arch7.l1_prefix_pin
     }
 
-    /// Opt-in Arch-7: pin the first `tokens` L1 prefix tokens with default PASTA `+0.5`.
+    /// Opt-in Arch-7: pin the first `tokens` L1 prefix tokens with default PASTA `0.0` (disabled when `tokens == 0`).
     pub fn set_qsa_pin_prefix_tokens(&mut self, tokens: usize) {
         if self.branch_in_use {
             return;
@@ -5319,12 +5353,14 @@ impl Qwen4GpuRunner {
             }
         }
         let (tasks, masks, bias) = Self::build_gpu_task_tables(plan, n)?;
-        let (d_temp, d_scale) =
-            if let Some(cal) = resolve_plan_router_calibration(None, plan)? {
-                Self::build_gpu_router_calibration(&tasks, plan.num_layers(), &cal)?
-            } else {
-                (None, None)
-            };
+        let (d_temp, d_scale) = if !plan.router_calibration.is_empty() {
+            Self::build_gpu_router_calibration(&tasks, plan.num_layers(), &plan.router_calibration)?
+        } else if let Some(ref base_cal) = self.w4m_router_calibration {
+            let expanded = base_cal.for_tasks(tasks.keys().cloned().map(crate::w4m::TaskId));
+            Self::build_gpu_router_calibration(&tasks, plan.num_layers(), &expanded)?
+        } else {
+            (None, None)
+        };
         self.stream.sync()?;
         self.aux_asset_epoch = self.aux_asset_epoch.wrapping_add(1);
         self.release_branch_pages()?;
@@ -5403,6 +5439,20 @@ impl Qwen4GpuRunner {
     pub fn context_limit(&self)->usize {self.capacity()}
     pub fn spill_tokens(&self)->usize {self.memory.spilled_kv.as_ref().map_or(0,|s|s.spilled_tokens)}
 
+    /// Live `.w4m` model identity metadata `(base_model_blake3_hex, hidden_size, moe_intermediate)`.
+    pub fn model_metadata(&self) -> (String, usize, usize) {
+        let hex: String = self.base_digest.iter().map(|b| format!("{b:02x}")).collect();
+        (hex, self.cfg.hidden_size, self.cfg.moe_intermediate)
+    }
+
+    fn restore_game_offload(&mut self) -> Result<()> {
+        self.sync_runtime_three_tier_and_promoe()?;
+        if !self.has_active_promoe_overlap() && !self.all_union_resident_vram() {
+            self.bind_game_cache()?;
+        }
+        Ok(())
+    }
+
     pub fn has_mtp(&self) -> bool {
         self.mtp_block.is_some() && !self.game
     }
@@ -5442,28 +5492,14 @@ impl Qwen4GpuRunner {
     /// (aligned_lens[l][e] > 0) is currently mapped inside `0..self.active_hot_bytes`.
     /// Never compares decompressed VRAM bytes against compressed host-mirror bytes.
     fn all_union_resident_vram(&self) -> bool {
-        if self.game {
-            return self.game_nested_resident && self.game_cache.is_none();
+        if self.game && self.game_nested_resident {
+            return self.game_cache.is_none();
         }
-        let mut total_assigned = 0usize;
-        let mut resident = 0usize;
-        for (l, blk) in self.blocks.iter().chain(&self.mtp_block).enumerate() {
-            let Some(lens) = self.aligned_lens.get(l) else {
-                return false;
-            };
-            for (e, slot) in blk.moe.offsets.iter().enumerate() {
-                let len = lens.get(e).copied().unwrap_or(0);
-                if len == 0 {
-                    continue;
-                }
-                total_assigned += 1;
-                match slot {
-                    Some(off) if off.saturating_add(len) <= self.active_hot_bytes => resident += 1,
-                    _ => return false,
-                }
-            }
-        }
-        total_assigned > 0 && resident == total_assigned
+        all_assigned_experts_resident(
+            self.blocks.iter().chain(&self.mtp_block).map(|b| b.moe.offsets.as_slice()),
+            &self.aligned_lens,
+            self.active_hot_bytes,
+        )
     }
 
     fn can_use_post_row0_snap(&self, m: usize) -> bool {
@@ -9994,7 +10030,7 @@ impl Qwen4GpuRunner {
             Some((span, &pt, &ph, &pw)),
             cancel,
         );
-        if self.game_cache.is_some() && count > 3 {
+        if self.has_game_offload() && count > 3 {
             drop(workspace);
             self.return_game_pages(previous).inspect_err(|e| {
                 self.poisoned = Some(format!("game expert restore failed after vision prefill: {e:#}"));
@@ -12907,5 +12943,33 @@ mod arch56_r2_gpu_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn all_assigned_experts_resident_checks_exact_vram_prefix() {
+        let offsets = [
+            vec![Some(0usize), Some(1024), None],
+            vec![Some(2048usize), Some(3072), None],
+        ];
+        let lens = vec![vec![1024, 1024, 0], vec![1024, 1024, 0]];
+        // Every assigned expert fits inside 4096 bytes -> resident even in non-nested Game Mode.
+        assert!(all_assigned_experts_resident(
+            offsets.iter().map(Vec::as_slice),
+            &lens,
+            4096
+        ));
+        // If active_hot_bytes trims the last expert -> false (offload needed).
+        assert!(!all_assigned_experts_resident(
+            offsets.iter().map(Vec::as_slice),
+            &lens,
+            3072
+        ));
+        // Empty assignment returns false.
+        let empty_lens = vec![vec![0, 0, 0]];
+        assert!(!all_assigned_experts_resident(
+            [&offsets[0][..]].into_iter(),
+            &empty_lens,
+            4096
+        ));
     }
 }

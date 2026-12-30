@@ -18,6 +18,9 @@ pub trait NativeKernel: BrainClient + TextCondenser + ImageSemantic {
     fn take_router_stats(&self) -> Option<RouterStatsAccumulator> {
         None
     }
+    fn model_metadata(&self) -> Option<(String, usize, usize)> {
+        None
+    }
 }
 
 #[cfg(not(cpu_only))]
@@ -49,6 +52,10 @@ impl NativeKernel for super::brain_native::WifeBrainKernel {
     fn take_router_stats(&self) -> Option<RouterStatsAccumulator> {
         self.take_router_stats()
     }
+
+    fn model_metadata(&self) -> Option<(String, usize, usize)> {
+        self.model_metadata()
+    }
 }
 
 pub fn open(
@@ -66,4 +73,23 @@ pub fn open(
     Ok(Arc::new(super::brain_native::WifeBrainKernel::from_manifest(
         path, manifest, language, game_mode,
     )?))
+}
+
+pub fn open_unmasked(
+    path: &Path,
+    manifest: BrainManifest,
+    language: Lang,
+    game_mode: bool,
+) -> anyhow::Result<Arc<dyn NativeKernel>> {
+    #[cfg(cpu_only)]
+    {
+        let _ = (path, manifest, language, game_mode);
+        anyhow::bail!("Native Qwen4 requires a CUDA build of wife-infer")
+    }
+    #[cfg(not(cpu_only))]
+    Ok(Arc::new(
+        super::brain_native::WifeBrainKernel::from_manifest_unmasked(
+            path, manifest, language, game_mode,
+        )?,
+    ))
 }

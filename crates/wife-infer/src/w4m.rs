@@ -1800,6 +1800,89 @@ impl ActiveUnionPlan {
         })
     }
 
+    /// Build an unmasked full non-dead calibration plan directly from an opened `.w4m` file.
+    /// Activates every non-`PrunedDead` expert with a valid stored codec across all MoE layers
+    /// (e.g. 256/256 on an unpruned base `.w4m`), while strictly excluding Tier-0 `PrunedDead`
+    /// experts so hard container invariants remain intact.
+    pub fn unmasked_for_w4m(w4m: &W4mFile, her_lang: &str, his_lang: &str) -> Result<Self> {
+        let num_layers = w4m.header.num_total_moe_layers as usize;
+        let num_experts = w4m.header.num_experts as usize;
+        let top_k = w4m.header.top_k as usize;
+        let her = her_lang.trim().to_ascii_lowercase();
+        let his = his_lang.trim().to_ascii_lowercase();
+        let mut bitmasks = vec![[0u64; 4]; num_layers];
+        let mut layer_union_experts = vec![Vec::new(); num_layers];
+        let mut global_to_pool_slot = vec![vec![-1i16; num_experts]; num_layers];
+        let mut layer_weighted_mass = vec![Vec::new(); num_layers];
+
+        for l in 0..num_layers {
+            let mut active_ids = Vec::new();
+            for e in 0..num_experts {
+                if w4m.is_expert_pruned_dead(l, e) {
+                    continue;
+                }
+                let Some(entry) = w4m.expert_entry(l, e) else {
+                    continue;
+                };
+                if entry.codec == 0 {
+                    continue;
+                }
+                active_ids.push(e as u16);
+            }
+            if active_ids.len() < top_k {
+                bail!(
+                    "unmasked_for_w4m layer {l} has only {} non-dead experts (< top_k={top_k})",
+                    active_ids.len()
+                );
+            }
+            let uniform_mass = 1.0f32 / active_ids.len() as f32;
+            for (slot, &eid) in active_ids.iter().enumerate() {
+                let e = eid as usize;
+                bitmasks[l][e >> 6] |= 1u64 << (e & 63);
+                global_to_pool_slot[l][e] = slot as i16;
+                layer_weighted_mass[l].push((eid, uniform_mass));
+            }
+            layer_union_experts[l] = active_ids;
+        }
+
+        let mut task_names = vec![
+            format!("think_{her}_in_{his}"),
+            format!("listen_his_{his}"),
+            format!("speech_{her}"),
+            "speech".to_string(),
+            format!("vision_{her}"),
+            "vision".to_string(),
+            format!("blind_{her}"),
+            "blind".to_string(),
+            "act".to_string(),
+            "profile".to_string(),
+            "profile_single_pass".to_string(),
+            "reflect".to_string(),
+            "episodic_bridge".to_string(),
+            "listen".to_string(),
+            "calculator".to_string(),
+        ];
+        if her != his {
+            task_names.push(format!("subtitle_{her}_to_{his}"));
+            task_names.push("subtitle".to_string());
+        }
+        let mut task_bitmasks = HashMap::with_capacity(task_names.len());
+        for name in task_names {
+            task_bitmasks.insert(TaskId(name), bitmasks.clone());
+        }
+
+        Ok(Self {
+            num_layers,
+            num_experts,
+            layer_union_experts,
+            global_to_pool_slot,
+            task_bitmasks,
+            task_router_bias: HashMap::new(),
+            layer_weighted_mass,
+            router_calibration: RouterCalibrationTable::default(),
+        })
+    }
+
     pub fn num_layers(&self) -> usize {
         self.num_layers
     }
@@ -1856,6 +1939,27 @@ pub struct RouterCalibrationTable {
 impl RouterCalibrationTable {
     pub fn is_empty(&self) -> bool {
         self.task_router_temp.is_empty() && self.task_routed_scale.is_empty()
+    }
+
+    /// Return a calibration table covering `tasks`, preserving exact per-task entries and
+    /// falling back to the base `.w4m` layer vector for any task not yet listed.
+    pub fn for_tasks(&self, tasks: impl IntoIterator<Item = TaskId>) -> Self {
+        let default_temp = self.task_router_temp.values().next().cloned();
+        let default_scale = self.task_routed_scale.values().next().cloned();
+        let mut out = Self {
+            num_layers: self.num_layers,
+            task_router_temp: HashMap::new(),
+            task_routed_scale: HashMap::new(),
+        };
+        for tid in tasks {
+            if let Some(v) = self.task_router_temp.get(&tid).cloned().or_else(|| default_temp.clone()) {
+                out.task_router_temp.insert(tid.clone(), v);
+            }
+            if let Some(v) = self.task_routed_scale.get(&tid).cloned().or_else(|| default_scale.clone()) {
+                out.task_routed_scale.insert(tid, v);
+            }
+        }
+        out
     }
 
     /// Build a validated calibration table from loaded `TaskMaskTable` entries.
@@ -2072,13 +2176,15 @@ impl RouterStatsAccumulator {
 }
 
 /// Per-group aggregated router stats ready for compact JSON serialization (`< 2 MB`).
+/// Field names match `calibrate_local_quant_masks.py::load_wife_eval_router_stats` verbatim.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RouterStatsGroup {
+    pub role: String,
     pub count: usize,
     pub prefill_tokens: u64,
     pub decode_tokens: u64,
-    pub prefill_mass_sum: Vec<Vec<f32>>,
-    pub decode_mass_sum: Vec<Vec<f32>>,
+    pub prefill_mass: Vec<Vec<f32>>,
+    pub decode_mass: Vec<Vec<f32>>,
     pub prefill_top8_hits: Vec<Vec<u64>>,
     pub decode_top8_hits: Vec<Vec<u64>>,
 }
@@ -2086,6 +2192,12 @@ pub struct RouterStatsGroup {
 /// Compact per-group router statistics dump produced by `wife-eval --dump-router-stats`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RouterStatsDump {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_model_blake3: String,
+    #[serde(default)]
+    pub hidden_size: usize,
+    #[serde(default)]
+    pub moe_intermediate: usize,
     pub num_layers: usize,
     pub num_experts: usize,
     pub groups: std::collections::BTreeMap<String, RouterStatsGroup>,
@@ -2094,21 +2206,47 @@ pub struct RouterStatsDump {
 /// High-precision `f64` aggregator that finalizes into compact `f32` `RouterStatsDump`.
 #[derive(Clone, Debug)]
 pub struct RouterStatsDumpBuilder {
+    base_model_blake3: String,
+    hidden_size: usize,
+    moe_intermediate: usize,
     num_layers: usize,
     num_experts: usize,
-    groups: std::collections::BTreeMap<String, (usize, RouterStatsAccumulator)>,
+    groups: std::collections::BTreeMap<String, (String, usize, RouterStatsAccumulator)>,
 }
 
 impl RouterStatsDumpBuilder {
     pub fn new(num_layers: usize, num_experts: usize) -> Self {
         Self {
+            base_model_blake3: String::new(),
+            hidden_size: 0,
+            moe_intermediate: 0,
             num_layers,
             num_experts,
             groups: std::collections::BTreeMap::new(),
         }
     }
 
+    pub fn set_model_metadata(
+        &mut self,
+        base_model_blake3: String,
+        hidden_size: usize,
+        moe_intermediate: usize,
+    ) {
+        self.base_model_blake3 = base_model_blake3;
+        self.hidden_size = hidden_size;
+        self.moe_intermediate = moe_intermediate;
+    }
+
     pub fn add_probe(&mut self, group_key: &str, probe: &RouterStatsAccumulator) {
+        self.add_probe_with_role(group_key, "positive", probe);
+    }
+
+    pub fn add_probe_with_role(
+        &mut self,
+        group_key: &str,
+        role: &str,
+        probe: &RouterStatsAccumulator,
+    ) {
         if self.num_layers == 0 && probe.num_layers > 0 {
             self.num_layers = probe.num_layers;
             self.num_experts = probe.num_experts;
@@ -2118,23 +2256,32 @@ impl RouterStatsDumpBuilder {
         let entry = self
             .groups
             .entry(group_key.to_string())
-            .or_insert_with(|| (0, RouterStatsAccumulator::new(self.num_layers, self.num_experts)));
-        entry.0 += 1;
-        entry.1.prefill_tokens += probe.prefill_tokens;
-        entry.1.decode_tokens += probe.decode_tokens;
+            .or_insert_with(|| {
+                (
+                    role.to_string(),
+                    0,
+                    RouterStatsAccumulator::new(self.num_layers, self.num_experts),
+                )
+            });
+        if entry.0 != "negative" && role == "negative" {
+            entry.0 = "negative".to_string();
+        }
+        entry.1 += 1;
+        entry.2.prefill_tokens += probe.prefill_tokens;
+        entry.2.decode_tokens += probe.decode_tokens;
         for l in 0..nl {
             for e in 0..ne {
-                entry.1.prefill_mass_sum[l][e] += probe.prefill_mass_sum[l][e];
-                entry.1.decode_mass_sum[l][e] += probe.decode_mass_sum[l][e];
-                entry.1.prefill_top8_hits[l][e] += probe.prefill_top8_hits[l][e];
-                entry.1.decode_top8_hits[l][e] += probe.decode_top8_hits[l][e];
+                entry.2.prefill_mass_sum[l][e] += probe.prefill_mass_sum[l][e];
+                entry.2.decode_mass_sum[l][e] += probe.decode_mass_sum[l][e];
+                entry.2.prefill_top8_hits[l][e] += probe.prefill_top8_hits[l][e];
+                entry.2.decode_top8_hits[l][e] += probe.decode_top8_hits[l][e];
             }
         }
     }
 
     pub fn finish(&self) -> RouterStatsDump {
         let mut groups = std::collections::BTreeMap::new();
-        for (k, (count, acc)) in &self.groups {
+        for (k, (role, count, acc)) in &self.groups {
             let to_f32 = |rows: &[Vec<f64>]| -> Vec<Vec<f32>> {
                 rows.iter()
                     .map(|r| r.iter().map(|&v| v as f32).collect())
@@ -2143,17 +2290,21 @@ impl RouterStatsDumpBuilder {
             groups.insert(
                 k.clone(),
                 RouterStatsGroup {
+                    role: role.clone(),
                     count: *count,
                     prefill_tokens: acc.prefill_tokens,
                     decode_tokens: acc.decode_tokens,
-                    prefill_mass_sum: to_f32(&acc.prefill_mass_sum),
-                    decode_mass_sum: to_f32(&acc.decode_mass_sum),
+                    prefill_mass: to_f32(&acc.prefill_mass_sum),
+                    decode_mass: to_f32(&acc.decode_mass_sum),
                     prefill_top8_hits: acc.prefill_top8_hits.clone(),
                     decode_top8_hits: acc.decode_top8_hits.clone(),
                 },
             );
         }
         RouterStatsDump {
+            base_model_blake3: self.base_model_blake3.clone(),
+            hidden_size: self.hidden_size,
+            moe_intermediate: self.moe_intermediate,
             num_layers: self.num_layers,
             num_experts: self.num_experts,
             groups,
@@ -3171,15 +3322,64 @@ with open(out, "wb") as f:
         assert_eq!(acc.decode_top8_hits[0], vec![0, 1, 0, 1]);
 
         let mut builder = RouterStatsDumpBuilder::new(2, 4);
-        builder.add_probe("speech_ja::daily", &acc);
-        builder.add_probe("speech_ja::daily", &acc);
+        builder.set_model_metadata("a".repeat(64), 2048, 512);
+        builder.add_probe_with_role("speech_ja", "positive", &acc);
+        builder.add_probe_with_role("speech_ja", "positive", &acc);
+        builder.add_probe_with_role("neg_refusal", "negative", &acc);
         let dump = builder.finish();
-        let grp = dump.groups.get("speech_ja::daily").unwrap();
+        assert_eq!(dump.base_model_blake3, "a".repeat(64));
+        assert_eq!(dump.hidden_size, 2048);
+        assert_eq!(dump.moe_intermediate, 512);
+        let grp = dump.groups.get("speech_ja").unwrap();
+        assert_eq!(grp.role, "positive");
         assert_eq!(grp.count, 2);
         assert_eq!(grp.prefill_tokens, 4);
         assert_eq!(grp.decode_tokens, 2);
         assert_eq!(grp.prefill_top8_hits[0], vec![4, 2, 2, 0]);
         assert_eq!(grp.decode_top8_hits[0], vec![0, 2, 0, 2]);
+        let neg = dump.groups.get("neg_refusal").unwrap();
+        assert_eq!(neg.role, "negative");
+        assert_eq!(neg.count, 1);
+
+        // Verify exact serialized JSON keys match calibrate_local_quant_masks.py verbatim.
+        let val = serde_json::to_value(&dump).unwrap();
+        assert_eq!(val["base_model_blake3"], "a".repeat(64));
+        assert_eq!(val["hidden_size"], 2048);
+        assert_eq!(val["moe_intermediate"], 512);
+        assert!(val["groups"]["speech_ja"].get("prefill_mass").is_some());
+        assert!(val["groups"]["speech_ja"].get("decode_mass").is_some());
+        assert!(val["groups"]["speech_ja"].get("prefill_mass_sum").is_none());
+        assert!(val["groups"]["speech_ja"].get("decode_mass_sum").is_none());
+        assert_eq!(val["groups"]["speech_ja"]["role"], "positive");
+        assert_eq!(val["groups"]["neg_refusal"]["role"], "negative");
+    }
+
+    #[test]
+    fn unmasked_for_w4m_activates_all_non_dead_experts_only() {
+        let bytes = build_synthetic_three_tier_w4m_bytes_inner().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_unmasked_w4m_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("synth_3tier.w4m");
+        std::fs::write(&path, &bytes).unwrap();
+        let w4m = W4mFile::open(&path).unwrap();
+
+        let plan = ActiveUnionPlan::unmasked_for_w4m(&w4m, "ja", "zh").unwrap();
+        assert_eq!(plan.num_layers(), w4m.header.num_total_moe_layers as usize);
+        assert_eq!(plan.num_experts(), w4m.header.num_experts as usize);
+        // Synthetic three-tier w4m has expert 0 as PrunedDead and experts 1, 2, 3 live.
+        for l in 0..plan.num_layers() {
+            assert_eq!(plan.layer_union_experts[l], vec![1, 2, 3]);
+            assert!(!plan.layer_union_experts[l].contains(&0));
+        }
+        assert!(plan.task_bitmasks.contains_key(&TaskId("speech_ja".into())));
+        assert!(plan.task_bitmasks.contains_key(&TaskId("subtitle".into())));
+        assert!(plan.task_bitmasks.contains_key(&TaskId("listen".into())));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

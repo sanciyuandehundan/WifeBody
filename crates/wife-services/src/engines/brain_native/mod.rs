@@ -181,6 +181,12 @@ pub struct WifeBrainKernel {
     on_spill: Mutex<Option<wife_infer::vram_guard::EpisodicSpillCallback>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskLoadMode {
+    ManifestMasks,
+    UnmaskedCalibration,
+}
+
 impl WifeBrainKernel {
     /// Load native `.w4m` + optional `.w4ple` + `mask_dir` + `.w4cv` + `.w4lora` directly in-process.
     pub fn from_manifest(
@@ -188,6 +194,40 @@ impl WifeBrainKernel {
         manifest: BrainManifest,
         initial_lang: Lang,
         game_coexist_mode: bool,
+    ) -> Result<Self> {
+        Self::from_manifest_with_mask_mode(
+            manifest_path,
+            manifest,
+            initial_lang,
+            game_coexist_mode,
+            MaskLoadMode::ManifestMasks,
+        )
+    }
+
+    /// Load native `.w4m` in explicit `--unmasked` calibration mode, activating every non-`PrunedDead`
+    /// expert in the container (e.g. 256/256 on an unpruned base `.w4m`) while preserving Tier-0
+    /// `PrunedDead` hard invariants.
+    pub fn from_manifest_unmasked(
+        manifest_path: &Path,
+        manifest: BrainManifest,
+        initial_lang: Lang,
+        game_coexist_mode: bool,
+    ) -> Result<Self> {
+        Self::from_manifest_with_mask_mode(
+            manifest_path,
+            manifest,
+            initial_lang,
+            game_coexist_mode,
+            MaskLoadMode::UnmaskedCalibration,
+        )
+    }
+
+    fn from_manifest_with_mask_mode(
+        manifest_path: &Path,
+        manifest: BrainManifest,
+        initial_lang: Lang,
+        game_coexist_mode: bool,
+        mask_mode: MaskLoadMode,
     ) -> Result<Self> {
         anyhow::ensure!(
             initial_lang == Lang::Ja,
@@ -218,18 +258,32 @@ impl WifeBrainKernel {
             .collect();
         let lora_refs: Vec<&Path> = lora_owned.iter().map(PathBuf::as_path).collect();
 
-        let (mask_dir, game_mask_dir) =
-            resolve_daily_and_game_mask_dirs(&manifest_dir, Some(&manifest), lang_code);
         let w4m=W4mFile::open(&w4m_path)?;
         let weight_digest = w4m.header.header_blake3;
         let tokenizer=wife_infer::Qwen4Tokenizer::load(&w4m.config_json)?;
         // Pre-warm static vocab bytes + first-byte FSM inverted index once at load time.
         let _ = tokenizer.vocab_byte_index(w4m.header.vocab_size as usize);
-        let union_plan = load_union_plan(mask_dir.as_deref(), lang_code, his_code, Some(&w4m.header))?;
-        let game_plan = game_mask_dir
-            .as_deref()
-            .map(|gd| load_union_plan(Some(gd), lang_code, his_code, Some(&w4m.header)))
-            .transpose()?;
+        let (union_plan, game_plan) = match mask_mode {
+            MaskLoadMode::UnmaskedCalibration => (
+                wife_infer::w4m::ActiveUnionPlan::unmasked_for_w4m(&w4m, lang_code, his_code)?,
+                None,
+            ),
+            MaskLoadMode::ManifestMasks => {
+                let (mask_dir, game_mask_dir) =
+                    resolve_daily_and_game_mask_dirs(&manifest_dir, Some(&manifest), lang_code);
+                let up = load_union_plan(
+                    mask_dir.as_deref(),
+                    lang_code,
+                    his_code,
+                    Some(&w4m.header),
+                )?;
+                let gp = game_mask_dir
+                    .as_deref()
+                    .map(|gd| load_union_plan(Some(gd), lang_code, his_code, Some(&w4m.header)))
+                    .transpose()?;
+                (up, gp)
+            }
+        };
         let l1_cap = manifest
             .total_l1_cap
             .unwrap_or(steering::DEFAULT_TOTAL_L1_CAP) as f32;
@@ -486,6 +540,15 @@ impl WifeBrainKernel {
             .gpu_runner
             .as_mut()
             .and_then(Qwen4GpuRunner::take_router_stats)
+    }
+
+    /// Live `.w4m` model identity `(base_model_blake3_hex, hidden_size, moe_intermediate)`.
+    pub fn model_metadata(&self) -> Option<(String, usize, usize)> {
+        let living = self.brain.lock();
+        living
+            .gpu_runner
+            .as_ref()
+            .map(Qwen4GpuRunner::model_metadata)
     }
 
     pub fn set_episodic_spill_callback(&self, cb: wife_infer::vram_guard::EpisodicSpillCallback) {
