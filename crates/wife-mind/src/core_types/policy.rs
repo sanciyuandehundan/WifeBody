@@ -1043,7 +1043,6 @@ impl EffectivePolicy {
         active_rows
             .sort_by(|a, b| applied_at(a).total_cmp(&applied_at(b)).then_with(|| a.id.cmp(&b.id)));
         let mut overrides_allow_doll_carrier = true;
-        let mut overrides_allow_her_sandbox = true;
         for row in active_rows {
             if let Some(b) = row
                 .settings
@@ -1053,20 +1052,10 @@ impl EffectivePolicy {
             {
                 overrides_allow_doll_carrier = b;
             }
-            if let Some(b) = row
-                .settings
-                .as_ref()
-                .and_then(|s| s.as_json().get("her_sandbox_enabled"))
-                .and_then(|v| v.as_bool())
-            {
-                overrides_allow_her_sandbox = b;
-            }
         }
         p.doll_carrier = hardware.doll_carrier && overrides_allow_doll_carrier;
-        p.her_sandbox_enabled = hardware.her_sandbox_enabled
-            && overrides_allow_her_sandbox
-            && p.her_life_enabled
-            && p.her_pc_enabled;
+        p.her_sandbox_enabled =
+            hardware.her_sandbox_enabled && p.her_life_enabled && p.her_pc_enabled;
 
         // ASR language: preference override wins if non-"auto", else hardware default.
         if p.asr_language == "auto" && hardware.asr_language != "auto" {

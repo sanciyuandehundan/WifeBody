@@ -1,6 +1,6 @@
 use anyhow::Context;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -154,13 +154,7 @@ pub fn detect_os_ui_language() -> wife_i18n::Lang {
 
 /// API secret keys that MUST live only in `.env`, never in `wife_config.json`.
 pub const SECRET_CONFIG_KEYS: &[&str] = &[
-    "xai_api_key",
-    "deepseek_api_key",
     "local_cognition_api_key",
-    "openai_api_key",
-    "anthropic_api_key",
-    "gemini_api_key",
-    "llm_api_key",
 ];
 
 /// Class B (hardware / OS / external path) configuration keys persisted in `wife_config.json`.
@@ -343,80 +337,6 @@ pub fn load_dotenv(project_root: &Path) {
             std::env::set_var(key, val);
         }
     }
-}
-
-/// Atomically upsert `KEY=VALUE` entries into `.env` (preserving comments and unrelated lines).
-/// Secrets must never be written into `wife_config.json`.
-pub fn update_dotenv_file(
-    env_file: &Path,
-    values: &BTreeMap<String, String>,
-) -> anyhow::Result<()> {
-    for (key, value) in values {
-        let k = key.trim();
-        if k.is_empty() || k.contains('=') || k.contains('\n') || k.contains('\r') {
-            anyhow::bail!("{}", wife_i18n::his().fmt_error_env_invalid_key(key));
-        }
-        if value.contains('\n') || value.contains('\r') {
-            anyhow::bail!("{}", wife_i18n::his().fmt_error_env_newline(key));
-        }
-    }
-    let existing = std::fs::read_to_string(env_file).unwrap_or_default();
-    let mut lines: Vec<String> = existing
-        .lines()
-        .filter(|line| {
-            let key = line.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
-            !values.contains_key(key)
-        })
-        .map(str::to_string)
-        .collect();
-    for (key, value) in values {
-        lines.push(format!("{}={}", key.trim(), value));
-    }
-    let body = if lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", lines.join("\n"))
-    };
-    write_text_atomic(env_file, &body)
-}
-
-/// Atomically upsert `KEY=VALUE` entries into `<project_root>/.env` and refresh process env.
-pub fn update_dotenv(
-    project_root: &Path,
-    values: &BTreeMap<String, String>,
-) -> anyhow::Result<()> {
-    update_dotenv_file(&project_root.join(".env"), values)?;
-    for (key, value) in values {
-        std::env::set_var(key.trim(), value);
-    }
-    Ok(())
-}
-
-/// Atomically remove specified keys from `.env` (preserving comments and other entries).
-pub fn remove_dotenv_keys(project_root: &Path, keys: &[&str]) -> anyhow::Result<()> {
-    let env_file = project_root.join(".env");
-    if !env_file.exists() {
-        return Ok(());
-    }
-    let remove_set: HashSet<&str> = keys.iter().copied().collect();
-    let existing = std::fs::read_to_string(&env_file)?;
-    let lines: Vec<&str> = existing
-        .lines()
-        .filter(|line| {
-            let key = line.split_once('=').map(|(k, _)| k.trim()).unwrap_or("");
-            !remove_set.contains(key)
-        })
-        .collect();
-    let body = if lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", lines.join("\n"))
-    };
-    write_text_atomic(&env_file, &body)?;
-    for &k in keys {
-        std::env::remove_var(k);
-    }
-    Ok(())
 }
 
 pub fn is_secret_key(key: &str) -> bool {
@@ -801,44 +721,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn test_dotenv_atomic_roundtrip_and_validation() {
-        let dir = temp_dir("dotenv");
-        let env_path = dir.join(".env");
-        write_text_atomic(&env_path, "# Local env keys\nEXISTING_KEY=keep_me\n").unwrap();
-
-        let mut updates = BTreeMap::new();
-        updates.insert("TEST_API_KEY".to_string(), "sk-test-123".to_string());
-        update_dotenv_file(&env_path, &updates).unwrap();
-
-        let parsed = read_dotenv(&dir);
-        assert_eq!(parsed.get("EXISTING_KEY").map(String::as_str), Some("keep_me"));
-        assert_eq!(parsed.get("TEST_API_KEY").map(String::as_str), Some("sk-test-123"));
-
-        // Overwrite existing key atomically while preserving comments
-        let mut updates2 = BTreeMap::new();
-        updates2.insert("TEST_API_KEY".to_string(), "sk-updated-456".to_string());
-        update_dotenv_file(&env_path, &updates2).unwrap();
-        let raw = std::fs::read_to_string(&env_path).unwrap();
-        assert!(raw.contains("# Local env keys"));
-        assert_eq!(
-            read_dotenv(&dir).get("TEST_API_KEY").map(String::as_str),
-            Some("sk-updated-456")
-        );
-
-        // Rejects newlines in values
-        let mut bad = BTreeMap::new();
-        bad.insert("BAD_KEY".to_string(), "line1\nline2".to_string());
-        assert!(update_dotenv_file(&env_path, &bad).is_err());
-
-        // Remove key
-        remove_dotenv_keys(&dir, &["TEST_API_KEY"]).unwrap();
-        assert!(!read_dotenv(&dir).contains_key("TEST_API_KEY"));
-        assert!(read_dotenv(&dir).contains_key("EXISTING_KEY"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

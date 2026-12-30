@@ -131,9 +131,7 @@ pub trait InboundSenseSink: Send + Sync {
         &self,
         addon_id: &str,
         body: &Value,
-    ) -> std::result::Result<Value, (u16, String)> {
-        self.on_user_message(addon_id, body)
-    }
+    ) -> std::result::Result<Value, (u16, String)>;
 
     /// Forward an inbound mobile photo into the living mind.
     fn on_mobile_photo(
