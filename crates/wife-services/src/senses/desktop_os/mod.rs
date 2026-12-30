@@ -1709,7 +1709,11 @@ impl PerceptionWatcher {
                 hw.sees_screen = p.sees_screen;
                 hw.screen_text_enabled = p.screen_text_enabled;
                 hw.system_audio_enabled = p.ambient_audio_enabled;
+                hw.system_audio_focus_only = p.system_audio_focus_only;
                 hw.window_title_redacted = p.window_title_redacted;
+                hw.away_minutes = p.away_minutes;
+                hw.nudge_level = p.nudge_level;
+                hw.dnd_range = p.dnd_range;
                 Arc::new(PolicyAuthority::new(hw, Default::default()))
             }
             None => Arc::new(PolicyAuthority::default()),
@@ -2851,5 +2855,16 @@ mod desktop_os_sense_tests {
         let snap_long = presence.snapshot(3400.0);
         assert_eq!(snap_long.active_surface, ActiveSurface::Desktop);
         assert!(snap_long.user_present);
+
+        // PerceptionWatcher::new(bus, Some(policy)) must also preserve away_minutes and rhythm fields.
+        let mut watcher_policy = PreferencePolicy::default();
+        watcher_policy.away_minutes = 5;
+        watcher_policy.system_audio_focus_only = false;
+        let watcher = PerceptionWatcher::new(OutputBus::new(), Some(watcher_policy));
+        assert_eq!(watcher.policy().away_minutes, 5);
+        assert!(!watcher.policy().system_audio_focus_only);
+        let _ = watcher.poll_once(&fg, 0.0, None, 1000.0);
+        let wsnap = watcher.poll_once(&fg, 360.0, None, 1360.0);
+        assert_eq!(wsnap.active_surface, ActiveSurface::Away);
     }
 }

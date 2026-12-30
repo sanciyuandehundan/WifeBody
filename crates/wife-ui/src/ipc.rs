@@ -44,6 +44,14 @@ pub struct CommandSideEffects {
     pub toast: Option<String>,
 }
 
+fn deserialize_nullable_field<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// Typed IPC messages sent from WebView JS via `window.ipc.postMessage(JSON.stringify(cmd))`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -183,6 +191,7 @@ pub enum UiCommand {
     SetRhythmSettings {
         away_minutes: Option<u32>,
         nudge_level: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_nullable_field")]
         dnd_range: Option<Option<(u8, u8)>>,
     },
     RestoreVoiceVersion {

@@ -1658,7 +1658,7 @@ impl WifeUiState {
         let old_volume = self
             .config
             .get_u64("tts_output_volume_percent", 100)
-            .clamp(0, 150) as u8;
+            .clamp(0, 100) as u8;
         let old_bt = self.config.get_bool("bluetooth_always_listen", false);
         let old_auto_wake = self.config.get_bool("auto_wake", false);
         let old_pinned = self.config.get_bool("spotlight_pinned", false);
@@ -1713,6 +1713,7 @@ impl WifeUiState {
         if new_in_dev != old_in_dev {
             patch.insert("audio_input_device".into(), json!(new_in_dev));
         }
+        dp.tts_output_volume_percent = dp.tts_output_volume_percent.min(100);
         if dp.tts_output_volume_percent != old_volume {
             patch.insert(
                 "tts_output_volume_percent".into(),

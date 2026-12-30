@@ -1001,4 +1001,50 @@ fn ipc_slice_c_settings_inspector_versions_mail_priority_and_cleanups() {
         false,
     );
     assert!(fx_kill.toast.is_some());
+
+    // 8. JSON deserialization of SetRhythmSettings distinguishes [s, e], omitted, and explicit null.
+    let _ = drain_cmds(&mut h.cmd_rx);
+    let cmd_enable: UiCommand =
+        serde_json::from_str(r#"{"type":"set_rhythm_settings","dnd_range":[22,6]}"#).unwrap();
+    handle_ui_command(&h.state, cmd_enable, false);
+    assert_eq!(h.state.lock().policy.dnd_range, Some((22, 6)));
+
+    let cmd_omit: UiCommand =
+        serde_json::from_str(r#"{"type":"set_rhythm_settings","away_minutes":20}"#).unwrap();
+    handle_ui_command(&h.state, cmd_omit, false);
+    assert_eq!(h.state.lock().policy.dnd_range, Some((22, 6)));
+    assert_eq!(h.state.lock().policy.away_minutes, 20);
+
+    let cmd_disable: UiCommand =
+        serde_json::from_str(r#"{"type":"set_rhythm_settings","dnd_range":null}"#).unwrap();
+    handle_ui_command(&h.state, cmd_disable, false);
+    assert_eq!(h.state.lock().policy.dnd_range, None);
+
+    let dnd_patches: Vec<serde_json::Map<String, Value>> = drain_cmds(&mut h.cmd_rx)
+        .into_iter()
+        .filter_map(|c| match c {
+            RuntimeCommand::UpdateConfigPatch { patch, .. } => Some(patch),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dnd_patches[0].get("dnd_range"), Some(&json!([22, 6])));
+    assert!(!dnd_patches[1].contains_key("dnd_range"));
+    assert_eq!(dnd_patches[2].get("dnd_range"), Some(&Value::Null));
+
+    // 9. save_device_settings clamps tts_output_volume_percent strictly to 0..=100.
+    {
+        let mut st = h.state.lock();
+        st.config
+            .values
+            .insert("tts_output_volume_percent".into(), json!(80));
+        st.devices.tts_output_volume_percent = 150;
+        st.save_device_settings(None).unwrap();
+        assert_eq!(st.devices.tts_output_volume_percent, 100);
+    }
+    let vol_cmds = drain_cmds(&mut h.cmd_rx);
+    assert!(vol_cmds.iter().any(|c| matches!(
+        c,
+        RuntimeCommand::UpdateConfigPatch { patch, .. }
+            if patch.get("tts_output_volume_percent") == Some(&json!(100))
+    )));
 }
