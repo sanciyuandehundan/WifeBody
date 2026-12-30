@@ -13,7 +13,6 @@ image = { workspace = true, features = ["webp"] }
 base64 = "0.22"
 tokio.workspace = true
 parking_lot.workspace = true
-rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

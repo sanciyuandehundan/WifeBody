@@ -690,7 +690,7 @@ fn test_three_hotkey_bindings_and_version_bump_on_change() {
 }
 
 #[test]
-fn test_zero_native_select_elements_and_all_six_glass_dropdowns_mounted() {
+fn test_zero_native_select_elements_and_glass_dropdowns_mounted() {
     for (name, src) in [
         ("modal.html", MODAL_HTML_TPL),
         ("modal.js", MODAL_JS),
@@ -704,12 +704,20 @@ fn test_zero_native_select_elements_and_all_six_glass_dropdowns_mounted() {
             "{name} must contain zero native <select> elements"
         );
     }
-    for id in ["selMic", "selOut", "selBrain", "selCloudProv"] {
+    let expected_ids = ["selMic", "selOut", "selBrain"];
+    for id in expected_ids {
         assert!(
             MODAL_JS.contains("mountGlassSelect(") && MODAL_JS.contains(&format!("\"{id}\"")),
             "modal.js must mount custom wife-select for {id}"
         );
     }
+    assert_eq!(
+        MODAL_JS.matches("mountGlassSelect(pane,").count(),
+        expected_ids.len(),
+        "modal.js must mount only the expected local glass dropdowns"
+    );
+    assert!(!MODAL_JS.contains("runLocSeg"));
+    assert!(!MODAL_JS.contains("data-cperm"));
     assert!(!MODAL_JS.contains("edHerLang"));
     assert!(!MODAL_JS.contains("wLang"));
     assert!(THEME_CSS.contains(".wife-select-menu"));

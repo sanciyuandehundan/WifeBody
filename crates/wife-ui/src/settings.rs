@@ -4,13 +4,11 @@
 
 use crate::state::WifeUiState;
 use anyhow::{ensure, Result};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     process::Command,
-    sync::LazyLock,
 };
 use wife_core::{
     autostart::{AutoStartBackend, GPU_PREFERENCES},
@@ -29,60 +27,6 @@ use wife_services::{
     her_world::HerWorldConfig,
     models_shelf,
 };
-
-const EMBEDDED_CLOUD_PROVIDERS_JSON: &str = include_str!("../assets/cloud_providers.json");
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudProviderPreset {
-    pub id: String,
-    pub base_url: String,
-    pub key_env: String,
-    #[serde(default)]
-    pub models_endpoint: String,
-    #[serde(default)]
-    pub models: Vec<String>,
-}
-
-/// Loads cloud provider presets from `<project_root>/config/cloud_providers.json` or
-/// `<project_root>/resources/cloud_providers.json`, falling back to the embedded JSON resource.
-pub fn load_cloud_provider_presets(project_root: Option<&Path>) -> Vec<CloudProviderPreset> {
-    if let Some(root) = project_root {
-        for rel in ["config/cloud_providers.json", "resources/cloud_providers.json"] {
-            let candidate = root.join(rel);
-            if let Ok(raw) = std::fs::read_to_string(&candidate) {
-                if let Ok(parsed) = serde_json::from_str::<Vec<CloudProviderPreset>>(
-                    raw.trim_start_matches(wife_core::text::BOM),
-                ) {
-                    if !parsed.is_empty() {
-                        return parsed;
-                    }
-                }
-            }
-        }
-    }
-    serde_json::from_str::<Vec<CloudProviderPreset>>(EMBEDDED_CLOUD_PROVIDERS_JSON)
-        .unwrap_or_default()
-}
-
-pub static CLOUD_PROVIDERS: LazyLock<
-    Vec<(&'static str, &'static str, &'static str, &'static [&'static str])>,
-> = LazyLock::new(|| {
-    load_cloud_provider_presets(None)
-        .into_iter()
-        .map(|preset| {
-            let id: &'static str = Box::leak(preset.id.into_boxed_str());
-            let base_url: &'static str = Box::leak(preset.base_url.into_boxed_str());
-            let key_env: &'static str = Box::leak(preset.key_env.into_boxed_str());
-            let models_vec: Vec<&'static str> = preset
-                .models
-                .into_iter()
-                .map(|m| &*Box::leak(m.into_boxed_str()))
-                .collect();
-            let models: &'static [&'static str] = Box::leak(models_vec.into_boxed_slice());
-            (id, base_url, key_env, models)
-        })
-        .collect()
-});
 
 const GPU_VALUE: &str = "GpuPreference=1;";
 
@@ -390,25 +334,6 @@ pub(crate) fn save_policy(st: &mut WifeUiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wife_services::lookup::parse_discovered_models;
-
-    #[test]
-    fn test_cloud_providers_loaded_from_external_json_and_model_discovery_parser() {
-        let presets = load_cloud_provider_presets(None);
-        assert!(presets.iter().any(|p| p.id == "OpenAI" && p.base_url == "https://api.openai.com/v1"));
-        assert!(presets.iter().any(|p| p.id == "custom_openai"));
-        assert_eq!(CLOUD_PROVIDERS.len(), presets.len());
-
-        let openai_models = parse_discovered_models(&json!({
-            "data": [{"id": "model-b"}, {"id": "model-a"}, {"id": "model-b"}]
-        }));
-        assert_eq!(openai_models, vec!["model-a".to_string(), "model-b".to_string()]);
-
-        let gemini_models = parse_discovered_models(&json!({
-            "models": [{"name": "models/gemini-pro"}, {"name": "models/gemini-flash"}]
-        }));
-        assert_eq!(gemini_models, vec!["gemini-flash".to_string(), "gemini-pro".to_string()]);
-    }
 
     #[test]
     fn igpu_candidates_filter_self_shell_and_assigned_and_assigned_reports_all_4_states() {

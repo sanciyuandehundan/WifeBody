@@ -1075,50 +1075,25 @@
 
   function renderTabPerf(pane) {
     const b = DATA.brain;
-    const isCloud = b.execution_mode === "full_cloud";
-    const perms = b.cloud_permissions || {};
     const brainOptions = [{ value: "", label: t("settings.auto_select") }].concat(
       b.brains.map(function (br) { return { value: br.manifest_path, label: br.title }; })
     );
-    const cloudProvOptions = b.cloud_providers.map(function (p) {
-      const lbl = p.id === "custom_openai" ? t("settings.provider_custom") : p.id;
-      return { value: p.id, label: lbl };
-    });
     pane.innerHTML =
       '<div class="sec-title">' + escapeHtml(t("settings.brain_section")) + '</div>' +
       '<div class="card">' +
         '<div class="row">' +
           '<div><div class="row-label">' + escapeHtml(t("settings.brain_section")) + '</div><div class="row-desc">' + escapeHtml(t("settings.local_brain_hint")) + '</div></div>' +
-          '<div class="seg-group" id="runLocSeg">' +
-            '<button class="seg-btn ' + (!isCloud ? 'active' : '') + '" data-rl="local_first" type="button">' + escapeHtml(t("settings.local_run")) + '</button>' +
-            '<button class="seg-btn ' + (isCloud ? 'active' : '') + '" data-rl="full_cloud" type="button">' + escapeHtml(t("settings.cloud_run")) + '</button>' +
-          '</div>' +
         '</div>' +
-        (!isCloud
-          ? '<div class="divider"></div>' +
-            '<div class="row-col"><label class="row-label">' + escapeHtml(t("settings.local_brain_label")) + '</label>' +
-              renderGlassSelectHtml("selBrain", brainOptions, b.selected_manifest || "") + '</div>' +
-            '<div class="divider"></div>' +
-            '<div class="row"><div><div class="row-label">' + escapeHtml(t("settings.vram_mode")) + '</div><div class="row-desc">' + escapeHtml(t("settings.vram_auto_hint")) + '</div></div>' +
-              '<div class="seg-group" id="vramSeg">' +
-                '<button class="seg-btn ' + (b.vram_mode === "auto" ? 'active' : '') + '" data-vm="auto" type="button">' + escapeHtml(t("settings.vram_auto")) + '</button>' +
-                '<button class="seg-btn ' + (b.vram_mode === "full" ? 'active' : '') + '" data-vm="full" type="button">' + escapeHtml(t("settings.vram_full")) + '</button>' +
-                '<button class="seg-btn ' + (b.vram_mode === "low" ? 'active' : '') + '" data-vm="low" type="button">' + escapeHtml(t("settings.vram_low")) + '</button>' +
-              '</div></div>'
-          : '<div class="divider"></div>' +
-            '<div class="grid-2">' +
-              '<div class="row-col"><label class="row-label">' + escapeHtml(t("model.provider")) + '</label>' +
-                renderGlassSelectHtml("selCloudProv", cloudProvOptions, b.cloud_provider || "") + '</div>' +
-              '<div class="row-col"><label class="row-label">' + escapeHtml(t("model.name")) + '</label><input class="field-input" id="edCloudModel" value="' + escapeHtml(b.cloud_model) + '"></div>' +
-              '<div class="row-col"><label class="row-label">' + escapeHtml(t("model.address")) + '</label><input class="field-input" id="edCloudUrl" value="' + escapeHtml(b.cloud_base_url) + '"></div>' +
-              '<div class="row-col"><label class="row-label">' + escapeHtml(t("model.key_env")) + '</label><input class="field-input" id="edCloudEnv" value="' + escapeHtml(b.cloud_key_env) + '"></div>' +
-            '</div>' +
-            (!b.cloud_key_present ? '<div class="badge warn">' + escapeHtml(t("settings.api_key_missing")) + '</div>' : '') +
-            '<div class="divider"></div><div class="row-label">' + escapeHtml(t("settings.cloud_share_title")) + '</div><div class="grid-2">' +
-            [["screen", "settings.cloud_perm_screen"], ["media", "settings.cloud_perm_media"], ["audio", "settings.cloud_perm_audio"], ["memory", "settings.cloud_perm_memory"], ["redact", "settings.cloud_perm_redact"], ["title", "settings.cloud_perm_title"]].map(function (pair) {
-              const on = typeof perms[pair[0]] === "boolean" ? perms[pair[0]] : (pair[0] === "redact");
-              return '<div class="row"><span style="font-size:12.5px;">' + escapeHtml(t(pair[1])) + '</span><div class="toggle ' + (on ? 'on' : '') + '" data-cperm="' + pair[0] + '"></div></div>';
-            }).join("") + '</div>') +
+        '<div class="divider"></div>' +
+        '<div class="row-col"><label class="row-label">' + escapeHtml(t("settings.local_brain_label")) + '</label>' +
+          renderGlassSelectHtml("selBrain", brainOptions, b.selected_manifest || "") + '</div>' +
+        '<div class="divider"></div>' +
+        '<div class="row"><div><div class="row-label">' + escapeHtml(t("settings.vram_mode")) + '</div><div class="row-desc">' + escapeHtml(t("settings.vram_auto_hint")) + '</div></div>' +
+          '<div class="seg-group" id="vramSeg">' +
+            '<button class="seg-btn ' + (b.vram_mode === "auto" ? 'active' : '') + '" data-vm="auto" type="button">' + escapeHtml(t("settings.vram_auto")) + '</button>' +
+            '<button class="seg-btn ' + (b.vram_mode === "full" ? 'active' : '') + '" data-vm="full" type="button">' + escapeHtml(t("settings.vram_full")) + '</button>' +
+            '<button class="seg-btn ' + (b.vram_mode === "low" ? 'active' : '') + '" data-vm="low" type="button">' + escapeHtml(t("settings.vram_low")) + '</button>' +
+          '</div></div>' +
       '</div>' +
 
       '<div class="sec-title">' + escapeHtml(t("settings.igpu_title")) + '</div>' +
@@ -1164,31 +1139,11 @@
         }).join("") +
       '</div>';
 
-    pane.querySelectorAll("#runLocSeg .seg-btn").forEach(function (btn) {
-      btn.addEventListener("click", function () { post({ type: "set_brain_config", mode: btn.dataset.rl }); });
-    });
     mountGlassSelect(pane, "selBrain", brainOptions, b.selected_manifest || "", function (val) {
       post({ type: "set_brain_config", manifest_path: val });
     });
     pane.querySelectorAll("#vramSeg .seg-btn").forEach(function (btn) {
       btn.addEventListener("click", function () { post({ type: "set_brain_config", vram_mode: btn.dataset.vm }); });
-    });
-    mountGlassSelect(pane, "selCloudProv", cloudProvOptions, b.cloud_provider || "", function (val) {
-      post({ type: "set_brain_config", cloud_provider: val });
-    });
-    const edUrl = pane.querySelector("#edCloudUrl");
-    if (edUrl) edUrl.addEventListener("change", function (e) { post({ type: "set_brain_config", cloud_base_url: e.target.value }); });
-    const edModel = pane.querySelector("#edCloudModel");
-    if (edModel) edModel.addEventListener("change", function (e) { post({ type: "set_brain_config", cloud_model: e.target.value }); });
-    const edEnv = pane.querySelector("#edCloudEnv");
-    if (edEnv) edEnv.addEventListener("change", function (e) { post({ type: "set_brain_config", cloud_key_env: e.target.value }); });
-    pane.querySelectorAll("[data-cperm]").forEach(function (tg) {
-      tg.addEventListener("click", function () {
-        const next = Object.assign({}, perms);
-        const k = tg.dataset.cperm;
-        next[k] = !(typeof next[k] === "boolean" ? next[k] : (k === "redact"));
-        post({ type: "set_brain_config", cloud_permissions: next });
-      });
     });
     pane.querySelector("#btnRefreshIgpu").addEventListener("click", function () { post({ type: "refresh_igpu_processes" }); });
     pane.querySelector("#btnPickIgpu").addEventListener("click", function () { post({ type: "pick_igpu_app" }); });

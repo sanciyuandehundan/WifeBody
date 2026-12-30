@@ -203,14 +203,8 @@ pub enum UiCommand {
     },
     ClearVoiceprint,
     SetBrainConfig {
-        mode: Option<String>,
         manifest_path: Option<String>,
         vram_mode: Option<String>,
-        cloud_provider: Option<String>,
-        cloud_base_url: Option<String>,
-        cloud_model: Option<String>,
-        cloud_key_env: Option<String>,
-        cloud_permissions: Option<Value>,
     },
     ToggleIgpuApp {
         path: String,
@@ -589,18 +583,6 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
         })
         .collect();
 
-    let cloud_providers: Vec<Value> = crate::settings::CLOUD_PROVIDERS
-        .iter()
-        .map(|(id, url, env, models)| {
-            json!({
-                "id": *id,
-                "url": *url,
-                "env": *env,
-                "models": *models,
-            })
-        })
-        .collect();
-
     let wizard_avatar_url = (!st.first_launch.draft.avatar_path.trim().is_empty())
         .then(|| load_avatar_data_url(Some(Path::new(&st.first_launch.draft.avatar_path))))
         .flatten();
@@ -656,13 +638,6 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
             })
         })
         .collect();
-
-    let cloud_perms = st
-        .config
-        .values
-        .get("cloud_permissions")
-        .cloned()
-        .unwrap_or_else(|| json!({"redact": true}));
 
     let char_dir = st
         .character
@@ -748,19 +723,10 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
             "moods": voice_moods,
         },
         "brain": {
-            "execution_mode": st.config.get_str("cognition_execution_mode"),
             "active_brain": st.config.get_str("active_brain"),
             "selected_manifest": st.config.get_str("active_brain"),
             "vram_mode": st.config.vram_mode().unwrap_or("auto"),
             "brains": brains,
-            "cloud_providers": cloud_providers,
-            "cloud_provider": st.config.get_str("cloud_provider"),
-            "cloud_base_url": st.config.get_str("cloud_base_url"),
-            "cloud_model": st.config.get_str("cloud_model"),
-            "cloud_key_env": st.config.get_str("cloud_key_env"),
-            "cloud_key_present": !st.config.get_str("cloud_key_env").is_empty()
-                && std::env::var(st.config.get_str("cloud_key_env")).is_ok(),
-            "cloud_permissions": cloud_perms,
             "igpu_assigned": igpu_assigned,
             "igpu_candidates": igpu_candidates,
         },
@@ -1412,25 +1378,9 @@ pub fn handle_ui_command(
                 fx.sync_modal = true;
             }
             UiCommand::SetBrainConfig {
-                mode,
                 manifest_path,
                 vram_mode,
-                cloud_provider,
-                cloud_base_url,
-                cloud_model,
-                cloud_key_env,
-                cloud_permissions,
             } => {
-                if let Some(m) = mode {
-                    let norm = if m == "full_cloud" {
-                        "full_cloud"
-                    } else {
-                        "local_first"
-                    };
-                    st.config
-                        .values
-                        .insert("cognition_execution_mode".into(), json!(norm));
-                }
                 if let Some(mp) = manifest_path {
                     let trimmed = mp.trim();
                     if trimmed.is_empty() {
@@ -1469,59 +1419,6 @@ pub fn handle_ui_command(
                     } else {
                         st.status_message = format!("unsupported vram_mode: {vm}");
                     }
-                }
-                if let Some(prov) = cloud_provider {
-                    if let Some(&(name, url, env, models)) = crate::settings::CLOUD_PROVIDERS
-                        .iter()
-                        .find(|p| p.0 == prov)
-                    {
-                        st.config
-                            .values
-                            .insert("cloud_provider".into(), json!(name));
-                        if cloud_base_url.is_none() {
-                            st.config
-                                .values
-                                .insert("cloud_base_url".into(), json!(url));
-                        }
-                        if cloud_key_env.is_none() {
-                            st.config
-                                .values
-                                .insert("cloud_key_env".into(), json!(env));
-                        }
-                        if cloud_model.is_none() {
-                            st.config.values.insert(
-                                "cloud_model".into(),
-                                json!(models.first().copied().unwrap_or("")),
-                            );
-                        }
-                    } else {
-                        st.config
-                            .values
-                            .insert("cloud_provider".into(), json!(prov));
-                    }
-                }
-                if let Some(url) = cloud_base_url {
-                    st.config
-                        .values
-                        .insert("cloud_base_url".into(), json!(url));
-                }
-                if let Some(model) = cloud_model {
-                    st.config
-                        .values
-                        .insert("cloud_model".into(), json!(model));
-                }
-                if let Some(env_var) = cloud_key_env {
-                    if env_var
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    {
-                        st.config
-                            .values
-                            .insert("cloud_key_env".into(), json!(env_var));
-                    }
-                }
-                if let Some(perms) = cloud_permissions {
-                    st.config.values.insert("cloud_permissions".into(), perms);
                 }
                 crate::settings::save_policy(&mut st);
                 fx.sync_modal = true;
@@ -2552,5 +2449,44 @@ mod tests {
             false,
         );
         assert!(fx_reghost.close_ctx_menu);
+    }
+
+    #[test]
+    fn ipc_brain_config_is_strictly_local_only() {
+        let ws = wife_core::TestWorkspace::new("ipc_local_brain_only");
+        let root = ws.path();
+        let state = Arc::new(Mutex::new(
+            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None)
+                .unwrap(),
+        ));
+
+        let fx = handle_ui_command(
+            &state,
+            UiCommand::SetBrainConfig {
+                manifest_path: Some("qwen4_brain".into()),
+                vram_mode: Some("low".into()),
+            },
+            false,
+        );
+        assert!(fx.sync_modal);
+
+        let snap = build_modal_snapshot(&state.lock(), true);
+        let brain = snap["brain"].as_object().expect("brain snapshot object");
+        assert_eq!(brain["active_brain"], "qwen4_brain");
+        assert_eq!(brain["selected_manifest"], "qwen4_brain");
+        assert_eq!(brain["vram_mode"], "low");
+        let mut keys: Vec<&str> = brain.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "active_brain",
+                "brains",
+                "igpu_assigned",
+                "igpu_candidates",
+                "selected_manifest",
+                "vram_mode",
+            ]
+        );
     }
 }

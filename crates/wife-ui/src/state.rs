@@ -430,14 +430,7 @@ impl PolicySummary {
         if p.window_title_redacted {
             privacy_owned.push(his.text(UiKey::PolicyHideTitles).into_string());
         }
-        privacy_owned.push(
-            his.text(if p.cloud_allowed {
-                UiKey::PolicyCloudOn
-            } else {
-                UiKey::PolicyLocalOn
-            })
-            .into_string(),
-        );
+        privacy_owned.push(his.text(UiKey::PolicyLocalOn).into_string());
         if p.mic_recordings_enabled {
             privacy_owned.push(his.text(UiKey::PolicyMicRecOn).into_string());
         }
@@ -449,7 +442,6 @@ impl PolicySummary {
             || !p.process_blacklist.is_empty()
             || !p.screen_private_names.is_empty()
             || p.window_title_redacted
-            || p.cloud_allowed
             || !p.mic_recordings_enabled
             || !p.location_enabled;
         items.push(PolicySummaryItem {
@@ -2418,31 +2410,17 @@ fn humanize_unsaid_reason(reason: &str) -> String {
 }
 
 fn load_recent_unsaid(db: &Database, limit: usize) -> Vec<UnsaidEntry> {
-    db.with_conn(|conn| {
-        let sql = "SELECT id, at, reason, text, about FROM unsaid ORDER BY id DESC LIMIT ?";
-        let Ok(mut stmt) = conn.prepare(sql) else {
-            return Vec::new();
-        };
-        stmt.query_map([limit as i64], |r| {
-            let at: f64 = r.get(1)?;
-            let raw_reason: String = r.get(2)?;
-            let text: String = r.get(3)?;
-            let about: String = r.get(4)?;
-            Ok(UnsaidEntry {
-                id: r.get(0)?,
-                time_label: format_timestamp(at),
-                reason_label: humanize_unsaid_reason(&raw_reason),
-                text: text.trim().to_string(),
-                about: about.trim().to_string(),
-            })
-        })
-        .ok()
+    db.recent_unsaid(limit)
         .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
+        .map(|row| UnsaidEntry {
+            id: row.id,
+            time_label: format_timestamp(row.at),
+            reason_label: humanize_unsaid_reason(&row.reason),
+            text: row.text.trim().to_string(),
+            about: row.about.trim().to_string(),
+        })
         .filter(|u| !u.text.is_empty() || !u.about.is_empty())
         .collect()
-    })
 }
 
 fn load_or_create_default_character(config: &WifeConfig) -> Result<Character> {
@@ -2520,51 +2498,32 @@ fn extract_event_media(meta: &serde_json::Value, base_dir: &Path) -> (String, Op
 
 fn load_active_memories(db: &Database, base_dir: &Path, limit: usize) -> Vec<MemoryItem> {
     let now = now_secs();
-    db.with_conn(|conn| {
-        let sql = "SELECT id, kind, content, updated_at, source_channel, media_type, media_path \
-                   FROM memories \
-                   WHERE (valid_until IS NULL OR valid_until > ?) \
-                   ORDER BY updated_at DESC, id DESC LIMIT ?";
-        let Ok(mut stmt) = conn.prepare(sql) else {
-            return Vec::new();
-        };
-        stmt.query_map(rusqlite::params![now, limit as i64], |r| {
-            let raw_type: String = r.get(5)?;
-            let raw_path: String = r.get(6)?;
-            let resolved = resolve_media_path(&raw_path, base_dir);
+    db.list_active_memories(now, limit)
+        .into_iter()
+        .map(|row| {
+            let resolved = resolve_media_path(&row.media_path, base_dir);
             let media_type = resolved
                 .as_deref()
-                .map(|p| infer_media_type(&raw_type, p))
-                .unwrap_or_else(|| raw_type.trim().to_string());
-            Ok(MemoryItem {
-                id: r.get(0)?,
-                kind: r.get(1)?,
-                content: r.get(2)?,
-                updated_at: r.get(3)?,
-                source_channel: r.get(4)?,
+                .map(|p| infer_media_type(&row.media_type, p))
+                .unwrap_or_else(|| row.media_type.trim().to_string());
+            MemoryItem {
+                id: row.id,
+                kind: row.kind,
+                content: row.content,
+                updated_at: row.updated_at,
+                source_channel: row.source_channel,
                 media_type,
                 media_path: resolved,
-            })
+            }
         })
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
         .collect()
-    })
 }
 
 fn compute_days_together(db: &Database) -> u64 {
     let first_ts: Option<f64> = db
         .get_kv("first_met_at")
         .and_then(|v| v.as_f64())
-        .or_else(|| {
-            db.with_conn(|conn| {
-                conn.query_row("SELECT MIN(at) FROM events", [], |r| r.get::<_, Option<f64>>(0))
-                    .ok()
-                    .flatten()
-            })
-        });
+        .or_else(|| db.earliest_event_timestamp());
     let Some(ts) = first_ts else {
         return 1;
     };
@@ -2832,38 +2791,26 @@ mod tests {
         assert_eq!(WifeConfig::load(&root,None).unwrap().get_string_list("igpu_offload_programs"),[exe]);
         crate::settings::gpu(&mut cfg,&reg,exe,false).unwrap();
         assert!(reg.query(exe).unwrap().is_none());
-        let db=Database::open(":memory:").unwrap();
-        cfg.values.insert("camera".into(),json!(true));
-        cfg.values.insert("microphone_enabled".into(),json!(false));
-        cfg.values.insert("cloud_permissions".into(),json!({"audio":false,"redact":true}));
+        let db = Database::open(":memory:").unwrap();
+        cfg.values.insert("camera".into(), json!(true));
+        cfg.values.insert("microphone_enabled".into(), json!(false));
         db.configure_desktop(&cfg);
-        let p=PreferencePolicy::from_db(&db);
-        assert!(p.camera_enabled && !p.mic_enabled && !p.cloud_allowed);
+        let p = PreferencePolicy::from_db(&db);
+        assert!(p.camera_enabled && !p.mic_enabled);
         let words = vec!["password: abc12345".to_owned()];
         assert_eq!(wife_services::vision::redact_ocr_words(&words, &p), words[0]);
         assert!(wife_services::vision::ocr_policy_allowed(&p, "browser.exe", "Bank Sign In"));
         assert!(!p.system_audio_focus_only);
-        cfg.values.insert("system_audio_focus_only".into(),json!(false));
+        cfg.values.insert("system_audio_focus_only".into(), json!(false));
         db.configure_desktop(&cfg);
         assert!(!PreferencePolicy::from_db(&db).system_audio_focus_only);
-        cfg.values.insert("system_audio_focus_only".into(),json!(true));
+        cfg.values.insert("system_audio_focus_only".into(), json!(true));
         db.configure_desktop(&cfg);
         assert!(PreferencePolicy::from_db(&db).system_audio_focus_only);
-        use wife_core::privacy::PrivacyMode;
-        assert_eq!(cfg.privacy_mode(),PrivacyMode::NoPrivacy);
-        cfg.values.insert("cognition_execution_mode".into(),json!("full_cloud"));
-        cfg.save().unwrap();
-        let cfg=WifeConfig::load(&root,None).unwrap();
-        db.configure_desktop(&cfg);
-        let remote=PreferencePolicy::from_db(&db);
-        assert!(remote.cloud_allowed);
-        assert!(!wife_services::vision::redact_ocr_words(&words,&remote).contains("abc12345"));
-        assert_eq!(cfg.privacy_mode(),PrivacyMode::ConditionalPrivacy);
-        assert_eq!(db.desktop.read().cloud.as_ref().unwrap()["audio"],false);
     }
 
     #[test]
-    fn test_device_persistence_stores_only_environment_variable_name() {
+    fn test_device_settings_persistence_and_autostart() {
         let workspace = wife_core::TestWorkspace::new("classb");
         let root = workspace.path();
         let exe = root.join("Wife.exe");
@@ -2880,15 +2827,11 @@ mod tests {
         state.devices.auto_wake = true;
         state.devices.hotkey_toggle_window = "ctrl+shift+r".into();
         state.devices.spotlight_pinned = true;
-        state.config.values.insert("cloud_key_env".into(),json!("OPENAI_API_KEY"));
-        state.config.values.insert("openai_api_key".into(),json!("dummy-local-test-secret-999"));
 
         state.config.values.remove("asr_low_volume_max_gain_db");
         state.save_device_settings(Some(&reg)).unwrap();
 
         let cfg_raw = std::fs::read_to_string(&state.config.config_file).unwrap();
-        assert!(!cfg_raw.contains("dummy-local-test-secret-999"));
-        assert!(cfg_raw.contains("OPENAI_API_KEY"));
         assert!(cfg_raw.contains("AirPods Pro 3"));
         assert!(cfg_raw.contains("ctrl+shift+r"));
 
@@ -2899,10 +2842,7 @@ mod tests {
 
         let saved: serde_json::Value = serde_json::from_str(&cfg_raw).unwrap();
         assert!(saved.get("proactive_enabled").is_none());
-        assert_eq!(saved["cognition_execution_mode"], "local_first");
         assert!(saved.get("asr_low_volume_max_gain_db").is_none());
-        assert_eq!(state.config.get_str("cognition_execution_mode"), "local_first");
-
     }
 
     #[test]
@@ -3024,19 +2964,27 @@ mod tests {
         let now = now_secs();
         state
             .db
-            .execute(
-                "INSERT INTO memories(kind, content, created_at, updated_at, source_channel, media_type, media_path) \
-                 VALUES(?, ?, ?, ?, ?, ?, ?)",
-                &[
-                    &"visual",
-                    &fx("mem_sunset"),
-                    &now,
-                    &now,
-                    &"desktop",
-                    &"image",
-                    &"media/sunset.png",
-                ],
-            )
+            .insert_memory(&wife_mind::db::MemoryInsertRow {
+                kind: "visual",
+                content: fx("mem_sunset"),
+                created_at: now,
+                updated_at: now,
+                source_event_id: None,
+                source_event_ids_json: "[]",
+                embedding: None,
+                source_channel: "desktop",
+                scene_context: "",
+                media_type: "image",
+                media_path: "media/sunset.png",
+                media_meta_json: "{}",
+                media_embedding: None,
+                emotion_peak: 0.0,
+                emotion_name: "",
+                felt_note: "",
+                valid_from: now,
+                entities_json: "[]",
+                trigger_cues: "",
+            })
             .unwrap();
         state.refresh_memories_and_dialogue();
         assert_eq!(state.dialogue.len(), 1);
