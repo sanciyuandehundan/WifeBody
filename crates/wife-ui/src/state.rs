@@ -434,8 +434,8 @@ impl PolicySummary {
         } else {
             privacy_owned.push(his.text(UiKey::PolicyScreenOn).into_string());
         }
-        if !p.process_blacklist.is_empty() {
-            privacy_owned.push(his.fmt_policy_blocked_apps(&p.process_blacklist.join(", ")).into_string());
+        if !p.blocked_processes.is_empty() {
+            privacy_owned.push(his.fmt_policy_blocked_apps(&p.blocked_processes.join(", ")).into_string());
         }
         if !p.screen_private_names.is_empty() {
             privacy_owned.push(his.fmt_policy_masked_words(&p.screen_private_names.join(", ")).into_string());
@@ -452,7 +452,7 @@ impl PolicySummary {
         }
         let privacy_custom = !p.sees_screen
             || !p.screen_text_enabled
-            || !p.process_blacklist.is_empty()
+            || !p.blocked_processes.is_empty()
             || !p.screen_private_names.is_empty()
             || p.window_title_redacted
             || !p.mic_recordings_enabled

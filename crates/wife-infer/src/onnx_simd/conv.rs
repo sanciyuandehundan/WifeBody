@@ -3,7 +3,7 @@
 //! runs of samples, keeping channels and taps in the exported weight order.
 
 use super::{calc_conv_out_dim, checked_shape_numel, compute_auto_pads, NodeAttrs, Tensor, TensorArena};
-use crate::cpu_simd::{gemm_f32_f32_par, ECoreThreadPool};
+use crate::cpu_simd::{gemm_f32_f32_par, ECoreThreadPool, GemmF32Spec};
 use anyhow::{ensure, Context, Result};
 
 #[derive(Clone, Copy)]
@@ -152,7 +152,7 @@ impl Geometry {
                 self.lower(input, &mut col, pool);
                 &col
             };
-            gemm_f32_f32_par(w, b, dst, m, k, spatial, false, false, 1.0, Some(pool));
+            gemm_f32_f32_par(w, b, dst, GemmF32Spec::nn(m, k, spatial), Some(pool));
             // Adding the default positive zero also canonicalizes negative
             // zero results of a subnormal product, as in the exported path.
             let grain = 32_768usize.div_ceil(spatial) * spatial;

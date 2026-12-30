@@ -2224,19 +2224,45 @@ pub(crate) fn project_channels(
     out
 }
 
+/// Dimensions, transpose flags, and scale factor for `gemm_f32_f32_par`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GemmF32Spec {
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub trans_a: bool,
+    pub trans_b: bool,
+    pub alpha: f32,
+}
+
+impl GemmF32Spec {
+    #[inline]
+    pub const fn nn(m: usize, k: usize, n: usize) -> Self {
+        Self { m, k, n, trans_a: false, trans_b: false, alpha: 1.0 }
+    }
+
+    #[inline]
+    pub const fn nt(m: usize, k: usize, n: usize) -> Self {
+        Self { m, k, n, trans_a: false, trans_b: true, alpha: 1.0 }
+    }
+}
+
 /// C[M,N] = alpha * op(A)[M,K] @ op(B)[K,N].
 pub fn gemm_f32_f32_par(
     a: &[f32],
     b: &[f32],
     c: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-    trans_a: bool,
-    trans_b: bool,
-    alpha: f32,
+    spec: GemmF32Spec,
     pool: Option<&ECoreThreadPool>,
 ) {
+    let GemmF32Spec {
+        m,
+        k,
+        n,
+        trans_a,
+        trans_b,
+        alpha,
+    } = spec;
     let mn = m.checked_mul(n).expect("gemm_f32 out size overflow");
     let mk = m.checked_mul(k).expect("gemm_f32 A size overflow");
     let kn = k.checked_mul(n).expect("gemm_f32 B size overflow");
@@ -4463,7 +4489,13 @@ mod tests {
             let a: Vec<f32> = (0..m*k).map(|i| (i as f32 * 0.017).sin()).collect();
             let b: Vec<f32> = (0..n*k).map(|i| (i as f32 * 0.021).cos()).collect();
             let mut out = vec![f32::NAN; m*n];
-            gemm_f32_f32_par(&a, &b, &mut out, m, k, n, false, true, 0.7, Some(&pool));
+            gemm_f32_f32_par(
+                &a,
+                &b,
+                &mut out,
+                GemmF32Spec { m, k, n, trans_a: false, trans_b: true, alpha: 0.7 },
+                Some(&pool),
+            );
             for i in 0..m {
                 for j in 0..n {
                     let expect = dot_f32_simd(&a[i*k..(i+1)*k], &b[j*k..(j+1)*k]) * 0.7;
@@ -4747,7 +4779,7 @@ mod tests {
         let scales = vec![0.125; n*k/32];
         measure("int8", || gemm_u8_i8_par(&a, &b, 131, None, 0, black_box(&mut ints), m, k, n, None));
         measure("nbits", || gemm_nbits_q4_par(&x, &packed, &scales, None, None, black_box(&mut out), m, k, n, 32, None));
-        measure("conv", || gemm_f32_f32_par(&x, &w, black_box(&mut out), m, k, n, false, false, 1.0, None));
+        measure("conv", || gemm_f32_f32_par(&x, &w, black_box(&mut out), GemmF32Spec::nn(m, k, n), None));
         measure("bf16", || gemm_bf16_f32_par(&h, &x, black_box(&mut out), m, n, k, None));
         measure("fp16", || gemm_f16_f32_par(&h, &x, black_box(&mut out), m, n, k, None));
         measure("q4", || gemm_q4_0_f32_par(&packed, &x, black_box(&mut out), m, n, k, None));
@@ -4877,7 +4909,13 @@ mod tests {
                     *v = -0.0;
                 }
                 let mut got = vec![f32::NAN; m * n];
-                gemm_f32_f32_par(&a, &b, &mut got, m, k, n, false, false, alpha, Some(&pool));
+                gemm_f32_f32_par(
+                    &a,
+                    &b,
+                    &mut got,
+                    GemmF32Spec { m, k, n, trans_a: false, trans_b: false, alpha },
+                    Some(&pool),
+                );
                 for i in 0..m {
                     let mut expected = vec![0.0; n];
                     for p in 0..k {

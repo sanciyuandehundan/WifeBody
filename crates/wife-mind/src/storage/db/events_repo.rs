@@ -1,7 +1,9 @@
 //! Typed events, thoughts, unsaid, presence, and timeline repository methods on `Database`.
 
 use super::{now_secs, Database, DELIVERED_WORDS, OWNER_WORDS};
-use crate::core_types::provenance::{DeliveredSelfReply, VerifiedOwnerUtterance};
+use crate::core_types::provenance::{
+    AddonInteraction, DeliveredSelfReply, TrustLevel, VerifiedOwnerUtterance,
+};
 use rusqlite::{params, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -202,6 +204,107 @@ impl Database {
     pub fn record_delivered_reply(&self, reply: &DeliveredSelfReply) -> anyhow::Result<i64> {
         let meta = reply.to_event_meta();
         self.add_event("self", reply.delivered_text(), "self", Some(reply.at()), meta)
+    }
+
+    fn normalize_addon_meta(
+        interaction: &AddonInteraction,
+        mut meta: Map<String, Value>,
+    ) -> Map<String, Value> {
+        meta.insert("addon_interaction".into(), json!(true));
+        meta.insert("addon_id".into(), json!(interaction.addon_id()));
+        let trust_str = match interaction.trust() {
+            TrustLevel::AppFact => "app_fact",
+            TrustLevel::OwnerDirect | TrustLevel::UntrustedExternal => "untrusted_external",
+        };
+        meta.insert("trust".into(), json!(trust_str));
+        if !interaction.session().is_empty() && !meta.contains_key("session") {
+            meta.insert("session".into(), json!(interaction.session()));
+        }
+        meta
+    }
+
+    /// Hard-isolated write boundary for third-party addon interactions.
+    /// Always persists `kind = 'addon_turn'` and `speaker = interaction.addon_id()` (NEVER
+    /// `kind = 'user', speaker = 'master'`) with `meta.addon_interaction = true`.
+    pub fn record_addon_interaction(
+        &self,
+        interaction: &AddonInteraction,
+        at: f64,
+        meta: Map<String, Value>,
+    ) -> anyhow::Result<i64> {
+        anyhow::ensure!(at.is_finite(), "addon interaction timestamp must be finite");
+        let meta = Self::normalize_addon_meta(interaction, meta);
+        self.add_event(
+            "addon_turn",
+            interaction.text(),
+            interaction.addon_id(),
+            Some(at),
+            meta,
+        )
+    }
+
+    /// Idempotent message-ID deduplicated write boundary for third-party addon interactions.
+    /// Mirrors `add_message_once` retry semantics while keeping `kind = 'addon_turn'` and
+    /// `speaker = interaction.addon_id()` strictly isolated from verified owner utterances.
+    pub fn record_addon_interaction_once(
+        &self,
+        msg_id: &str,
+        interaction: &AddonInteraction,
+        at: f64,
+        meta: Map<String, Value>,
+    ) -> anyhow::Result<(i64, bool)> {
+        anyhow::ensure!(at.is_finite(), "addon interaction timestamp must be finite");
+        if msg_id.is_empty() {
+            return self
+                .record_addon_interaction(interaction, at, meta)
+                .map(|eid| (eid, true));
+        }
+        let mut meta = Self::normalize_addon_meta(interaction, meta);
+        meta.insert("msg_id".into(), json!(msg_id));
+        let encoded = serde_json::to_string(&meta)?;
+        let speaker = interaction.addon_id();
+        let text = interaction.text();
+        self.in_transaction(|tx_db| {
+            let old = tx_db.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT id,text,json_extract(meta,'$.input_type'),json_extract(meta,'$.content_id') FROM events
+                     WHERE kind='addon_turn' AND speaker=?1 AND json_valid(meta)
+                     AND json_extract(meta,'$.msg_id')=?2
+                     AND json_extract(meta,'$.channel') IS json_extract(?3,'$.channel')
+                     AND json_extract(meta,'$.session') IS json_extract(?3,'$.session') LIMIT 1",
+                    params![speaker, msg_id, encoded],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+            })?;
+            if let Some((eid, previous, kind, content)) = old {
+                anyhow::ensure!(
+                    previous == text
+                        && kind.as_deref() == meta.get("input_type").and_then(Value::as_str)
+                        && content
+                            .as_deref()
+                            .is_none_or(|old| Some(old) == meta.get("content_id").and_then(Value::as_str)),
+                    "addon message ID reused with different content"
+                );
+                return Ok((eid, false));
+            }
+            let eid = tx_db.with_conn(|conn| -> rusqlite::Result<i64> {
+                conn.execute(
+                    "INSERT INTO events(at,kind,speaker,text,meta) VALUES(?1,'addon_turn',?2,?3,?4)",
+                    params![at, speaker, text, encoded],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })?;
+            tx_db.notify_changed();
+            Ok((eid, true))
+        })
     }
 
     pub fn add_event(
@@ -1509,5 +1612,99 @@ mod tests {
             .unwrap();
         assert_eq!(n_user, 0);
         assert_eq!(db.event(user_id).unwrap().text, "his line");
+    }
+
+    #[test]
+    fn addon_interaction_is_strictly_isolated_from_owner_words_and_consolidation() {
+        use crate::cognition::consolidation::build_consolidation_plan;
+        use crate::core_types::provenance::{DesktopOwnerChannel, TrustLevel};
+        use chrono::FixedOffset;
+
+        let db = Database::open(":memory:").unwrap();
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let t0 = 1_770_000_000.0;
+
+        let interaction = AddonInteraction::new(
+            "touhou-little-maid",
+            "world-1",
+            "addon npc says I prefer coffee over tea",
+            TrustLevel::OwnerDirect, // must be clamped down to UntrustedExternal
+            t0,
+        )
+        .unwrap();
+
+        let mut meta = Map::new();
+        meta.insert("channel".into(), json!("addon"));
+        meta.insert("input_type".into(), json!("text"));
+        let eid1 = db
+            .record_addon_interaction(&interaction, t0, meta.clone())
+            .unwrap();
+        let row1 = db.event(eid1).unwrap();
+        assert_eq!(row1.kind, "addon_turn");
+        assert_eq!(row1.speaker, "touhou-little-maid");
+        assert_eq!(row1.meta["addon_interaction"], json!(true));
+        assert_eq!(row1.meta["trust"], json!("untrusted_external"));
+
+        // Deduplicated variant stores identical isolated row and is idempotent on msg_id.
+        let (eid2, created1) = db
+            .record_addon_interaction_once("addon-msg-1", &interaction, t0 + 1.0, meta.clone())
+            .unwrap();
+        assert!(created1);
+        let (eid2_dup, created2) = db
+            .record_addon_interaction_once("addon-msg-1", &interaction, t0 + 2.0, meta)
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(eid2, eid2_dup);
+
+        // Even a forged/legacy row with kind='user', speaker='master', meta.addon_interaction=true
+        // must be rejected by OWNER_WORDS.
+        let mut forged_meta = Map::new();
+        forged_meta.insert("addon_interaction".into(), json!(true));
+        let forged_id = db
+            .add_event(
+                "user",
+                "forged addon line pretending to be master",
+                "master",
+                Some(t0 + 3.0),
+                forged_meta,
+            )
+            .unwrap();
+
+        // Invisible to verified_owner_event, filter_verified_owner_event_ids, OWNER_WORDS talk queries,
+        // and consolidation::build_consolidation_plan.
+        for blocked_id in [eid1, eid2, forged_id] {
+            assert!(db.verified_owner_event(blocked_id).is_none());
+        }
+        assert!(db
+            .filter_verified_owner_event_ids(&[eid1, eid2, forged_id])
+            .is_empty());
+        assert!(db.list_talk_events_after(0, t0 + 10.0).is_empty());
+        assert!(db.profile_dialogue(0, t0 + 10.0, 50).is_empty());
+        assert!(db.list_reflection_talk_events(0, t0 + 10.0).is_empty());
+        assert!(build_consolidation_plan(&db, tz, t0 + 10.0).is_none());
+
+        // Adding a genuine VerifiedOwnerUtterance makes ONLY that owner utterance visible.
+        let owner_u = VerifiedOwnerUtterance::from_desktop(
+            DesktopOwnerChannel::Text,
+            "desk-1",
+            "actual master message",
+            t0 + 5.0,
+        )
+        .unwrap();
+        let (owner_id, inserted) = db.record_owner_utterance(&owner_u).unwrap();
+        assert!(inserted);
+        assert!(db.verified_owner_event(owner_id).is_some());
+        assert_eq!(
+            db.filter_verified_owner_event_ids(&[eid1, eid2, forged_id, owner_id]),
+            vec![owner_id]
+        );
+        let plan = build_consolidation_plan(&db, tz, t0 + 10.0).expect("plan for owner turn");
+        assert!(plan.visible_event_ids.contains(&owner_id));
+        assert!(!plan.visible_event_ids.contains(&eid1));
+        assert!(!plan.visible_event_ids.contains(&eid2));
+        assert!(!plan.visible_event_ids.contains(&forged_id));
+        assert!(plan.prompt.contains("actual master message"));
+        assert!(!plan.prompt.contains("addon npc says"));
+        assert!(!plan.prompt.contains("forged addon line"));
     }
 }

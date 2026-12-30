@@ -59,7 +59,7 @@ pub use cpu_simd::{
     gemv_q4_0_f32_par, gemv_q4_0_f32_simd, gemv_q8_0_f32_par, gemv_q8_0_f32_simd, has_avx2_fma,
     l2_norm_f32_simd, l2_normalize_f32_inplace, layer_norm_f32_simd, ola_add_f64_simd,
     parse_e_core_mask_from_sysinfo, power_spectrum_f32_simd, rms_norm_f32_simd, silu_f32_simd,
-    softmax_f32_simd, window_mul_f64_simd, ECoreThreadPool, FftPlanF32, FftPlanF64,
+    softmax_f32_simd, window_mul_f64_simd, ECoreThreadPool, FftPlanF32, FftPlanF64, GemmF32Spec,
 };
 pub use embed_cpu::{
     simd_batch_cosine_top_k, simd_batch_cosine_top_k_slices, EmbedArch, GgmlDtype, GgufModel,

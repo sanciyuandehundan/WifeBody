@@ -3674,7 +3674,6 @@ name = "wife-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "parking_lot",
  "rand 0.8.8",
  "serde",

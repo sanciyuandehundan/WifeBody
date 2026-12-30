@@ -28,7 +28,7 @@ use crate::vision::{Qwen4VitConfig, Qwen4VitWeightsF32, VitBlockWeightsF32};
 use crate::w4m::{
     TensorDesc, W4LoraHeader, W4LoraTargetDesc, W4mFile, WeightCodec,
 };
-#[cfg(not(cpu_only))]
+#[cfg(any(not(cpu_only), test))]
 use crate::w4m::ActiveUnionPlan;
 
 #[derive(Clone, Debug)]
@@ -248,12 +248,14 @@ fn decode_dense_into(raw: &[u8], codec: WeightCodec, dst: &mut [f32]) -> Result<
 
 /// A changed computation needs its own writable rows. A compatible prefix
 /// survives only when the existing mapping can also hold this request.
+#[cfg(any(not(cpu_only), test))]
 #[derive(Debug, PartialEq)]
 struct PromptPlan {
     budget: usize,
     replay_rows: Option<usize>,
 }
 
+#[cfg(any(not(cpu_only), test))]
 impl PromptPlan {
     fn new(occupied: usize, requested: usize, max: usize, active: usize, current: usize, reuse: bool) -> Result<Self> {
         let budget = crate::generation_budget(requested, occupied, max);
@@ -756,6 +758,7 @@ pub fn game_min_free_bytes(total_vram: usize) -> usize {
     ).max(crate::vram_guard::GAME_FREE_BYTES)
 }
 
+#[cfg(not(cpu_only))]
 fn daily_residency(free: usize, reclaim: usize, local: Option<(u64, u64)>) -> usize {
     residency_limit(free, reclaim, local).min(daily_vram_budget_bytes(free.saturating_add(reclaim)))
 }
@@ -763,6 +766,7 @@ fn daily_residency(free: usize, reclaim: usize, local: Option<(u64, u64)>) -> us
 // CUDA can report allocations that would already page under the current
 // process's WDDM budget. Reclaim only mappings being replaced, and never
 // count shared system memory as device-local residency.
+#[cfg(any(not(cpu_only), test))]
 fn residency_limit(free: usize, reclaim: usize, local: Option<(u64, u64)>) -> usize {
     let device = free.saturating_add(reclaim);
     local.map_or(device, |(budget, used)| {
@@ -995,7 +999,7 @@ pub(crate) fn compute_daily_expert_budget(
 
 /// Edge-layer priority weight protecting input/output layers (`L0..L3` and `L34..L39` in 40L trunk)
 /// when ranking clean experts globally across layers for Game/Daily VRAM placement.
-#[cfg(any(not(cpu_only), test))]
+#[cfg(not(cpu_only))]
 pub(crate) fn edge_layer_priority_weight(layer: usize, trunk_layers: usize) -> f32 {
     if trunk_layers >= 12 && (layer < 4 || layer >= trunk_layers.saturating_sub(6)) {
         2.0
@@ -1007,7 +1011,7 @@ pub(crate) fn edge_layer_priority_weight(layer: usize, trunk_layers: usize) -> f
 /// Resolve static `ThreeTierExpertPlan` from embedded `.w4m` v2 metadata, or synthesize one
 /// directly from `ActiveUnionPlan` + `.w4m` slab codecs when static metadata is absent so
 /// ProMoE async Pinned-RAM DMA works uniformly on both existing `.w4m` and `.w4m v2` files.
-#[cfg(any(not(cpu_only), test))]
+#[cfg(not(cpu_only))]
 pub(crate) fn resolve_static_three_tier_plan(
     file: &W4mFile,
     plan: &ActiveUnionPlan,
@@ -1038,7 +1042,7 @@ pub(crate) fn resolve_static_three_tier_plan(
     crate::w4m::ThreeTierExpertPlan::from_grids(tiers, codecs)
 }
 
-#[cfg(any(not(cpu_only), test))]
+#[cfg(not(cpu_only))]
 fn resolve_plan_router_calibration(
     file: Option<&W4mFile>,
     plan: &ActiveUnionPlan,
@@ -1414,9 +1418,9 @@ impl GpuStateSnapshot {
     pub fn position(&self) -> usize { self.cursor.seq }
 }
 
-#[cfg(any(not(cpu_only), test))]
+#[cfg(not(cpu_only))]
 const AUX_PREFIX_CACHE_MAX_ENTRIES: usize = 6;
-#[cfg(any(not(cpu_only), test))]
+#[cfg(not(cpu_only))]
 const AUX_PREFIX_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 /// Strict computation identity for an isolated auxiliary task prefix.
@@ -1493,6 +1497,7 @@ impl<V> AuxPrefixTable<V> {
         }
     }
 
+    #[cfg(not(cpu_only))]
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -1506,6 +1511,7 @@ impl<V> AuxPrefixTable<V> {
         self.total_bytes
     }
 
+    #[cfg(not(cpu_only))]
     fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
@@ -1857,6 +1863,7 @@ pub struct Qwen4GpuRunner {
     pub last_two_tokens: [i64; 2],
 }
 
+#[cfg(not(cpu_only))]
 fn plan_has_active_tier2(
     rt_plan: &crate::w4m::ThreeTierExpertPlan,
     mirror_offsets: &[Vec<Option<usize>>],
@@ -1877,6 +1884,7 @@ fn plan_has_active_tier2(
     false
 }
 
+#[cfg(not(cpu_only))]
 fn all_assigned_experts_resident<'a>(
     layer_offsets: impl Iterator<Item = &'a [Option<usize>]>,
     aligned_lens: &[Vec<usize>],
@@ -1901,6 +1909,14 @@ fn all_assigned_experts_resident<'a>(
         }
     }
     total_assigned > 0 && resident == total_assigned
+}
+
+#[cfg(not(cpu_only))]
+#[derive(Debug, Clone, Copy)]
+struct BranchScopeConfig {
+    isolated: bool,
+    retain: bool,
+    resume: Option<Cursor>,
 }
 
 #[cfg(not(cpu_only))]
@@ -4863,7 +4879,14 @@ impl Qwen4GpuRunner {
         // repeated cuMemMap/cuMemUnmap thrashing across back-to-back aux calls; Game mode
         // always releases 100% of branch pages immediately on exit.
         let retain = !isolated && !self.game;
-        self.branch_scope(isolated, retain, None, run)
+        self.branch_scope(
+            BranchScopeConfig {
+                isolated,
+                retain,
+                resume: None,
+            },
+            run,
+        )
     }
 
     pub fn aux_prefix_hits(&self) -> u64 {
@@ -4917,7 +4940,13 @@ impl Qwen4GpuRunner {
             .filter(|(ids, cursor)| ids == tokens && cursor.seq == tokens.len())
             .map(|(_, cursor)| cursor);
         let mut restore_keepalive: Option<std::sync::Arc<DeviceBuffer<u8>>> = None;
-        let out = self.branch_scope(true, true, resume, |r| {
+        let out = self.branch_scope(
+            BranchScopeConfig {
+                isolated: true,
+                retain: true,
+                resume,
+            },
+            |r| {
             if r.seq_pos == 0 {
                 if let Some((hit_key, hit_ckpt, hit_keys)) = cached_restore.take() {
                     let pos = hit_key.tokens.len();
@@ -5015,8 +5044,16 @@ impl Qwen4GpuRunner {
         }
     }
 
-    fn branch_scope<T>(&mut self, isolated: bool, retain: bool, resume: Option<Cursor>,
-        run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    fn branch_scope<T>(
+        &mut self,
+        cfg: BranchScopeConfig,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let BranchScopeConfig {
+            isolated,
+            retain,
+            resume,
+        } = cfg;
         self.check_not_poisoned()?;
         anyhow::ensure!(!self.branch_in_use, "re-entrant branch");
         let main = self.cursor();
@@ -6487,7 +6524,13 @@ impl Qwen4GpuRunner {
         // Profiling a cold main stream must not leave a branch allocation
         // behind. Preserve an existing burst and its live prefix if present.
         let retain = !self.game && (self.branch_mapped_bytes() > 0 || self.task_prefix.is_some());
-        self.branch_scope(false, retain, None, |this| {
+        self.branch_scope(
+            BranchScopeConfig {
+                isolated: false,
+                retain,
+                resume: None,
+            },
+            |this| {
             this.ensure_kv_mapped(this.seq_pos + 1)?;
             this.profile_decode_step_inner(token, task_name)
         })

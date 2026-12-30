@@ -222,6 +222,8 @@ pub const CLASS_B_KEYS: &[&str] = &[
     "addons_acting_allowed", "phone_messages_enabled", "window_title_redacted",
     "reply_subtitles", "voice_subtitles", "voice_confirm_before_send", "backchannels_enabled",
     "mic_recordings_enabled",
+    "screen_private_names",
+    "blocked_processes",
 ];
 
 /// Class C (fully automatic runtime defaults, never shown on an explicit settings UI).
@@ -284,6 +286,8 @@ pub fn default_config_map() -> Map<String, Value> {
         ("doll_carrier", json!(false)),
         ("user_height_cm", Value::Null),
         ("doll_height_cm", Value::Null),
+        ("screen_private_names", json!([])),
+        ("blocked_processes", json!([])),
         // Class C: automatic built-in defaults (not exposed in settings UI).
         ("speech_system_note", json!("")),
         ("errand_goes_on_after_reply", json!(true)),
@@ -1025,6 +1029,42 @@ mod tests {
         reloaded.values.insert("her_sandbox_enabled".into(), json!(false));
         reloaded.save().unwrap();
         assert!(!WifeConfig::load(&dir, Some(&cfg_path)).unwrap().get_bool("her_sandbox_enabled", true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fresh_save_persists_screen_private_names_and_blocked_processes() {
+        assert!(CLASS_B_KEYS.contains(&"screen_private_names"));
+        assert!(CLASS_B_KEYS.contains(&"blocked_processes"));
+        assert_eq!(default_config_map().get("screen_private_names"), Some(&json!([])));
+        assert_eq!(default_config_map().get("blocked_processes"), Some(&json!([])));
+
+        let dir = temp_dir("fresh_save_privacy_lists");
+        let cfg_path = dir.join("config").join("wife_config.json");
+        let mut cfg = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
+        assert!(cfg.get_string_list("screen_private_names").is_empty());
+        assert!(cfg.get_string_list("blocked_processes").is_empty());
+
+        cfg.values.insert(
+            "screen_private_names".into(),
+            json!(["Alice Secret", "Project-X"]),
+        );
+        cfg.values.insert(
+            "blocked_processes".into(),
+            json!(["keepass.exe", "1password"]),
+        );
+        cfg.save().unwrap();
+
+        let reloaded = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
+        assert_eq!(
+            reloaded.get_string_list("screen_private_names"),
+            vec!["Alice Secret".to_string(), "Project-X".to_string()]
+        );
+        assert_eq!(
+            reloaded.get_string_list("blocked_processes"),
+            vec!["keepass.exe".to_string(), "1password".to_string()]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

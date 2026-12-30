@@ -492,7 +492,7 @@ pub struct VoiceInputGate {
     pub record_audio_allowed: bool,
     pub speech_language: String,
     pub audio_focus_mode: AudioFocusMode,
-    pub process_blacklist: Vec<String>,
+    pub blocked_processes: Vec<String>,
     pub half_duplex_held: bool,
     pub user_typing: bool,
 }
@@ -511,7 +511,7 @@ impl VoiceInputGate {
             } else {
                 AudioFocusMode::AllExcludingSelf
             },
-            process_blacklist: policy.process_blacklist.clone(),
+            blocked_processes: policy.blocked_processes.clone(),
             half_duplex_held: false,
             user_typing: false,
         }
@@ -542,7 +542,7 @@ impl VoiceInputGate {
         self.mic_active() && self.record_audio_allowed
     }
 
-    /// Hard system-audio privacy gate against blacklisted apps/window titles.
+    /// Hard system-audio privacy gate against blocked apps/window titles.
     pub fn allows_system_audio_process(&self, policy: &PreferencePolicy, process_or_title: &str) -> bool {
         !policy.is_process_blocked(process_or_title)
     }

@@ -15,8 +15,6 @@ pub const INTUITION_ANCHORS_JSON: &str = include_str!("../../../resources/intuit
 pub const WHISPER_JA_STEERING_JSON: &str =
     include_str!("../../../resources/steering/whisper_ja.json");
 pub const BACKCHANNELS_JSON: &str = include_str!("../../../resources/backchannels.json");
-pub const E4B_LORA_1203_CONTRACT_JSON: &str =
-    include_str!("../../../resources/e4b_lora_1203_contract.json");
 pub const MODEL_CATALOG_JSON: &str =
     include_str!("../../../resources/model_catalog.json");
 pub const SYSTEM_PROCESSES_JSON: &str =

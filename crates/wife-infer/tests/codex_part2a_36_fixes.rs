@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wife_infer::codec::f32_to_f16 as codec_f32_to_f16;
 use wife_infer::cpu_simd::{
     cosine_similarity_f32_simd, dequant_q6_k_row_simd, dequant_q8_0_row_simd, dot_q6_k_f32_simd,
-    f32_to_f16, gemm_f32_f32_par, gemm_nbits_q4_par, gemm_u8_i8_par, gemm_u8_u8_par,
+    f32_to_f16, gemm_f32_f32_par, gemm_nbits_q4_par, gemm_u8_i8_par, gemm_u8_u8_par, GemmF32Spec,
     l2_normalize_f32_inplace, layer_norm_f32_simd, relu_f32_simd, rms_norm_f32_simd,
     softmax_f32_simd, ECoreThreadPool,
 };
@@ -210,7 +210,7 @@ fn c01_gemm_short_outputs_rejected_before_write() {
     let b_f32 = vec![2.0f32; 4];
     let mut c_short = vec![-99.0f32; 3];
     let r = catch_unwind(AssertUnwindSafe(|| {
-        gemm_f32_f32_par(&a_f32, &b_f32, &mut c_short, 2, 2, 2, false, false, 1.0, None);
+        gemm_f32_f32_par(&a_f32, &b_f32, &mut c_short, GemmF32Spec::nn(2, 2, 2), None);
     }));
     assert!(r.is_err());
     assert_eq!(c_short, vec![-99.0; 3]);

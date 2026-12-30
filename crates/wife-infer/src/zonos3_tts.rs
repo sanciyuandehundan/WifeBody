@@ -38,6 +38,7 @@ use crate::cpu_simd::experts::{ExpertProjection, ExpertRows};
 use crate::cpu_simd::{
     bf16_to_f32, dot_f32_simd, gelu_erf_f32_simd, gelu_tanh_f32_simd, gemm_bf16_f32_par,
     gemm_f32_f32_par, gemv_bf16_f32_par, has_avx2_fma, layer_norm_f32_simd, rms_norm_f32_simd,
+    GemmF32Spec,
     project_channels, softmax_f32_simd, ECoreThreadPool, FftPlanF32,
 };
 
@@ -4477,7 +4478,7 @@ impl Zonos3Codec {
             hist[hbase..hbase + 6].copy_from_slice(&nxt);
         }
         let mut mid = vec![0.0f32; t_len * h];
-        gemm_f32_f32_par(&ln, &b.pw1_w, &mut mid, t_len, w, h, false, true, 1.0, pool);
+        gemm_f32_f32_par(&ln, &b.pw1_w, &mut mid, GemmF32Spec::nt(t_len, w, h), pool);
         parallel_chunks(pool, &mut mid, h * 2, |_, part| {
             for row in part.chunks_exact_mut(h) {
                 for (v, &bias) in row.iter_mut().zip(&b.pw1_b) { *v += bias; }
@@ -4485,7 +4486,7 @@ impl Zonos3Codec {
             }
         });
         let mut out2 = vec![0.0f32; t_len * w];
-        gemm_f32_f32_par(&mid, &b.pw2_w, &mut out2, t_len, h, w, false, true, 1.0, pool);
+        gemm_f32_f32_par(&mid, &b.pw2_w, &mut out2, GemmF32Spec::nt(t_len, h, w), pool);
         for t in 0..t_len {
             let dst = &mut x_tc[t * w..(t + 1) * w];
             let src = &out2[t * w..(t + 1) * w];
@@ -4521,7 +4522,7 @@ impl Zonos3Codec {
     ) -> Result<Vec<f32>> {
         let d = stage.d_model;
         let mut h = vec![0.0f32; t_len * d];
-        gemm_f32_f32_par(x_tc, stage.input_proj_w.as_slice(), &mut h, t_len, stage.in_dim, d, false, true, 1.0, pool);
+        gemm_f32_f32_par(x_tc, stage.input_proj_w.as_slice(), &mut h, GemmF32Spec::nt(t_len, stage.in_dim, d), pool);
         let mut nbuf = vec![0.0f32; t_len * d];
         let mut qkv = vec![0.0f32; t_len * 3 * d];
         let mut attn_ctx = vec![0.0f32; t_len * d];
@@ -4530,7 +4531,7 @@ impl Zonos3Codec {
         for (li, layer) in stage.layers.iter().enumerate() {
             check_cancel(cancel)?;
             Self::normalize_frames(&h, &mut nbuf, (&layer.norm1_w, &layer.norm1_b), 1e-5, pool);
-            gemm_f32_f32_par(&nbuf, layer.qkv_w.as_slice(), &mut qkv, t_len, d, 3 * d, false, true, 1.0, pool);
+            gemm_f32_f32_par(&nbuf, layer.qkv_w.as_slice(), &mut qkv, GemmF32Spec::nt(t_len, d, 3 * d), pool);
             let mut q = vec![0.0f32; t_len * d];
             let mut k = vec![0.0f32; t_len * d];
             let mut v = vec![0.0f32; t_len * d];
@@ -4586,7 +4587,7 @@ impl Zonos3Codec {
                 kv_k[li].drain(..drop_n);
                 kv_v[li].drain(..drop_n);
             }
-            gemm_f32_f32_par(&attn_ctx, layer.attn_out_w.as_slice(), &mut attn_out, t_len, d, d, false, true, 1.0, pool);
+            gemm_f32_f32_par(&attn_ctx, layer.attn_out_w.as_slice(), &mut attn_out, GemmF32Spec::nt(t_len, d, d), pool);
             for t in 0..t_len {
                 let dst = &mut h[t * d..(t + 1) * d];
                 let src = &attn_out[t * d..(t + 1) * d];
@@ -4599,9 +4600,9 @@ impl Zonos3Codec {
             Self::normalize_frames(&h, &mut nbuf, (&layer.norm2_w, &layer.norm2_b), 1e-5, pool);
             check_cancel(cancel)?;
             let mut mid = vec![0.0f32; t_len * layer.ffn_dim];
-            gemm_f32_f32_par(&nbuf, layer.ffn0_w.as_slice(), &mut mid, t_len, d, layer.ffn_dim, false, true, 1.0, pool);
+            gemm_f32_f32_par(&nbuf, layer.ffn0_w.as_slice(), &mut mid, GemmF32Spec::nt(t_len, d, layer.ffn_dim), pool);
             parallel_chunks(pool, &mut mid, 4096, |_, part| gelu_erf_f32_simd(part));
-            gemm_f32_f32_par(&mid, layer.ffn3_w.as_slice(), &mut attn_out, t_len, layer.ffn_dim, d, false, true, 1.0, pool);
+            gemm_f32_f32_par(&mid, layer.ffn3_w.as_slice(), &mut attn_out, GemmF32Spec::nt(t_len, layer.ffn_dim, d), pool);
             for t in 0..t_len {
                 let dst = &mut h[t * d..(t + 1) * d];
                 let src = &attn_out[t * d..(t + 1) * d];
@@ -4613,7 +4614,7 @@ impl Zonos3Codec {
         *pos0 += t_len;
         if let (Some(od), Some(ref ow)) = (stage.out_dim, &stage.output_proj_w) {
             let mut out = vec![0.0f32; t_len * od];
-            gemm_f32_f32_par(&h, ow.as_slice(), &mut out, t_len, d, od, false, true, 1.0, pool);
+            gemm_f32_f32_par(&h, ow.as_slice(), &mut out, GemmF32Spec::nt(t_len, d, od), pool);
             Ok(out)
         } else {
             Ok(h)
@@ -4642,7 +4643,7 @@ impl Zonos3Codec {
             let nf = br.n_fft;
             let bins = nf / 2 + 1;
             let mut proj = vec![0.0f32; frames * 2 * bins];
-            gemm_f32_f32_par(&normed, br.out_w.as_slice(), &mut proj, frames, d, 2 * bins, false, true, 1.0, pool);
+            gemm_f32_f32_par(&normed, br.out_w.as_slice(), &mut proj, GemmF32Spec::nt(frames, d, 2 * bins), pool);
             for f in 0..frames {
                 let row = &mut proj[f * 2 * bins..(f + 1) * 2 * bins];
                 for k in 0..(2 * bins) {
@@ -4839,7 +4840,7 @@ impl Zonos3Codec {
                 Self::run_convnext(blk, &mut sem, frames, &mut state.sem_hist[bi], pool);
             }
             let mut z = vec![0.0f32; frames * ld];
-            gemm_f32_f32_par(&sem, &self.semantic_out_w, &mut z, frames, sw, ld, false, true, 1.0, pool);
+            gemm_f32_f32_par(&sem, &self.semantic_out_w, &mut z, GemmF32Spec::nt(frames, sw, ld), pool);
             for f in 0..frames {
                 let row = &mut z[f * ld..(f + 1) * ld];
                 for i in 0..ld {
@@ -5501,7 +5502,7 @@ impl Zonos3SpeakerEncoder {
         }
         let lin_b = |inp: &[f32], w: &[f32], bs: &[f32], out_d: usize, in_d: usize| -> Vec<f32> {
             let mut o = vec![0.0f32; ct * out_d];
-            gemm_f32_f32_par(inp, w, &mut o, ct, in_d, out_d, false, true, 1.0, Some(pool));
+            gemm_f32_f32_par(inp, w, &mut o, GemmF32Spec::nt(ct, in_d, out_d), Some(pool));
             for row in o.chunks_exact_mut(out_d) {
                 for (y, &bias) in row.iter_mut().zip(bs) { *y += bias; }
             }
@@ -5579,7 +5580,7 @@ impl Zonos3SpeakerEncoder {
         }
         // expansion_project + x2
         let mut ep = vec![0.0f32; fcd * ct];
-        gemm_f32_f32_par(&b.exp_proj_w, &x_out, &mut ep, fcd, hd, ct, false, true, 1.0, Some(pool));
+        gemm_f32_f32_par(&b.exp_proj_w, &x_out, &mut ep, GemmF32Spec::nt(fcd, hd, ct), Some(pool));
         pool.for_chunks_mut(&mut ep, ct * 32, |start, part| {
             for (i, row) in part.chunks_exact_mut(ct).enumerate() {
                 let c = start / ct + i;

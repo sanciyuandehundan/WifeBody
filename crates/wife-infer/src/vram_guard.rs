@@ -288,9 +288,11 @@ pub struct KvOverflowSpill {
     pub data: crate::cuda_ffi::PinnedMappedBuffer<u8>,
 }
 
+#[cfg(any(not(cpu_only), test))]
 #[derive(Default)]
 struct ArchiveTicket(Option<u64>);
 
+#[cfg(any(not(cpu_only), test))]
 impl ArchiveTicket {
     fn begin(&mut self) -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

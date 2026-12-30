@@ -28,6 +28,7 @@ use parking_lot::Mutex;
 
 use crate::cpu_simd::{
     bf16_to_f32, f16_to_f32, gelu_erf_f32_simd, gelu_tanh_f32_simd, gemm_f32_f32_par,
+    GemmF32Spec,
     gemm_nbits_q4_par, gemm_u8_i8_par, gemm_u8_u8_par, hard_sigmoid_f32_simd,
     relu_f32_simd, sigmoid_f32_simd, softmax_f32_simd, ECoreThreadPool,
 };
@@ -4501,7 +4502,7 @@ fn op_matmul(a: &Tensor, b: &Tensor, pool: &ECoreThreadPool, arena: &mut TensorA
     };
     let mut out = arena.take_f32(n_batch.checked_mul(mn).context("MatMul out overflow")?);
     if n_batch == 1 {
-        gemm_f32_f32_par(&av, &bv, &mut out, m, k, n, false, false, 1.0, Some(pool));
+        gemm_f32_f32_par(&av, &bv, &mut out, GemmF32Spec::nn(m, k, n), Some(pool));
     } else if !out.is_empty() {
         // Submit all attention heads together. Splitting on row boundaries
         // keeps each GEMM independent and avoids nested dispatch per head.
@@ -4530,8 +4531,13 @@ fn op_matmul(a: &Tensor, b: &Tensor, pool: &ECoreThreadPool, arena: &mut TensorA
                 let dst = unsafe {
                     std::slice::from_raw_parts_mut((ptr as *mut f32).add(bi * mn + first * n), count * n)
                 };
-                gemm_f32_f32_par(&av[ai..ai + count * k], &bv[bj..bj + kn], dst,
-                    count, k, n, false, false, 1.0, None);
+                gemm_f32_f32_par(
+                    &av[ai..ai + count * k],
+                    &bv[bj..bj + kn],
+                    dst,
+                    GemmF32Spec::nn(count, k, n),
+                    None,
+                );
             }
         };
         if out.len().saturating_mul(k) >= 65_536 {
@@ -4577,12 +4583,14 @@ fn op_gemm(
         &av,
         &bv,
         &mut out,
-        m,
-        k,
-        n,
-        attrs.trans_a,
-        attrs.trans_b,
-        attrs.alpha,
+        GemmF32Spec {
+            m,
+            k,
+            n,
+            trans_a: attrs.trans_a,
+            trans_b: attrs.trans_b,
+            alpha: attrs.alpha,
+        },
         Some(pool),
     );
     if let Some(c) = c_opt {

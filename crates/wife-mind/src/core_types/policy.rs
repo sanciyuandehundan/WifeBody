@@ -136,7 +136,7 @@ pub struct PreferencePolicy {
     pub sees_screen: bool,
     pub screen_text_enabled: bool,
     pub screen_private_names: Vec<String>,
-    pub process_blacklist: Vec<String>,
+    pub blocked_processes: Vec<String>,
     pub mic_recordings_enabled: bool,
     pub window_title_redacted: bool,
     #[serde(default = "default_true")]
@@ -206,7 +206,7 @@ impl Default for PreferencePolicy {
             sees_screen: true,
             screen_text_enabled: true,
             screen_private_names: Vec::new(),
-            process_blacklist: Vec::new(),
+            blocked_processes: Vec::new(),
             mic_recordings_enabled: true,
             window_title_redacted: false,
             mask_ocr: true,
@@ -532,7 +532,7 @@ impl Settings {
                 "sex_experience_override" => policy.sex_experience_override = v.as_u64().map(|n| n as u32),
                 "block_processes" | "unblock_processes" | "hide_names" | "unhide_names" => {
                     let list = if matches!(key.as_str(), "block_processes" | "unblock_processes") {
-                        &mut policy.process_blacklist
+                        &mut policy.blocked_processes
                     } else {
                         &mut policy.screen_private_names
                     };
@@ -682,14 +682,14 @@ impl PreferencePolicy {
         self.proactive_enabled && !self.quiet_modes.is_quiet_for(user_state) && !self.is_dnd_at(hour)
     }
 
-    /// Hard host gate: whether a process name or window title matches `process_blacklist`.
+    /// Hard host gate: whether a process name or window title matches `blocked_processes`.
     pub fn is_process_blocked(&self, process_or_title: &str) -> bool {
-        if self.process_blacklist.is_empty() || process_or_title.is_empty() {
+        if self.blocked_processes.is_empty() || process_or_title.is_empty() {
             return false;
         }
         let hay = process_or_title.to_lowercase();
         let hay_stem = hay.strip_suffix(".exe").unwrap_or(&hay);
-        for blocked in &self.process_blacklist {
+        for blocked in &self.blocked_processes {
             let b = blocked.to_lowercase();
             let b_stem = b.strip_suffix(".exe").unwrap_or(&b);
             if b_stem.is_empty() {
@@ -798,6 +798,8 @@ pub struct HardwareMasterPolicy {
     pub mobile_enabled: bool,
     pub asr_language: String,
     pub disabled_addons: Vec<String>,
+    pub screen_private_names: Vec<String>,
+    pub blocked_processes: Vec<String>,
     pub ui_language: Lang,
 }
 
@@ -832,6 +834,8 @@ impl Default for HardwareMasterPolicy {
             mobile_enabled: true,
             asr_language: "auto".to_string(),
             disabled_addons: Vec::new(),
+            screen_private_names: Vec::new(),
+            blocked_processes: Vec::new(),
             ui_language: Lang::En,
         }
     }
@@ -874,6 +878,8 @@ impl HardwareMasterPolicy {
             mobile_enabled: cfg.get_bool("mobile_enabled", true),
             asr_language,
             disabled_addons: cfg.get_string_list("disabled_addons"),
+            screen_private_names: cfg.get_string_list("screen_private_names"),
+            blocked_processes: cfg.get_string_list("blocked_processes"),
             ui_language: cfg.ui_language(),
         }
     }
@@ -955,8 +961,25 @@ impl EffectivePolicy {
         p.system_audio_focus_only = p.system_audio_focus_only || hardware.system_audio_focus_only;
         p.voiceprint_check = p.voiceprint_check || hardware.voiceprint_check;
 
-        // Explicit doll carrier switch: enabled if hardware master enables it OR confirmed override enables it.
-        p.doll_carrier = p.doll_carrier || hardware.doll_carrier;
+        // Hardware ceiling semantics for doll carrier: turning it OFF in hardware Settings
+        // always disables it, and turning it OFF in confirmed owner preferences keeps it disabled.
+        let mut active_rows: Vec<&PreferenceRow> =
+            overrides.rows.iter().filter(|row| row.active).collect();
+        let applied_at = |row: &PreferenceRow| row.settings_at.unwrap_or(row.created_at);
+        active_rows
+            .sort_by(|a, b| applied_at(a).total_cmp(&applied_at(b)).then_with(|| a.id.cmp(&b.id)));
+        let mut overrides_allow_doll_carrier = true;
+        for row in active_rows {
+            if let Some(b) = row
+                .settings
+                .as_ref()
+                .and_then(|s| s.as_json().get("doll_carrier"))
+                .and_then(|v| v.as_bool())
+            {
+                overrides_allow_doll_carrier = b;
+            }
+        }
+        p.doll_carrier = hardware.doll_carrier && overrides_allow_doll_carrier;
 
         // ASR language: preference override wins if non-"auto", else hardware default.
         if p.asr_language == "auto" && hardware.asr_language != "auto" {
@@ -973,6 +996,30 @@ impl EffectivePolicy {
                     .any(|x| x.eq_ignore_ascii_case(trimmed))
             {
                 p.disabled_addons.push(trimmed.to_string());
+            }
+        }
+
+        // Union hardware privacy lists monotonically (hardware rules always apply).
+        for name in &hardware.screen_private_names {
+            let trimmed = name.trim();
+            if !trimmed.is_empty()
+                && !p
+                    .screen_private_names
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(trimmed))
+            {
+                p.screen_private_names.push(trimmed.to_string());
+            }
+        }
+        for proc_name in &hardware.blocked_processes {
+            let trimmed = proc_name.trim();
+            if !trimmed.is_empty()
+                && !p
+                    .blocked_processes
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(trimmed))
+            {
+                p.blocked_processes.push(trimmed.to_string());
             }
         }
 
@@ -1269,7 +1316,7 @@ mod tests {
         assert!(policy.blocks_window("consent.exe", "A"));
         policy.mask_ocr = false;
         assert!(!policy.blocks_window("consent.exe", "A"));
-        policy.process_blacklist = vec!["1password".into(), "doc-42".into()];
+        policy.blocked_processes = vec!["1password".into(), "doc-42".into()];
         assert!(policy.blocks_window("1password.exe", "A"));
         assert!(policy.blocks_window("other.exe", "Doc-42"));
         policy.sees_screen = false;
@@ -1325,5 +1372,84 @@ mod tests {
         });
         assert!(caps.is_enabled(crate::core_types::capability::CapabilityId::GameAddon));
         assert!(!caps.is_enabled(crate::core_types::capability::CapabilityId::Camera));
+    }
+
+    #[test]
+    fn doll_carrier_enforces_hardware_ceiling_and_preference_disable() {
+        let mut hw_off = HardwareMasterPolicy::default();
+        hw_off.doll_carrier = false;
+        let mut hw_on = HardwareMasterPolicy::default();
+        hw_on.doll_carrier = true;
+
+        // Default hardware OFF + no overrides => OFF.
+        let eff = EffectivePolicy::fold(1, hw_off.clone(), &CharacterPolicyOverrides::default());
+        assert!(!eff.preferences.doll_carrier);
+
+        // Hardware OFF + confirmed override ON => OFF (hardware ceiling wins).
+        let pref_on = CharacterPolicyOverrides::from_rows(vec![row(1, json!({"doll_carrier": true}))]);
+        let eff_ceiling = EffectivePolicy::fold(2, hw_off.clone(), &pref_on);
+        assert!(!eff_ceiling.preferences.doll_carrier);
+
+        // Hardware ON + no overrides => ON.
+        let eff_hw_on = EffectivePolicy::fold(3, hw_on.clone(), &CharacterPolicyOverrides::default());
+        assert!(eff_hw_on.preferences.doll_carrier);
+
+        // Hardware ON + confirmed override OFF => OFF (preference disable respected).
+        let pref_off = CharacterPolicyOverrides::from_rows(vec![row(2, json!({"doll_carrier": false}))]);
+        let eff_pref_off = EffectivePolicy::fold(4, hw_on.clone(), &pref_off);
+        assert!(!eff_pref_off.preferences.doll_carrier);
+
+        // Hardware ON + override OFF then later override ON => ON.
+        let pref_re_on = CharacterPolicyOverrides::from_rows(vec![
+            row(1, json!({"doll_carrier": false})),
+            row(2, json!({"doll_carrier": true})),
+        ]);
+        let eff_re_on = EffectivePolicy::fold(5, hw_on, &pref_re_on);
+        assert!(eff_re_on.preferences.doll_carrier);
+
+        // Hardware OFF + override OFF then later override ON => still OFF.
+        let eff_still_off = EffectivePolicy::fold(6, hw_off, &pref_re_on);
+        assert!(!eff_still_off.preferences.doll_carrier);
+    }
+
+    #[test]
+    fn hardware_privacy_lists_fold_monotonically_into_effective_policy() {
+        let mut hw = HardwareMasterPolicy::default();
+        hw.screen_private_names = vec!["Alice Secret".into(), "BankTag".into()];
+        hw.blocked_processes = vec!["keepass.exe".into()];
+
+        // Even if overrides try to unhide/unblock hardware entries, hardware privacy lists win,
+        // while character-level additions are preserved.
+        let overrides = CharacterPolicyOverrides::from_rows(vec![
+            row(
+                1,
+                json!({
+                    "hide_names": ["CharSecret", "banktag"],
+                    "block_processes": ["vault.exe"]
+                }),
+            ),
+            row(
+                2,
+                json!({
+                    "unhide_names": ["Alice Secret"],
+                    "unblock_processes": ["keepass.exe"]
+                }),
+            ),
+        ]);
+        let eff = EffectivePolicy::fold(1, hw, &overrides);
+        assert!(eff.blocks_window("keepass.exe", "Main"));
+        assert!(eff.blocks_window("vault.exe", "Main"));
+        assert_eq!(
+            eff.redact_screen_text("Hello Alice Secret and CharSecret"),
+            format!("Hello {REDACTED} and {REDACTED}")
+        );
+        // Case-insensitive dedup on BankTag / banktag.
+        let bank_count = eff
+            .preferences
+            .screen_private_names
+            .iter()
+            .filter(|s| s.eq_ignore_ascii_case("banktag"))
+            .count();
+        assert_eq!(bank_count, 1);
     }
 }

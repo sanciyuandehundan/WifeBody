@@ -850,6 +850,12 @@ fn build_gpt2_byte_to_char() -> [char; 256] {
     table
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EncodeSpecials {
+    pub(crate) add_bos: bool,
+    pub(crate) add_eos: bool,
+}
+
 // Merge table carrying merged_id (exact and zero runtime string allocations).
 struct MergeEntry {
     rank: u32,
@@ -1030,7 +1036,14 @@ impl FastGgufTokenizer {
     }
 
     pub(crate) fn encode(&self, text: &str, max_len: usize) -> Vec<u32> {
-        self.encode_with_specials(text, max_len, self.add_bos, self.add_eos)
+        self.encode_with_specials(
+            text,
+            max_len,
+            EncodeSpecials {
+                add_bos: self.add_bos,
+                add_eos: self.add_eos,
+            },
+        )
     }
 
     /// Preserve the entire body. The multimodal caller accounts for the
@@ -1048,15 +1061,27 @@ impl FastGgufTokenizer {
     }
 
     pub(crate) fn encode_raw(&self, text: &str, max_len: usize) -> Vec<u32> {
-        self.encode_with_specials(text, max_len, false, false)
+        self.encode_with_specials(
+            text,
+            max_len,
+            EncodeSpecials {
+                add_bos: false,
+                add_eos: false,
+            },
+        )
     }
 
-    pub(crate) fn encode_with_specials(&self, text: &str, max_len: usize, add_bos: bool, add_eos: bool) -> Vec<u32> {
+    pub(crate) fn encode_with_specials(
+        &self,
+        text: &str,
+        max_len: usize,
+        specials: EncodeSpecials,
+    ) -> Vec<u32> {
         if max_len == 0 {
             return Vec::new();
         }
-        let reserve_bos = usize::from(add_bos && self.bos_id.is_some());
-        let reserve_eos = usize::from(add_eos && self.eos_id.is_some());
+        let reserve_bos = usize::from(specials.add_bos && self.bos_id.is_some());
+        let reserve_eos = usize::from(specials.add_eos && self.eos_id.is_some());
         if max_len == 1 && reserve_eos > 0 {
             return vec![self.eos_id.unwrap()];
         }

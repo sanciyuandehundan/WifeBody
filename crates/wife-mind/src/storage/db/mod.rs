@@ -65,6 +65,8 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
 CREATE INDEX IF NOT EXISTS events_input_id ON events(json_extract(meta,'$.msg_id'))
     WHERE kind='user' AND json_valid(meta) AND json_extract(meta,'$.msg_id') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS events_addon_input_id ON events(json_extract(meta,'$.msg_id'))
+    WHERE kind='addon_turn' AND json_valid(meta) AND json_extract(meta,'$.msg_id') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS message_replies(
     event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
     outcome TEXT NOT NULL);
@@ -165,7 +167,8 @@ CREATE INDEX IF NOT EXISTS user_understanding_status ON user_understanding(statu
 pub const OWNER_WORDS: &str = "kind='user' AND speaker='master'
   AND coalesce(json_extract(meta,'$.unsure'),0)=0
   AND coalesce(json_extract(meta,'$.misheard'),0)=0
-  AND coalesce(json_extract(meta,'$.disputed'),0)=0";
+  AND coalesce(json_extract(meta,'$.disputed'),0)=0
+  AND coalesce(json_extract(meta,'$.addon_interaction'),0)=0";
 pub const DELIVERED_WORDS: &str =
     "kind='self' AND coalesce(json_extract(meta,'$.played'),'text') IN ('full','text','done')
      AND coalesce(json_extract(meta,'$.disputed'),0)=0";
