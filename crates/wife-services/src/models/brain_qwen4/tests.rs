@@ -592,10 +592,18 @@ mod template_tests {
         assert!((cfg.min_p - 0.08).abs() < 1e-6);
         assert_eq!(cfg.seed, 12345);
 
-        // PASTA / L1 prefix pin defaults to OFF (0 tokens) even when system_end > 0.
+        // QSA L1 prefix pin defaults to Auto (system_end.min(limit).min(2048)); Some(0) disables it.
         let living = BrainCore::new("ja", VramMode::Daily, plan, EmotionStateLink::new(7.5));
         let kernel = WifeBrainKernel::from_core(living, DAILY_SLOT_CTX, None, Vec::new());
+        assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(512, 1024), 512);
+        kernel
+            .set_qsa_pin_override(Some(0))
+            .expect("explicit QSA pin override Some(0) succeeds");
         assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(512, 1024), 0);
+        kernel
+            .set_qsa_pin_override(None)
+            .expect("resetting QSA pin override restores Auto");
+        assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(512, 1024), 512);
         assert_eq!(wife_infer::DEFAULT_PASTA_ALPHA, 0.0);
         assert_eq!(
             wife_infer::L1PrefixPinConfig::default(),

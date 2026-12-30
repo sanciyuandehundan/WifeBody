@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub const BLE_RETURN_AWAY_SECS: f64 = 900.0;
@@ -118,6 +118,14 @@ pub struct AudioEndpointInfo {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackResult {
+    pub stream_id: u64,
+    pub whole: bool,
+    pub sample: u64,
+    pub is_final: bool,
+}
+
 /// Host integration trait implemented by `wife-services` (zero localhost HTTP/WS hop!).
 pub trait MobileHostSink: Send + Sync {
     fn on_user_message<'a>(&'a self, input: UserMessageInput) -> RelayBoxFuture<'a, Result<UserMessageReply>>;
@@ -129,6 +137,9 @@ pub trait MobileHostSink: Send + Sync {
     fn on_sleep_toggle<'a>(&'a self, session_hex: String, on: bool) -> RelayBoxFuture<'a, Result<Value>>;
     fn on_relay_lease<'a>(&'a self, req: RelayLeaseRequest) -> RelayBoxFuture<'a, Result<bool>>;
     fn on_tts_request<'a>(&'a self, text: String, emotion: Option<String>, turn_id: Option<i64>) -> RelayBoxFuture<'a, Result<Vec<u8>>>;
+    fn on_peer_connected(&self, _session_hex: &str) {}
+    fn on_peer_disconnected(&self, _session_hex: &str) {}
+    fn on_playback_result(&self, _result: PlaybackResult) {}
     fn list_audio_endpoints(&self) -> Vec<AudioEndpointInfo> {
         Vec::new()
     }
@@ -158,6 +169,7 @@ struct PhoneState {
     ble_disconnected_at: Option<f64>,
     ble_return_reported_at: f64,
     active_ids: HashSet<String>,
+    peer_linked: bool,
 }
 
 impl PhoneState {
@@ -179,6 +191,12 @@ impl PhoneState {
 
     fn connected(&self) -> bool {
         self.usb_connected() || self.wireless() || self.ble_connected()
+    }
+
+    fn has_any_link(&self) -> bool {
+        self.usb_connected()
+            || self.session.as_ref().is_some_and(|s| !s.is_closed())
+            || self.ble_connected()
     }
 
     fn doing_label(&self) -> &'static str {
@@ -308,6 +326,7 @@ pub struct MobileBridgeHandle {
     tx: mpsc::Sender<BridgeCmd>,
     shutdown_tx: Arc<watch::Sender<bool>>,
     done_rx: watch::Receiver<bool>,
+    service: Weak<MobileBridgeService>,
 }
 
 impl MobileBridgeHandle {
@@ -420,6 +439,12 @@ impl MobileBridgeHandle {
             .try_send(BridgeCmd::PushAudioEnd { stream_id, whole });
     }
 
+    pub fn has_active_sleep_peer(&self) -> bool {
+        self.service
+            .upgrade()
+            .is_some_and(|svc| svc.has_active_sleep_peer())
+    }
+
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.tx.try_send(BridgeCmd::Shutdown);
@@ -483,7 +508,14 @@ impl RelayHostCallbacks for RelayCallbacksAdapter {
         })
     }
 
-    fn on_playback_result(&self, _stream_id: u64, _whole: bool, _sample: u64, _is_final: bool) {}
+    fn on_playback_result(&self, stream_id: u64, whole: bool, sample: u64, is_final: bool) {
+        self.service.handle_playback_result(PlaybackResult {
+            stream_id,
+            whole,
+            sample,
+            is_final,
+        });
+    }
 }
 
 pub struct MobileBridgeConfig {
@@ -585,12 +617,14 @@ impl MobileBridgeService {
             service.drain_incoming_for_phone(dev.dev);
         }
 
+        let weak_service = Arc::downgrade(&service);
         Ok((
             service,
             MobileBridgeHandle {
                 tx,
                 shutdown_tx: Arc::new(shutdown_tx),
                 done_rx,
+                service: weak_service,
             },
         ))
     }
@@ -601,6 +635,28 @@ impl MobileBridgeService {
 
     pub fn host_state_snapshot(&self) -> HostStateSnapshot {
         self.state.lock().host.clone()
+    }
+
+    /// Returns true ONLY when a paired mobile peer is actually connected AND in active sleep/relay
+    /// audio routing (never true when zero peers are connected).
+    pub fn has_active_sleep_peer(&self) -> bool {
+        let relay_dev = self.relay.lock().as_ref().and_then(|r| r.active_device());
+        let st = self.state.lock();
+        if let Some(ref bed) = st.bed {
+            if st.phones.get(&bed.dev).is_some_and(PhoneState::has_any_link) {
+                return true;
+            }
+        }
+        if let Some(dev) = relay_dev {
+            if st.phones.get(&dev).is_some_and(PhoneState::has_any_link) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn handle_playback_result(&self, result: PlaybackResult) {
+        self.sink.on_playback_result(result);
     }
 
     fn ensure_phone(&self, device: &Device) {
@@ -627,6 +683,7 @@ impl MobileBridgeService {
                         ble_disconnected_at: None,
                         ble_return_reported_at: 0.0,
                         active_ids: HashSet::new(),
+                        peer_linked: false,
                     },
                 );
             }
@@ -767,35 +824,58 @@ impl MobileBridgeService {
             })),
             on_rtt: None,
         });
-        let mut st = self.state.lock();
-        if let Some(phone) = st.phones.get_mut(&dev) {
-            phone.session = Some(session);
+        let connected_hex = {
+            let mut st = self.state.lock();
+            let newly_connected = if let Some(phone) = st.phones.get_mut(&dev) {
+                phone.session = Some(session);
+                if !phone.peer_linked && phone.has_any_link() {
+                    phone.peer_linked = true;
+                    Some(phone.device.dev_hex())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Self::send_state_and_avatar_locked(&mut st, &dev);
+            newly_connected
+        };
+        if let Some(dev_hex) = connected_hex {
+            self.sink.on_peer_connected(&dev_hex);
         }
-        Self::send_state_and_avatar_locked(&mut st, &dev);
     }
 
     fn handle_udp_ended(&self, session: Arc<Session>, device: Device) {
         if let Some(ref relay) = *self.relay.lock() {
             relay.session_ended(session.sid);
         }
-        let ended_call = {
+        let (ended_call, disconnected_hex) = {
             let mut st = self.state.lock();
+            let mut disconnected_hex = None;
             if let Some(phone) = st.phones.get_mut(&device.dev) {
                 if phone.session.as_ref().is_some_and(|s| s.sid == session.sid) {
                     phone.session = None;
+                }
+                if phone.peer_linked && !phone.has_any_link() {
+                    phone.peer_linked = false;
+                    disconnected_hex = Some(phone.device.dev_hex());
                 }
             }
             if st.bed.as_ref().is_some_and(|b| b.dev == device.dev) {
                 Self::drop_bed_locked(&mut st);
             }
-            if st.call.as_ref().is_some_and(|c| c.dev == device.dev) {
+            let call = if st.call.as_ref().is_some_and(|c| c.dev == device.dev) {
                 Self::take_call_locked(&mut st)
             } else {
                 None
-            }
+            };
+            (call, disconnected_hex)
         };
         if let Some(call) = ended_call {
             self.finish_call_uplink(call);
+        }
+        if let Some(dev_hex) = disconnected_hex {
+            self.sink.on_peer_disconnected(&dev_hex);
         }
     }
 
@@ -804,23 +884,50 @@ impl MobileBridgeService {
         if connected {
             self.ensure_phone(&wire.device);
             let here = self.link.lock().as_ref().map(|l| l.here(true));
-            let mut st = self.state.lock();
-            if let Some(phone) = st.phones.get_mut(&dev) {
-                phone.usb = Some(Arc::clone(&wire));
-                phone.ble_waiting = None;
-                phone.ble_disconnected_at = None;
-                if let Some(ref h) = here {
-                    wire.send_message_json(h);
-                }
-                Self::send_waiting_locked(phone);
+            let connected_hex = {
+                let mut st = self.state.lock();
+                let newly_connected = if let Some(phone) = st.phones.get_mut(&dev) {
+                    phone.usb = Some(Arc::clone(&wire));
+                    phone.ble_waiting = None;
+                    phone.ble_disconnected_at = None;
+                    if let Some(ref h) = here {
+                        wire.send_message_json(h);
+                    }
+                    Self::send_waiting_locked(phone);
+                    if !phone.peer_linked && phone.has_any_link() {
+                        phone.peer_linked = true;
+                        Some(phone.device.dev_hex())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Self::send_state_and_avatar_locked(&mut st, &dev);
+                newly_connected
+            };
+            if let Some(dev_hex) = connected_hex {
+                self.sink.on_peer_connected(&dev_hex);
             }
-            Self::send_state_and_avatar_locked(&mut st, &dev);
         } else {
-            let mut st = self.state.lock();
-            if let Some(phone) = st.phones.get_mut(&dev) {
-                if phone.usb.as_ref().is_some_and(|w| Arc::ptr_eq(w, &wire)) {
-                    phone.usb = None;
+            let disconnected_hex = {
+                let mut st = self.state.lock();
+                if let Some(phone) = st.phones.get_mut(&dev) {
+                    if phone.usb.as_ref().is_some_and(|w| Arc::ptr_eq(w, &wire)) {
+                        phone.usb = None;
+                    }
+                    if phone.peer_linked && !phone.has_any_link() {
+                        phone.peer_linked = false;
+                        Some(phone.device.dev_hex())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some(dev_hex) = disconnected_hex {
+                self.sink.on_peer_disconnected(&dev_hex);
             }
         }
     }
@@ -832,6 +939,7 @@ impl MobileBridgeService {
             self.ensure_phone(&wire.device);
             let here = self.link.lock().as_ref().map(|l| l.here(true));
             let mut emit_away_mins: Option<i64> = None;
+            let mut connected_hex: Option<String> = None;
             {
                 let mut st = self.state.lock();
                 let gate_on = st.host.awake
@@ -840,6 +948,10 @@ impl MobileBridgeService {
                     let prev_disc = phone.ble_disconnected_at.take();
                     phone.bluetooth = Some(Arc::clone(&wire));
                     phone.ble_waiting = None;
+                    if !phone.peer_linked && phone.has_any_link() {
+                        phone.peer_linked = true;
+                        connected_hex = Some(phone.device.dev_hex());
+                    }
                     if !phone.usb_connected() && phone.device_state && gate_on {
                         if let Some(disc_at) = prev_disc {
                             let elapsed = now - disc_at;
@@ -865,6 +977,9 @@ impl MobileBridgeService {
                     Self::send_state_and_avatar_locked(&mut st, &dev);
                 }
             }
+            if let Some(dev_hex) = connected_hex {
+                self.sink.on_peer_connected(&dev_hex);
+            }
             if let Some(away_minutes) = emit_away_mins {
                 let sink = Arc::clone(&self.sink);
                 let dev_hex = wire.device.dev_hex();
@@ -882,17 +997,30 @@ impl MobileBridgeService {
                 });
             }
         } else {
-            let mut st = self.state.lock();
-            if let Some(phone) = st.phones.get_mut(&dev) {
-                if phone.bluetooth.as_ref().is_some_and(|w| Arc::ptr_eq(w, &wire)) {
-                    phone.bluetooth = None;
-                    phone.ble_waiting = None;
-                    phone.ble_disconnected_at = if phone.usb_connected() {
-                        None
+            let disconnected_hex = {
+                let mut st = self.state.lock();
+                if let Some(phone) = st.phones.get_mut(&dev) {
+                    if phone.bluetooth.as_ref().is_some_and(|w| Arc::ptr_eq(w, &wire)) {
+                        phone.bluetooth = None;
+                        phone.ble_waiting = None;
+                        phone.ble_disconnected_at = if phone.usb_connected() {
+                            None
+                        } else {
+                            Some(now)
+                        };
+                    }
+                    if phone.peer_linked && !phone.has_any_link() {
+                        phone.peer_linked = false;
+                        Some(phone.device.dev_hex())
                     } else {
-                        Some(now)
-                    };
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some(dev_hex) = disconnected_hex {
+                self.sink.on_peer_disconnected(&dev_hex);
             }
         }
     }
@@ -1112,10 +1240,20 @@ impl MobileBridgeService {
                         Self::drop_bed_locked(&mut st);
                         if let Some(sess) = st.phones.get(&dev).and_then(|p| p.session.clone()) {
                             let send_s = Arc::clone(&sess);
+                            let svc_weak = Arc::downgrade(self);
                             if let (Ok(voice), Ok(mic)) = (
                                 VoiceOut::new(
                                     Arc::new(move |pkt| send_s.send_audio(&pkt)),
-                                    Arc::new(|_| {}),
+                                    Arc::new(move |sid| {
+                                        if let Some(svc) = svc_weak.upgrade() {
+                                            svc.handle_playback_result(PlaybackResult {
+                                                stream_id: sid,
+                                                whole: true,
+                                                sample: 0,
+                                                is_final: true,
+                                            });
+                                        }
+                                    }),
                                     2,
                                 ),
                                 MicIn::new(),
@@ -1581,9 +1719,19 @@ impl MobileBridgeService {
             if st.bed.is_none() {
                 if let Some(s) = sess {
                     let send_s = Arc::clone(&s);
+                    let svc_weak = Arc::downgrade(&self);
                     if let Ok(voice) = VoiceOut::new(
                         Arc::new(move |pkt| send_s.send_audio(&pkt)),
-                        Arc::new(|_| {}),
+                        Arc::new(move |sid| {
+                            if let Some(svc) = svc_weak.upgrade() {
+                                svc.handle_playback_result(PlaybackResult {
+                                    stream_id: sid,
+                                    whole: true,
+                                    sample: 0,
+                                    is_final: true,
+                                });
+                            }
+                        }),
                         2,
                     ) {
                         let run_v = Arc::clone(&voice);
@@ -1868,16 +2016,25 @@ impl MobileBridgeService {
         if let Some(relay) = maybe_relay {
             relay.stop().await;
         }
-        let ended_call = {
+        let (ended_call, disconnected_hexes) = {
             let mut st = self.state.lock();
             st.audio_targets.clear();
             Self::drop_bed_locked(&mut st);
             let call = Self::take_call_locked(&mut st);
+            let hexes: Vec<String> = st
+                .phones
+                .values()
+                .filter(|p| p.peer_linked || p.has_any_link())
+                .map(|p| p.device.dev_hex())
+                .collect();
             st.phones.clear();
-            call
+            (call, hexes)
         };
         if let Some(call) = ended_call {
             self.finish_call_uplink(call);
+        }
+        for dev_hex in disconnected_hexes {
+            self.sink.on_peer_disconnected(&dev_hex);
         }
     }
 
@@ -2254,7 +2411,7 @@ impl MobileBridgeService {
         if let Some(ref relay) = *self.relay.lock() {
             relay.forget_device(&dev);
         }
-        let ended_call = {
+        let (ended_call, disconnected_hex) = {
             let mut st = self.state.lock();
             if st.bed.as_ref().is_some_and(|b| b.dev == dev) {
                 Self::drop_bed_locked(&mut st);
@@ -2264,11 +2421,18 @@ impl MobileBridgeService {
             } else {
                 None
             };
-            st.phones.remove(&dev);
-            call
+            let disc_hex = st
+                .phones
+                .remove(&dev)
+                .filter(|p| p.peer_linked || p.has_any_link())
+                .map(|p| p.device.dev_hex());
+            (call, disc_hex)
         };
         if let Some(call) = ended_call {
             self.finish_call_uplink(call);
+        }
+        if let Some(dev_hex) = disconnected_hex {
+            self.sink.on_peer_disconnected(&dev_hex);
         }
         let remaining: Vec<Device> = self.store.lock().devices.values().cloned().collect();
         self.sink.on_paired_devices_changed(remaining);
@@ -2612,6 +2776,9 @@ mod tests {
         head_poses: Mutex<Vec<(String, f32, f32, f32, u64)>>,
         messages: Mutex<Vec<UserMessageInput>>,
         call_uplink: Mutex<Vec<(u32, Vec<u8>)>>,
+        connected_peers: Mutex<Vec<String>>,
+        disconnected_peers: Mutex<Vec<String>>,
+        playback_results: Mutex<Vec<PlaybackResult>>,
     }
 
     impl MobileHostSink for MockHostSink {
@@ -2667,6 +2834,18 @@ mod tests {
 
         fn on_tts_request<'a>(&'a self, _: String, _: Option<String>, _: Option<i64>) -> RelayBoxFuture<'a, Result<Vec<u8>>> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn on_peer_connected(&self, session_hex: &str) {
+            self.connected_peers.lock().push(session_hex.to_owned());
+        }
+
+        fn on_peer_disconnected(&self, session_hex: &str) {
+            self.disconnected_peers.lock().push(session_hex.to_owned());
+        }
+
+        fn on_playback_result(&self, result: PlaybackResult) {
+            self.playback_results.lock().push(result);
         }
     }
 
@@ -3063,6 +3242,68 @@ mod tests {
             weak.upgrade().is_none(),
             "MobileBridgeService Arc cycle must break completely on Shutdown"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn peer_lifecycle_sleep_peer_and_playback_receipt_callbacks_fire() {
+        let dir = std::env::temp_dir().join(format!("wife_mobile_r5_hooks_{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = Arc::new(MockHostSink::default());
+        let (svc, handle) = MobileBridgeService::start(
+            MobileBridgeConfig {
+                data_dir: dir.clone(),
+                link_port: Some(0),
+                local_dht: true,
+                enabled: true,
+            },
+            Arc::clone(&sink) as Arc<dyn MobileHostSink>,
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(!handle.has_active_sleep_peer());
+        let dev = svc
+            .store
+            .lock()
+            .add([21; 8], "HookPhone".to_owned(), [33; 32])
+            .unwrap();
+        svc.ensure_phone(&dev);
+
+        let (_sock, phone_sess) = connect_test_udp_phone(&svc, &dev, [5, 6, 7, 8]).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(*sink.connected_peers.lock(), vec![dev.dev_hex()]);
+        assert!(!handle.has_active_sleep_peer());
+
+        phone_sess
+            .send_json(&json!({"type": "sleep", "on": true}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(handle.has_active_sleep_peer());
+
+        svc.handle_playback_result(PlaybackResult {
+            stream_id: 99,
+            whole: true,
+            sample: 24_000,
+            is_final: true,
+        });
+        assert_eq!(
+            *sink.playback_results.lock(),
+            vec![PlaybackResult {
+                stream_id: 99,
+                whole: true,
+                sample: 24_000,
+                is_final: true,
+            }]
+        );
+
+        phone_sess.hang_up();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!handle.has_active_sleep_peer());
+        assert_eq!(*sink.disconnected_peers.lock(), vec![dev.dev_hex()]);
+
+        handle.shutdown_and_wait().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3741,7 +3741,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "chrono",
  "opus2",
  "parking_lot",
  "qrcode",
@@ -3751,14 +3750,11 @@ dependencies = [
  "serde_json",
  "sha1",
  "socket2",
- "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tracing",
  "url",
  "webpki-roots",
- "wife-core",
- "wife-i18n",
  "windows",
  "windows-sys 0.59.0",
 ]

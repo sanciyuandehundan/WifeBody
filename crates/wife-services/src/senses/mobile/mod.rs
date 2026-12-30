@@ -10,9 +10,10 @@ use std::sync::{
     Arc,
 };
 use wife_core::config::SharedListenerHeadPose;
+use wife_mind::policy::EffectivePolicy;
 use wife_mind::slots::{
-    EarbudStateKind, GestureKind, HrLevel, MicroMotionKind, MotionKind, PhoneStateKind,
-    PostureKind, SenseSlotId, SlotValue, StepsActivity, TurnKind, WorkoutKind,
+    EarbudStateKind, GestureKind, HrLevel, MicroMotionKind, MotionKind, OffReason, PhoneStateKind,
+    PostureKind, SenseSlotId, SlotPowerState, SlotValue, StepsActivity, TurnKind, WorkoutKind,
 };
 
 use crate::models::traits::CapabilityHealth;
@@ -50,24 +51,47 @@ pub struct MobileSense {
     world: Arc<LiveWorld>,
     head_pose: RwLock<Option<Arc<SharedListenerHeadPose>>>,
     last_heartbeat_at: RwLock<Option<f64>>,
+    peer_connected: AtomicBool,
     running: AtomicBool,
     health: RwLock<CapabilityHealth>,
 }
 
 impl MobileSense {
     pub fn new(world: Arc<LiveWorld>, head_pose: Option<Arc<SharedListenerHeadPose>>) -> Self {
+        let health = CapabilityHealth::unavailable("no mobile peer connected");
+        world.set_health("sense.mobile", health.clone());
         Self {
             world,
             head_pose: RwLock::new(head_pose),
             last_heartbeat_at: RwLock::new(None),
+            peer_connected: AtomicBool::new(false),
             running: AtomicBool::new(true),
             health: RwLock::new(health),
         }
     }
 
+    pub fn set_peer_connected(&self, connected: bool) {
+        self.peer_connected.store(connected, Ordering::Release);
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        let next = if connected {
+            CapabilityHealth::Active
+        } else {
+            CapabilityHealth::unavailable("no mobile peer connected")
+        };
+        *self.health.write() = next.clone();
+        self.world.set_health("sense.mobile", next);
+    }
+
+    pub fn is_peer_connected(&self) -> bool {
+        self.peer_connected.load(Ordering::Acquire)
+    }
+
     pub fn record_heartbeat(&self, at: f64) {
         if at.is_finite() && at > 0.0 {
             *self.last_heartbeat_at.write() = Some(at);
+            self.set_peer_connected(true);
         }
     }
 
@@ -91,6 +115,15 @@ impl MobileSense {
         ] {
             self.world.clear_sense_slot(slot);
         }
+        self.world.set_sense_power(
+            SenseSlotId::Hr,
+            SlotPowerState::off(OffReason::HardwareUnavailable),
+        );
+    }
+
+    /// Clear only mobile-origin camera frames owned by `peer_id` without disconnecting remaining peers.
+    pub fn clear_peer_frames(&self, peer_id: u64) {
+        self.world.clear_mobile_peer_frames(peer_id);
     }
 
     /// Cleanly clear mobile slots AND mobile-origin camera frames for a disconnected peer
@@ -99,6 +132,7 @@ impl MobileSense {
         self.clear_ephemeral_slots();
         self.world.clear_mobile_peer_frames(peer_id);
         *self.last_heartbeat_at.write() = None;
+        self.set_peer_connected(false);
     }
 
     /// Expire stale mobile slots if no heartbeat/telemetry arrived within `ttl_secs`.
@@ -109,9 +143,81 @@ impl MobileSense {
         if now - last >= ttl_secs.max(1.0) {
             self.clear_ephemeral_slots();
             *self.last_heartbeat_at.write() = None;
+            self.set_peer_connected(false);
             return true;
         }
         false
+    }
+
+    /// Active revocation handler invoked whenever `PolicyAuthority` publishes a new policy.
+    /// Immediately clears any revoked mobile slots from `LiveWorld`.
+    pub fn on_policy_update(&self, eff: &EffectivePolicy) {
+        let prefs = &eff.preferences;
+        let revoke = |slot: SenseSlotId| {
+            self.world.clear_sense_slot(slot);
+            self.world
+                .set_sense_power(slot, SlotPowerState::off(OffReason::DisabledByUser));
+        };
+        if !prefs.heart_rate_enabled {
+            revoke(SenseSlotId::Hr);
+        }
+        if !prefs.health_sleep_enabled {
+            for slot in [
+                SenseSlotId::SleepRest,
+                SenseSlotId::Steps,
+                SenseSlotId::Workout,
+                SenseSlotId::AudioExposureLoud,
+            ] {
+                revoke(slot);
+            }
+        }
+        if !prefs.motion_activity_enabled {
+            for slot in [
+                SenseSlotId::Motion,
+                SenseSlotId::HeadPosture,
+                SenseSlotId::HeadGesture,
+                SenseSlotId::HeadTurn,
+                SenseSlotId::HeadMicro,
+                SenseSlotId::StairsClimbed,
+            ] {
+                revoke(slot);
+            }
+        }
+        if !prefs.location_enabled {
+            revoke(SenseSlotId::MovingAway);
+        }
+        if !prefs.device_state_enabled {
+            for slot in [
+                SenseSlotId::PhonePowerFocus,
+                SenseSlotId::Earbud,
+                SenseSlotId::PhoneNight,
+            ] {
+                revoke(slot);
+            }
+        }
+        if !prefs.camera_enabled {
+            self.world.clear_sense_slot(SenseSlotId::CameraScene);
+            self.world.clear_latest_camera_frame();
+        }
+        if !prefs.heart_rate_enabled
+            && !prefs.health_sleep_enabled
+            && !prefs.motion_activity_enabled
+            && !prefs.location_enabled
+            && !prefs.device_state_enabled
+        {
+            self.world.clear_sense_slot(SenseSlotId::MobileTrend);
+            self.world
+                .spatiotemporal()
+                .clear_domain(crate::senses::spatiotemporal::SenseDomain::Mobile);
+        }
+    }
+
+    fn record_slot(&self, slot: SenseSlotId, val: SlotValue, at: f64) {
+        self.record_heartbeat(at);
+        self.world.set_sense_power(slot, SlotPowerState::On);
+        self.world.set_sense_value(slot, val, at);
+        self.world
+            .emit_pulse(SensoryPulse::MobileTelemetry { slot, at });
     }
 
     pub fn set_head_pose(&self, head_pose: Option<Arc<SharedListenerHeadPose>>) {
@@ -223,10 +329,7 @@ impl MobileSense {
                 return None;
             }
         };
-        self.record_heartbeat(at);
-        self.world.set_sense_value(slot, val, at);
-        self.world
-            .emit_pulse(SensoryPulse::MobileTelemetry { slot, at });
+        self.record_slot(slot, val, at);
         Some(slot)
     }
 
@@ -646,9 +749,13 @@ impl SenseSocket for MobileSense {
 
     fn start(&self) -> Result<()> {
         self.running.store(true, Ordering::Release);
-        *self.health.write() = CapabilityHealth::Active;
-        self.world
-            .set_health("sense.mobile", CapabilityHealth::Active);
+        let health = if self.peer_connected.load(Ordering::Acquire) {
+            CapabilityHealth::Active
+        } else {
+            CapabilityHealth::unavailable("no mobile peer connected")
+        };
+        *self.health.write() = health.clone();
+        self.world.set_health("sense.mobile", health);
         Ok(())
     }
 

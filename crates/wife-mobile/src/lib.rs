@@ -22,7 +22,8 @@ pub mod voice;
 
 pub use bridge::{
     AudioEndpointInfo, CameraFrameInput, HostStateSnapshot, MobileBridgeConfig, MobileBridgeHandle,
-    MobileBridgeService, MobileHostSink, SttResult, UserMessageInput, UserMessageReply,
+    MobileBridgeService, MobileHostSink, PlaybackResult, SttResult, UserMessageInput,
+    UserMessageReply,
 };
 pub use config::TransportConfig;
 pub use link::{qr_matrix, Link, LinkCallbacks};

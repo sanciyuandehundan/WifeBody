@@ -2,7 +2,7 @@
 //! and `ConfiguredAudioSink` (decoupled from `outputs/addons/` via `DownlinkAudioTransport`).
 //! Strictly Layer 2b: ZERO cross-output imports, ZERO imports of `mind_loop/` or `bootstrap`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -227,6 +227,10 @@ impl AudioSink for ConfiguredAudioSink {
     }
 }
 
+/// High-bit tag separating sleep-ambience bed stream IDs from dialogue `turn_id` stream IDs.
+const SLEEP_STREAM_ID_BIT: u64 = 1u64 << 62;
+const COMPOSITE_TURN_RING_CAP: usize = 256;
+
 /// Direct in-process `DownlinkAudioTransport` streaming TTS & sleep PCM straight into
 /// `wife-mobile::MobileBridgeHandle` with ZERO localhost WebSocket hop.
 pub struct DirectMobileDownlinkTransport {
@@ -265,7 +269,11 @@ impl DownlinkAudioTransport for DirectMobileDownlinkTransport {
                     if let Some((_, old_sid)) = old {
                         self.bridge.push_audio_end(old_sid, false);
                     }
-                    let sid = self.next_stream_id.fetch_add(1, Ordering::AcqRel);
+                    let sid = if turn > 0 {
+                        turn as u64
+                    } else {
+                        self.next_stream_id.fetch_add(1, Ordering::AcqRel)
+                    };
                     self.bridge
                         .push_audio_start(sid, pkt.sample_rate, pkt.channels as usize, false, 0.0);
                     *active = Some((turn, sid));
@@ -292,12 +300,18 @@ impl DownlinkAudioTransport for DirectMobileDownlinkTransport {
     }
 
     fn forward_sleep_pcm(&self, sample_rate: u32, channels: u16, pcm: &[u8]) -> bool {
+        if !self.bridge.has_active_sleep_peer() {
+            if let Some(sid) = self.active_sleep_stream.lock().take() {
+                self.bridge.push_audio_end(sid, true);
+            }
+            return false;
+        }
         let stream_id = {
             let mut active = self.active_sleep_stream.lock();
             if let Some(sid) = *active {
                 sid
             } else {
-                let sid = self.next_stream_id.fetch_add(1, Ordering::AcqRel);
+                let sid = SLEEP_STREAM_ID_BIT | self.next_stream_id.fetch_add(1, Ordering::AcqRel);
                 self.bridge
                     .push_audio_start(sid, sample_rate, channels as usize, true, 1.0);
                 *active = Some(sid);
@@ -319,11 +333,32 @@ impl DownlinkAudioTransport for DirectMobileDownlinkTransport {
     }
 }
 
+fn record_bounded_turn(ring: &mut VecDeque<i64>, turn_id: i64) {
+    if turn_id <= 0 || ring.contains(&turn_id) {
+        return;
+    }
+    if ring.len() >= COMPOSITE_TURN_RING_CAP {
+        ring.pop_front();
+    }
+    ring.push_back(turn_id);
+}
+
+fn take_bounded_turn(ring: &mut VecDeque<i64>, turn_id: i64) -> bool {
+    if let Some(pos) = ring.iter().position(|&id| id == turn_id) {
+        ring.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
 /// Composite `DownlinkAudioTransport` fanning out cleanly to direct in-process mobile transport
 /// AND Addon v2 WebSocket audio subscribers without any localhost WS hop for mobile.
 pub struct CompositeDownlinkTransport {
-    mobile: RwLock<Option<Arc<DirectMobileDownlinkTransport>>>,
+    mobile: RwLock<Option<Arc<dyn DownlinkAudioTransport>>>,
     addon: Option<Arc<dyn DownlinkAudioTransport>>,
+    mobile_turns: Mutex<VecDeque<i64>>,
+    addon_turns: Mutex<VecDeque<i64>>,
 }
 
 impl CompositeDownlinkTransport {
@@ -331,14 +366,26 @@ impl CompositeDownlinkTransport {
         mobile: Option<Arc<DirectMobileDownlinkTransport>>,
         addon: Option<Arc<dyn DownlinkAudioTransport>>,
     ) -> Self {
+        Self::with_transports(
+            mobile.map(|m| m as Arc<dyn DownlinkAudioTransport>),
+            addon,
+        )
+    }
+
+    pub fn with_transports(
+        mobile: Option<Arc<dyn DownlinkAudioTransport>>,
+        addon: Option<Arc<dyn DownlinkAudioTransport>>,
+    ) -> Self {
         Self {
             mobile: RwLock::new(mobile),
             addon,
+            mobile_turns: Mutex::new(VecDeque::new()),
+            addon_turns: Mutex::new(VecDeque::new()),
         }
     }
 
     pub fn set_mobile(&self, mobile: Option<Arc<DirectMobileDownlinkTransport>>) {
-        *self.mobile.write() = mobile;
+        *self.mobile.write() = mobile.map(|m| m as Arc<dyn DownlinkAudioTransport>);
     }
 }
 
@@ -354,6 +401,14 @@ impl DownlinkAudioTransport for CompositeDownlinkTransport {
             .as_ref()
             .map(|a| a.forward_turn_pcm(pkt))
             .unwrap_or((0, false));
+        if let Some(tid) = pkt.turn_id.filter(|&t| t > 0) {
+            if m_sent > 0 {
+                record_bounded_turn(&mut self.mobile_turns.lock(), tid);
+            }
+            if a_sent > 0 {
+                record_bounded_turn(&mut self.addon_turns.lock(), tid);
+            }
+        }
         (m_sent + a_sent, m_mute || a_mute)
     }
 
@@ -367,13 +422,43 @@ impl DownlinkAudioTransport for CompositeDownlinkTransport {
     }
 
     fn drain_turn(&self, turn_id: i64, cancel: &AtomicBool) -> Delivery {
-        if let Some(ref a) = self.addon {
-            return a.drain_turn(turn_id, cancel);
+        let was_mobile = take_bounded_turn(&mut self.mobile_turns.lock(), turn_id);
+        let was_addon = take_bounded_turn(&mut self.addon_turns.lock(), turn_id);
+        let mobile = self.mobile.read().clone();
+        match (was_mobile, was_addon) {
+            (true, false) => mobile
+                .map(|m| m.drain_turn(turn_id, cancel))
+                .unwrap_or(Delivery::Forwarded),
+            (false, true) => self
+                .addon
+                .as_ref()
+                .map(|a| a.drain_turn(turn_id, cancel))
+                .unwrap_or(Delivery::Forwarded),
+            (true, true) => {
+                let m_res = mobile
+                    .map(|m| m.drain_turn(turn_id, cancel))
+                    .unwrap_or(Delivery::Forwarded);
+                let a_res = self
+                    .addon
+                    .as_ref()
+                    .map(|a| a.drain_turn(turn_id, cancel))
+                    .unwrap_or(Delivery::Forwarded);
+                match (m_res, a_res) {
+                    (Delivery::Skipped, _) | (_, Delivery::Skipped) => Delivery::Skipped,
+                    (Delivery::Played, Delivery::Played) => Delivery::Played,
+                    _ => Delivery::Forwarded,
+                }
+            }
+            (false, false) => {
+                if let Some(ref a) = self.addon {
+                    return a.drain_turn(turn_id, cancel);
+                }
+                if let Some(ref m) = mobile {
+                    return m.drain_turn(turn_id, cancel);
+                }
+                Delivery::Forwarded
+            }
         }
-        if let Some(ref m) = *self.mobile.read() {
-            return m.drain_turn(turn_id, cancel);
-        }
-        Delivery::Forwarded
     }
 
     fn forward_sleep_pcm(&self, sample_rate: u32, channels: u16, pcm: &[u8]) -> bool {

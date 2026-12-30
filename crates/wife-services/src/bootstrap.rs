@@ -244,6 +244,14 @@ fn configured_volume_gain(cfg: &WifeConfig) -> f32 {
     (cfg.get_u64("tts_output_volume_percent", 100).min(100) as f32) / 100.0
 }
 
+fn configured_sandbox_memory_mb(cfg: &WifeConfig) -> Option<u32> {
+    cfg.values
+        .get("her_sandbox_memory_mb")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&mb| mb > 0)
+}
+
 fn build_local_audio_sink(
     enable_tts: bool,
     device_id: &str,
@@ -410,7 +418,6 @@ struct BootstrapInboundSink {
     rt_handle: tokio::runtime::Handle,
     camera: Arc<CameraSense>,
     mic_voice: Arc<MicVoiceSense>,
-    mobile: Arc<MobileSense>,
     game_world: Arc<GameWorldSense>,
     desktop_os: Arc<DesktopOsSense>,
     avatar_cache: Mutex<AvatarCache>,
@@ -1085,9 +1092,9 @@ impl InboundSenseSink for BootstrapInboundSink {
     }
 
     fn on_mobile_peer_disconnected(&self, peer_id: u64) {
-        // Strictly clears ONLY mobile-origin camera frames, preserving desktop webcam frames!
+        // Strictly clears ONLY mobile-origin camera frames and uplink buffers for `peer_id`,
+        // preserving desktop webcam frames and any other still-connected mobile peers.
         self.world.clear_mobile_peer_frames(peer_id);
-        self.mobile.on_peer_disconnected(peer_id);
         self.mic_voice.clear_mobile_uplink_peer(peer_id);
     }
 
@@ -1314,6 +1321,7 @@ pub struct CharacterSession {
     pub audio_input: Arc<VoiceInputController>,
     pub mic_voice: Arc<MicVoiceSense>,
     pub pc_audio: Arc<PcAudioSense>,
+    pub ambient_sense: Arc<AmbientSense>,
     pub screen_sense: Arc<ScreenSense>,
     pub camera_sense: Arc<CameraSense>,
     pub desktop_os: Arc<DesktopOsSense>,
@@ -1329,6 +1337,7 @@ pub struct CharacterSession {
     pref_settings_notify: Arc<Notify>,
     pref_settings_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     policy_revocation_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    mobile_expiry_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     addon: Arc<AddonApiServer>,
     mobile_relay_sink: Arc<MobileRelayOutputSink>,
     output_bus: OutputBus,
@@ -1649,11 +1658,14 @@ impl CharacterSession {
             host.home.data_dir().join("her_pc"),
             Arc::clone(&host.policy),
         ));
-        let her_sandbox = Arc::new(HerSandbox::new(
-            host.home.data_dir().join("her_sandbox"),
-            host.home.root().to_path_buf(),
-            Arc::clone(&host.policy),
-        ));
+        let her_sandbox = Arc::new(
+            HerSandbox::new(
+                host.home.data_dir().join("her_sandbox"),
+                host.home.root().to_path_buf(),
+                Arc::clone(&host.policy),
+            )
+            .with_memory_mb(configured_sandbox_memory_mb(&wife_cfg)),
+        );
         let her_world = HerWorldConfig::from_wife_config(&wife_cfg)
             .map(|wcfg| Arc::new(HerWorld::new(wcfg, Arc::clone(&host.policy))));
         let chrome_search = Some(Arc::new(ChromeGoogleSearch::new(
@@ -1849,15 +1861,18 @@ impl CharacterSession {
         let master_templates = SpeakerVerifier::load_dir(&host.asr_paths.speaker_dir)
             .map(|verifier| verifier.prototypes.into_iter().map(|(_, v)| v).collect())
             .unwrap_or_default();
-        let ambient_sense = Arc::new(AmbientSense::with_config(
-            Arc::clone(&world),
-            host.speech_engines.ced.clone(),
-            AmbientSenseConfig {
-                breathing_enabled: true,
-                master_templates,
-                diarization: DiarizationConfig::default(),
-            },
-        ));
+        let ambient_sense = Arc::new(
+            AmbientSense::with_config(
+                Arc::clone(&world),
+                host.speech_engines.ced.clone(),
+                AmbientSenseConfig {
+                    breathing_enabled: true,
+                    master_templates,
+                    diarization: DiarizationConfig::default(),
+                },
+            )
+            .with_policy(Arc::clone(&host.policy)),
+        );
         let ambient_tx = ambient_sense.frame_sender();
 
         let enrollment_handle = Arc::new(VoiceprintEnrollmentHandle::new(
@@ -2020,7 +2035,7 @@ impl CharacterSession {
         senses.plug(Arc::clone(&camera_sense) as Arc<dyn crate::senses::SenseSocket>);
         senses.plug(Arc::clone(&mic_voice) as Arc<dyn crate::senses::SenseSocket>);
         senses.plug(Arc::clone(&pc_audio) as Arc<dyn crate::senses::SenseSocket>);
-        senses.plug(ambient_sense);
+        senses.plug(Arc::clone(&ambient_sense) as Arc<dyn crate::senses::SenseSocket>);
         senses.plug(Arc::clone(&desktop_os) as Arc<dyn crate::senses::SenseSocket>);
         senses.plug(Arc::clone(&mobile_sense) as Arc<dyn crate::senses::SenseSocket>);
         senses.plug(Arc::clone(&game_world) as Arc<dyn crate::senses::SenseSocket>);
@@ -2035,7 +2050,6 @@ impl CharacterSession {
             rt_handle: host.rt_handle.clone(),
             camera: Arc::clone(&camera_sense),
             mic_voice: Arc::clone(&mic_voice),
-            mobile: Arc::clone(&mobile_sense),
             game_world: Arc::clone(&game_world),
             desktop_os: Arc::clone(&desktop_os),
             avatar_cache: Mutex::new(AvatarCache::default()),
@@ -2067,8 +2081,11 @@ impl CharacterSession {
         host.mobile_relay_sink.set_character_id(character.id.clone());
         host.mobile_direct_sink.push_host_state(snapshot_meta);
 
-        // Start all senses + SubconsciousPump + bounded schedulers.
+        // Start all senses + derive initial hardware-backed slot capabilities immediately
+        // (keeps unconnected CameraScene / Hr powered Off with honest anti-hallucination notices).
         let _ = senses.start_all();
+        let initial_caps = coordinator.derive_live_capabilities(&eff_policy.preferences, unix_now());
+        world.apply_capabilities(&initial_caps);
         let subconscious_pump = SubconsciousPump::start(
             Arc::clone(&world),
             Arc::clone(&subconscious),
@@ -2083,6 +2100,22 @@ impl CharacterSession {
             Arc::clone(&mic_voice),
         ));
 
+        // Periodic mobile heartbeat TTL expiry task (cancelled cleanly on CharacterSession::stop).
+        let cancel_mobile_exp = Arc::clone(&cancelled);
+        let mobile_sink_exp = Arc::clone(&host.mobile_direct_sink);
+        let mobile_expiry_task = host.rt_handle.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            while !cancel_mobile_exp.load(Ordering::Acquire) {
+                ticker.tick().await;
+                if cancel_mobile_exp.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = mobile_sink_exp.expire_stale_slots(unix_now());
+            }
+        });
+
         // Domain 1: Active Revocation Subscriber Task listening to `policy.subscribe()` & `projection_dirty`.
         let mut policy_rx = host.policy.subscribe();
         let cancel_rev = Arc::clone(&cancelled);
@@ -2094,6 +2127,9 @@ impl CharacterSession {
         let desktop_os_rev = Arc::clone(&desktop_os);
         let screen_rev = Arc::clone(&screen_sense);
         let camera_rev = Arc::clone(&camera_sense);
+        let ambient_rev = Arc::clone(&ambient_sense);
+        let pc_audio_rev = Arc::clone(&pc_audio);
+        let mobile_sense_rev = Arc::clone(&mobile_sense);
         let voice_gate_rev = Arc::clone(&voice_in_gate);
         let voice_out_rev = Arc::clone(&voice_out);
         let audio_input_rev = Arc::clone(&audio_input);
@@ -2122,78 +2158,107 @@ impl CharacterSession {
                 }
                 let eff = Arc::clone(&*policy_rx.borrow_and_update());
                 if policy_changed {
-                    // Active hardware & capability revocation across EVERY component!
+                    // Immediate non-blocking in-memory & sense revocations across EVERY component.
                     pc_rev.on_policy_update(&eff);
-                    her_pc_rev.on_policy_update(&eff);
-                    sandbox_rev.on_policy_update(&eff);
-                    if let Some(ref hw) = her_world_rev {
-                        hw.on_policy_update(&eff);
-                    }
                     desktop_os_rev.on_policy_update(&eff);
                     screen_rev.on_policy_update(&eff);
                     camera_rev.on_policy_update(&eff);
+                    ambient_rev.on_policy_update(&eff);
+                    pc_audio_rev.on_policy_update(&eff);
+                    mobile_sense_rev.on_policy_update(&eff);
                     voice_gate_rev.write().sync_policy(&eff.preferences);
                     voice_out_rev.sync_policy(&eff.preferences);
-                    let live_caps = coord_rev.derive_live_capabilities(&eff.preferences, unix_now());
-                    world_rev.apply_capabilities(&live_caps);
                     addon_rev.on_policy_update(&eff);
                     mobile_rev.notify_policy_changed();
+
+                    // Offload potentially blocking process/sandbox/world teardowns off Tokio async workers.
+                    let her_pc_b = Arc::clone(&her_pc_rev);
+                    let sandbox_b = Arc::clone(&sandbox_rev);
+                    let her_world_b = her_world_rev.clone();
+                    let eff_b = Arc::clone(&eff);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        her_pc_b.on_policy_update(&eff_b);
+                        sandbox_b.on_policy_update(&eff_b);
+                        if let Some(ref hw) = her_world_b {
+                            hw.on_policy_update(&eff_b);
+                        }
+                    })
+                    .await;
                 }
 
-                // Broadcast updated immutable UiProjection to wife-ui.
-                let mut gates = BTreeMap::new();
-                for (k, v) in eff.to_sensory_gates_map() {
-                    gates.insert(k, v);
+                // Offload SQLite capability derivation and UiProjection queries off Tokio async workers.
+                let coord_b = Arc::clone(&coord_rev);
+                let world_b = Arc::clone(&world_rev);
+                let addon_b = Arc::clone(&addon_rev);
+                let voice_out_b = Arc::clone(&voice_out_rev);
+                let audio_input_b = Arc::clone(&audio_input_rev);
+                let eff_b = Arc::clone(&eff);
+                let char_id_b = char_id_rev.clone();
+                let char_name_b = char_name_rev.clone();
+                let avatar_id_b = avatar_id_rev.clone();
+                let proj_res = tokio::task::spawn_blocking(move || {
+                    let now_rev = unix_now();
+                    if policy_changed {
+                        let live_caps =
+                            coord_b.derive_live_capabilities(&eff_b.preferences, now_rev);
+                        world_b.apply_capabilities(&live_caps);
+                    }
+                    let mut gates = BTreeMap::new();
+                    for (k, v) in eff_b.to_sensory_gates_map() {
+                        gates.insert(k, v);
+                    }
+                    let mut cap_health = BTreeMap::new();
+                    for (k, v) in world_b.health_snapshot() {
+                        cap_health.insert(k, to_bus_health(&v));
+                    }
+                    let active_rev = coord_b.active_mind();
+                    let (hide_desktop_captions, hide_desktop_transcripts) =
+                        addon_b.desktop_presentation_flags();
+                    let pending_review_preferences = active_rev
+                        .db
+                        .active_preferences()
+                        .iter()
+                        .filter(|row| row.settings_state == SettingsState::Review)
+                        .count();
+                    Arc::new(UiProjection {
+                        revision: eff_b.version,
+                        host: CoreHostSnapshot {
+                            session_epoch,
+                            policy_version: eff_b.version,
+                            her_lang: her_lang_rev,
+                            ui_lang: eff_b.hardware.ui_language,
+                            awake: true,
+                            sensory_gates: gates,
+                        },
+                        character_id: char_id_b,
+                        character_name: char_name_b,
+                        avatar_id: avatar_id_b,
+                        expression: ExpressionSnapshot::from_mind(Some(&active_rev)).mood,
+                        tts_ready: voice_out_b.tts.is_some(),
+                        llm_ready: true,
+                        listening: eff_b.preferences.mic_enabled,
+                        speaking: voice_out_b.is_speaking(),
+                        enrolling: audio_input_b.enrollment().has_pending(),
+                        hide_desktop_captions,
+                        hide_desktop_transcripts,
+                        active_turn_id: coord_b.active_turn_id(),
+                        vram_mode: if coord_b.context_tier()
+                            == wife_mind::context_epoch::ContextTier::Game32K
+                        {
+                            "game".into()
+                        } else {
+                            "daily".into()
+                        },
+                        recent_memories_count: active_rev.db.list_active_memories(now_rev, 100).len(),
+                        open_threads_count: active_rev.threads.open_threads_at(32, None).len(),
+                        pending_review_preferences,
+                        capabilities_health: cap_health,
+                    })
+                })
+                .await;
+                if let Ok(proj) = proj_res {
+                    let _ = proj_tx.send(proj);
                 }
-                let mut cap_health = BTreeMap::new();
-                for (k, v) in world_rev.health_snapshot() {
-                    cap_health.insert(k, to_bus_health(&v));
-                }
-                let active_rev = coord_rev.active_mind();
-                let now_rev = unix_now();
-                let (hide_desktop_captions, hide_desktop_transcripts) =
-                    addon_rev.desktop_presentation_flags();
-                let pending_review_preferences = active_rev
-                    .db
-                    .active_preferences()
-                    .iter()
-                    .filter(|row| row.settings_state == SettingsState::Review)
-                    .count();
-                let proj = Arc::new(UiProjection {
-                    revision: eff.version,
-                    host: CoreHostSnapshot {
-                        session_epoch,
-                        policy_version: eff.version,
-                        her_lang: her_lang_rev,
-                        ui_lang: eff.hardware.ui_language,
-                        awake: true,
-                        sensory_gates: gates,
-                    },
-                    character_id: char_id_rev.clone(),
-                    character_name: char_name_rev.clone(),
-                    avatar_id: avatar_id_rev.clone(),
-                    expression: ExpressionSnapshot::from_mind(Some(&active_rev)).mood,
-                    tts_ready: voice_out_rev.tts.is_some(),
-                    llm_ready: true,
-                    listening: eff.preferences.mic_enabled,
-                    speaking: voice_out_rev.is_speaking(),
-                    enrolling: audio_input_rev.enrollment().has_pending(),
-                    hide_desktop_captions,
-                    hide_desktop_transcripts,
-                    active_turn_id: coord_rev.active_turn_id(),
-                    vram_mode: if coord_rev.context_tier()
-                        == wife_mind::context_epoch::ContextTier::Game32K
-                    {
-                        "game".into()
-                    } else {
-                        "daily".into()
-                    },
-                    recent_memories_count: active_rev.db.list_active_memories(now_rev, 100).len(),
-                    open_threads_count: active_rev.threads.open_threads_at(32, None).len(),
-                    pending_review_preferences,
-                    capabilities_health: cap_health,
-                });
-                let _ = proj_tx.send(proj);
             }
         });
 
@@ -2218,6 +2283,7 @@ impl CharacterSession {
             audio_input,
             mic_voice,
             pc_audio,
+            ambient_sense,
             screen_sense,
             camera_sense,
             desktop_os,
@@ -2233,6 +2299,7 @@ impl CharacterSession {
             pref_settings_notify,
             pref_settings_task: Mutex::new(Some(pref_settings_task)),
             policy_revocation_task: Mutex::new(Some(policy_revocation_task)),
+            mobile_expiry_task: Mutex::new(Some(mobile_expiry_task)),
             addon: Arc::clone(&host.addon),
             mobile_relay_sink: Arc::clone(&host.mobile_relay_sink),
             output_bus: host.output_bus.clone(),
@@ -2320,6 +2387,9 @@ impl CharacterSession {
             h.abort();
         }
         if let Some(h) = self.policy_revocation_task.lock().take() {
+            h.abort();
+        }
+        if let Some(h) = self.mobile_expiry_task.lock().take() {
             h.abort();
         }
         let _ = self.coordinator.interrupt_active_turn(None);
@@ -2893,6 +2963,9 @@ impl WifeRuntime {
         }
 
         self.sync_mobile_enabled(wife_cfg.get_bool("mobile_enabled", false));
+        session
+            .her_sandbox
+            .set_memory_mb(configured_sandbox_memory_mb(&wife_cfg));
 
         session.coordinator.set_heights_cm(
             wife_cfg.user_height_cm(),
@@ -2916,6 +2989,10 @@ impl WifeRuntime {
                 .map_err(|e| anyhow::anyhow!("brain switch failed for character {char_id}: {e}"))?;
         }
         let next_epoch = self.session_epoch_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        // Detach inbound RPC sinks BEFORE stopping the old session so no late addon/mobile
+        // request can hit a stopped CharacterSession during switch.
+        self.host.addon.set_inbound_sink(None);
+        self.host.mobile_direct_sink.clear_session();
         // Stop old session cleanly ONLY after preflight validation succeeded so failed switches
         // never leave the active character dead.
         {
@@ -2998,9 +3075,9 @@ impl WifeRuntime {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.session.read().stop();
-        self.host.mobile_direct_sink.clear_session();
         self.host.addon.set_inbound_sink(None);
+        self.host.mobile_direct_sink.clear_session();
+        self.session.read().stop();
         if let Some(mut svc) = self.host.mobile_service.lock().take() {
             svc.stop();
         }

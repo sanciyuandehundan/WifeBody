@@ -12,6 +12,7 @@ use anyhow::{anyhow, bail, Result};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +24,8 @@ use wife_mind::policy::PolicyAuthority;
 use wife_mobile::relay::{RelayBoxFuture, RelayLeaseRequest};
 use wife_mobile::{
     CameraFrameInput, HostStateSnapshot, MobileBridgeConfig, MobileBridgeHandle,
-    MobileBridgeService, MobileHostSink, RelayAudioSource, RelayCaptureFactory, SttResult,
-    UserMessageInput, UserMessageReply,
+    MobileBridgeService, MobileHostSink, PlaybackResult, RelayAudioSource, RelayCaptureFactory,
+    SttResult, UserMessageInput, UserMessageReply,
 };
 
 const RELAY_SAMPLE_RATE: u32 = 48_000;
@@ -32,6 +33,7 @@ const RELAY_CHANNELS: u16 = 2;
 const RELAY_SILENCE_HEARTBEAT_MS: u64 = 15;
 const SHUTDOWN_WAIT_TIMEOUT_SECS: u64 = 2;
 const MOBILE_CHANNEL_NAME: &str = "wife-mobile";
+const SLEEP_STREAM_ID_BIT: u64 = 1u64 << 62;
 
 fn service_unix_now() -> f64 {
     SystemTime::now()
@@ -179,6 +181,7 @@ pub struct DirectMobileHostSink {
     relay_policy: RwLock<MobileRelayPolicy>,
     bridge_handle: RwLock<Option<MobileBridgeHandle>>,
     last_meta: RwLock<HostSnapshotMeta>,
+    connected_peers: RwLock<HashSet<u64>>,
 }
 
 impl Default for DirectMobileHostSink {
@@ -196,6 +199,7 @@ impl DirectMobileHostSink {
             relay_policy: RwLock::new(MobileRelayPolicy::default()),
             bridge_handle: RwLock::new(None),
             last_meta: RwLock::new(HostSnapshotMeta::default()),
+            connected_peers: RwLock::new(HashSet::new()),
         }
     }
 
@@ -209,6 +213,12 @@ impl DirectMobileHostSink {
         mobile_sense: Option<Arc<MobileSense>>,
         policy: Option<Arc<PolicyAuthority>>,
     ) {
+        let has_peers = !self.connected_peers.read().is_empty();
+        if let Some(ref sense) = mobile_sense {
+            if has_peers {
+                sense.set_peer_connected(true);
+            }
+        }
         *self.inbound.write() = inbound;
         *self.mobile_sense.write() = mobile_sense;
         *self.policy.write() = policy;
@@ -290,14 +300,48 @@ impl DirectMobileHostSink {
         self.push_host_state(meta)
     }
 
+    /// Mark a paired mobile peer connected and activate `sense.mobile` health.
+    pub fn on_peer_connected(&self, session_hex: &str) {
+        let peer_id = peer_id_from_session_hex(session_hex);
+        self.connected_peers.write().insert(peer_id);
+        if let Some(ref sense) = *self.mobile_sense.read() {
+            sense.set_peer_connected(true);
+        }
+    }
+
     /// Cleanly clear mobile slots and mobile camera frames on peer disconnect (preserving desktop frames).
     pub fn on_peer_disconnected(&self, session_hex: &str) {
         let peer_id = peer_id_from_session_hex(session_hex);
+        let remaining = {
+            let mut peers = self.connected_peers.write();
+            peers.remove(&peer_id);
+            !peers.is_empty()
+        };
         if let Some(ref sense) = *self.mobile_sense.read() {
-            sense.on_peer_disconnected(peer_id);
+            if remaining {
+                sense.clear_peer_frames(peer_id);
+            } else {
+                sense.on_peer_disconnected(peer_id);
+            }
         }
         if let Some(ref sink) = *self.inbound.read() {
             sink.on_mobile_peer_disconnected(peer_id);
+        }
+    }
+
+    /// Forward mobile playback completion/cancellation receipts to `InboundSenseSink::on_audio_result`.
+    pub fn on_playback_result(&self, result: PlaybackResult) {
+        if result.stream_id == 0 || result.stream_id >= SLEEP_STREAM_ID_BIT {
+            return;
+        }
+        if let Some(ref sink) = *self.inbound.read() {
+            let body = json!({
+                "turn_id": result.stream_id as i64,
+                "played": result.whole,
+                "samples": result.sample,
+                "final": result.is_final,
+            });
+            let _ = sink.on_audio_result(MOBILE_CHANNEL_NAME, &body);
         }
     }
 
@@ -331,7 +375,7 @@ impl MobileHostSink for DirectMobileHostSink {
                 "input_type": input.input_type,
                 "text": input.text,
                 "present": input.present,
-                "wants_voice": input.wants_voice,
+                "voice": input.wants_voice,
                 "verified_mobile": true,
             });
             if let Some(ts) = input.timestamp_ms {
@@ -520,7 +564,7 @@ impl MobileHostSink for DirectMobileHostSink {
             if let Some(ref sink) = *self.inbound.read() {
                 sink.sync_mobile_sleep(&session_hex, on);
             }
-            Ok(json!({ "ok": true, "sleep_active": on }))
+            Ok(json!({ "ok": true, "active": on }))
         })
     }
 
@@ -552,6 +596,18 @@ impl MobileHostSink for DirectMobileHostSink {
                 .map_err(|e| anyhow!("mobile tts task panicked: {e}"))?
                 .map_err(|(code, msg)| anyhow!("mobile tts failed ({code}): {msg}"))
         })
+    }
+
+    fn on_peer_connected(&self, session_hex: &str) {
+        DirectMobileHostSink::on_peer_connected(self, session_hex);
+    }
+
+    fn on_peer_disconnected(&self, session_hex: &str) {
+        DirectMobileHostSink::on_peer_disconnected(self, session_hex);
+    }
+
+    fn on_playback_result(&self, result: PlaybackResult) {
+        DirectMobileHostSink::on_playback_result(self, result);
     }
 }
 
