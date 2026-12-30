@@ -43,9 +43,7 @@ use wife_services::mind_loop::characters::{
 use wife_services::models::catalog::BrainShelfItem;
 use wife_services::models::speaker_campplus::VoiceprintCondition;
 use wife_services::models::NativeAsrPaths;
-use wife_services::outputs::addons::process_mgr::{
-    desktop_addons, AddonManifest, AddonProcessManager,
-};
+use wife_services::outputs::addons::process_mgr::{desktop_addons, AddonManifest};
 use wife_services::outputs::tools::her_pc::{HerPcActionRecord, HerPcStatus};
 
 /// Target number of natural utterances for automatic voiceprint enrollment during cold start.
@@ -654,7 +652,6 @@ pub struct WifeUiState {
     pub focus_inspector: bool,
     pub voice_work: crate::voice::VoiceWork,
     pub(crate) mobile: crate::mobile_panel::MobilePanel,
-    pub addon_processes: AddonProcessManager,
     pub devices: DeviceSettings,
     pub hotkeys_version: u64,
     pub her_pc_preview: HerPcPreviewState,
@@ -844,7 +841,6 @@ impl WifeUiState {
             focus_inspector: false,
             voice_work: Default::default(),
             mobile: Default::default(),
-            addon_processes: Default::default(),
             devices: DeviceSettings::default(),
             hotkeys_version: 0,
             her_pc_preview: HerPcPreviewState {
@@ -1634,7 +1630,6 @@ impl WifeUiState {
             .into_iter()
             .filter(|a| a.addon_id != "wife-mobile")
             .collect();
-        self.addon_processes.set_wife_root(self.project_root.clone());
     }
 
     /// Emits audio device, volume, hotkey, and autostart updates into `LifecycleActor`

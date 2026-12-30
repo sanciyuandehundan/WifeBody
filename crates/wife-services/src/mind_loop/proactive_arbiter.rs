@@ -30,7 +30,6 @@ use crate::senses::world_state::{Activation, LiveWorld};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WakeSource {
     FirstMeet,
-    AsyncErrand,
     DueThread,
     Subconscious,
     ExternalAttention,

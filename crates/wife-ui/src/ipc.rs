@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use wife_core::autostart::Win32RunRegistry;
 use wife_i18n::{his, Lang, UiKey};
-use wife_services::outputs::addons::process_mgr::LaunchKind;
 
 /// Native window side effects requested by handling a WebView IPC command.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -1104,12 +1103,10 @@ pub fn handle_ui_command(
                 }
                 let mut policy_dirty = false;
                 if let Some(v) = reply_subtitles {
-                    st.policy.reply_subtitles = v;
                     patch.insert("reply_subtitles".into(), json!(v));
                     policy_dirty = true;
                 }
                 if let Some(v) = voice_subtitles {
-                    st.policy.voice_subtitles = v;
                     patch.insert("voice_subtitles".into(), json!(v));
                     policy_dirty = true;
                 }
@@ -1293,11 +1290,9 @@ pub fn handle_ui_command(
                 }
                 let mut policy_patch = serde_json::Map::new();
                 if let Some(v) = voice_confirm {
-                    st.policy.voice_confirm_before_send = v;
                     policy_patch.insert("voice_confirm_before_send".into(), json!(v));
                 }
                 if let Some(v) = backchannels {
-                    st.policy.backchannels_enabled = v;
                     policy_patch.insert("backchannels_enabled".into(), json!(v));
                 }
                 if device_dirty {
@@ -1428,74 +1423,23 @@ pub fn handle_ui_command(
             }
             UiCommand::SetSenseToggle { key, value } => {
                 let canonical = match key.as_str() {
-                    "sees_screen" => {
-                        st.policy.sees_screen = value;
-                        Some("sees_screen")
-                    }
-                    "screen_text_enabled" => {
-                        st.policy.screen_text_enabled = value;
-                        Some("screen_text_enabled")
-                    }
-                    "microphone_enabled" => {
-                        st.policy.mic_enabled = value;
-                        Some("microphone_enabled")
-                    }
-                    "system_audio_enabled" => {
-                        st.policy.ambient_audio_enabled = value;
-                        Some("system_audio_enabled")
-                    }
-                    "voiceprint_check" => {
-                        st.policy.voiceprint_check = value;
-                        Some("voiceprint_check")
-                    }
-                    "camera" => {
-                        st.policy.camera_enabled = value;
-                        Some("camera")
-                    }
-                    "heart_rate" => {
-                        st.policy.heart_rate_enabled = value;
-                        Some("heart_rate")
-                    }
-                    "health_sleep" => {
-                        st.policy.health_sleep_enabled = value;
-                        Some("health_sleep")
-                    }
-                    "motion_activity" => {
-                        st.policy.motion_activity_enabled = value;
-                        Some("motion_activity")
-                    }
-                    "device_state" => {
-                        st.policy.device_state_enabled = value;
-                        Some("device_state")
-                    }
-                    "location_enabled" => {
-                        st.policy.location_enabled = value;
-                        Some("location_enabled")
-                    }
-                    "window_title_redacted" => {
-                        st.policy.window_title_redacted = value;
-                        Some("window_title_redacted")
-                    }
-                    "her_life_enabled" => {
-                        st.policy.her_life_enabled = value;
-                        Some("her_life_enabled")
-                    }
-                    "her_pc_enabled" => {
-                        st.policy.her_pc_enabled = value;
-                        Some("her_pc")
-                    }
-                    "her_sandbox_install_allowed" => {
-                        st.policy.her_sandbox_install_allowed = value;
-                        Some("her_sandbox_install")
-                    }
-                    "his_pc_control_allowed" => {
-                        st.policy.his_pc_control_allowed = value;
-                        Some("his_pc_control")
-                    }
-                    "addons_acting_allowed" => {
-                        st.policy.addons_acting_allowed = value;
-                        Some("addons_acting_allowed")
-                    }
+                    "sees_screen" => Some("sees_screen"),
+                    "screen_text_enabled" => Some("screen_text_enabled"),
+                    "microphone_enabled" => Some("microphone_enabled"),
+                    "system_audio_enabled" => Some("system_audio_enabled"),
+                    "voiceprint_check" => Some("voiceprint_check"),
+                    "camera" => Some("camera"),
+                    "heart_rate" => Some("heart_rate"),
+                    "health_sleep" => Some("health_sleep"),
+                    "motion_activity" => Some("motion_activity"),
+                    "device_state" => Some("device_state"),
+                    "location_enabled" => Some("location_enabled"),
+                    "window_title_redacted" => Some("window_title_redacted"),
+                    "her_life_enabled" => Some("her_life_enabled"),
+                    "her_pc_enabled" => Some("her_pc"),
+                    "her_sandbox_install_allowed" => Some("her_sandbox_install"),
+                    "his_pc_control_allowed" => Some("his_pc_control"),
+                    "addons_acting_allowed" => Some("addons_acting_allowed"),
                     _ => None,
                 };
                 if let Some(cfg_key) = canonical {
@@ -1505,14 +1449,8 @@ pub fn handle_ui_command(
             }
             UiCommand::SetPrivacyList { kind, items } => {
                 let cfg_key = match kind.as_str() {
-                    "masked_words" => {
-                        st.policy.screen_private_names = items.clone();
-                        Some("screen_private_names")
-                    }
-                    "blocked_processes" => {
-                        st.policy.blocked_processes = items.clone();
-                        Some("blocked_processes")
-                    }
+                    "masked_words" => Some("screen_private_names"),
+                    "blocked_processes" => Some("blocked_processes"),
                     _ => None,
                 };
                 if let Some(key) = cfg_key {
@@ -1601,25 +1539,7 @@ pub fn handle_ui_command(
                 if !enabled {
                     disabled.push(addon_id);
                 }
-                st.policy.disabled_addons = disabled.clone();
                 st.emit_config_key("disabled_addons", json!(disabled), true);
-                fx.sync_modal = true;
-            }
-            UiCommand::OpenAddonSettings { addon_id } => {
-                if let Some(addon) = st
-                    .devices
-                    .discovered_addons
-                    .iter()
-                    .find(|a| a.addon_id == addon_id)
-                    .cloned()
-                {
-                    if let Err(err) = st.addon_processes.start_addon(&addon, LaunchKind::Settings) {
-                        st.status_message = his()
-                            .fmt_settings_addon_open_settings_fail(&err.to_string())
-                            .into_string();
-                        fx.toast = Some(st.status_message.clone());
-                    }
-                }
                 fx.sync_modal = true;
             }
             UiCommand::ModelDownloadSlot { slot_id } => {

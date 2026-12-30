@@ -1029,63 +1029,6 @@ impl LifecycleActor {
         }
     }
 
-    fn handle_open_her_pc(&mut self) {
-        if let Some(prev) = self.her_pc_preview_cancel.take() {
-            prev.store(true, Ordering::Release);
-        }
-        let Some(ref rt) = self.runtime else {
-            return;
-        };
-        let her_pc = rt.her_pc();
-        let Some(ui_weak) = self.ui_state.clone() else {
-            return;
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.her_pc_preview_cancel = Some(Arc::clone(&cancel));
-        let _ = std::thread::Builder::new()
-            .name("wife-her-pc-preview".into())
-            .spawn(move || {
-                while !cancel.load(Ordering::Acquire) {
-                    let Some(ui) = ui_weak.upgrade() else {
-                        break;
-                    };
-                    if !ui.lock().her_pc_preview.open {
-                        break;
-                    }
-                    drop(ui);
-                    let status = her_pc.status();
-                    let frame = if status.allowed && status.running {
-                        her_pc.screenshot_base64().ok()
-                    } else {
-                        None
-                    };
-                    if cancel.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if let Some(ui) = ui_weak.upgrade() {
-                        let mut st = ui.lock();
-                        if !st.her_pc_preview.open {
-                            break;
-                        }
-                        st.her_pc_preview.update_frame(&status, frame);
-                    } else {
-                        break;
-                    }
-                    for _ in 0..17 {
-                        if cancel.load(Ordering::Acquire) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                }
-                if !cancel.load(Ordering::Acquire) {
-                    if let Some(ui) = ui_weak.upgrade() {
-                        ui.lock().her_pc_preview.polling = false;
-                    }
-                }
-            });
-    }
-
     fn handle_commit_voice_extraction(&mut self, voice_dir: &Path) {
         let Some(ui) = self.ui_state.as_ref().and_then(Weak::upgrade) else {
             return;

@@ -695,10 +695,6 @@ impl InboundSenseSink for BootstrapInboundSink {
                 "mobile",
                 body.get("session").and_then(Value::as_str).unwrap_or(""),
             );
-            let voiceprint_required = body
-                .get("voiceprint_required")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             self.mic_voice
                 .ingest_mobile_uplink_pcm(MobileUplinkPcmRequest {
                     pcm_16k: pcm_f32,
@@ -791,7 +787,7 @@ impl InboundSenseSink for BootstrapInboundSink {
                 .get("verified_mobile")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-        if is_phone && !self.policy.snapshot().preferences.mic_enabled {
+        if !self.policy.snapshot().preferences.mic_enabled {
             return Err((403, "policy_disabled: mic_enabled".into()));
         }
         let pcm_f32 = decode_wav_or_pcm16_to_f32(&bytes);
