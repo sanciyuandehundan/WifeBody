@@ -37,7 +37,7 @@ use super::speculative::InterruptedThoughtContext;
 use super::turn_prepare::PreparedTurn;
 use super::{unix_now, ContinuousMind, MindLoopState, MindPhaseGuard, TurnOutcome};
 
-/// Typed input for `build_subtitle_request_with_locale` (<= 5 params; preserves exact v58 prompt & schema).
+/// Typed input for `build_subtitle_request_with_locale` (<= 5 params; preserves exact prompt & schema).
 pub struct SubtitleRequestInput<'a> {
     pub locale_ctx: &'a LocaleContext,
     pub her_lang: Lang,
@@ -459,7 +459,7 @@ impl ContinuousMind {
     }
 
     /// General `her_lang -> his_lang` subtitle translation request via `wife-i18n` using an explicit
-    /// `LocaleContext` so `wife-render --locales-dir` and live runtime share the exact same v58 contract.
+    /// `LocaleContext` so `wife-render --locales-dir` and live runtime share the exact same contract.
     pub fn build_subtitle_request_with_locale(req: &SubtitleRequestInput<'_>) -> TurnRequest {
         let her = req.locale_ctx.for_lang(req.her_lang);
         let system = her

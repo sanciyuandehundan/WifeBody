@@ -226,11 +226,42 @@ fn read_header_prefix(path: &Path, len: usize) -> std::io::Result<(Vec<u8>, u64)
     Ok((buf, size))
 }
 
-/// Strictly validates that a manifest asset path is a non-empty pure relative path
-/// (never an absolute path, root path, or Windows drive-prefixed path) and resolves it
-/// against `base_dir` (the brain folder containing `manifest.json`).
-pub fn resolve_relative_asset(
+fn lexical_normalize(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut probe = path;
+    let mut tail = Vec::new();
+    loop {
+        if probe.exists() {
+            let mut canon = std::fs::canonicalize(probe).ok()?;
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return Some(canon);
+        }
+        let name = probe.file_name()?;
+        tail.push(name.to_os_string());
+        probe = probe.parent()?;
+    }
+}
+
+fn resolve_contained_relative(
     base_dir: &Path,
+    root_dir: &Path,
     raw: &str,
     field: &str,
 ) -> std::result::Result<PathBuf, String> {
@@ -251,12 +282,76 @@ pub fn resolve_relative_asset(
             "absolute path forbidden in {field}: {rel} (must be relative to brain folder)"
         ));
     }
-    Ok(base_dir.join(p))
+    let norm_root = lexical_normalize(root_dir)
+        .ok_or_else(|| format!("cannot normalize root dir for {field}"))?;
+    let norm_target = lexical_normalize(&base_dir.join(p))
+        .ok_or_else(|| format!("path traversal escapes root in {field}: {rel}"))?;
+    if !norm_target.starts_with(&norm_root) {
+        return Err(format!(
+            "path traversal forbidden in {field}: {rel} escapes {}",
+            root_dir.display()
+        ));
+    }
+    if let (Ok(canon_root), Some(canon_target)) = (
+        std::fs::canonicalize(root_dir),
+        canonicalize_existing_prefix(&norm_target),
+    ) {
+        if !canon_target.starts_with(&canon_root) {
+            return Err(format!(
+                "symlink or canonical escape forbidden in {field}: {rel} escapes {}",
+                canon_root.display()
+            ));
+        }
+    }
+    Ok(norm_target)
+}
+
+/// Strictly validates that a brain-local manifest asset path (`adapters`, `control_vectors_file`,
+/// `seka_file`, `memory_inception_file`, `mask_dir`) is a pure relative path contained strictly
+/// inside `base_dir` (forbids absolute paths, `..` traversal, and symlink escapes).
+pub fn resolve_relative_asset(
+    base_dir: &Path,
+    raw: &str,
+    field: &str,
+) -> std::result::Result<PathBuf, String> {
+    resolve_contained_relative(base_dir, base_dir, raw, field)
+}
+
+/// Strictly validates that a brain base/companion asset (`w4m_model.path`, `ple_file.path`) is a
+/// pure relative path either inside `base_dir` or pointing to a shared base asset strictly inside
+/// `<models_root>` (`base_dir.parent().parent()` when `base_dir` lives under `brains/<folder>/`).
+/// Rejects absolute paths, escapes above `<models_root>`, and symlink escapes fail-closed.
+pub fn resolve_shared_or_local_asset(
+    base_dir: &Path,
+    raw: &str,
+    field: &str,
+) -> std::result::Result<PathBuf, String> {
+    let rel = raw.trim();
+    let has_parent = Path::new(rel)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if !has_parent {
+        return resolve_contained_relative(base_dir, base_dir, rel, field);
+    }
+    let models_root = base_dir
+        .parent()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("brains"))
+        })
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            format!(
+                "parent traversal forbidden in {field}: {rel} (brain folder is not inside brains/)"
+            )
+        })?;
+    resolve_contained_relative(base_dir, models_root, rel, field)
 }
 
 fn validate_w4m_asset(base_dir: &Path, asset: &W4mModelAsset) -> std::result::Result<(usize, [u8; 32]), String> {
     let rel = asset.path.trim();
-    let full = resolve_relative_asset(base_dir, rel, "w4m_model.path")?;
+    let full = resolve_shared_or_local_asset(base_dir, rel, "w4m_model.path")?;
     if !rel.to_ascii_lowercase().ends_with(".w4m") {
         return Err(format!("expected .w4m extension: {rel}"));
     }
@@ -425,7 +520,7 @@ pub fn brain_layout_error(manifest: &BrainManifest, manifest_path: &Path) -> Opt
         };
         if let Some(ref ple) = manifest.ple_file {
             let rel = ple.path.trim();
-            let full = match resolve_relative_asset(base_dir, rel, "ple_file.path") {
+            let full = match resolve_shared_or_local_asset(base_dir, rel, "ple_file.path") {
                 Ok(p) => p,
                 Err(reason) => {
                     return Some(
@@ -1099,9 +1194,18 @@ mod tests {
             Some(digest.as_str())
         );
 
-        // Absolute paths & retired flat filenames are rejected fail-closed.
+        // Absolute paths, retired flat filenames, and `..` traversal are rejected fail-closed.
         assert!(resolve_active_brain(&shelf, &outside.to_string_lossy(), &project).is_err());
         assert!(resolve_active_brain(&shelf, "retired.managed.json", &project).is_err());
+        assert!(resolve_active_brain(&shelf, "../outside", &project).is_err());
+        assert!(resolve_active_brain(&shelf, "../../../../etc", &project).is_err());
+
+        // Path traversal containment checks for brain-local vs shared base assets.
+        assert!(resolve_relative_asset(&good_dir, "../other/a.w4lora", "adapter.path").is_err());
+        assert!(resolve_relative_asset(&good_dir, "../../../../escape.w4cv", "control_vectors_file.path").is_err());
+        assert!(resolve_shared_or_local_asset(&good_dir, "../../base/qwen4/ngram.gguf", "ple_file.path").is_ok());
+        assert!(resolve_shared_or_local_asset(&good_dir, "../../../outside.gguf", "ple_file.path").is_err());
+        assert!(resolve_shared_or_local_asset(&good_dir, "../../../../outside.w4m", "w4m_model.path").is_err());
         // Relative folder name resolves cleanly.
         assert_eq!(
             resolve_active_brain(&shelf, "good_brain", &project)

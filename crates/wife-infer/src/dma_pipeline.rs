@@ -1415,6 +1415,13 @@ mod gpu_tests {
             eff_ptrs_host[t.topk_slot] = offload.staged_slot_ptr(t.bank, t.staging_slot).unwrap() as u64;
         }
         let d_eff_ptrs = DeviceBuffer::from_slice(&eff_ptrs_host).unwrap();
+        // Ensure legacy-default-stream H2D copies (`DeviceBuffer::from_slice`) complete before
+        // non-blocking `stream` reads `d_x`/`d_w`/`d_eff_ptrs` under concurrent GPU test load.
+        check_rt(
+            unsafe { crate::cuda_ffi::cudaStreamSynchronize(std::ptr::null_mut()) },
+            "sync default stream before ProMoE overlap",
+        )
+        .unwrap();
 
         let io = Qwen4ProMoESubsetIo {
             x: d_x.as_ptr(),
@@ -1488,6 +1495,11 @@ mod gpu_tests {
         ];
         let d_ref_ptrs = DeviceBuffer::from_slice(&all_ref_ptrs).unwrap();
         let d_top_ids = DeviceBuffer::from_slice(&top_experts).unwrap();
+        check_rt(
+            unsafe { crate::cuda_ffi::cudaStreamSynchronize(std::ptr::null_mut()) },
+            "sync default stream before reference HuffQ3 MoE",
+        )
+        .unwrap();
         let mut d_y_ref = DeviceBuffer::<f32>::alloc(hidden).unwrap();
         let d_h_act_ref = DeviceBuffer::<f32>::alloc(top_k * inter).unwrap();
         let d_y_tmp_ref = DeviceBuffer::<f32>::alloc(top_k * hidden).unwrap();

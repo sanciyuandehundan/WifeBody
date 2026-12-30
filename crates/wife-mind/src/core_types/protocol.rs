@@ -967,7 +967,7 @@ impl Decoder {
 
     fn accept_key(&mut self, key: &str, events: &mut Vec<DecoderEvent>) -> Result<ActiveKey, ProtocolError> {
         if let Some(spec) = self.contract {
-            // Check exact v59 wire key order before publishing any corresponding streaming event.
+            // Check exact wire key order before publishing any corresponding streaming event.
             let next = match spec.beat_mode {
                 BeatMode::Double => {
                     if !self.utterance_seen {
@@ -1470,7 +1470,7 @@ impl Decoder {
                                 }
                                 events.push(DecoderEvent::Body(b));
                             } else {
-                                // v59 zero-lag pre-utterance body: emit immediately when `}` closes,
+                                // Zero-lag pre-utterance body: emit immediately when `}` closes,
                                 // BEFORE the first token of `voice` arrives.
                                 if !self.control_emitted
                                     && !self.contract.is_some_and(|s| s.beat_mode == BeatMode::Silent)
@@ -1771,7 +1771,7 @@ impl SpeechContract {
     }
 
     /// Lightweight FSM constraint for foreground speech enforcing valid JSON closure, valid string escaping,
-    /// exact v59 top-level key order (`x-key-order`), carrier-scoped enums inside `body` (`x-unordered`),
+    /// exact top-level key order (`x-key-order`), carrier-scoped enums inside `body` (`x-unordered`),
     /// and optional JA `voice_kana` (`x-no-ascii-alpha`).
     pub fn fsm_schema(self) -> Value {
         let text = json!({"type": "string", "maxLength": RUNAWAY_MAX_CHARS});
@@ -2297,7 +2297,7 @@ mod tests {
             r#"{"inner_thought":"a","body":{"whisper_tail":"yes"},"voice":"b"}"#,
             r#"{"inner_thought":"a","body":{},"voice":"b"}"#,
             r#"{"inner_thought":"a","body":{"head":"beside","head":"far_seat"},"voice":"b"}"#,
-            // Legacy v58 post-utterance body on Single beat is rejected by v59 x-key-order FSM!
+            // Legacy post-utterance body on Single beat is rejected by x-key-order FSM!
             r#"{"inner_thought":"a","voice":"b","body":{"head":"beside"}}"#,
             // Retired Route-A reply field is rejected.
             r#"{"inner_thought":"a","reply":"b"}"#,
@@ -2743,7 +2743,7 @@ mod tests {
     }
 
     #[test]
-    fn v59_streaming_decoder_emits_body_before_first_utterance_delta_on_single_and_proactive() {
+    fn streaming_decoder_emits_body_before_first_utterance_delta_on_single_and_proactive() {
         for (mode, raw) in [
             (
                 BeatMode::Single,
@@ -2760,7 +2760,7 @@ mod tests {
             let mut body_seen_before_voice = false;
             let mut body_payload = None;
             for b in raw.as_bytes() {
-                for ev in dec.feed_bytes(&[*b]).expect("valid v59 stream") {
+                for ev in dec.feed_bytes(&[*b]).expect("valid stream") {
                     match ev {
                         DecoderEvent::InnerThought(_) => order.push("thought"),
                         DecoderEvent::Body(map) => {
@@ -2789,7 +2789,7 @@ mod tests {
     }
 
     #[test]
-    fn v59_body_validates_breathy_all_12_moods_all_3_paces_whisper_tail_and_voice_kana() {
+    fn body_validates_breathy_all_12_moods_all_3_paces_whisper_tail_and_voice_kana() {
         let daily = BodyLimits::default();
         for &mood in SAFE_MOODS {
             let b = json!({"tone": "breathy", "mood": mood, "whisper_tail": true});

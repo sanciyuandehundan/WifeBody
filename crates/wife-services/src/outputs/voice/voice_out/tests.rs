@@ -1950,7 +1950,7 @@ fn tier1_cue_cache_shuffle_bag_pre_speech_mask_and_sidechain_bus() {
 }
 
 #[test]
-fn v59_voice_kana_synthesizes_kana_with_text_normalization_false_while_preserving_kanji_heard() {
+fn voice_kana_synthesizes_kana_with_text_normalization_false_while_preserving_kanji_heard() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let bus = Bus::new();
     let captured_texts = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1984,7 +1984,7 @@ fn v59_voice_kana_synthesizes_kana_with_text_normalization_false_while_preservin
     ))
     .unwrap();
     let target: Value = serde_json::from_str(
-        render_fx["v59_ja_single_kana_req"]["validate_target"]
+        render_fx["ja_single_kana_req"]["validate_target"]
             .as_str()
             .unwrap(),
     )
@@ -2025,13 +2025,13 @@ fn v59_voice_kana_synthesizes_kana_with_text_normalization_false_while_preservin
 }
 
 #[test]
-fn v59_p0_3_partition_heard_labels_monotonic_non_empty_and_pure_kana_streaming() {
+fn partition_heard_labels_monotonic_non_empty_and_pure_kana_streaming() {
     let fx: Value = serde_json::from_str(include_str!(
         "../../../../tests/fixtures/wife_render_cjk.json"
     ))
     .unwrap();
     let target: Value = serde_json::from_str(
-        fx["v59_ja_single_kana_req"]["validate_target"].as_str().unwrap(),
+        fx["ja_single_kana_req"]["validate_target"].as_str().unwrap(),
     )
     .unwrap();
     let orig = target["voice"].as_str().unwrap();
@@ -2107,7 +2107,7 @@ fn v59_p0_3_partition_heard_labels_monotonic_non_empty_and_pure_kana_streaming()
 }
 
 #[test]
-fn v59_p0_5_voice_kana_text_normalization_false_does_not_poison_beat2_or_next_turn() {
+fn voice_kana_text_normalization_false_does_not_poison_beat2_or_next_turn() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let bus = Bus::new();
     let captured = Arc::new(Mutex::new(Vec::<(String, Option<bool>)>::new()));
@@ -2139,7 +2139,7 @@ fn v59_p0_5_voice_kana_text_normalization_false_does_not_poison_beat2_or_next_tu
     ))
     .unwrap();
     let target: Value = serde_json::from_str(
-        fx["v59_ja_single_kana_req"]["validate_target"].as_str().unwrap(),
+        fx["ja_single_kana_req"]["validate_target"].as_str().unwrap(),
     )
     .unwrap();
     let kanji_voice = target["voice"].as_str().unwrap();
@@ -2201,7 +2201,7 @@ fn v59_p0_5_voice_kana_text_normalization_false_does_not_poison_beat2_or_next_tu
 }
 
 #[test]
-fn v59_p1_7_unvoiced_route_b_ja_streams_reply_deltas_and_records_heard() {
+fn unvoiced_route_b_ja_streams_reply_deltas_and_records_heard() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let bus = Bus::new();
     let replies = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -2221,7 +2221,7 @@ fn v59_p1_7_unvoiced_route_b_ja_streams_reply_deltas_and_records_heard() {
     ))
     .unwrap();
     let target: Value = serde_json::from_str(
-        fx["v59_ja_single_kana_req"]["validate_target"].as_str().unwrap(),
+        fx["ja_single_kana_req"]["validate_target"].as_str().unwrap(),
     )
     .unwrap();
     let kanji_voice = target["voice"].as_str().unwrap();
@@ -2264,7 +2264,7 @@ fn v59_p1_7_unvoiced_route_b_ja_streams_reply_deltas_and_records_heard() {
 }
 
 #[test]
-fn v59_r2_p1_1_inter_clause_whitespace_between_pure_kana_clauses_never_duplicates() {
+fn inter_clause_whitespace_between_pure_kana_clauses_never_duplicates() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let bus = Bus::new();
     let captured = Arc::new(Mutex::new(Vec::<(String, Option<bool>)>::new()));
@@ -2297,7 +2297,7 @@ fn v59_r2_p1_1_inter_clause_whitespace_between_pure_kana_clauses_never_duplicate
     ))
     .unwrap();
     let target: Value = serde_json::from_str(
-        fx["v59_ja_single_kana_req"]["validate_target"].as_str().unwrap(),
+        fx["ja_single_kana_req"]["validate_target"].as_str().unwrap(),
     )
     .unwrap();
     let pure_kana_short = fx["aux_sub_payload"]["voice_text"].as_str().unwrap();

@@ -1259,7 +1259,7 @@ pub fn ellipsis_onset_spans(text: &str, pitch_shift: f32, onset_frames: u8) -> V
 }
 
 #[cfg(test)]
-mod v59_payload_tests {
+mod vocal_payload_tests {
     use super::*;
     use serde_json::json;
 
@@ -1294,7 +1294,7 @@ mod v59_payload_tests {
     }
 
     #[test]
-    fn v59_p2_1_stationary_daily_payload_preserves_tier2_vocal_fields() {
+    fn stationary_daily_payload_preserves_tier2_vocal_fields() {
         let mut opts = TtsOptions::for_lang("ja", "general");
         opts.motion = Some(json!({
             "carrier": "daily_no_body",

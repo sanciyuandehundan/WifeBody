@@ -19,7 +19,7 @@ pub const CUE_MAX_CLIPS_PER_SCENE: usize = 20;
 pub const CUE_MANIFEST_REL_PATH: &str = "cue_pool/cue_manifest.json";
 pub const VOICE_VERSIONS_INDEX_FILE: &str = "versions_index.json";
 
-// -- Externalized v59 Tier-2 Vocal Steering Config (`resources/steering/zonos3_controls.json`) --
+// -- Externalized Tier-2 Vocal Steering Config (`resources/steering/zonos3_controls.json`) --
 
 #[derive(Debug, Clone, Deserialize)]
 struct Zonos3ControlsBundleDoc {
@@ -1642,7 +1642,7 @@ impl TtsRequestPlanner for ZonosPresetPlanner {
 }
 
 #[cfg(test)]
-mod v59_tier2_vocal_tests {
+mod tier2_vocal_tests {
     use super::*;
     use crate::engines::tts_zonos::VoiceAssetMeta;
     use serde_json::json;
@@ -1661,7 +1661,7 @@ mod v59_tier2_vocal_tests {
     }
 
     #[test]
-    fn v59_mood_blend_applies_exact_075_025_weights_from_zonos3_controls_json() {
+    fn mood_blend_applies_exact_075_025_weights_from_zonos3_controls_json() {
         let cfg = tier2_vocal_controls();
         assert_eq!(cfg.moods.len(), 12, "all 12 moods must be externalized");
         assert!((cfg.mood_blend.turn_weight - 0.75).abs() < 1e-6);
@@ -1713,7 +1713,7 @@ mod v59_tier2_vocal_tests {
     }
 
     #[test]
-    fn v59_pace_slow_fast_hesitant_and_breathy_and_whisper_tail_from_json() {
+    fn pace_slow_fast_hesitant_and_breathy_and_whisper_tail_from_json() {
         let cfg = tier2_vocal_controls();
         let meta = VoiceAssetMeta::default();
 
@@ -1807,7 +1807,7 @@ mod v59_tier2_vocal_tests {
     }
 
     #[test]
-    fn v59_p0_1_whisper_tail_ellipsis_overlap_whitespace_and_ja_whisper_guard() {
+    fn whisper_tail_ellipsis_overlap_whitespace_and_ja_whisper_guard() {
         let meta = VoiceAssetMeta::default();
 
         // (a) Ellipsis right before trailing clause + whisper_tail must produce strictly sorted, non-overlapping spans.
@@ -1893,7 +1893,7 @@ mod v59_tier2_vocal_tests {
     }
 
     #[test]
-    fn v59_p1_1_every_control_key_in_tier2_emotions_and_presets_exists_in_directions() {
+    fn every_control_key_in_tier2_emotions_and_presets_exists_in_directions() {
         let doc: Value = serde_json::from_str(include_str!(
             "../../../../../resources/steering/zonos3_controls.json"
         ))

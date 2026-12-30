@@ -157,7 +157,7 @@ fn make_test_mind(tag: &str) -> (Arc<Mind>, PathBuf) {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let db = Arc::new(Database::open(dir.join("mind.db").to_str().unwrap()).unwrap());
+    let db = Arc::new(Database::open(dir.join("wife.db").to_str().unwrap()).unwrap());
     let character = Character {
         id: format!("char_{tag}"),
         name: "Mio".into(),

@@ -1119,7 +1119,7 @@ mod tests {
                 .expect("voice in L5 beat schema");
             assert!(
                 p_t < p_b && p_b < p_s,
-                "ja Single L5 v59 body-first order mismatch:\n{l5}"
+                "ja Single L5 body-first order mismatch:\n{l5}"
             );
             assert!(
                 !default_template.contains("voice_kana"),
@@ -1475,13 +1475,13 @@ mod tests {
         let s_no_thought = check("silent", "quiet", r#"{"interpretation":"He wants quiet."}"#)?;
         assert!(!s_no_thought.valid, "silent missing inner_thought must fail");
         let s_with_voice = check("silent", "quiet", r#"{"interpretation":"He wants quiet.","inner_thought":"Let him rest.","voice":""}"#)?;
-        assert!(!s_with_voice.valid, "v59 silent beat must omit reply/voice");
+        assert!(!s_with_voice.valid, "silent beat must omit reply/voice");
         let s_valid = check("silent", "quiet", r#"{"interpretation":"He wants quiet.","inner_thought":"Let him rest."}"#)?;
-        assert!(s_valid.valid, "v59 silent beat without voice must pass: {:?}", s_valid.error);
+        assert!(s_valid.valid, "silent beat without voice must pass: {:?}", s_valid.error);
         let s_valid_motion = check("silent", "quiet", r#"{"interpretation":"He wants quiet.","inner_thought":"Lean closer quietly.","body":{"head":"leaning"}}"#)?;
-        assert!(s_valid_motion.valid, "v59 silent beat with independent motion must pass: {:?}", s_valid_motion.error);
+        assert!(s_valid_motion.valid, "silent beat with independent motion must pass: {:?}", s_valid_motion.error);
         let s_vocal_only_body = check("silent", "quiet", r#"{"interpretation":"He wants quiet.","inner_thought":"Stay quiet.","body":{"tone":"breathy"}}"#)?;
-        assert!(!s_vocal_only_body.valid, "v59 silent beat with vocal-only body must fail");
+        assert!(!s_vocal_only_body.valid, "silent beat with vocal-only body must fail");
 
         // 2. Single/Double/Continue carrying interpretation -> invalid.
         let single_interp = check("single", "hi", r#"{"interpretation":"He waved.","inner_thought":"Glad.","voice":"Hey."}"#)?;
@@ -1623,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn v59_tier2_vocal_contract_renders_and_validates_body_first_and_ja_voice_kana() -> Result<()> {
+    fn tier2_vocal_contract_renders_and_validates_body_first_and_ja_voice_kana() -> Result<()> {
         let ctx = wife_i18n::LocaleContext::default();
 
         // 1. JA Single beat: inner_thought -> body(breathy, mood, pace, whisper_tail) -> voice.
@@ -1641,7 +1641,7 @@ mod tests {
             json!(["inner_thought", "body", "voice", "voice_kana"])
         );
 
-        // 2. Legacy post-utterance body on Single beat must fail v59 validation.
+        // 2. Legacy post-utterance body on Single beat must fail contract validation.
         let legacy_order: RenderRequest = serde_json::from_value(json!({
             "her_lang": "ja",
             "his_lang": "zh",
@@ -1652,7 +1652,7 @@ mod tests {
         assert!(!render_with_ctx(&legacy_order, &ctx)?.validation.unwrap().valid);
 
         // 3. JA Route-B Single beat with body-first AND optional voice_kana.
-        let ja_single: RenderRequest = serde_json::from_value(fx_json("v59_ja_single_kana_req").clone())?;
+        let ja_single: RenderRequest = serde_json::from_value(fx_json("ja_single_kana_req").clone())?;
         let resp_ja = render_with_ctx(&ja_single, &ctx)?;
         assert!(resp_ja.validation.as_ref().unwrap().valid, "{:?}", resp_ja.validation);
         assert_eq!(
@@ -1662,7 +1662,7 @@ mod tests {
         assert_eq!(resp_ja.schema["properties"]["voice_kana"]["x-no-ascii-alpha"], json!(true));
 
         // 4. JA Route-B Double beat with voice_kana on both Beat 1 and follow_beat.
-        let ja_double: RenderRequest = serde_json::from_value(fx_json("v59_ja_double_kana_req").clone())?;
+        let ja_double: RenderRequest = serde_json::from_value(fx_json("ja_double_kana_req").clone())?;
         let resp_ja_d = render_with_ctx(&ja_double, &ctx)?;
         assert!(resp_ja_d.validation.as_ref().unwrap().valid, "{:?}", resp_ja_d.validation);
         assert_eq!(

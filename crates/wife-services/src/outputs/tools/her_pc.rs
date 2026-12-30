@@ -30,7 +30,7 @@ pub const BROWSER_EXECUTABLES: &[&str] = &[
     "chromium.exe",
 ];
 
-pub const DEFAULT_SEARCH_BASE: &str = "https://www.bing.com/search?q=";
+pub const DEFAULT_SEARCH_BASE: &str = "https://www.google.com/search?q=";
 pub const SEARCH_BASE: &str = DEFAULT_SEARCH_BASE;
 pub const VIEWPORT_WIDTH: u32 = 1280;
 pub const VIEWPORT_HEIGHT: u32 = 800;
@@ -218,7 +218,7 @@ pub fn resolve_open_url_with_search_base(raw: &str, search_base: Option<&str>) -
             }
         }
     }
-    let mut url = Url::parse(&base).or_else(|_| Url::parse("https://www.bing.com/search"))?;
+    let mut url = Url::parse(&base)?;
     url.query_pairs_mut().append_pair("q", where_s);
     Ok(url.into())
 }

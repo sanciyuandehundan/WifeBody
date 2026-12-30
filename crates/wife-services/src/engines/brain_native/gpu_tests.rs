@@ -1169,7 +1169,7 @@ fn real_shelf_e2e() {
         .expect("resolve cvec_ja");
     assert_eq!(cvec_ja.file_name().and_then(|n| n.to_str()), Some("cvec_ja.w4cv"));
 
-    // Both loading and kernel dispatch use manifest order. Supports both 3-adapter v59
+    // Both loading and kernel dispatch use manifest order. Supports both 3-adapter
     // manifests (Think + ListenHis + Subtitle) and 4-adapter manifests (+ SpeechPersona).
     use wife_infer::w4m::LoraFamily::{self, ListenHis, SpeechPersona, Subtitle, Think};
     let gates = |her: &str, his: &str, active: &[LoraFamily]| {
@@ -1590,14 +1590,14 @@ fn real_shelf_e2e() {
 }
 
 #[test]
-fn v59_p0_4_delivered_body_handles_truncated_ja_single_and_double_with_voice_kana() {
+fn delivered_body_handles_truncated_ja_single_and_double_with_voice_kana() {
     let fx: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/wife_render_cjk.json"
     ))
     .unwrap();
 
     // 1. Truncated Route-B JA Single mid-voice_kana
-    let single_raw = fx["v59_ja_single_kana_req"]["validate_target"]
+    let single_raw = fx["ja_single_kana_req"]["validate_target"]
         .as_str()
         .unwrap();
     let single_parsed: serde_json::Value = serde_json::from_str(single_raw).unwrap();
@@ -1614,7 +1614,7 @@ fn v59_p0_4_delivered_body_handles_truncated_ja_single_and_double_with_voice_kan
     assert_eq!(rolled, json!({ "voice": heard_prefix }).to_string());
 
     // 2. Truncated Route-B JA Double mid-follow_beat after Beat-1 voice_kana
-    let double_raw = fx["v59_ja_double_kana_req"]["validate_target"]
+    let double_raw = fx["ja_double_kana_req"]["validate_target"]
         .as_str()
         .unwrap();
     let double_parsed: serde_json::Value = serde_json::from_str(double_raw).unwrap();

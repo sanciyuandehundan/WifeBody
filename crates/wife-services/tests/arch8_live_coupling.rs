@@ -292,17 +292,16 @@ fn arch8_live_qwen4_memory_inception_and_cvec_v2_coupling() {
         .map(|id| id.0.clone())
         .unwrap_or_else(|| "speech_ja".to_string());
 
-    let runner = Qwen4GpuRunner::load_opened_w4m(
-        w4m,
-        ple_path.as_deref().filter(|p| p.is_file()),
-        &plan,
-        None,
-        &[],
-        4096,
-        false,
-        false,
-    )
-    .expect("load Qwen4GpuRunner");
+    let load_opts = wife_infer::qwen4_runner::Qwen4LoadOptions {
+        ple_companion_path: ple_path.as_deref().filter(|p| p.is_file()),
+        cvec_path: None,
+        lora_paths: &[],
+        max_seq_len: 4096,
+        initial_game: false,
+        with_vision: false,
+    };
+    let runner = Qwen4GpuRunner::load_opened_w4m(w4m, &plan, &load_opts)
+        .expect("load Qwen4GpuRunner");
 
     let emotions = EmotionStateLink::new(DEFAULT_TOTAL_L1_CAP);
     let mut living = LivingBrain::new(LivingBrainConfig::qwen4_35b_daily("ja"), plan, emotions);

@@ -1433,21 +1433,26 @@ pub fn handle_ui_command(
                 }
                 if let Some(mp) = manifest_path {
                     let trimmed = mp.trim();
-                    let folder = if trimmed.is_empty() {
-                        String::new()
+                    if trimmed.is_empty() {
+                        st.config.values.insert("active_brain".into(), json!(""));
                     } else {
                         let p = std::path::Path::new(trimmed);
-                        if p.file_name().and_then(|n| n.to_str()) == Some("manifest.json") {
-                            p.parent()
-                                .and_then(|parent| parent.file_name())
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(trimmed)
-                                .to_string()
+                        let invalid = p.is_absolute()
+                            || trimmed.to_ascii_lowercase().ends_with(".managed.json")
+                            || p.components().any(|c| {
+                                !matches!(c, std::path::Component::Normal(_))
+                            })
+                            || p.components().count() != 1;
+                        if invalid {
+                            st.status_message = format!(
+                                "invalid active_brain folder name (must be a single relative folder name): {trimmed}"
+                            );
                         } else {
-                            trimmed.to_string()
+                            st.config
+                                .values
+                                .insert("active_brain".into(), json!(trimmed));
                         }
-                    };
-                    st.config.values.insert("active_brain".into(), json!(folder));
+                    }
                 }
                 if let Some(vm) = vram_mode {
                     let norm = match vm.trim().to_ascii_lowercase().as_str() {

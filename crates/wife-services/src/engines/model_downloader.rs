@@ -381,15 +381,19 @@ fn expand_brain_manifest_bundle(
         )?;
     }
 
-    // 6. Mask JSON files under declared mask_dir
+    // 6. Mask JSON files under declared mask_dir (must stay strictly inside models_root)
     let mask_dir_trimmed = manifest.mask_dir.trim();
     if !mask_dir_trimmed.is_empty() {
-        if let Some(norm_dir) = normalize_models_rel_path(models_root, manifest_dir, mask_dir_trimmed) {
-            let prefix = format!("{norm_dir}/");
-            for f in &entry.files {
-                if f.rel_path.starts_with(&prefix) && seen.insert(f.rel_path.clone()) {
-                    specs.push(f.clone());
-                }
+        let norm_dir = normalize_models_rel_path(models_root, manifest_dir, mask_dir_trimmed)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "manifest mask_dir escapes models root or is absolute: {mask_dir_trimmed}"
+                )
+            })?;
+        let prefix = format!("{norm_dir}/");
+        for f in &entry.files {
+            if f.rel_path.starts_with(&prefix) && seen.insert(f.rel_path.clone()) {
+                specs.push(f.clone());
             }
         }
     }

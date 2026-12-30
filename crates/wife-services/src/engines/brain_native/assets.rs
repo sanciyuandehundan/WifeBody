@@ -102,11 +102,14 @@ impl WifeBrainKernel {
             .map_err(|e| e.to_string())?;
         if let Some(r) = living.gpu_runner.as_mut() {
             if let (Some(file), Some(m)) = (&file, &self.manifest) {
-                let paths: Vec<_> = m
-                    .adapters_for_pair(her_code, his_code)
-                    .into_iter()
-                    .map(|a| self.manifest_dir.join(a.path.trim()))
-                    .collect();
+                let mut paths = Vec::new();
+                for a in m.adapters_for_pair(her_code, his_code) {
+                    paths.push(crate::models_shelf::resolve_relative_asset(
+                        &self.manifest_dir,
+                        &a.path,
+                        "adapter.path",
+                    )?);
+                }
                 let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
                 r.switch_plan(file, &new_plan, &refs)
                     .map_err(|e| e.to_string())?;
@@ -248,7 +251,9 @@ pub(super) fn resolve_cvec_path(
         .as_ref()
         .map(|f| f.path.trim())
         .filter(|s| !s.is_empty())?;
-    let base_path = manifest_dir.join(rel);
+    let base_path =
+        crate::models_shelf::resolve_relative_asset(manifest_dir, rel, "control_vectors_file.path")
+            .ok()?;
     let her = her_lang.trim().to_ascii_lowercase();
     if !her.is_empty() {
         if let Some(parent) = base_path.parent() {
@@ -271,7 +276,9 @@ pub(super) fn resolve_mask_dir(
     let her = her_lang.trim().to_ascii_lowercase();
     let her_daily_name = format!("masks_{her}_daily");
 
-    let base_mask_dir = (!m.mask_dir.trim().is_empty()).then(|| manifest_dir.join(m.mask_dir.trim()));
+    let base_mask_dir = (!m.mask_dir.trim().is_empty()).then(|| {
+        crate::models_shelf::resolve_relative_asset(manifest_dir, &m.mask_dir, "mask_dir").ok()
+    })?;
     base_mask_dir.as_deref().map(|md| {
         let unified_daily = md.join("daily");
         if unified_daily.is_dir() {

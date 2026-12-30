@@ -151,13 +151,13 @@ pub struct PreferencePolicy {
     #[serde(default)]
     pub disabled_addons: Vec<String>,
 
-    // -- v44 six sensory gates (enabled by default so real inputs arrive normally) --
+    // -- Six sensory gates (enabled by default so real inputs arrive normally) --
     pub camera_enabled: bool,
     pub ambient_audio_enabled: bool,
     pub heart_rate_enabled: bool,
     pub rhythm_sense_enabled: bool,
 
-    // -- v44+ iOS/device life-sensing hard gates --
+    // -- iOS/device life-sensing hard gates --
     #[serde(default)]
     pub health_sleep_enabled: bool,
     #[serde(default)]
@@ -167,7 +167,7 @@ pub struct PreferencePolicy {
     #[serde(default = "default_true")]
     pub location_enabled: bool,
 
-    // -- v44 dynamic relationship stage and sexual experience overrides (None = auto-evolve) --
+    // -- Dynamic relationship stage and sexual experience overrides (None = auto-evolve) --
     #[serde(default)]
     pub relationship_stage_override: Option<u8>,
     #[serde(default)]
@@ -224,12 +224,12 @@ impl Default for PreferencePolicy {
             ambient_audio_enabled: true,
             heart_rate_enabled: true,
             rhythm_sense_enabled: true,
-            // v44+ iOS/device life-sensing gates (enabled by default)
+            // iOS/device life-sensing gates (enabled by default)
             health_sleep_enabled: true,
             motion_activity_enabled: true,
             device_state_enabled: true,
             location_enabled: true,
-            // v44 dynamic relationship stage and sexual experience overrides
+            // Dynamic relationship stage and sexual experience overrides
             relationship_stage_override: None,
             sex_experience_override: None,
             // Physical doll carrier mode

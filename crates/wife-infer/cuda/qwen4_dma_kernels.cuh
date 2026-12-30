@@ -31,7 +31,7 @@ struct alignas(64) Qwen4StepParams {
     int32_t  deltas_enabled;        // 204..208 (opt-in GDN DeltaS surprise prior; 0 disables)
     float    deltas_weight_cap;     // 208..212 (surprise_weight * surprise_cap)
     float    deltas_inv_scale;      // 212..216 (1.0f / drift_scale)
-    int32_t  cvec_v2_mode;          // 216..220 (0 = v1 linear, 1 = v2 angular+GCAD)
+    int32_t  cvec_v2_mode;          // 216..220 (0 = disabled, 1 = v2 angular+GCAD)
     int32_t  cvec_v2_num_channels;  // 220..224
     float    cvec_v2_global_max_rad;// 224..228
     float    cvec_v2_total_l1_cap;  // 228..232

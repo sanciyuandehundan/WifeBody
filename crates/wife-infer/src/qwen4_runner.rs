@@ -1586,6 +1586,18 @@ struct QsaPoolOpts {
     use_m2_snap: bool,
 }
 
+/// Typed load options for `Qwen4GpuRunner::load_opened_w4m` (<= 5 params, 0 positional bools).
+#[cfg(not(cpu_only))]
+#[derive(Clone, Copy)]
+pub struct Qwen4LoadOptions<'a> {
+    pub ple_companion_path: Option<&'a Path>,
+    pub cvec_path: Option<&'a Path>,
+    pub lora_paths: &'a [&'a Path],
+    pub max_seq_len: usize,
+    pub initial_game: bool,
+    pub with_vision: bool,
+}
+
 #[cfg(not(cpu_only))]
 pub struct Qwen4GpuRunner {
     telemetry: telemetry::TelemetryBuffer,
@@ -2150,43 +2162,30 @@ impl Qwen4GpuRunner {
         lora_paths: &[&Path],
         max_seq_len: usize,
     ) -> Result<Self> {
-        Self::load_opened_w4m(
-            W4mFile::open(w4m_path)?,
+        let opts = Qwen4LoadOptions {
             ple_companion_path,
-            union_plan,
             cvec_path,
             lora_paths,
             max_seq_len,
-            false,
-            true,
-        )
+            initial_game: false,
+            with_vision: true,
+        };
+        Self::load_opened_w4m(W4mFile::open(w4m_path)?, union_plan, &opts)
     }
 
     /// Consume the same validated mapping used for the tokenizer and mask digest.
     /// Vision has independent host weights and can be decoded during GPU initialization.
-    #[allow(clippy::too_many_arguments)]
     pub fn load_opened_w4m(
         w4m: W4mFile,
-        ple_companion_path: Option<&Path>,
         union_plan: &ActiveUnionPlan,
-        cvec_path: Option<&Path>,
-        lora_paths: &[&Path],
-        max_seq_len: usize,
-        initial_game: bool,
-        with_vision: bool,
+        opts: &Qwen4LoadOptions<'_>,
     ) -> Result<Self> {
         w4m.verify_header_blake3()?;
         let mut runner = std::thread::scope(|scope| -> Result<Self> {
-            let vision = with_vision.then(|| scope.spawn(|| crate::vision::VisionCache::load(&w4m)));
-            let mut runner = Self::load_trunk(
-                &w4m,
-                ple_companion_path,
-                union_plan,
-                cvec_path,
-                lora_paths,
-                max_seq_len,
-                initial_game,
-            )?;
+            let vision = opts
+                .with_vision
+                .then(|| scope.spawn(|| crate::vision::VisionCache::load(&w4m)));
+            let mut runner = Self::load_trunk(&w4m, union_plan, opts)?;
             if let Some(vision) = vision {
                 let loaded = vision.join().map_err(|_| anyhow::anyhow!("vision loader panicked"))??;
                 if let Some((weights, cache)) = loaded {
@@ -2200,16 +2199,19 @@ impl Qwen4GpuRunner {
         Ok(runner)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn load_trunk(
         w4m: &W4mFile,
-        ple_companion_path: Option<&Path>,
         union_plan: &ActiveUnionPlan,
-        cvec_path: Option<&Path>,
-        lora_paths: &[&Path],
-        max_seq_len: usize,
-        initial_game: bool,
+        opts: &Qwen4LoadOptions<'_>,
     ) -> Result<Self> {
+        let Qwen4LoadOptions {
+            ple_companion_path,
+            cvec_path,
+            lora_paths,
+            max_seq_len,
+            initial_game,
+            ..
+        } = *opts;
         crate::cuda_ffi::init_cuda_device(0)?;
         if w4m.header.num_layers==0 || w4m.header.num_layers>w4m.header.num_total_moe_layers {bail!("invalid trunk depth");}
         let cfg = Qwen4RuntimeConfig::from_w4m(w4m, max_seq_len)?;
