@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use wife_core::config::resolve_project_path;
-use wife_infer::w4m::{W4M_FORMAT_VERSION, W4M_MAGIC};
+use wife_infer::w4m::{W4M_FORMAT_VERSION, W4M_FORMAT_VERSION_V1, W4M_MAGIC};
 #[cfg(test)]
 use wife_infer::w4m::{W4CV_MAGIC, W4LORA_MAGIC};
 use wife_mind::steering::ControlVectorEntry;
@@ -119,6 +119,12 @@ pub struct BrainManifest {
     pub control_vectors_file: Option<NativeFileAsset>,
     #[serde(default)]
     pub control_vectors: Vec<ControlVectorEntry>,
+    #[serde(default)]
+    pub seka_file: Option<NativeFileAsset>,
+    #[serde(default)]
+    pub memory_inception_file: Option<NativeFileAsset>,
+    #[serde(default)]
+    pub gdn_deltas: Option<wife_infer::arch7_seka::GdnDeltaSConfig>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -248,9 +254,9 @@ fn validate_w4m_asset(base_dir: &Path, asset: &W4mModelAsset) -> std::result::Re
         return Err("W4M header_blake3 mismatch".into());
     }
     let ver = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-    if ver != W4M_FORMAT_VERSION {
+    if ver != W4M_FORMAT_VERSION_V1 && ver != W4M_FORMAT_VERSION {
         return Err(format!(
-            "unsupported W4M format_version {ver} (expected {W4M_FORMAT_VERSION})"
+            "unsupported W4M format_version {ver} (expected {W4M_FORMAT_VERSION_V1} or {W4M_FORMAT_VERSION})"
         ));
     }
     let hidden = u32::from_le_bytes(hdr[32..36].try_into().unwrap()) as usize;
@@ -274,6 +280,49 @@ fn validate_w4cv_file(base_dir: &Path, asset: &NativeFileAsset, model: (usize, [
         }
     }
     wife_infer::qwen4_runner::check_w4cv_layout(&full, model).map_err(|e| e.to_string())
+}
+
+fn validate_seka_file(base_dir: &Path, asset: &NativeFileAsset) -> std::result::Result<(), String> {
+    let rel = asset.path.trim();
+    if rel.is_empty() {
+        return Err("empty seka_file.path".into());
+    }
+    let full = base_dir.join(rel);
+    let size = std::fs::metadata(&full)
+        .map_err(|e| format!("{}: {e}", full.display()))?
+        .len();
+    if let Some(exp) = asset.expected_bytes.filter(|&n| n > 0) {
+        if size != exp {
+            return Err(format!("seka_file size mismatch: expected {exp} got {size}"));
+        }
+    }
+    wife_infer::load_seka_binary(&full)
+        .map(|_| ())
+        .map_err(|e| format!("invalid seka_file {rel}: {e}"))
+}
+
+fn validate_memory_inception_file(
+    base_dir: &Path,
+    asset: &NativeFileAsset,
+) -> std::result::Result<(), String> {
+    let rel = asset.path.trim();
+    if rel.is_empty() {
+        return Err("empty memory_inception_file.path".into());
+    }
+    let full = base_dir.join(rel);
+    let size = std::fs::metadata(&full)
+        .map_err(|e| format!("{}: {e}", full.display()))?
+        .len();
+    if let Some(exp) = asset.expected_bytes.filter(|&n| n > 0) {
+        if size != exp {
+            return Err(format!(
+                "memory_inception_file size mismatch: expected {exp} got {size}"
+            ));
+        }
+    }
+    wife_infer::load_memory_inception_binary(&full)
+        .map(|_| ())
+        .map_err(|e| format!("invalid memory_inception_file {rel}: {e}"))
 }
 
 fn validate_w4lora_file(base_dir: &Path, rel: &str, digest: &[u8; 32]) -> std::result::Result<(), String> {
@@ -467,6 +516,21 @@ pub fn brain_layout_error(manifest: &BrainManifest, manifest_path: &Path) -> Opt
                     .into_string(),
             );
         }
+        if let Some(ref seka) = manifest.seka_file {
+            if let Err(reason) = validate_seka_file(base_dir, seka) {
+                return Some(format!("{name}: {reason}"));
+            }
+        }
+        if let Some(ref mem_inc) = manifest.memory_inception_file {
+            if let Err(reason) = validate_memory_inception_file(base_dir, mem_inc) {
+                return Some(format!("{name}: {reason}"));
+            }
+        }
+    }
+    if let Some(ref gdn) = manifest.gdn_deltas {
+        if let Err(err) = gdn.validate() {
+            return Some(format!("{name}: invalid gdn_deltas: {err}"));
+        }
     }
     if let Err(err) = manifest.validate_control_vectors() {
         return Some(
@@ -581,6 +645,16 @@ fn shelf_item(
     if let Some(ref cvf) = manifest.control_vectors_file {
         if let Some(ref s) = cvf.sha256 {
             sha_map.insert(cvf.path.clone(), s.to_ascii_lowercase());
+        }
+    }
+    if let Some(ref seka) = manifest.seka_file {
+        if let Some(ref s) = seka.sha256 {
+            sha_map.insert(seka.path.clone(), s.to_ascii_lowercase());
+        }
+    }
+    if let Some(ref mem_inc) = manifest.memory_inception_file {
+        if let Some(ref s) = mem_inc.sha256 {
+            sha_map.insert(mem_inc.path.clone(), s.to_ascii_lowercase());
         }
     }
     let stem = fname.trim_end_matches(".managed.json");
@@ -710,10 +784,14 @@ impl BrainAdapterSpec {
             }
             "listen" | "calculator" => Some(LoraFamily::ListenHis),
             "subtitle" => Some(LoraFamily::Subtitle),
-            _ if binding.starts_with("think_") => Some(LoraFamily::Think),
+            _ if binding.starts_with("think_") || binding.starts_with("thinking_") => {
+                Some(LoraFamily::Think)
+            }
             _ if binding.starts_with("speech_") => Some(LoraFamily::SpeechPersona),
-            _ if binding.starts_with("listen_his_") => Some(LoraFamily::ListenHis),
-            _ if binding.starts_with("subtitle_") => Some(LoraFamily::Subtitle),
+            _ if binding.starts_with("shared_listen") || binding.starts_with("listen") => {
+                Some(LoraFamily::ListenHis)
+            }
+            _ if binding.starts_with("subtitle") => Some(LoraFamily::Subtitle),
             _ => None, // Reject "all" or unknown bindings cleanly!
         }
     }
@@ -735,9 +813,9 @@ impl BrainManifest {
                 };
                 let lang_opt = a.language.as_deref().map(str::trim).filter(|s| !s.is_empty());
                 match fam {
-                    LoraFamily::ListenHis => {
-                        lang_opt.is_none_or(|l| l.eq_ignore_ascii_case(his_lang))
-                    }
+                    LoraFamily::ListenHis => lang_opt.is_none_or(|l| {
+                        l.eq_ignore_ascii_case("shared") || l.eq_ignore_ascii_case(his_lang)
+                    }),
                     LoraFamily::Subtitle => {
                         !same_lang && lang_opt.is_none_or(|l| l.eq_ignore_ascii_case(her_lang))
                     }
@@ -1149,6 +1227,138 @@ mod tests {
         let contract: serde_json::Value =
             serde_json::from_str(wife_core::embedded_assets::PROTOCOL_CONTRACT_JSON).unwrap();
         assert_eq!(current_layout(), contract["current_layout"].as_str().unwrap());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_v59_three_adapter_resolution_w4m_v1_and_w4cv_v2_validation() {
+        use wife_infer::arch7_seka::{
+            serialize_w4cv_v2_bytes, W4CvV2Bundle, W4CvV2Header, W4CV_V2_CONTAINER_VERSION,
+            W4CV_V2_SCHEMA_VERSION,
+        };
+        use wife_infer::w4m::LoraFamily;
+
+        let root = temp_dir("v59_w4m_v1_w4cv_v2");
+        let models_root = root.join("WifeModels");
+        let shelf = models_root.join("brains");
+        std::fs::create_dir_all(&shelf).unwrap();
+        for dir in ["base", "ours", "cvecs", "masks"] {
+            std::fs::create_dir_all(models_root.join(dir)).unwrap();
+        }
+
+        // Write a .w4m v1 header and verify validate_w4m_asset accepts v1 alongside v2.
+        let w4m_path = models_root.join("base/qwen4-v1.w4m");
+        let mut w4m_bytes = vec![0u8; 512];
+        w4m_bytes[0..4].copy_from_slice(&W4M_MAGIC);
+        w4m_bytes[4..8].copy_from_slice(&W4M_FORMAT_VERSION_V1.to_le_bytes());
+        w4m_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        w4m_bytes[32..36].copy_from_slice(&1u32.to_le_bytes());
+        w4m_bytes[416..424].copy_from_slice(&512u64.to_le_bytes());
+        w4m_bytes[424..456].fill(0xaa);
+        std::fs::write(&w4m_path, &w4m_bytes).unwrap();
+
+        // Write a valid .w4cv v2 bundle (format_version=3) and verify validate_w4cv_file accepts it.
+        let cvec_v2_path = models_root.join("cvecs/cvec_v2.w4cv");
+        let mut axis_configs = BTreeMap::new();
+        axis_configs.insert(
+            "happy".to_string(),
+            wife_infer::default_axis_gcad_config("happy", wife_infer::DEFAULT_GCAD_MAX_ANGLE_RAD),
+        );
+        let bundle = W4CvV2Bundle {
+            header: W4CvV2Header {
+                magic: W4CV_MAGIC,
+                format_version: W4CV_V2_CONTAINER_VERSION,
+                arch_id: 1,
+                flags: 0,
+                layer_start: 12,
+                layer_end_inclusive: 12,
+                num_layers: 1,
+                num_channels: 1,
+                hidden_size: 1,
+                dtype: 1,
+                _pad0: 0,
+                default_total_l1_cap: 7.5,
+                base_model_blake3: [0xaa; 32],
+                names_offset: 0,
+                names_bytes: 0,
+                data_offset: 0,
+                data_bytes: 0,
+                total_file_bytes: 0,
+                cvec_schema_version: W4CV_V2_SCHEMA_VERSION,
+                steering_mode: wife_infer::STEERING_MODE_ANGULAR_GCAD,
+                meta_bytes: 0,
+                max_angle_rad: wife_infer::DEFAULT_GCAD_MAX_ANGLE_RAD,
+            },
+            axis_names: vec!["happy".to_string()],
+            vectors: vec![1.0f32],
+            axis_configs,
+        };
+        let cvec_v2_bytes = serialize_w4cv_v2_bytes(&bundle).unwrap();
+        std::fs::write(&cvec_v2_path, &cvec_v2_bytes).unwrap();
+
+        for fname in ["thinking_ja.w4lora", "shared_listen.w4lora", "subtitle_ja.w4lora"] {
+            write_stub_w4lora(&models_root.join("ours").join(fname));
+        }
+
+        let m = BrainManifest {
+            model: "wife-v59".into(),
+            title: "Wife v59".into(),
+            backend: BACKEND_WIFE_INFER_NATIVE.into(),
+            architecture: ARCH_QWEN4_MOE.into(),
+            w4m_model: W4mModelAsset {
+                path: "../base/qwen4-v1.w4m".into(),
+                expected_bytes: 512,
+                header_blake3: "a".repeat(64),
+            },
+            mask_dir: "../masks".into(),
+            control_vectors_file: Some(NativeFileAsset {
+                path: "../cvecs/cvec_v2.w4cv".into(),
+                expected_bytes: Some(cvec_v2_bytes.len() as u64),
+                sha256: None,
+            }),
+            adapters: vec![
+                BrainAdapterSpec {
+                    name: "thinking_ja".into(),
+                    path: "../ours/thinking_ja.w4lora".into(),
+                    language: Some("ja".into()),
+                    task: None,
+                    family: None,
+                    input: json!("v44"),
+                },
+                BrainAdapterSpec {
+                    name: "shared_listen".into(),
+                    path: "../ours/shared_listen.w4lora".into(),
+                    language: Some("shared".into()),
+                    task: None,
+                    family: None,
+                    input: json!("v44"),
+                },
+                BrainAdapterSpec {
+                    name: "subtitle_ja_to_zh".into(),
+                    path: "../ours/subtitle_ja.w4lora".into(),
+                    language: Some("ja".into()),
+                    task: None,
+                    family: None,
+                    input: json!("v44"),
+                },
+            ],
+            resource_profile: "large_brain".into(),
+            input: current_layout().into(),
+            ..Default::default()
+        };
+
+        assert_eq!(m.adapters[0].family_resolved(), Some(LoraFamily::Think));
+        assert_eq!(m.adapters[1].family_resolved(), Some(LoraFamily::ListenHis));
+        assert_eq!(m.adapters[2].family_resolved(), Some(LoraFamily::Subtitle));
+
+        let ja_zh: Vec<&str> = m.adapters_for_pair("ja", "zh").iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(ja_zh, vec!["thinking_ja", "shared_listen", "subtitle_ja_to_zh"]);
+        let ja_ja: Vec<&str> = m.adapters_for_pair("ja", "ja").iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(ja_ja, vec!["thinking_ja", "shared_listen"]);
+
+        let manifest_path = shelf.join("wife-v59.managed.json");
+        assert_eq!(brain_layout_error(&m, &manifest_path), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

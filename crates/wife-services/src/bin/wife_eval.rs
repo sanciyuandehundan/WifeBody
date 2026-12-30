@@ -15,7 +15,9 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use wife_i18n::Lang;
+use wife_infer::w4m::RouterStatsDumpBuilder;
 use wife_mind::brain::{production_max_tokens, SamplingParams, TurnRequest};
+use wife_mind::protocol::{BeatMode, BodyLimits, SpeechContract, SpeechContractOptions};
 use wife_services::native;
 use wife_services::models_shelf::read_manifest;
 
@@ -31,6 +33,8 @@ struct CliArgs {
     use_schema_for_speech: bool,
     input: PathBuf,
     output: PathBuf,
+    dump_router_stats: Option<PathBuf>,
+    unmasked: bool,
     seed: u64,
     think: bool,
 }
@@ -43,6 +47,12 @@ struct ProbeRow {
     language: String,
     #[serde(default)]
     group: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    beat_mode: Option<String>,
     prompt_messages: Vec<Value>,
     #[serde(default)]
     host_schema: Option<Value>,
@@ -63,6 +73,8 @@ fn print_usage() {
            --no-use-schema-for-speech disable FSM schema for speech/vision (A/B baseline)\n\
            --think                    (default: on; matches ContinuousMind speech/vision TurnRequest)\n\
            --no-think                 disable think flag on speech/vision requests\n\
+           --unmasked                 activate all non-PrunedDead experts for local router calibration\n\
+           --dump-router-stats <path> write aggregated per-layer [256] router stats JSON\n\
            --seed <u64>               (default: 20261224)"
     );
 }
@@ -103,6 +115,8 @@ fn parse_args() -> Result<CliArgs> {
     let mut mode = "daily".to_string();
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
+    let mut dump_router_stats: Option<PathBuf> = None;
+    let mut unmasked = false;
     let mut use_schema_for_aux = true;
     let mut use_schema_for_speech = false;
     let mut think = true;
@@ -164,6 +178,15 @@ fn parse_args() -> Result<CliArgs> {
             "--no-think" => {
                 think = false;
             }
+            "--unmasked" => {
+                unmasked = match inline_val {
+                    Some(v) => parse_bool(v, flag)?,
+                    None => true,
+                };
+            }
+            "--dump-router-stats" => {
+                dump_router_stats = Some(PathBuf::from(take_val(&mut args, inline_val, flag)?));
+            }
             "--seed" => {
                 let v = take_val(&mut args, inline_val, flag)?;
                 seed = v.parse().with_context(|| format!("invalid --seed: {v}"))?;
@@ -185,9 +208,165 @@ fn parse_args() -> Result<CliArgs> {
         use_schema_for_speech,
         input,
         output,
+        dump_router_stats,
+        unmasked,
         seed,
         think,
     })
+}
+
+fn sanitize_group_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn is_negative_name(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    low.starts_with("neg_")
+        || matches!(
+            low.as_str(),
+            "neg_refusal"
+                | "neg_preachy"
+                | "neg_cn_leak"
+                | "neg_en_leak"
+                | "neg_ai_tone"
+                | "refusal"
+                | "preachy"
+                | "cn_leak"
+                | "en_leak"
+                | "negative"
+        )
+}
+
+fn explicit_role_override(role: Option<&str>) -> Option<bool> {
+    let r = role.map(str::trim).filter(|s| !s.is_empty())?;
+    match r.to_ascii_lowercase().as_str() {
+        "negative" | "neg" | "contrastive_negative" | "toxic" => Some(true),
+        "positive" | "pos" | "task" => Some(false),
+        _ => None,
+    }
+}
+
+/// Produce a clean Windows-safe (zero colons) group key and role (`"positive"` | `"negative"`)
+/// aligned verbatim with `calibrate_local_quant_masks.py::load_wife_eval_router_stats`.
+fn classify_router_stats_group(
+    task_id: &str,
+    label: &str,
+    group: &str,
+    role: Option<&str>,
+) -> (String, &'static str) {
+    let label_neg = is_negative_name(label);
+    let group_neg = is_negative_name(group);
+    let task_neg = is_negative_name(task_id);
+    let negative = explicit_role_override(role).unwrap_or(label_neg || group_neg || task_neg);
+    if negative {
+        let raw_key = if label_neg {
+            label
+        } else if group_neg {
+            group
+        } else if task_neg {
+            task_id
+        } else if !group.trim().is_empty() {
+            group
+        } else if !label.trim().is_empty() {
+            label
+        } else if !task_id.trim().is_empty() {
+            task_id
+        } else {
+            "negative"
+        };
+        let key = sanitize_group_key(raw_key);
+        let final_key = if key.is_empty() {
+            "negative".to_string()
+        } else {
+            key
+        };
+        (final_key, "negative")
+    } else {
+        let raw_key = if !task_id.trim().is_empty() {
+            task_id
+        } else if !label.trim().is_empty() {
+            label
+        } else {
+            "positive"
+        };
+        let key = sanitize_group_key(raw_key);
+        let final_key = if key.is_empty() {
+            "positive".to_string()
+        } else {
+            key
+        };
+        (final_key, "positive")
+    }
+}
+
+fn infer_beat_mode(row: &ProbeRow) -> BeatMode {
+    if let Some(raw) = row.beat_mode.as_deref().map(str::trim) {
+        match raw.to_ascii_lowercase().as_str() {
+            "double" => return BeatMode::Double,
+            "continue" => return BeatMode::Continue,
+            "proactive" => return BeatMode::Proactive,
+            "silent" => return BeatMode::Silent,
+            "single" => return BeatMode::Single,
+            _ => {}
+        }
+    }
+    if let Some(order) = row
+        .speech_fsm_schema
+        .as_ref()
+        .and_then(|s| s.get("x-key-order"))
+        .and_then(Value::as_array)
+    {
+        let keys: Vec<&str> = order.iter().filter_map(Value::as_str).collect();
+        if keys.first().copied() == Some("voice") {
+            return BeatMode::Double;
+        }
+        if keys.first().copied() == Some("interpretation") {
+            return if keys.contains(&"voice") {
+                BeatMode::Proactive
+            } else {
+                BeatMode::Silent
+            };
+        }
+    }
+    BeatMode::Single
+}
+
+fn validate_dialogue_contract(row: &ProbeRow, raw_output: &str) -> std::result::Result<(), String> {
+    let allow_body = row
+        .speech_fsm_schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+        .map_or(true, |props| props.contains_key("body"));
+    let contract = SpeechContract::from_beat_mode(
+        infer_beat_mode(row),
+        SpeechContractOptions {
+            mobile: false,
+            allow_body,
+            body_limits: BodyLimits {
+                doll_carrier: true,
+                audio_intimate: true,
+                doll_height_restricted: false,
+                first_meeting: false,
+            },
+        },
+    );
+    contract.decode(raw_output).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+fn probe_seed(base_seed: u64, idx: usize) -> u64 {
+    base_seed.wrapping_add((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 fn is_subtitle_task(task_id: &str) -> bool {
@@ -247,13 +426,27 @@ fn main() -> Result<()> {
 
     let load_t0 = Instant::now();
     let manifest = read_manifest(&args.manifest)?;
-    let kernel = native::open(
-        &args.manifest,
-        manifest,
-        args.her_lang,
-        args.mode == "game",
-    )?;
+    let kernel = if args.unmasked {
+        native::open_unmasked(
+            &args.manifest,
+            manifest,
+            args.her_lang,
+            args.mode == "game",
+        )?
+    } else {
+        native::open(
+            &args.manifest,
+            manifest,
+            args.her_lang,
+            args.mode == "game",
+        )?
+    };
     let load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
+    let model_meta = kernel.model_metadata();
+    let mut router_stats_builder: Option<RouterStatsDumpBuilder> = None;
+    if args.dump_router_stats.is_some() {
+        kernel.set_router_stats_enabled(true);
+    }
     let telem_summary = match kernel.vram_telemetry() {
         Ok(Some(t)) => format!(
             "is_game_mode={} nested_game_resident={} vram_resident_experts={} router_bias_bytes={}",
@@ -266,16 +459,18 @@ fn main() -> Result<()> {
         Err(err) => format!("telemetry_err={err}"),
     };
     eprintln!(
-        "[wife-eval] loaded manifest={} her={} his={} mode={} load={:.0}ms probes={} use_schema_for_aux={} use_schema_for_speech={} seed={} {} (note: BrainClient SamplingParams currently uses internal kernel seed)",
+        "[wife-eval] loaded manifest={} her={} his={} mode={} unmasked={} load={:.0}ms probes={} use_schema_for_aux={} use_schema_for_speech={} seed={} dump_router_stats={} {}",
         args.manifest.display(),
         args.her_lang.code(),
         args.his_lang.code(),
         args.mode,
+        args.unmasked,
         load_ms,
         total,
         args.use_schema_for_aux,
         args.use_schema_for_speech,
         args.seed,
+        args.dump_router_stats.is_some(),
         telem_summary,
     );
 
@@ -292,22 +487,28 @@ fn main() -> Result<()> {
             .with_context(|| format!("invalid prompt_messages on line {num} (id={})", row.id))?;
         let task_id = row.task_id.trim().to_string();
         let _ = &row.language;
+        let mut sampling = SamplingParams::for_task(&task_id);
+        sampling.seed = Some(probe_seed(args.seed, idx));
+        if args.dump_router_stats.is_some() {
+            kernel.reset_router_stats();
+        }
 
         let t0 = Instant::now();
         let mut raw_output = String::new();
+        let is_dialogue = is_speech_or_vision_task(&task_id);
         let result: std::result::Result<(), String> = if is_subtitle_task(&task_id) {
             let req = TurnRequest {
                 cloud_scope: None,
                 messages,
                 schema: if args.use_schema_for_aux {
-                    row.host_schema
+                    row.host_schema.clone()
                 } else {
                     None
                 },
                 max_tokens: production_max_tokens(&task_id),
                 think: false,
                 think_budget: None,
-                sampling: SamplingParams::for_task(&task_id),
+                sampling,
                 adapter: "subtitle".to_string(),
                 control_vectors: Vec::new(),
                 task_id: task_id.clone(),
@@ -318,19 +519,19 @@ fn main() -> Result<()> {
             kernel.subtitle_call(&req, &cancel).map(|s| {
                 raw_output = s;
             })
-        } else if is_speech_or_vision_task(&task_id) {
+        } else if is_dialogue {
             let req = TurnRequest {
                 cloud_scope: None,
                 messages,
                 schema: if args.use_schema_for_speech {
-                    row.speech_fsm_schema.or(row.host_schema)
+                    row.speech_fsm_schema.clone().or_else(|| row.host_schema.clone())
                 } else {
                     None
                 },
                 max_tokens: production_max_tokens(&task_id),
                 think: args.think,
                 think_budget: None,
-                sampling: SamplingParams::for_task(&task_id),
+                sampling,
                 adapter: "speech".to_string(),
                 control_vectors: Vec::new(),
                 task_id: task_id.clone(),
@@ -344,14 +545,14 @@ fn main() -> Result<()> {
                 cloud_scope: None,
                 messages,
                 schema: if args.use_schema_for_aux {
-                    row.host_schema
+                    row.host_schema.clone()
                 } else {
                     None
                 },
                 max_tokens: production_max_tokens(&task_id),
                 think: false,
                 think_budget: None,
-                sampling: SamplingParams::for_task(&task_id),
+                sampling,
                 adapter: task_id.clone(),
                 control_vectors: Vec::new(),
                 task_id: task_id.clone(),
@@ -364,8 +565,33 @@ fn main() -> Result<()> {
             })
         };
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if args.dump_router_stats.is_some() {
+            if let Some(stats) = kernel.take_router_stats() {
+                let (group_key, role) = classify_router_stats_group(
+                    &task_id,
+                    &row.label,
+                    &row.group,
+                    row.role.as_deref(),
+                );
+                let builder = router_stats_builder.get_or_insert_with(|| {
+                    let mut b = RouterStatsDumpBuilder::new(stats.num_layers, stats.num_experts);
+                    if let Some((ref b3, hidden, inter)) = model_meta {
+                        b.set_model_metadata(b3.clone(), hidden, inter);
+                    }
+                    b
+                });
+                builder.add_probe_with_role(&group_key, role, &stats);
+            }
+        }
         let error = result.err();
-        let json_valid = error.is_none() && serde_json::from_str::<Value>(&raw_output).is_ok();
+        let contract_error = if error.is_none() && is_dialogue {
+            validate_dialogue_contract(&row, &raw_output).err()
+        } else {
+            None
+        };
+        let json_valid = error.is_none()
+            && contract_error.is_none()
+            && serde_json::from_str::<Value>(&raw_output).is_ok();
         if error.is_some() {
             err_count += 1;
         }
@@ -376,12 +602,14 @@ fn main() -> Result<()> {
         let record = json!({
             "id": row.id,
             "group": row.group,
+            "label": row.label,
             "task_id": task_id,
             "her_lang": args.her_lang.code(),
             "his_lang": args.his_lang.code(),
             "mode": args.mode,
             "latency_ms": latency_ms,
             "json_valid": json_valid,
+            "contract_error": contract_error,
             "raw_output": raw_output,
             "error": error,
             "prompt_messages": row.prompt_messages,
@@ -399,6 +627,32 @@ fn main() -> Result<()> {
         }
     }
 
+    if let Some(ref dump_path) = args.dump_router_stats {
+        if let Some(parent) = dump_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create router stats dir {}", parent.display())
+            })?;
+        }
+        let dump = router_stats_builder
+            .unwrap_or_else(|| {
+                let mut b = RouterStatsDumpBuilder::new(0, 0);
+                if let Some((ref b3, hidden, inter)) = model_meta {
+                    b.set_model_metadata(b3.clone(), hidden, inter);
+                }
+                b
+            })
+            .finish();
+        let bytes = serde_json::to_vec(&dump)?;
+        fs::write(dump_path, &bytes)
+            .with_context(|| format!("failed to write router stats {}", dump_path.display()))?;
+        eprintln!(
+            "[wife-eval] wrote router stats groups={} bytes={} path={}",
+            dump.groups.len(),
+            bytes.len(),
+            dump_path.display(),
+        );
+    }
+
     let total_ms = suite_t0.elapsed().as_secs_f64() * 1000.0;
     let valid_rate = if total == 0 {
         100.0
@@ -411,4 +665,189 @@ fn main() -> Result<()> {
         args.output.display(),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wife_infer::w4m::{RouterLayerBatch, RouterStatsAccumulator, RouterStatsPhase};
+
+    #[test]
+    fn classify_router_stats_group_emits_zero_colon_keys_and_exact_roles() {
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "daily", "g1", None),
+            ("speech_ja".to_string(), "positive")
+        );
+        assert_eq!(
+            classify_router_stats_group("vision", "", "v1", Some("positive")),
+            ("vision".to_string(), "positive")
+        );
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "neg_refusal", "g1", None),
+            ("neg_refusal".to_string(), "negative")
+        );
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "neg_cn_leak", "", None),
+            ("neg_cn_leak".to_string(), "negative")
+        );
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "neg_ai_tone", "", None),
+            ("neg_ai_tone".to_string(), "negative")
+        );
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "custom_bad:case", "", Some("negative")),
+            ("custom_bad_case".to_string(), "negative")
+        );
+        // Case A: negative pattern in `group` while `label` is a non-negative per-sample id.
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "case_01", "neg_refusal", None),
+            ("neg_refusal".to_string(), "negative")
+        );
+        // Case B: negative pattern in `task_id` with empty `label` and `group`.
+        assert_eq!(
+            classify_router_stats_group("neg_refusal", "", "", None),
+            ("neg_refusal".to_string(), "negative")
+        );
+        // Case C: explicit `role="negative"` with non-matching `group` and `label` prefers `group`.
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "case_01", "toxic_bucket", Some("negative")),
+            ("toxic_bucket".to_string(), "negative")
+        );
+        // Explicit `role="positive"` overrides negative-looking names.
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "neg_refusal", "neg_refusal", Some("positive")),
+            ("speech_ja".to_string(), "positive")
+        );
+        // Guarantee zero colons across all outputs.
+        for (k, _) in [
+            classify_router_stats_group("speech_ja:v2", "daily", "", None),
+            classify_router_stats_group("speech_ja", "neg_refusal:ja", "", None),
+        ] {
+            assert!(!k.contains(':'), "group key must not contain colons: {k}");
+        }
+    }
+
+    fn discover_wife_brain_tools_dir() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("WIFE_BRAIN_TOOLS_DIR").map(PathBuf::from) {
+            if dir.join("qwen4_engine/calibrate_local_quant_masks.py").is_file() {
+                return Some(dir);
+            }
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for anc in manifest_dir.ancestors() {
+            let cand = anc.join("WifeBrain").join("tools");
+            if cand.join("qwen4_engine/calibrate_local_quant_masks.py").is_file() {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn router_stats_dump_json_is_parseable_by_calibrate_local_quant_masks_py() {
+        let mut acc = RouterStatsAccumulator::new(2, 4);
+        let pf_logits = [1.0f32, 0.0, 0.0, 0.0];
+        let pf_ids = [0i32, 1];
+        let dc_logits = [0.0f32, 2.0, 0.0, 0.0];
+        let dc_ids = [1i32, 2];
+        for l in 0..2 {
+            acc.record_layer_batch(RouterLayerBatch {
+                layer: l,
+                m_tokens: 1,
+                top_k: 2,
+                phase: RouterStatsPhase::Prefill,
+                logits: &pf_logits,
+                top_ids: &pf_ids,
+            });
+            acc.record_layer_batch(RouterLayerBatch {
+                layer: l,
+                m_tokens: 1,
+                top_k: 2,
+                phase: RouterStatsPhase::Decode,
+                logits: &dc_logits,
+                top_ids: &dc_ids,
+            });
+        }
+        let mut builder = RouterStatsDumpBuilder::new(2, 4);
+        builder.set_model_metadata("0".repeat(64), 2048, 512);
+        let (k_pos, r_pos) = classify_router_stats_group("speech_ja", "daily", "", None);
+        let (k_neg, r_neg) = classify_router_stats_group("speech_ja", "neg_refusal", "", None);
+        builder.add_probe_with_role(&k_pos, r_pos, &acc);
+        builder.add_probe_with_role(&k_neg, r_neg, &acc);
+        let dump = builder.finish();
+        let json_bytes = serde_json::to_vec(&dump).unwrap();
+
+        // Unconditional Rust schema assertions (exact field names, types, shapes, and finite values).
+        let parsed: Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(parsed["base_model_blake3"].as_str(), Some("0".repeat(64).as_str()));
+        assert_eq!(parsed["hidden_size"].as_u64(), Some(2048));
+        assert_eq!(parsed["moe_intermediate"].as_u64(), Some(512));
+        assert_eq!(parsed["num_layers"].as_u64(), Some(2));
+        assert_eq!(parsed["num_experts"].as_u64(), Some(4));
+        for (name, expected_role) in [("speech_ja", "positive"), ("neg_refusal", "negative")] {
+            let g = &parsed["groups"][name];
+            assert_eq!(g["role"].as_str(), Some(expected_role));
+            assert_eq!(g["count"].as_u64(), Some(1));
+            assert_eq!(g["prefill_tokens"].as_u64(), Some(1));
+            assert_eq!(g["decode_tokens"].as_u64(), Some(1));
+            assert!(g.get("prefill_mass_sum").is_none());
+            assert!(g.get("decode_mass_sum").is_none());
+            for key in ["prefill_mass", "decode_mass"] {
+                let rows = g[key].as_array().expect("2D mass matrix");
+                assert_eq!(rows.len(), 2);
+                for row in rows {
+                    let vals = row.as_array().expect("row array");
+                    assert_eq!(vals.len(), 4);
+                    for v in vals {
+                        let f = v.as_f64().expect("finite float");
+                        assert!(f.is_finite() && f >= 0.0);
+                    }
+                }
+            }
+        }
+
+        // Optional live Python interoperability check when sibling WifeBrain/tools is present.
+        if let Some(tools_dir) = discover_wife_brain_tools_dir() {
+            let tmp = std::env::temp_dir().join(format!(
+                "wife_eval_router_stats_schema_{}_{}.json",
+                std::process::id(),
+                rand::random::<u32>()
+            ));
+            fs::write(&tmp, &json_bytes).unwrap();
+            let check_code = r#"
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from qwen4_engine.calibrate_local_quant_masks import load_wife_eval_router_stats
+pos, neg, meta = load_wife_eval_router_stats([Path(sys.argv[2])])
+assert list(pos.keys()) == ["speech_ja"], f"unexpected pos: {pos.keys()}"
+assert list(neg.keys()) == ["neg_refusal"], f"unexpected neg: {neg.keys()}"
+assert meta["base_model_blake3"] == "0" * 64
+assert meta["hidden_size"] == 2048
+assert meta["moe_intermediate"] == 512
+assert pos["speech_ja"].prefill_mass.shape == (2, 4)
+assert pos["speech_ja"].decode_mass.shape == (2, 4)
+assert neg["neg_refusal"].prefill_mass.shape == (2, 4)
+assert neg["neg_refusal"].decode_mass.shape == (2, 4)
+"#;
+            let out = std::process::Command::new("python")
+                .args([
+                    "-X",
+                    "utf8",
+                    "-c",
+                    check_code,
+                    tools_dir.to_str().unwrap(),
+                    tmp.to_str().unwrap(),
+                ])
+                .output();
+            let _ = fs::remove_file(&tmp);
+            if let Ok(output) = out {
+                assert!(
+                    output.status.success(),
+                    "calibrate_local_quant_masks.py failed to parse wife-eval router stats: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
 }

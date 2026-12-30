@@ -47,7 +47,7 @@ use crate::drivers::win32_screen::Win32GdiCapturer;
 use crate::engines::brain_cloud::CloudBrainClient;
 use crate::engines::native::{self, NativeKernel};
 use crate::engines::ced_audio::CedAudioTagger;
-use crate::engines::gemma4_e4b::E4bAudioFrontend;
+use crate::engines::gemma4_e4b::{E4bAudioFrontend, DEFAULT_E4B_MANIFEST_REL};
 use crate::engines::memory_cache::EmbeddingCache;
 use crate::engines::models_shelf;
 use crate::engines::ort_speech::{
@@ -1207,33 +1207,51 @@ fn load_layer0_speech_engines(
         }
     }
 
-    let e4b_manifest = {
-        let cfg_p = wife_cfg.get_str("e4b_manifest_path").trim();
-        if !cfg_p.is_empty() {
-            PathBuf::from(cfg_p)
-        } else {
-            home.models_dir().join("e4b/manifest.json")
+    match resolve_e4b_audio_config(home, wife_cfg) {
+        None => {
+            world.set_health("engine.e4b_audio", CapabilityHealth::DisabledByUser);
         }
-    };
-    if e4b_manifest.is_file() {
-        match E4bAudioFrontend::from_manifest(&e4b_manifest, 4) {
-            Ok(fe) => {
-                bundle.e4b = Some(Arc::new(fe) as Arc<dyn AudioUnderstander>);
-                world.set_health("engine.e4b_audio", CapabilityHealth::Active);
+        Some((e4b_manifest, e4b_threads)) if e4b_manifest.is_file() => {
+            match E4bAudioFrontend::from_manifest(&e4b_manifest, e4b_threads) {
+                Ok(fe) => {
+                    bundle.e4b = Some(Arc::new(fe) as Arc<dyn AudioUnderstander>);
+                    world.set_health("engine.e4b_audio", CapabilityHealth::Active);
+                }
+                Err(e) => world.set_health(
+                    "engine.e4b_audio",
+                    CapabilityHealth::unavailable(e.to_string()),
+                ),
             }
-            Err(e) => world.set_health(
-                "engine.e4b_audio",
-                CapabilityHealth::unavailable(e.to_string()),
-            ),
         }
-    } else {
-        world.set_health(
-            "engine.e4b_audio",
-            CapabilityHealth::unavailable("gemma4_e4b manifest missing on disk"),
-        );
+        Some((e4b_manifest, _)) => {
+            world.set_health(
+                "engine.e4b_audio",
+                CapabilityHealth::unavailable(format!(
+                    "gemma4_e4b manifest missing at {}",
+                    e4b_manifest.display()
+                )),
+            );
+        }
     }
 
     bundle
+}
+
+pub(crate) fn resolve_e4b_audio_config(
+    home: &AppHome,
+    wife_cfg: &WifeConfig,
+) -> Option<(PathBuf, usize)> {
+    if !wife_cfg.get_bool("e4b_audio_frontend", true) {
+        return None;
+    }
+    let cfg_p = wife_cfg.get_str("e4b_manifest_path").trim();
+    let manifest_path = if !cfg_p.is_empty() {
+        wife_core::config::resolve_project_path(cfg_p, home.root())
+    } else {
+        home.root().join(DEFAULT_E4B_MANIFEST_REL)
+    };
+    let threads = wife_cfg.get_u64("e4b_audio_threads", 8).clamp(1, 32) as usize;
+    Some((manifest_path, threads))
 }
 
 /// Top-level portable runtime assembled via strictly linear acyclic DAG bootstrap.
@@ -1351,6 +1369,10 @@ impl WifeRuntime {
         let initial_low_vram =
             VramAutoSwitcher::initial_low_vram(vram_setting, sample_vram_and_game());
         let is_full_cloud = wife_cfg.get_str("cognition_execution_mode") == "full_cloud";
+
+        // Set his_lang BEFORE opening native WifeBrainKernel so initial masks/adapters match the user's real language.
+        let initial_ui_lang = wife_cfg.ui_language();
+        wife_i18n::global().set_his_lang(initial_ui_lang);
 
         let is_test_injected_brain = brain_override.is_some();
         let brain_sel = if let Some(injected) = brain_override {
@@ -1576,8 +1598,6 @@ impl WifeRuntime {
             Arc::new(NullAudioSink::new())
         };
 
-        let initial_ui_lang = wife_cfg.ui_language();
-        wife_i18n::global().set_his_lang(initial_ui_lang);
         let (inbound_tx, _inbound_rx) = mpsc::unbounded_channel();
         let addon_base = AddonApiServer::with_policy(
             cfg.addon_port,
@@ -2341,4 +2361,42 @@ pub fn format_character_hotwords(character: &Character) -> String {
         }
     }
     terms.join(", ")
+}
+
+#[cfg(test)]
+mod e4b_bootstrap_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_e4b_audio_config_uses_default_rel_and_honors_config_keys() {
+        let root = std::env::temp_dir().join(format!(
+            "wife_e4b_bootstrap_test_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let home = AppHome::from_root(&root);
+        let mut cfg = WifeConfig::load(&root, None);
+
+        // Default: enabled, DEFAULT_E4B_MANIFEST_REL, 8 threads.
+        let (path, threads) = resolve_e4b_audio_config(&home, &cfg).expect("enabled by default");
+        assert_eq!(path, root.join(DEFAULT_E4B_MANIFEST_REL));
+        assert_eq!(threads, 8);
+
+        // Custom threads + relative path override.
+        cfg.values.insert("e4b_audio_threads".into(), json!(12));
+        cfg.values.insert(
+            "e4b_manifest_path".into(),
+            json!("models/custom-e4b.managed.json"),
+        );
+        let (path2, threads2) = resolve_e4b_audio_config(&home, &cfg).unwrap();
+        assert_eq!(path2, root.join("models/custom-e4b.managed.json"));
+        assert_eq!(threads2, 12);
+
+        // Disabled via e4b_audio_frontend = false.
+        cfg.values.insert("e4b_audio_frontend".into(), json!(false));
+        assert!(resolve_e4b_audio_config(&home, &cfg).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

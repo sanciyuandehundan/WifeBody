@@ -491,7 +491,7 @@ impl ContinuousMind {
             task_id,
             images,
             epoch_checkpoint_id: Some(epoch_id),
-            assistant_prefill: Some(beat_mode.assistant_prefill().to_string()),
+            assistant_prefill: None,
         };
 
         let gate = caps.body_gate();

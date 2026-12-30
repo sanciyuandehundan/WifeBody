@@ -446,9 +446,9 @@ with open(r"{}", "wb") as f:
     let sub_val: Value = serde_json::from_str(&sub_out).unwrap();
     assert!(wife_infer::grammar::validate_against_schema(&sub_val, &sub_schema));
 
-    // 5b. I1 prefill4 + I2b L1 prefix pin + PASTA +0.5 live GPU verification,
-    // plus Blocker #1 (disabled -> set_qsa_pin_prefix_tokens restores +0.5, negative alpha sanitized,
-    // branch_in_use guard) and Blocker #2 (retire_owner clears stale pin while prime_system keeps it armed).
+    // 5b. I1 prefill4 (explicit opt-in) + I2b L1 prefix pin (default OFF, opt-in via API),
+    // plus runner-level regressions (negative/NaN alpha sanitized, branch_in_use guard,
+    // retire_owner clears stale pin while prime_system keeps it armed).
     let pf_prefix = wife_mind::protocol::BeatMode::Single.assistant_prefill();
     let pf_req = TurnRequest {
         messages: vec![
@@ -466,21 +466,21 @@ with open(r"{}", "wb") as f:
         pf_out.starts_with(pf_prefix),
         "prefill4 must prepend exact prefix to streamed output: {pf_out:?}"
     );
-    let auto_l1_pin = kernel
+    let default_l1_pin = kernel
         .living_brain()
         .lock()
         .gpu_runner
         .as_ref()
         .unwrap()
         .l1_prefix_pin();
-    assert!(auto_l1_pin.l1_token_end > 0, "dialogue turn must pin exact system prompt boundary");
-    assert!(
-        (auto_l1_pin.pasta_alpha - wife_infer::DEFAULT_PASTA_ALPHA).abs() < 1e-6,
-        "dialogue turn must enable PASTA +0.5"
+    assert_eq!(
+        default_l1_pin,
+        wife_infer::L1PrefixPinConfig::disabled(),
+        "dialogue turn must leave L1 prefix pinning and PASTA disabled by default"
     );
 
-    // Coexistence: explicit BrainClient::set_qsa_pin_prefix_tokens override survives stream_turn,
-    // and resetting with 0 restores automatic exact system_end_planned pinning.
+    // Explicit opt-in BrainClient::set_qsa_pin_prefix_tokens(6) survives stream_turn,
+    // and resetting with 0 truly disables pinning back to disabled().
     BrainClient::set_qsa_pin_prefix_tokens(&kernel, 6).expect("explicit override 6");
     let mut pf_override_out = String::new();
     kernel
@@ -490,30 +490,36 @@ with open(r"{}", "wb") as f:
         kernel.living_brain().lock().gpu_runner.as_ref().unwrap().l1_prefix_pin(),
         wife_infer::L1PrefixPinConfig::new(6)
     );
+    assert_eq!(
+        kernel.living_brain().lock().gpu_runner.as_ref().unwrap().l1_prefix_pin().pasta_alpha,
+        0.0
+    );
     BrainClient::set_qsa_pin_prefix_tokens(&kernel, 0).expect("clear explicit override");
-    let mut pf_auto_out = String::new();
+    let mut pf_disabled_out = String::new();
     kernel
-        .stream_turn(&pf_req, &cancel, &mut |p| pf_auto_out.push_str(p))
+        .stream_turn(&pf_req, &cancel, &mut |p| pf_disabled_out.push_str(p))
         .expect("stream_turn after clearing override failed");
     assert_eq!(
         kernel.living_brain().lock().gpu_runner.as_ref().unwrap().l1_prefix_pin(),
-        auto_l1_pin
+        wife_infer::L1PrefixPinConfig::disabled()
     );
 
-    // Blocker #1 & #2 runner-level regressions on live GPU runner.
+    // Runner-level regressions on live GPU runner.
     {
         let mut living = kernel.brain.lock();
         let runner = living.gpu_runner.as_mut().unwrap();
-        // Blocker #1a: disabled -> set_qsa_pin_prefix_tokens(964) restores PASTA +0.5.
+        // Disabled -> set_qsa_pin_prefix_tokens(964) enables pinning with default pasta_alpha (0.0).
         runner.set_l1_prefix_pin(wife_infer::L1PrefixPinConfig::disabled());
         assert_eq!(runner.l1_prefix_pin(), wife_infer::L1PrefixPinConfig::disabled());
         runner.set_qsa_pin_prefix_tokens(964);
         assert_eq!(
             runner.l1_prefix_pin(),
             wife_infer::L1PrefixPinConfig::new(964),
-            "set_qsa_pin_prefix_tokens(964) after disabled must restore pasta_alpha=0.5"
+            "set_qsa_pin_prefix_tokens(964) after disabled must set l1_token_end=964"
         );
-        // Blocker #1b: negative / NaN pasta_alpha is sanitized to 0.0.
+        // Explicit PASTA alpha opt-in works, and negative / NaN pasta_alpha is sanitized to 0.0.
+        runner.set_l1_prefix_pin(wife_infer::L1PrefixPinConfig::with_alpha(964, 0.5));
+        assert!((runner.l1_prefix_pin().pasta_alpha - 0.5).abs() < 1e-6);
         runner.set_l1_prefix_pin(wife_infer::L1PrefixPinConfig::with_alpha(964, -0.75));
         assert_eq!(runner.l1_prefix_pin().pasta_alpha, 0.0);
         assert_eq!(runner.l1_prefix_pin().effective_pasta_alpha(), 0.0);
@@ -635,6 +641,7 @@ fn codex_part1_h06_h14_m09_task_and_cache_key_fixes() {
         global_to_pool_slot: vec![vec![-1i16; 256]; 41],
         task_bitmasks: bitmasks,
         task_router_bias: std::collections::HashMap::new(),
+        router_calibration: Default::default(),
         layer_weighted_mass: vec![Vec::new(); 41],
     };
     let brain = LivingBrain::new(cfg, plan.clone(), EmotionStateLink::new(1.0));
@@ -855,22 +862,22 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
         assert!(result == cold, "changed generated text or logits in {mode} case");
     }
     {
+        let lora = kernel.lora_scales_for_task("speech", "speech_ja");
         let mut living = kernel.brain.lock();
         let ids = living.tokenizer.encode(&system);
+        let task = resolve_mask_key(&living.union_plan, "speech_ja", "ja", "zh");
         let runner = living.gpu_runner.as_mut().unwrap();
-        let lora = [1.0, 1.0, 0.0, 0.0];
         let cv = [0.0; 16];
-        let task = "think_ja_in_zh";
         let tile = runner.prefill_tile_tokens();
         let len = tile + 17;
         let history: Vec<_> = ids.iter().copied().cycle().take(len).collect();
         runner.reset_state().unwrap();
-        runner.prefill_tokens_noread(&ids, task, true, &cv, &lora).unwrap();
+        runner.prefill_tokens_noread(&ids, &task, true, &cv, &lora).unwrap();
         let origin = runner.capture_snapshot().unwrap();
-        let expected = runner.prefill_tokens(&history, task, true, &cv, &lora).unwrap();
+        let expected = runner.prefill_tokens(&history, &task, true, &cv, &lora).unwrap();
         runner.rewind_checkpoint(&origin).unwrap();
-        runner.prefill_tokens_noread(&history[..tile], task, true, &cv, &lora).unwrap();
-        let actual = runner.prefill_tokens(&history[tile..], task, true, &cv, &lora).unwrap();
+        runner.prefill_tokens_noread(&history[..tile], &task, true, &cv, &lora).unwrap();
+        let actual = runner.prefill_tokens(&history[tile..], &task, true, &cv, &lora).unwrap();
         assert!(actual.iter().map(|v| v.to_bits()).eq(expected.iter().map(|v| v.to_bits())),
             "history checkpoint changed a complete prefill tile");
     }
@@ -884,15 +891,16 @@ fn real_shelf_direct_game_start() {
     let kernel = shelf_kernel_in_tier(true).expect("explicit shelf fixture");
     assert_eq!(kernel.current_vram_mode(), VramMode::Game);
     let run = |game: bool| -> Vec<f32> {
+        let lora = kernel.lora_scales_for_task("speech", "speech_ja");
         let mut brain = kernel.brain.lock();
         let ids = brain.tokenizer.encode("17 * 38 =");
         let task = resolve_mask_key(&brain.union_plan, "speech_ja", "ja", "zh");
         let r = brain.gpu_runner.as_mut().unwrap();
         assert_eq!(r.is_game_mode(), game);
-        assert_eq!(r.uses_nested_game_masks(), game);
+        assert!(!r.uses_nested_game_masks());
         assert_eq!(r.has_mtp(), !game);
         r.reset_state().unwrap();
-        r.prefill_tokens_noread(&ids, &task, true, &[0.05; 16], &[1.,1.,0.,0.]).unwrap();
+        r.prefill_tokens_noread(&ids, &task, true, &[0.05; 16], &lora).unwrap();
         r.read_last_logits().unwrap()
     };
     let direct = run(true);
@@ -1023,6 +1031,7 @@ fn real_game_spill_replay_before_archive_commit() {
 fn real_shelf_stochastic_mtp_parity() {
     let _g = P4_GPU_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let kernel = shelf_kernel().expect("explicit shelf required");
+    let lo = kernel.lora_scales_for_task("speech", "speech_ja");
     let mut living = kernel.brain.lock();
     let fx: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/brain_native_cjk.json")).unwrap();
@@ -1032,20 +1041,19 @@ fn real_shelf_stochastic_mtp_parity() {
     ]);
     let ids = living.tokenizer.encode(&prompt);
     let stops = [living.tokenizer.special.im_end, living.tokenizer.special.ple_eos];
-    let task = "think_ja_in_zh";
-    let lo = [1.0, 1.0, 0.0, 0.0];
+    let task = resolve_mask_key(&living.union_plan, "speech_ja", "ja", "zh");
     let mut cv = [0.0; 16];
     cv[steering::emotion_dim_index("happy").unwrap()] = 0.25;
     let r = living.gpu_runner.as_mut().unwrap();
     let mut checkpoint = None;
     for dry_multiplier in [0.0, 0.8] {
         let cfg = SamplingConfig {
-            temperature: 0.7, top_k: 20, top_p: 0.9, dry_multiplier,
+            temperature: 0.65, top_k: 20, top_p: 0.88, min_p: 0.08, dry_multiplier,
             repeat_penalty: if dry_multiplier > 0.0 { 0.93 } else { 1.0 },
             ..Default::default()
         };
         r.reset_state().unwrap();
-        r.prefill_tokens_noread(&ids, task, true, &cv, &lo).unwrap();
+        r.prefill_tokens_noread(&ids, &task, true, &cv, &lo).unwrap();
         let mut history = Vec::new();
         let mut rng = SamplerRng::new(42);
         let mut current = r.sample_last_logits_gpu(&cfg, &mut rng, &[], None).unwrap();
@@ -1056,17 +1064,17 @@ fn real_shelf_stochastic_mtp_parity() {
             history.push(current);
             let mut reference = rng.clone();
             let (draft, q) = r.mtp_draft_next_token_with_sampling(
-                current, task, &cfg, &mut reference, &history,
+                current, &task, &cfg, &mut reference, &history,
             ).unwrap();
             let (committed, next, rejected) = r.mtp_verify_step_stochastic(
-                &[current, draft], &q, task, true, &cv, &lo, &cfg, &mut reference,
+                &[current, draft], &q, &task, true, &cv, &lo, &cfg, &mut reference,
                 &history[..history.len() - 1],
             ).unwrap();
             let pos = r.seq_pos;
             let logits = r.read_last_logits().unwrap();
             r.rewind_checkpoint(checkpoint.as_ref().unwrap()).unwrap();
             let before = r.sampling_stats();
-            let step = r.mtp_step_device(current, task, true, &cv, &lo, &cfg, &mut rng, &history).unwrap();
+            let step = r.mtp_step_device(current, &task, true, &cv, &lo, &cfg, &mut rng, &history).unwrap();
             assert_eq!(step.tokens[1], draft);
             assert_eq!(&step.tokens[..step.committed], committed.as_slice());
             assert_eq!(step.next, next);
@@ -1164,39 +1172,46 @@ fn real_shelf_e2e() {
         .expect("resolve cvec_ja");
     assert_eq!(cvec_ja.file_name().and_then(|n| n.to_str()), Some("cvec_ja.w4cv"));
 
-    // Both loading and kernel dispatch use manifest order. Require exactly
-    // the expected families and check every slot, including disabled ones.
+    // Both loading and kernel dispatch use manifest order. Supports both 3-adapter v59
+    // manifests (Think + ListenHis + Subtitle) and 4-adapter manifests (+ SpeechPersona).
     use wife_infer::w4m::LoraFamily::{self, ListenHis, SpeechPersona, Subtitle, Think};
-    let gates = |lang: &str, active: &[LoraFamily]| {
+    let gates = |her: &str, his: &str, active: &[LoraFamily]| {
         let manifest = kernel.manifest.as_ref().unwrap();
-        let slots: Vec<_> = manifest.adapters.iter().filter(|slot| {
-            let bound = if slot.family == Some(ListenHis) { "zh" } else { lang };
-            slot.language.as_deref() == Some(bound) && (lang != "zh" || slot.family != Some(Subtitle))
-        }).collect();
-        let loaded = manifest.adapters_for_pair(lang, "zh");
-        assert!(slots.iter().map(|s| &s.name).eq(loaded.iter().map(|s| &s.name)));
-        let families: Vec<_> = slots.iter().map(|s| s.family.expect("explicit adapter family")).collect();
-        let expected: &[LoraFamily] = if lang == "ja" {
-            &[Think, SpeechPersona, ListenHis, Subtitle]
+        let loaded = manifest.adapters_for_pair(her, his);
+        let families: Vec<_> = loaded
+            .iter()
+            .map(|s| s.family_resolved().expect("resolvable adapter family"))
+            .collect();
+        let has_persona = families.contains(&SpeechPersona);
+        let expected: Vec<LoraFamily> = if her != his {
+            if has_persona {
+                vec![Think, SpeechPersona, ListenHis, Subtitle]
+            } else {
+                vec![Think, ListenHis, Subtitle]
+            }
+        } else if has_persona {
+            vec![Think, SpeechPersona, ListenHis]
         } else {
-            &[Think, ListenHis]
+            vec![Think, ListenHis]
         };
         assert_eq!(families.len(), expected.len());
-        for family in expected { assert_eq!(families.iter().filter(|&f| f == family).count(), 1); }
+        for family in &expected {
+            assert_eq!(families.iter().filter(|&f| f == family).count(), 1);
+        }
         std::array::from_fn::<_, 4, _>(|i| {
             if families.get(i).is_some_and(|f| active.contains(f)) { 1.0f32 } else { 0.0 }
         })
     };
-    let speech = gates("ja", &[Think, SpeechPersona]);
+    let speech = gates("ja", "zh", &[Think, SpeechPersona]);
     assert_eq!(kernel.lora_scales_for_task("speech", "speech_ja"), speech);
     assert_eq!(kernel.lora_scales_for_task("speech", "vision_ja"), speech);
     for t in ["act", "profile"] {
-        assert_eq!(kernel.lora_scales_for_task("speech", t), gates("ja", &[Think]), "task={t}");
+        assert_eq!(kernel.lora_scales_for_task("speech", t), gates("ja", "zh", &[Think]), "task={t}");
     }
     for t in ["listen", "calculator"] {
-        assert_eq!(kernel.lora_scales_for_task("listen", t), gates("ja", &[ListenHis]), "task={t}");
+        assert_eq!(kernel.lora_scales_for_task("listen", t), gates("ja", "zh", &[ListenHis]), "task={t}");
     }
-    assert_eq!(kernel.lora_scales_for_task("subtitle", "subtitle"), gates("ja", &[Subtitle]));
+    assert_eq!(kernel.lora_scales_for_task("subtitle", "subtitle"), gates("ja", "zh", &[Subtitle]));
     println!("[SHELF-E2E] (a) (ja, zh) LoRA hard gates PASS");
 
     // Regression guard: M=2 post-row-0 reject rollback MUST preserve exact LoRA GDN state!
@@ -1210,20 +1225,20 @@ fn real_shelf_e2e() {
             ("user".into(), fx["ja_daily_user"].as_str().unwrap().into()),
         ]);
         let toks = lb.tokenizer.encode(&prompt);
+        let task = resolve_mask_key(&lb.union_plan, "speech_ja", "ja", "zh");
         let r = lb.gpu_runner.as_mut().unwrap();
-        let task = "think_ja_in_zh";
         let cv = [0.0f32; 16];
         let lora = speech;
         r.reset_state().unwrap();
-        r.prefill_tokens_noread(&toks, task, false, &cv, &lora).unwrap();
+        r.prefill_tokens_noread(&toks, &task, false, &cv, &lora).unwrap();
         let t0 = r.read_last_logits().unwrap().iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
         let snap = r.capture_snapshot().unwrap();
-        let config = SamplingConfig { top_k: 20, temperature: 0.7, top_p: 0.9, ..Default::default() };
+        let config = SamplingConfig { top_k: 20, temperature: 0.65, top_p: 0.88, min_p: 0.08, ..Default::default() };
         let expected = r.sample_last_logits_gpu(&config, &mut SamplerRng::new(42), &[], None).unwrap();
-        r.forward_tokens_graphed_noread(&[t0], task, false, &cv, &lora).unwrap();
+        r.forward_tokens_graphed_noread(&[t0], &task, false, &cv, &lora).unwrap();
         let m1_r0 = r.read_last_logits().unwrap();
         let t1 = m1_r0.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
-        r.forward_tokens_graphed_noread(&[t1], task, false, &cv, &lora).unwrap();
+        r.forward_tokens_graphed_noread(&[t1], &task, false, &cv, &lora).unwrap();
         let m1_r1 = r.read_last_logits().unwrap();
         let t2_m1 = m1_r1.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
 
@@ -1231,9 +1246,9 @@ fn real_shelf_e2e() {
         // No intervening logits read or default-stream fence.
         assert_eq!(r.sample_last_logits_gpu(&config, &mut SamplerRng::new(42), &[], None).unwrap(), expected);
         let bad_draft = (t1 + 7) % 1000;
-        let (acc, next, rej) = r.mtp_verify_step_gpu(&[t0, bad_draft], task, false, &cv, &lora).unwrap();
+        let (acc, next, rej) = r.mtp_verify_step_gpu(&[t0, bad_draft], &task, false, &cv, &lora).unwrap();
         assert!(rej && acc == vec![t0] && next == t1, "unexpected rollback: acc={acc:?} next={next} expect={t1} rej={rej}");
-        r.forward_tokens_graphed_noread(&[t1], task, false, &cv, &lora).unwrap();
+        r.forward_tokens_graphed_noread(&[t1], &task, false, &cv, &lora).unwrap();
         let after_rb = r.read_last_logits().unwrap();
         let t2_rb = after_rb.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
         let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
@@ -1459,20 +1474,21 @@ fn real_shelf_e2e() {
     let current_hash = |kernel: &WifeBrainKernel| {
         let brain = kernel.living_brain();
         let living = brain.lock();
-        hash_task_mask(&living.union_plan, "think_ja_in_zh")
+        let mask_key = resolve_mask_key(&living.union_plan, "speech_ja", "ja", "zh");
+        hash_task_mask(&living.union_plan, &mask_key)
     };
     let game_hash = current_hash(&kernel);
     kernel.switch_language_pair(Lang::Ja, Lang::Zh).unwrap();
     assert_eq!(current_hash(&kernel), game_hash);
     assert_eq!(kernel.current_vram_mode(), VramMode::Game);
     assert!(kernel.last_prefix_key.lock().is_none());
-    assert!(kernel.living_brain().lock().gpu_runner.as_ref().unwrap().uses_nested_game_masks());
+    assert!(!kernel.living_brain().lock().gpu_runner.as_ref().unwrap().uses_nested_game_masks());
 
     let t_to_daily = Instant::now();
     kernel.set_vram_mode(false).expect("set_vram_mode(false) failed");
     let to_daily_ms = t_to_daily.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(kernel.current_vram_mode(), VramMode::Daily);
-    assert_ne!(current_hash(&kernel), game_hash);
+    assert_eq!(current_hash(&kernel), game_hash);
     assert!(!kernel.living_brain().lock().gpu_runner.as_ref().unwrap().uses_nested_game_masks());
     println!("[SHELF-E2E] (c) Game -> Daily switch: {:.2} ms", to_daily_ms);
 
@@ -1568,8 +1584,8 @@ fn real_shelf_e2e() {
     let cvec_ja = resolve_cvec_path(&kernel.manifest_dir, kernel.manifest.as_ref(), "ja")
         .expect("resolve cvec_ja");
     assert_eq!(cvec_ja.file_name().and_then(|n| n.to_str()), Some("cvec_ja.w4cv"));
-    assert_eq!(kernel.lora_scales_for_task("speech", "speech_ja"), gates("ja", &[Think]));
-    assert_eq!(kernel.lora_scales_for_task("listen", "listen"), gates("ja", &[ListenHis]));
+    assert_eq!(kernel.lora_scales_for_task("speech", "speech_ja"), gates("ja", "ja", &[Think, SpeechPersona]));
+    assert_eq!(kernel.lora_scales_for_task("listen", "listen"), gates("ja", "ja", &[ListenHis]));
     assert_eq!(kernel.lora_scales_for_task("subtitle", "subtitle"), [0.0; 4]);
     println!("[SHELF-E2E] (f) switch_language_pair(Ja, Ja) in {:.1} ms | cvec={} | gates PASS", sw_ms, cvec_ja.file_name().unwrap().to_string_lossy());
     kernel.switch_language_pair(Lang::Ja, Lang::Zh).expect("switch_language_pair(Ja, Zh) failed");

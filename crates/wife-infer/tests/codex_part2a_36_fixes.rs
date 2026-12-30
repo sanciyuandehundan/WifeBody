@@ -980,8 +980,13 @@ fn h21_h22_m28_w4m_regressions() {
     let t_no_bias = make_mask("ja", "think_ja_in_zh", None).unwrap();
     assert!(ActiveUnionPlan::build(&[ok_t.clone(), t_no_bias], None).is_err());
 
-    let t_zh = make_mask("zh", "listen_his_zh", None).unwrap();
-    assert!(ActiveUnionPlan::build(&[ok_t, t_zh], None).is_err());
+    // Listen masks with his_lang ("zh") or "shared" are explicitly allowed alongside her_lang ("ja"),
+    // while mixed languages across non-Listen (Think) tasks remain strictly rejected.
+    let t_listen_zh = make_mask("zh", "listen_his_zh", None).unwrap();
+    assert!(ActiveUnionPlan::build(&[ok_t.clone(), t_listen_zh], None).is_ok());
+
+    let t_think_zh = make_mask("zh", "speech_zh", None).unwrap();
+    assert!(ActiveUnionPlan::build(&[ok_t, t_think_zh], None).is_err());
 
     // M28: truncated file coalesced read returns Err cleanly (no panic/underflow).
     let find_python_for_m28 = || -> Option<String> {

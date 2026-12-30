@@ -181,6 +181,12 @@ pub struct WifeBrainKernel {
     on_spill: Mutex<Option<wife_infer::vram_guard::EpisodicSpillCallback>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskLoadMode {
+    ManifestMasks,
+    UnmaskedCalibration,
+}
+
 impl WifeBrainKernel {
     /// Load native `.w4m` + optional `.w4ple` + `mask_dir` + `.w4cv` + `.w4lora` directly in-process.
     pub fn from_manifest(
@@ -188,6 +194,40 @@ impl WifeBrainKernel {
         manifest: BrainManifest,
         initial_lang: Lang,
         game_coexist_mode: bool,
+    ) -> Result<Self> {
+        Self::from_manifest_with_mask_mode(
+            manifest_path,
+            manifest,
+            initial_lang,
+            game_coexist_mode,
+            MaskLoadMode::ManifestMasks,
+        )
+    }
+
+    /// Load native `.w4m` in explicit `--unmasked` calibration mode, activating every non-`PrunedDead`
+    /// expert in the container (e.g. 256/256 on an unpruned base `.w4m`) while preserving Tier-0
+    /// `PrunedDead` hard invariants.
+    pub fn from_manifest_unmasked(
+        manifest_path: &Path,
+        manifest: BrainManifest,
+        initial_lang: Lang,
+        game_coexist_mode: bool,
+    ) -> Result<Self> {
+        Self::from_manifest_with_mask_mode(
+            manifest_path,
+            manifest,
+            initial_lang,
+            game_coexist_mode,
+            MaskLoadMode::UnmaskedCalibration,
+        )
+    }
+
+    fn from_manifest_with_mask_mode(
+        manifest_path: &Path,
+        manifest: BrainManifest,
+        initial_lang: Lang,
+        game_coexist_mode: bool,
+        mask_mode: MaskLoadMode,
     ) -> Result<Self> {
         anyhow::ensure!(
             initial_lang == Lang::Ja,
@@ -218,18 +258,32 @@ impl WifeBrainKernel {
             .collect();
         let lora_refs: Vec<&Path> = lora_owned.iter().map(PathBuf::as_path).collect();
 
-        let (mask_dir, game_mask_dir) =
-            resolve_daily_and_game_mask_dirs(&manifest_dir, Some(&manifest), lang_code);
         let w4m=W4mFile::open(&w4m_path)?;
         let weight_digest = w4m.header.header_blake3;
         let tokenizer=wife_infer::Qwen4Tokenizer::load(&w4m.config_json)?;
         // Pre-warm static vocab bytes + first-byte FSM inverted index once at load time.
         let _ = tokenizer.vocab_byte_index(w4m.header.vocab_size as usize);
-        let union_plan = load_union_plan(mask_dir.as_deref(), lang_code, his_code, Some(&w4m.header))?;
-        let game_plan = game_mask_dir
-            .as_deref()
-            .map(|gd| load_union_plan(Some(gd), lang_code, his_code, Some(&w4m.header)))
-            .transpose()?;
+        let (union_plan, game_plan) = match mask_mode {
+            MaskLoadMode::UnmaskedCalibration => (
+                wife_infer::w4m::ActiveUnionPlan::unmasked_for_w4m(&w4m, lang_code, his_code)?,
+                None,
+            ),
+            MaskLoadMode::ManifestMasks => {
+                let (mask_dir, game_mask_dir) =
+                    resolve_daily_and_game_mask_dirs(&manifest_dir, Some(&manifest), lang_code);
+                let up = load_union_plan(
+                    mask_dir.as_deref(),
+                    lang_code,
+                    his_code,
+                    Some(&w4m.header),
+                )?;
+                let gp = game_mask_dir
+                    .as_deref()
+                    .map(|gd| load_union_plan(Some(gd), lang_code, his_code, Some(&w4m.header)))
+                    .transpose()?;
+                (up, gp)
+            }
+        };
         let l1_cap = manifest
             .total_l1_cap
             .unwrap_or(steering::DEFAULT_TOTAL_L1_CAP) as f32;
@@ -260,6 +314,28 @@ impl WifeBrainKernel {
             game_coexist_mode,
             manifest.has_vision.unwrap_or(true),
         )?;
+        if !living.union_plan.router_calibration.is_empty() && !runner.has_router_calibration() {
+            runner.set_router_calibration(&living.union_plan.router_calibration)?;
+        }
+        if let Some(ref seka_asset) = manifest.seka_file {
+            let rel = seka_asset.path.trim();
+            if !rel.is_empty() {
+                let bundle = wife_infer::load_seka_binary(manifest_dir.join(rel))?;
+                runner.set_seka_bundle(Some(&bundle))?;
+            }
+        }
+        if let Some(ref mem_asset) = manifest.memory_inception_file {
+            let rel = mem_asset.path.trim();
+            if !rel.is_empty() {
+                let bank = wife_infer::load_memory_inception_binary(manifest_dir.join(rel))?;
+                runner.set_memory_inception_bank(Some(&bank))?;
+            }
+        }
+        if let Some(ref gdn_cfg) = manifest.gdn_deltas {
+            if gdn_cfg.enabled {
+                runner.set_gdn_deltas_config(Some(gdn_cfg.clone()))?;
+            }
+        }
         let vit_weights = runner.vit_weights.take();
         let vision_cache = std::mem::take(&mut runner.vision_cache);
         let has_vision=manifest.has_vision.unwrap_or(true) && vit_weights.is_some();
@@ -441,6 +517,40 @@ impl WifeBrainKernel {
         }
     }
 
+    /// Enable or disable per-layer quantized router-stats accumulation on the live GPU runner.
+    pub fn set_router_stats_enabled(&self, enabled: bool) {
+        let mut living = self.brain.lock();
+        if let Some(runner) = living.gpu_runner.as_mut() {
+            runner.set_router_stats_enabled(enabled);
+        }
+    }
+
+    /// Reset accumulated router stats (keeping recording enabled if already active).
+    pub fn reset_router_stats(&self) {
+        let mut living = self.brain.lock();
+        if let Some(runner) = living.gpu_runner.as_mut() {
+            runner.reset_router_stats();
+        }
+    }
+
+    /// Take the current accumulated router stats and leave a fresh zeroed accumulator when enabled.
+    pub fn take_router_stats(&self) -> Option<wife_infer::w4m::RouterStatsAccumulator> {
+        let mut living = self.brain.lock();
+        living
+            .gpu_runner
+            .as_mut()
+            .and_then(Qwen4GpuRunner::take_router_stats)
+    }
+
+    /// Live `.w4m` model identity `(base_model_blake3_hex, hidden_size, moe_intermediate)`.
+    pub fn model_metadata(&self) -> Option<(String, usize, usize)> {
+        let living = self.brain.lock();
+        living
+            .gpu_runner
+            .as_ref()
+            .map(Qwen4GpuRunner::model_metadata)
+    }
+
     pub fn set_episodic_spill_callback(&self, cb: wife_infer::vram_guard::EpisodicSpillCallback) {
         *self.on_spill.lock() = Some(cb);
     }
@@ -536,13 +646,14 @@ impl WifeBrainKernel {
         SamplingConfig {
             temperature: s.temperature.max(0.0),
             top_p: s.top_p.clamp(0.01, 1.0),
+            min_p: s.min_p.clamp(0.0, 1.0),
             top_k: s.top_k.max(0) as usize,
             dry_multiplier: s.dry_multiplier.max(0.0),
             dry_base: s.dry_base.max(1.0),
             dry_allowed_length: s.dry_allowed_length.max(1),
             presence_penalty: s.presence_penalty,
             repeat_penalty: 1.0,
-            seed,
+            seed: s.seed.unwrap_or(seed),
         }
     }
 

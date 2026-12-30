@@ -1791,8 +1791,6 @@ fn diagnostic_turn(
     schema: Option<serde_json::Value>,
     max_tokens: usize,
 ) -> TurnRequest {
-    let assistant_prefill = (adapter == "speech" && schema.is_none())
-        .then(|| BeatMode::Single.assistant_prefill().to_string());
     TurnRequest {
         cloud_scope: None,
         adapter: adapter.to_string(),
@@ -1806,7 +1804,7 @@ fn diagnostic_turn(
         task_id: if adapter == "speech" { "speech_ja".to_string() } else { adapter.to_string() },
         images: Vec::new(),
         epoch_checkpoint_id: None,
-        assistant_prefill,
+        assistant_prefill: None,
     }
 }
 

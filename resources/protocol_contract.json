@@ -190,7 +190,7 @@
     "double": "{\"voice\":\""
   },
   "qsa_l1_prefix_pin": {
-    "default_pasta_alpha": 0.5
+    "default_pasta_alpha": 0.0
   },
   "speech_limits": {
     "fsm_text": 32768,
@@ -213,10 +213,11 @@
         "dry_base": 1.0,
         "dry_multiplier": 0.0,
         "dry_penalty_last_n": 4096,
+        "min_p": 0.0,
         "presence_penalty": 0.0,
         "temperature": 0.0,
         "top_k": 20,
-        "top_p": 0.8999999761581421
+        "top_p": 0.8799999952316284
       },
       "weight": 0.05000000074505806
     },
@@ -228,10 +229,11 @@
         "dry_base": 1.0,
         "dry_multiplier": 0.0,
         "dry_penalty_last_n": 4096,
+        "min_p": 0.07999999821186066,
         "presence_penalty": 0.0,
-        "temperature": 0.699999988079071,
+        "temperature": 0.6499999761581421,
         "top_k": 20,
-        "top_p": 0.8999999761581421
+        "top_p": 0.8799999952316284
       },
       "weight": 0.011666666716337204
     },
@@ -243,10 +245,11 @@
         "dry_base": 1.75,
         "dry_multiplier": 0.0,
         "dry_penalty_last_n": 4096,
+        "min_p": 0.0,
         "presence_penalty": 0.0,
         "temperature": 0.0,
         "top_k": 20,
-        "top_p": 0.8999999761581421
+        "top_p": 0.8799999952316284
       },
       "weight": 0.011666666716337204
     },
@@ -258,10 +261,11 @@
         "dry_base": 1.0,
         "dry_multiplier": 0.0,
         "dry_penalty_last_n": 4096,
+        "min_p": 0.0,
         "presence_penalty": 0.0,
         "temperature": 0.0,
         "top_k": 20,
-        "top_p": 0.8999999761581421
+        "top_p": 0.8799999952316284
       },
       "weight": 0.011666666716337204
     },
@@ -273,10 +277,11 @@
         "dry_base": 1.0,
         "dry_multiplier": 0.0,
         "dry_penalty_last_n": 4096,
+        "min_p": 0.0,
         "presence_penalty": 0.0,
         "temperature": 0.0,
         "top_k": 20,
-        "top_p": 0.8999999761581421
+        "top_p": 0.8799999952316284
       },
       "weight": 0.05000000074505806
     },
@@ -288,10 +293,11 @@
         "dry_base": 1.0,
         "dry_multiplier": 0.0,
         "dry_penalty_last_n": 4096,
+        "min_p": 0.0,
         "presence_penalty": 0.0,
         "temperature": 0.0,
         "top_k": 20,
-        "top_p": 0.8999999761581421
+        "top_p": 0.8799999952316284
       },
       "weight": 0.011666666716337204
     },
@@ -303,10 +309,11 @@
         "dry_base": 1.0,
         "dry_multiplier": 0.0,
         "dry_penalty_last_n": 4096,
+        "min_p": 0.0,
         "presence_penalty": 0.0,
         "temperature": 0.0,
         "top_k": 20,
-        "top_p": 0.8999999761581421
+        "top_p": 0.8799999952316284
       },
       "weight": 0.011666666716337204
     },
@@ -318,10 +325,11 @@
         "dry_base": 1.0,
         "dry_multiplier": 0.0,
         "dry_penalty_last_n": 4096,
+        "min_p": 0.07999999821186066,
         "presence_penalty": 0.0,
-        "temperature": 0.699999988079071,
+        "temperature": 0.6499999761581421,
         "top_k": 20,
-        "top_p": 0.8999999761581421
+        "top_p": 0.8799999952316284
       },
       "weight": 0.75
     },
@@ -333,6 +341,7 @@
         "dry_base": 1.0,
         "dry_multiplier": 0.0,
         "dry_penalty_last_n": 4096,
+        "min_p": 0.0,
         "presence_penalty": 0.0,
         "temperature": 0.15000000596046448,
         "top_k": 20,
@@ -348,10 +357,11 @@
         "dry_base": 1.0,
         "dry_multiplier": 0.0,
         "dry_penalty_last_n": 4096,
+        "min_p": 0.07999999821186066,
         "presence_penalty": 0.0,
-        "temperature": 0.699999988079071,
+        "temperature": 0.6499999761581421,
         "top_k": 20,
-        "top_p": 0.8999999761581421
+        "top_p": 0.8799999952316284
       },
       "weight": 0.011666666716337204
     }

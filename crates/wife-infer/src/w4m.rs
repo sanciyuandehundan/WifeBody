@@ -1698,6 +1698,7 @@ pub struct ActiveUnionPlan {
     pub task_bitmasks: HashMap<TaskId, Vec<[u64; 4]>>,
     pub task_router_bias: HashMap<TaskId, Vec<Vec<u16>>>,
     pub layer_weighted_mass: Vec<Vec<(u16, f32)>>,
+    pub router_calibration: RouterCalibrationTable,
 }
 
 impl ActiveUnionPlan {
@@ -1721,15 +1722,20 @@ impl ActiveUnionPlan {
                 );
             }
             let lang = t.language.trim();
-            match active_lang {
-                None => active_lang = Some(lang),
-                Some(prev) if !prev.eq_ignore_ascii_case(lang) => {
-                    bail!(
-                        "ActiveUnionPlan::build mixed languages: '{prev}' vs '{lang}' (task '{}')",
-                        t.task_id.0
-                    );
+            let allow_cross_lang = t.task_id.family() == TaskFamily::Listen
+                || lang.is_empty()
+                || lang.eq_ignore_ascii_case("shared");
+            if !allow_cross_lang {
+                match active_lang {
+                    None => active_lang = Some(lang),
+                    Some(prev) if !prev.eq_ignore_ascii_case(lang) => {
+                        bail!(
+                            "ActiveUnionPlan::build mixed languages: '{prev}' vs '{lang}' (task '{}')",
+                            t.task_id.0
+                        );
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             if !seen_tasks.insert(&t.task_id) {
                 bail!(
@@ -1738,6 +1744,8 @@ impl ActiveUnionPlan {
                 );
             }
         }
+
+        let router_calibration = RouterCalibrationTable::from_tables(tables)?;
 
         let mut layer_union_experts: Vec<Vec<u16>> = vec![Vec::new(); num_layers];
         let mut global_to_pool_slot = vec![vec![-1i16; num_experts]; num_layers];
@@ -1788,6 +1796,90 @@ impl ActiveUnionPlan {
             task_bitmasks,
             task_router_bias,
             layer_weighted_mass,
+            router_calibration,
+        })
+    }
+
+    /// Build an unmasked full non-dead calibration plan directly from an opened `.w4m` file.
+    /// Activates every non-`PrunedDead` expert with a valid stored codec across all MoE layers
+    /// (e.g. 256/256 on an unpruned base `.w4m`), while strictly excluding Tier-0 `PrunedDead`
+    /// experts so hard container invariants remain intact.
+    pub fn unmasked_for_w4m(w4m: &W4mFile, her_lang: &str, his_lang: &str) -> Result<Self> {
+        let num_layers = w4m.header.num_total_moe_layers as usize;
+        let num_experts = w4m.header.num_experts as usize;
+        let top_k = w4m.header.top_k as usize;
+        let her = her_lang.trim().to_ascii_lowercase();
+        let his = his_lang.trim().to_ascii_lowercase();
+        let mut bitmasks = vec![[0u64; 4]; num_layers];
+        let mut layer_union_experts = vec![Vec::new(); num_layers];
+        let mut global_to_pool_slot = vec![vec![-1i16; num_experts]; num_layers];
+        let mut layer_weighted_mass = vec![Vec::new(); num_layers];
+
+        for l in 0..num_layers {
+            let mut active_ids = Vec::new();
+            for e in 0..num_experts {
+                if w4m.is_expert_pruned_dead(l, e) {
+                    continue;
+                }
+                let Some(entry) = w4m.expert_entry(l, e) else {
+                    continue;
+                };
+                if entry.codec == 0 {
+                    continue;
+                }
+                active_ids.push(e as u16);
+            }
+            if active_ids.len() < top_k {
+                bail!(
+                    "unmasked_for_w4m layer {l} has only {} non-dead experts (< top_k={top_k})",
+                    active_ids.len()
+                );
+            }
+            let uniform_mass = 1.0f32 / active_ids.len() as f32;
+            for (slot, &eid) in active_ids.iter().enumerate() {
+                let e = eid as usize;
+                bitmasks[l][e >> 6] |= 1u64 << (e & 63);
+                global_to_pool_slot[l][e] = slot as i16;
+                layer_weighted_mass[l].push((eid, uniform_mass));
+            }
+            layer_union_experts[l] = active_ids;
+        }
+
+        let mut task_names = vec![
+            format!("think_{her}_in_{his}"),
+            format!("listen_his_{his}"),
+            format!("speech_{her}"),
+            "speech".to_string(),
+            format!("vision_{her}"),
+            "vision".to_string(),
+            format!("blind_{her}"),
+            "blind".to_string(),
+            "act".to_string(),
+            "profile".to_string(),
+            "profile_single_pass".to_string(),
+            "reflect".to_string(),
+            "episodic_bridge".to_string(),
+            "listen".to_string(),
+            "calculator".to_string(),
+        ];
+        if her != his {
+            task_names.push(format!("subtitle_{her}_to_{his}"));
+            task_names.push("subtitle".to_string());
+        }
+        let mut task_bitmasks = HashMap::with_capacity(task_names.len());
+        for name in task_names {
+            task_bitmasks.insert(TaskId(name), bitmasks.clone());
+        }
+
+        Ok(Self {
+            num_layers,
+            num_experts,
+            layer_union_experts,
+            global_to_pool_slot,
+            task_bitmasks,
+            task_router_bias: HashMap::new(),
+            layer_weighted_mass,
+            router_calibration: RouterCalibrationTable::default(),
         })
     }
 
@@ -1847,6 +1939,27 @@ pub struct RouterCalibrationTable {
 impl RouterCalibrationTable {
     pub fn is_empty(&self) -> bool {
         self.task_router_temp.is_empty() && self.task_routed_scale.is_empty()
+    }
+
+    /// Return a calibration table covering `tasks`, preserving exact per-task entries and
+    /// falling back to the base `.w4m` layer vector for any task not yet listed.
+    pub fn for_tasks(&self, tasks: impl IntoIterator<Item = TaskId>) -> Self {
+        let default_temp = self.task_router_temp.values().next().cloned();
+        let default_scale = self.task_routed_scale.values().next().cloned();
+        let mut out = Self {
+            num_layers: self.num_layers,
+            task_router_temp: HashMap::new(),
+            task_routed_scale: HashMap::new(),
+        };
+        for tid in tasks {
+            if let Some(v) = self.task_router_temp.get(&tid).cloned().or_else(|| default_temp.clone()) {
+                out.task_router_temp.insert(tid.clone(), v);
+            }
+            if let Some(v) = self.task_routed_scale.get(&tid).cloned().or_else(|| default_scale.clone()) {
+                out.task_routed_scale.insert(tid, v);
+            }
+        }
+        out
     }
 
     /// Build a validated calibration table from loaded `TaskMaskTable` entries.
@@ -1932,6 +2045,270 @@ impl RouterCalibrationTable {
             }
         }
         Ok(Some(cal))
+    }
+}
+
+/// Phase tag separating prompt prefill from autoregressive decode router statistics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouterStatsPhase {
+    Prefill,
+    Decode,
+}
+
+/// Borrowed single-layer router batch passed into `RouterStatsAccumulator::record_layer_batch`.
+pub struct RouterLayerBatch<'a> {
+    pub layer: usize,
+    pub m_tokens: usize,
+    pub phase: RouterStatsPhase,
+    pub logits: &'a [f32],
+    pub top_ids: &'a [i32],
+    pub top_k: usize,
+}
+
+/// Opt-in per-layer `[num_experts]` router softmax mass & top-k hit accumulator
+/// split into prefill vs decode for local quantized contrastive mask calibration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouterStatsAccumulator {
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub prefill_tokens: u64,
+    pub decode_tokens: u64,
+    pub prefill_mass_sum: Vec<Vec<f64>>,
+    pub decode_mass_sum: Vec<Vec<f64>>,
+    pub prefill_top8_hits: Vec<Vec<u64>>,
+    pub decode_top8_hits: Vec<Vec<u64>>,
+}
+
+impl RouterStatsAccumulator {
+    pub fn new(num_layers: usize, num_experts: usize) -> Self {
+        Self {
+            num_layers,
+            num_experts,
+            prefill_tokens: 0,
+            decode_tokens: 0,
+            prefill_mass_sum: vec![vec![0.0; num_experts]; num_layers],
+            decode_mass_sum: vec![vec![0.0; num_experts]; num_layers],
+            prefill_top8_hits: vec![vec![0; num_experts]; num_layers],
+            decode_top8_hits: vec![vec![0; num_experts]; num_layers],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prefill_tokens = 0;
+        self.decode_tokens = 0;
+        for row in &mut self.prefill_mass_sum {
+            row.fill(0.0);
+        }
+        for row in &mut self.decode_mass_sum {
+            row.fill(0.0);
+        }
+        for row in &mut self.prefill_top8_hits {
+            row.fill(0);
+        }
+        for row in &mut self.decode_top8_hits {
+            row.fill(0);
+        }
+    }
+
+    pub fn record_layer_batch(&mut self, batch: RouterLayerBatch<'_>) {
+        if batch.layer >= self.num_layers || batch.m_tokens == 0 || self.num_experts == 0 {
+            return;
+        }
+        let ne = self.num_experts;
+        if batch.logits.len() < batch.m_tokens.saturating_mul(ne) {
+            return;
+        }
+        if batch.layer == 0 {
+            match batch.phase {
+                RouterStatsPhase::Prefill => self.prefill_tokens += batch.m_tokens as u64,
+                RouterStatsPhase::Decode => self.decode_tokens += batch.m_tokens as u64,
+            }
+        }
+        let (mass_row, hits_row) = match batch.phase {
+            RouterStatsPhase::Prefill => (
+                &mut self.prefill_mass_sum[batch.layer],
+                &mut self.prefill_top8_hits[batch.layer],
+            ),
+            RouterStatsPhase::Decode => (
+                &mut self.decode_mass_sum[batch.layer],
+                &mut self.decode_top8_hits[batch.layer],
+            ),
+        };
+        let mut exps = vec![0.0f64; ne];
+        for ti in 0..batch.m_tokens {
+            let row = &batch.logits[ti * ne..(ti + 1) * ne];
+            let mut max_v = f32::NEG_INFINITY;
+            for &v in row {
+                if v.is_finite() && v > max_v {
+                    max_v = v;
+                }
+            }
+            if max_v.is_finite() {
+                let mut sum_e = 0.0f64;
+                for (e, &v) in row.iter().enumerate() {
+                    let p = if v.is_finite() {
+                        ((v - max_v) as f64).exp()
+                    } else {
+                        0.0
+                    };
+                    exps[e] = p;
+                    sum_e += p;
+                }
+                if sum_e > 0.0 && sum_e.is_finite() {
+                    let inv = 1.0 / sum_e;
+                    for e in 0..ne {
+                        mass_row[e] += exps[e] * inv;
+                    }
+                }
+            }
+            if batch.top_k > 0
+                && batch.top_ids.len() >= (ti + 1).saturating_mul(batch.top_k)
+            {
+                let ids = &batch.top_ids[ti * batch.top_k..(ti + 1) * batch.top_k];
+                for &eid in ids {
+                    if eid >= 0 && (eid as usize) < ne {
+                        hits_row[eid as usize] += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Per-group aggregated router stats ready for compact JSON serialization (`< 2 MB`).
+/// Field names match `calibrate_local_quant_masks.py::load_wife_eval_router_stats` verbatim.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RouterStatsGroup {
+    pub role: String,
+    pub count: usize,
+    pub prefill_tokens: u64,
+    pub decode_tokens: u64,
+    pub prefill_mass: Vec<Vec<f32>>,
+    pub decode_mass: Vec<Vec<f32>>,
+    pub prefill_top8_hits: Vec<Vec<u64>>,
+    pub decode_top8_hits: Vec<Vec<u64>>,
+}
+
+/// Compact per-group router statistics dump produced by `wife-eval --dump-router-stats`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RouterStatsDump {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_model_blake3: String,
+    #[serde(default)]
+    pub hidden_size: usize,
+    #[serde(default)]
+    pub moe_intermediate: usize,
+    pub num_layers: usize,
+    pub num_experts: usize,
+    pub groups: std::collections::BTreeMap<String, RouterStatsGroup>,
+}
+
+/// High-precision `f64` aggregator that finalizes into compact `f32` `RouterStatsDump`.
+#[derive(Clone, Debug)]
+pub struct RouterStatsDumpBuilder {
+    base_model_blake3: String,
+    hidden_size: usize,
+    moe_intermediate: usize,
+    num_layers: usize,
+    num_experts: usize,
+    groups: std::collections::BTreeMap<String, (String, usize, RouterStatsAccumulator)>,
+}
+
+impl RouterStatsDumpBuilder {
+    pub fn new(num_layers: usize, num_experts: usize) -> Self {
+        Self {
+            base_model_blake3: String::new(),
+            hidden_size: 0,
+            moe_intermediate: 0,
+            num_layers,
+            num_experts,
+            groups: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn set_model_metadata(
+        &mut self,
+        base_model_blake3: String,
+        hidden_size: usize,
+        moe_intermediate: usize,
+    ) {
+        self.base_model_blake3 = base_model_blake3;
+        self.hidden_size = hidden_size;
+        self.moe_intermediate = moe_intermediate;
+    }
+
+    pub fn add_probe(&mut self, group_key: &str, probe: &RouterStatsAccumulator) {
+        self.add_probe_with_role(group_key, "positive", probe);
+    }
+
+    pub fn add_probe_with_role(
+        &mut self,
+        group_key: &str,
+        role: &str,
+        probe: &RouterStatsAccumulator,
+    ) {
+        if self.num_layers == 0 && probe.num_layers > 0 {
+            self.num_layers = probe.num_layers;
+            self.num_experts = probe.num_experts;
+        }
+        let nl = self.num_layers.min(probe.num_layers);
+        let ne = self.num_experts.min(probe.num_experts);
+        let entry = self
+            .groups
+            .entry(group_key.to_string())
+            .or_insert_with(|| {
+                (
+                    role.to_string(),
+                    0,
+                    RouterStatsAccumulator::new(self.num_layers, self.num_experts),
+                )
+            });
+        if entry.0 != "negative" && role == "negative" {
+            entry.0 = "negative".to_string();
+        }
+        entry.1 += 1;
+        entry.2.prefill_tokens += probe.prefill_tokens;
+        entry.2.decode_tokens += probe.decode_tokens;
+        for l in 0..nl {
+            for e in 0..ne {
+                entry.2.prefill_mass_sum[l][e] += probe.prefill_mass_sum[l][e];
+                entry.2.decode_mass_sum[l][e] += probe.decode_mass_sum[l][e];
+                entry.2.prefill_top8_hits[l][e] += probe.prefill_top8_hits[l][e];
+                entry.2.decode_top8_hits[l][e] += probe.decode_top8_hits[l][e];
+            }
+        }
+    }
+
+    pub fn finish(&self) -> RouterStatsDump {
+        let mut groups = std::collections::BTreeMap::new();
+        for (k, (role, count, acc)) in &self.groups {
+            let to_f32 = |rows: &[Vec<f64>]| -> Vec<Vec<f32>> {
+                rows.iter()
+                    .map(|r| r.iter().map(|&v| v as f32).collect())
+                    .collect()
+            };
+            groups.insert(
+                k.clone(),
+                RouterStatsGroup {
+                    role: role.clone(),
+                    count: *count,
+                    prefill_tokens: acc.prefill_tokens,
+                    decode_tokens: acc.decode_tokens,
+                    prefill_mass: to_f32(&acc.prefill_mass_sum),
+                    decode_mass: to_f32(&acc.decode_mass_sum),
+                    prefill_top8_hits: acc.prefill_top8_hits.clone(),
+                    decode_top8_hits: acc.decode_top8_hits.clone(),
+                },
+            );
+        }
+        RouterStatsDump {
+            base_model_blake3: self.base_model_blake3.clone(),
+            hidden_size: self.hidden_size,
+            moe_intermediate: self.moe_intermediate,
+            num_layers: self.num_layers,
+            num_experts: self.num_experts,
+            groups,
+        }
     }
 }
 
@@ -2812,6 +3189,195 @@ with open(out, "wb") as f:
             cal.task_routed_scale.get(&TaskId("speech_ja".into())).map(Vec::as_slice),
             Some(&[1.05f32, 0.98][..])
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn active_union_plan_allows_listen_mixed_languages_and_carries_router_calibration() {
+        let speech = TaskMaskTable::from_json_with_shape(
+            TaskMaskFileJson {
+                schema_version: 2,
+                language: "ja".into(),
+                task_id: "speech_ja".into(),
+                layers: vec![
+                    LayerMaskJson { layer: 0, keep_experts: vec![0, 1], expert_mass: vec![0.6, 0.4] },
+                    LayerMaskJson { layer: 1, keep_experts: vec![1, 2], expert_mass: vec![0.7, 0.3] },
+                ],
+                layer_router_temp: Some(vec![1.1, 0.95]),
+                layer_routed_scale: Some(vec![1.02, 0.97]),
+                ..Default::default()
+            },
+            1,
+            2,
+            4,
+        )
+        .unwrap();
+        let listen_shared = TaskMaskTable::from_json_with_shape(
+            TaskMaskFileJson {
+                schema_version: 2,
+                language: "shared".into(),
+                task_id: "listen".into(),
+                layers: vec![
+                    LayerMaskJson { layer: 0, keep_experts: vec![0, 2], expert_mass: vec![0.5, 0.5] },
+                    LayerMaskJson { layer: 1, keep_experts: vec![0, 3], expert_mass: vec![0.5, 0.5] },
+                ],
+                ..Default::default()
+            },
+            1,
+            2,
+            4,
+        )
+        .unwrap();
+        let listen_his = TaskMaskTable::from_json_with_shape(
+            TaskMaskFileJson {
+                schema_version: 2,
+                language: "zh".into(),
+                task_id: "listen_his_zh".into(),
+                layers: vec![
+                    LayerMaskJson { layer: 0, keep_experts: vec![1, 3], expert_mass: vec![0.5, 0.5] },
+                    LayerMaskJson { layer: 1, keep_experts: vec![2, 3], expert_mass: vec![0.5, 0.5] },
+                ],
+                ..Default::default()
+            },
+            1,
+            2,
+            4,
+        )
+        .unwrap();
+        let plan = ActiveUnionPlan::build(&[speech, listen_shared, listen_his], None).unwrap();
+        assert_eq!(plan.num_layers(), 2);
+        assert_eq!(plan.num_experts(), 4);
+        assert!(plan.task_bitmasks.contains_key(&TaskId("speech_ja".into())));
+        assert!(plan.task_bitmasks.contains_key(&TaskId("listen".into())));
+        assert!(plan.task_bitmasks.contains_key(&TaskId("listen_his_zh".into())));
+        assert!(!plan.router_calibration.is_empty());
+        assert_eq!(
+            plan.router_calibration
+                .task_router_temp
+                .get(&TaskId("speech_ja".into()))
+                .map(Vec::as_slice),
+            Some(&[1.1f32, 0.95][..])
+        );
+        assert_eq!(
+            plan.router_calibration
+                .task_routed_scale
+                .get(&TaskId("speech_ja".into()))
+                .map(Vec::as_slice),
+            Some(&[1.02f32, 0.97][..])
+        );
+    }
+
+    #[test]
+    fn router_stats_accumulator_and_dump_builder_math() {
+        let mut acc = RouterStatsAccumulator::new(2, 4);
+        // Prefill: 2 tokens on layer 0 and layer 1.
+        // Token 0 logits: [0, 0, 0, 0] -> uniform 0.25 each; top-2 = [0, 1].
+        // Token 1 logits: [2, 0, 0, 0] -> e^2 / (e^2 + 3) on expert 0; top-2 = [0, 2].
+        let prefill_logits = [0.0f32, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0];
+        let prefill_ids = [0i32, 1, 0, 2];
+        acc.record_layer_batch(RouterLayerBatch {
+            layer: 0,
+            m_tokens: 2,
+            top_k: 2,
+            phase: RouterStatsPhase::Prefill,
+            logits: &prefill_logits,
+            top_ids: &prefill_ids,
+        });
+        acc.record_layer_batch(RouterLayerBatch {
+            layer: 1,
+            m_tokens: 2,
+            top_k: 2,
+            phase: RouterStatsPhase::Prefill,
+            logits: &prefill_logits,
+            top_ids: &prefill_ids,
+        });
+        // Decode: 1 token on layer 0 and layer 1.
+        let decode_logits = [0.0f32, 3.0, 0.0, 0.0];
+        let decode_ids = [1i32, 3];
+        acc.record_layer_batch(RouterLayerBatch {
+            layer: 0,
+            m_tokens: 1,
+            top_k: 2,
+            phase: RouterStatsPhase::Decode,
+            logits: &decode_logits,
+            top_ids: &decode_ids,
+        });
+        acc.record_layer_batch(RouterLayerBatch {
+            layer: 1,
+            m_tokens: 1,
+            top_k: 2,
+            phase: RouterStatsPhase::Decode,
+            logits: &decode_logits,
+            top_ids: &decode_ids,
+        });
+
+        assert_eq!(acc.prefill_tokens, 2);
+        assert_eq!(acc.decode_tokens, 1);
+        let prefill_sum_l0: f64 = acc.prefill_mass_sum[0].iter().sum();
+        let decode_sum_l0: f64 = acc.decode_mass_sum[0].iter().sum();
+        assert!((prefill_sum_l0 - 2.0).abs() < 1e-6);
+        assert!((decode_sum_l0 - 1.0).abs() < 1e-6);
+        assert_eq!(acc.prefill_top8_hits[0], vec![2, 1, 1, 0]);
+        assert_eq!(acc.decode_top8_hits[0], vec![0, 1, 0, 1]);
+
+        let mut builder = RouterStatsDumpBuilder::new(2, 4);
+        builder.set_model_metadata("a".repeat(64), 2048, 512);
+        builder.add_probe_with_role("speech_ja", "positive", &acc);
+        builder.add_probe_with_role("speech_ja", "positive", &acc);
+        builder.add_probe_with_role("neg_refusal", "negative", &acc);
+        let dump = builder.finish();
+        assert_eq!(dump.base_model_blake3, "a".repeat(64));
+        assert_eq!(dump.hidden_size, 2048);
+        assert_eq!(dump.moe_intermediate, 512);
+        let grp = dump.groups.get("speech_ja").unwrap();
+        assert_eq!(grp.role, "positive");
+        assert_eq!(grp.count, 2);
+        assert_eq!(grp.prefill_tokens, 4);
+        assert_eq!(grp.decode_tokens, 2);
+        assert_eq!(grp.prefill_top8_hits[0], vec![4, 2, 2, 0]);
+        assert_eq!(grp.decode_top8_hits[0], vec![0, 2, 0, 2]);
+        let neg = dump.groups.get("neg_refusal").unwrap();
+        assert_eq!(neg.role, "negative");
+        assert_eq!(neg.count, 1);
+
+        // Verify exact serialized JSON keys match calibrate_local_quant_masks.py verbatim.
+        let val = serde_json::to_value(&dump).unwrap();
+        assert_eq!(val["base_model_blake3"], "a".repeat(64));
+        assert_eq!(val["hidden_size"], 2048);
+        assert_eq!(val["moe_intermediate"], 512);
+        assert!(val["groups"]["speech_ja"].get("prefill_mass").is_some());
+        assert!(val["groups"]["speech_ja"].get("decode_mass").is_some());
+        assert!(val["groups"]["speech_ja"].get("prefill_mass_sum").is_none());
+        assert!(val["groups"]["speech_ja"].get("decode_mass_sum").is_none());
+        assert_eq!(val["groups"]["speech_ja"]["role"], "positive");
+        assert_eq!(val["groups"]["neg_refusal"]["role"], "negative");
+    }
+
+    #[test]
+    fn unmasked_for_w4m_activates_all_non_dead_experts_only() {
+        let bytes = build_synthetic_three_tier_w4m_bytes_inner().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_unmasked_w4m_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("synth_3tier.w4m");
+        std::fs::write(&path, &bytes).unwrap();
+        let w4m = W4mFile::open(&path).unwrap();
+
+        let plan = ActiveUnionPlan::unmasked_for_w4m(&w4m, "ja", "zh").unwrap();
+        assert_eq!(plan.num_layers(), w4m.header.num_total_moe_layers as usize);
+        assert_eq!(plan.num_experts(), w4m.header.num_experts as usize);
+        // Synthetic three-tier w4m has expert 0 as PrunedDead and experts 1, 2, 3 live.
+        for l in 0..plan.num_layers() {
+            assert_eq!(plan.layer_union_experts[l], vec![1, 2, 3]);
+            assert!(!plan.layer_union_experts[l].contains(&0));
+        }
+        assert!(plan.task_bitmasks.contains_key(&TaskId("speech_ja".into())));
+        assert!(plan.task_bitmasks.contains_key(&TaskId("subtitle".into())));
+        assert!(plan.task_bitmasks.contains_key(&TaskId("listen".into())));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
