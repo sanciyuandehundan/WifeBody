@@ -48,7 +48,7 @@ impl SamplingParams {
         Self { temperature: 0.15, top_p: 0.85, min_p: 0.0, top_k: 20, presence_penalty: 0.0, dry_multiplier: 0.0, ..Self::default() }
     }
 
-    /// Single source of truth for per-task sampling parameters shared by production requests and `wife-eval`.
+    /// Single source of truth for per-task sampling parameters.
     pub fn for_task(task_id: &str) -> Self {
         match task_id {
             "subtitle" => Self::subtitle(),
@@ -436,9 +436,6 @@ pub fn default_control_at(mind: &Mind, follow_up_ids: &[i64], now: f64) -> Contr
     let mut voice_layers: Vec<(String, f64)> = Vec::new();
     for (feeling, _) in mind.emotions.mood_for_stage_with_tz(stage, Some(now), tz) {
         let tag = voice_of(&feeling);
-        if tag == "aroused" && stage == 0 {
-            continue;
-        }
         if voice_layers.iter().any(|(name, _)| name == tag) {
             continue;
         }
@@ -550,26 +547,6 @@ mod tests {
             threads,
             tz: FixedOffset::east_opt(tz_offset_secs).unwrap(),
         }
-    }
-
-    #[test]
-    fn concern_and_joy_survive_a_change_of_stage() {
-        let mind = make_test_mind(0);
-        let at = DateTime::parse_from_rfc3339("2026-06-15T13:00:00Z").unwrap().timestamp() as f64;
-        let fx: serde_json::Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/brain.json")).unwrap();
-        for item in fx["impulses"].as_array().unwrap() {
-            let name = item[0].as_str().unwrap();
-            let amount = item[1].as_f64().unwrap();
-            mind.emotions.feel_impulse(name, amount, 1., Some(at));
-        }
-        let first = default_control_at(&mind, &[], at);
-        assert_eq!(first.voice_emotion(), "worried");
-        assert!(first.voice_layers.iter().any(|(k, _)| k == "happy"));
-        assert!(!first.voice_layers.iter().any(|(k, _)| k == "aroused"));
-        RelationshipState { stage: 3, ..Default::default() }.save(&mind.db);
-        assert_eq!(default_control_at(&mind, &[], at).voice_emotion(), "aroused");
-        assert!(default_control_at(&mind, &[], at).voice_layers.iter().any(|(k, _)| k == "happy"));
     }
 
     #[test]

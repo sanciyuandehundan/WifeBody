@@ -99,7 +99,6 @@ struct PairingView: View {
 
                 LivingCoreView(avatar: wife.avatar, isSpeaking: false) {
                     wife.triggerSeaBurst(0.72)
-                    wife.playHaptic(.soft)
                 }
 
                 VStack(spacing: 10) {

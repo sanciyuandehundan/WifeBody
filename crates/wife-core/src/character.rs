@@ -1,18 +1,9 @@
-use crate::config::{resolve_project_path, write_text_atomic, WifeConfig};
-use serde_json::{Map, Value};
+use crate::config::{resolve_project_path, WifeConfig};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use wife_i18n::Lang;
 
 pub const CHARACTER_SCHEMA_VERSION: u64 = 6;
-
-const BUILTIN_CARD_KEYS: &[&str] = &[
-    "schema_version",
-    "her_lang",
-    "scenario",
-    "ui_display",
-    "runtime_persona",
-    "backchannel_lines",
-];
 
 pub fn default_address(lang: Lang) -> String {
     wife_i18n::LocaleContext::new(lang)
@@ -80,55 +71,6 @@ impl Character {
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
     }
-}
-
-fn is_missing_or_empty(val: Option<&Value>) -> bool {
-    match val {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => s.trim().is_empty(),
-        Some(Value::Array(a)) => a.is_empty(),
-        Some(Value::Object(m)) => m.is_empty(),
-        _ => false,
-    }
-}
-
-/// Materializes the internal bootstrap character directory without injecting any stock built-in avatar
-/// (character avatars are strictly user-upload only).
-pub fn ensure_default_character(home: &crate::home::AppHome) -> anyhow::Result<PathBuf> {
-    let default_root = home.characters_dir().join("Wife");
-    let state_dir = default_root.join("state");
-    std::fs::create_dir_all(&state_dir)?;
-    builtin_profile(home.root())
-}
-
-pub fn builtin_profile(project_root: &Path) -> anyhow::Result<PathBuf> {
-    let default_root = project_root.join("data").join("characters").join("Wife");
-    let path = default_root.join("character_profile.json");
-    let card: Map<String, Value> =
-        serde_json::from_str(crate::embedded_assets::DEFAULT_WIFE_PROFILE_JSON)?;
-    let stored: Map<String, Value> = if path.exists() {
-        let text = std::fs::read_to_string(&path)?;
-        let clean = text.trim_start_matches(crate::text::BOM);
-        serde_json::from_str(clean).map_err(|e| {
-            anyhow::anyhow!("corrupt character profile {}: {e}", path.display())
-        })?
-    } else {
-        card.clone()
-    };
-    let mut profile = stored.clone();
-    for key in BUILTIN_CARD_KEYS {
-        if is_missing_or_empty(profile.get(*key)) {
-            if let Some(val) = card.get(*key) {
-                profile.insert((*key).to_string(), val.clone());
-            }
-        }
-    }
-    if profile != stored || !path.exists() {
-        let formatted = serde_json::to_string_pretty(&Value::Object(profile))?;
-        write_text_atomic(&path, &formatted)?;
-    }
-    std::fs::create_dir_all(default_root.join("state"))?;
-    Ok(path)
 }
 
 pub fn character_avatar_path(profile: &Path, project_root: &Path) -> PathBuf {
@@ -243,16 +185,8 @@ pub fn load_character(config: &WifeConfig) -> anyhow::Result<Character> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::write_text_atomic;
     use serde_json::json;
-
-    fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "wife_core_char_{tag}_{}",
-            crate::unique_temp_suffix()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn card_defaults_use_character_language() {
@@ -267,60 +201,12 @@ mod tests {
         assert_eq!(ch.address, default_address(Lang::Ja));
         assert_ne!(ch.address, default_address(Lang::Zh));
 
-        // Corrupt JSON fails closed instead of silently overwriting with default card.
-        std::fs::write(&path, "{ broken json").unwrap();
-        assert!(builtin_profile(&root).is_err());
-
-        // Missing configured non-default active_character_profile fails closed.
+        // Missing configured active_character_profile fails closed.
         let mut missing_cfg = cfg.clone();
         missing_cfg.values.insert(
             "active_character_profile".into(),
             json!("data/characters/Ghost/character_profile.json"),
         );
         assert!(load_character(&missing_cfg).is_err());
-    }
-
-    #[test]
-    fn test_builtin_profile_preserves_user_edits_and_fills_missing() {
-        let root = temp_root("preserve_edits");
-        let template_path = root
-            .join("resources")
-            .join("characters")
-            .join("default_wife")
-            .join("character_profile.json");
-        let fx: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/character_cjk.json")).unwrap();
-        let template = fx["template"].clone();
-        write_text_atomic(&template_path, &serde_json::to_string_pretty(&template).unwrap())
-            .unwrap();
-
-        // First call seeds from builtin template
-        let profile_path = builtin_profile(&root).unwrap();
-        assert!(profile_path.exists());
-
-        // Simulate user editing name / address / scenario / runtime_persona in profile UI
-        // while leaving backchannel_lines missing and schema_version null.
-        let edited = fx["edited"].clone();
-        write_text_atomic(&profile_path, &serde_json::to_string_pretty(&edited).unwrap()).unwrap();
-
-        // Reload via builtin_profile & load_character: edits must NOT be overwritten
-        builtin_profile(&root).unwrap();
-        let cfg = WifeConfig::load(&root, None).unwrap();
-        let loaded = load_character(&cfg).unwrap();
-
-        assert_eq!(loaded.name, edited["runtime_persona"]["character_name"].as_str().unwrap());
-        assert_eq!(loaded.address, edited["runtime_persona"]["husband_address"].as_str().unwrap());
-        assert_eq!(loaded.profile["runtime_persona"]["character_name"], edited["runtime_persona"]["character_name"]);
-        assert_eq!(loaded.profile["runtime_persona"]["husband_address"], edited["runtime_persona"]["husband_address"]);
-        assert_eq!(loaded.profile["scenario"], edited["scenario"]);
-        assert_eq!(
-            loaded.own_memories(),
-            vec![edited["runtime_persona"]["self"][0].as_str().unwrap().to_string()]
-        );
-        // Missing/null fields are backfilled from compile-time embedded v6 card.
-        assert_eq!(loaded.profile["schema_version"], json!(6));
-        assert!(loaded.profile["backchannel_lines"].as_array().is_some_and(|a| !a.is_empty()));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

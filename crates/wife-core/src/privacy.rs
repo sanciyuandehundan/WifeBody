@@ -2,14 +2,6 @@
 
 use serde_json::Value;
 
-/// Local privacy redaction tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PrivacyMode {
-    NoPrivacy,
-    ConditionalPrivacy,
-    FullPrivacy,
-}
-
 pub const REDACTION_LEVELS: &[&str] = &["basic", "enhanced", "maximum"];
 pub const REDACTED: &str = "[REDACTED]";
 

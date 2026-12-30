@@ -329,7 +329,6 @@ impl InputAssembler {
             "flags": caps.enabled_ids(),
             "carrier": gate.carrier,
             "height_limited": gate.doll_height_restricted,
-            "first_meeting": gate.first_meeting,
             "off_anti_hallucination": off_slots,
         });
         fnv1a_64(payload.to_string().as_bytes())

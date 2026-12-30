@@ -408,28 +408,8 @@ impl FoleyAssetPool {
             None
         };
 
-        // 1. Strict active-tier directory lookup (zero downward cross-tier fallback).
-        if let Some(clip) = try_tier_tag(tier.dir_tag(), rng) {
-            return Some(clip);
-        }
-
-        // 2. Shared non-character physical oral bundle (`oral/`).
-        let bundled = match kind {
-            "kiss_cheek" | "kiss_ear" => kind,
-            "kiss_lips" | "lip_smack" | "swallow" if tier != SfxTier::SleepSoothing => kind,
-            _ => return None,
-        };
-        let oral_dir = self.root.as_ref()?.join("oral");
-        self.pick_dedup(
-            &FoleyPickRequest {
-                dir: &oral_dir,
-                kind: bundled,
-                sr,
-                speed: 0.025,
-                gain: 1.05,
-            },
-            rng,
-        )
+        // Strict active-tier directory lookup (zero downward cross-tier or flat oral/ fallback).
+        try_tier_tag(tier.dir_tag(), rng)
     }
 }
 
@@ -2044,10 +2024,10 @@ mod tests {
         assert!(pool.load_oral_sample(sr, &mut rng, "puff", SfxTier::SoftIntimate, None).is_none());
         assert!(pool.load_oral_sample(sr, &mut rng, "ear_lick", SfxTier::SoftIntimate, None).is_none());
 
-        // Bundled kiss audio is available to both soft-intimate and aroused tiers.
+        // Aroused tier loads strictly from t3_nsfw/; flat oral/ is never used as fallback.
         assert!(pool.load_oral_sample(sr, &mut rng, "ear_lick", SfxTier::ArousedNsfw, None).is_some());
-        assert!(pool.load_oral_sample(sr, &mut rng, "kiss_lips", SfxTier::ArousedNsfw, None).is_some());
-        assert!(pool.load_oral_sample(sr, &mut rng, "kiss_lips", SfxTier::SoftIntimate, None).is_some());
+        assert!(pool.load_oral_sample(sr, &mut rng, "kiss_lips", SfxTier::ArousedNsfw, None).is_none());
+        assert!(pool.load_oral_sample(sr, &mut rng, "kiss_lips", SfxTier::SoftIntimate, None).is_none());
 
         // Soft-knee limiter check: overloaded sum stays strictly under -1.5 dBFS (<= 0.8414).
         let hot_voice = vec![[1.6, -1.8]; 2048];

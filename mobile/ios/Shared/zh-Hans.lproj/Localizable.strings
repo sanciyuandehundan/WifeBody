@@ -187,7 +187,6 @@
 "settings.audio.listening_section" = "耳机与反馈";
 "settings.audio.head_gestures" = "耳机点头 / 摇头回应";
 "settings.audio.spatial" = "空间音效";
-"settings.audio.haptics" = "触感反馈";
 "settings.appearance.voice_replies" = "她用语音回复";
 "settings.audio.default_voice_section" = "语音按钮默认态";
 

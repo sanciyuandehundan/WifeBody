@@ -2169,7 +2169,6 @@ impl SenseSimDriver {
                     audio_intimate: gate.audio_intimate(),
                     doll_carrier: gate.doll_carrier(),
                     doll_height_restricted: gate.doll_height_restricted,
-                    first_meeting: gate.first_meeting,
                 },
             },
         )

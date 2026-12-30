@@ -7,10 +7,6 @@ pub const APP_ICON_DARK_ICO: &[u8] = include_bytes!("../../../resources/icons/wi
 pub const APP_ICON_LIGHT_ICO: &[u8] = include_bytes!("../../../resources/icons/wife_icon_light.ico");
 pub const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../../../resources/icons/wife_icon_dark.png");
 pub const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../../../resources/icons/wife_icon_light.png");
-pub const DEFAULT_WIFE_PROFILE_JSON: &str =
-    include_str!("../../../resources/characters/default_wife/character_profile.json");
-pub const DEFAULT_WIFE_AVATAR_PNG: &[u8] =
-    include_bytes!("../../../resources/characters/default_wife/avatar.png");
 pub const INTUITION_ANCHORS_JSON: &str = include_str!("../../../resources/intuition_anchors.json");
 pub const WHISPER_JA_STEERING_JSON: &str =
     include_str!("../../../resources/steering/whisper_ja.json");

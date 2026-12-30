@@ -1,6 +1,5 @@
 import AVFoundation
 import BackgroundTasks
-import CoreHaptics
 import MediaPlayer
 import Network
 import SwiftUI
@@ -47,9 +46,6 @@ final class Wife: ObservableObject {
             UserDefaults.standard.set(spatialAudioEnabled, forKey: "spatialAudioEnabled")
             computerAudio.spatialAudioEnabled = spatialAudioEnabled
         }
-    }
-    @Published var hapticsEnabled = Wife.defaultTrueBool(forKey: "hapticsEnabled") {
-        didSet { UserDefaults.standard.set(hapticsEnabled, forKey: "hapticsEnabled") }
     }
     @Published var actionButtonAction = WifeQuickActionKind(rawValue: UserDefaults.standard.string(forKey: "actionButtonAction") ?? "") ?? .wake {
         didSet { UserDefaults.standard.set(actionButtonAction.rawValue, forKey: "actionButtonAction") }
@@ -373,7 +369,6 @@ final class Wife: ObservableObject {
             .appendingPathComponent("wife-avatar-\(key).jpg")
     }
 
-    private var hapticEngine: CHHapticEngine?
     private var proximityObserver: NSObjectProtocol?
 
     init() {
@@ -395,7 +390,6 @@ final class Wife: ObservableObject {
         initSensors()
         configureRemoteCommands()
         configureProximityMonitoring()
-        prepareHapticEngine()
         applyOutputDeviceRoute()
         muted = (voiceMode == .off)
         _ = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
@@ -1970,84 +1964,7 @@ final class Wife: ObservableObject {
         updateSensors()
     }
 
-    // --- CoreHaptics Continuous Gentle Breathing/Heartbeat, Headset MPRemoteCommandCenter & Proximity ---
-
-    private func prepareHapticEngine() {
-        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
-        do {
-            let engine = try CHHapticEngine()
-            engine.isAutoShutdownEnabled = true
-            engine.resetHandler = { [weak self] in
-                try? self?.hapticEngine?.start()
-            }
-            hapticEngine = engine
-        } catch {
-            hapticEngine = nil
-        }
-    }
-
-    func playBreathingHaptic(durationSecs: TimeInterval = 3.2) {
-        guard hapticsEnabled, CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
-        if hapticEngine == nil { prepareHapticEngine() }
-        guard let engine = hapticEngine else { return }
-        do {
-            try engine.start()
-            let half = durationSecs * 0.5
-            let inhale = CHHapticEvent(
-                eventType: .hapticContinuous,
-                parameters: [
-                    CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.28),
-                    CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.12),
-                ],
-                relativeTime: 0,
-                duration: half
-            )
-            let exhale = CHHapticEvent(
-                eventType: .hapticContinuous,
-                parameters: [
-                    CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.14),
-                    CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.08),
-                ],
-                relativeTime: half,
-                duration: half
-            )
-            let pattern = try CHHapticPattern(events: [inhale, exhale], parameters: [])
-            let player = try engine.makePlayer(with: pattern)
-            try player.start(atTime: 0)
-        } catch {
-            playHaptic(.soft)
-        }
-    }
-
-    func playHeartbeatHaptic() {
-        guard hapticsEnabled, CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
-        if hapticEngine == nil { prepareHapticEngine() }
-        guard let engine = hapticEngine else { return }
-        do {
-            try engine.start()
-            let lub = CHHapticEvent(
-                eventType: .hapticTransient,
-                parameters: [
-                    CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.55),
-                    CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.18),
-                ],
-                relativeTime: 0
-            )
-            let dub = CHHapticEvent(
-                eventType: .hapticTransient,
-                parameters: [
-                    CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.35),
-                    CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.14),
-                ],
-                relativeTime: 0.18
-            )
-            let pattern = try CHHapticPattern(events: [lub, dub], parameters: [])
-            let player = try engine.makePlayer(with: pattern)
-            try player.start(atTime: 0)
-        } catch {
-            playHaptic(.light)
-        }
-    }
+    // --- Headset MPRemoteCommandCenter & Proximity ---
 
     private func configureRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
@@ -2108,12 +2025,6 @@ final class Wife: ObservableObject {
         seaBurstToken &+= 1
     }
 
-    func playHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
-        guard hapticsEnabled else { return }
-        let gen = UIImpactFeedbackGenerator(style: style)
-        gen.impactOccurred()
-    }
-
     func setVoiceMode(_ mode: WifeVoiceMode, userInitiated: Bool = true) {
         voiceMode = mode
         switch mode {
@@ -2134,7 +2045,6 @@ final class Wife: ObservableObject {
             if inCall { hangUp() }
             muted = true
         }
-        if userInitiated { playHaptic(.soft) }
         syncLiveActivity()
     }
 

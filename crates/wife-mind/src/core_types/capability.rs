@@ -223,7 +223,6 @@ pub enum CarrierMode {
 pub struct BodyCapabilityGate {
     pub carrier: CarrierMode,
     pub doll_height_restricted: bool,
-    pub first_meeting: bool,
 }
 
 impl Default for BodyCapabilityGate {
@@ -231,7 +230,6 @@ impl Default for BodyCapabilityGate {
         Self {
             carrier: CarrierMode::SpatialCompanion,
             doll_height_restricted: false,
-            first_meeting: false,
         }
     }
 }
@@ -241,7 +239,6 @@ pub struct BodyGateFlags {
     pub doll_carrier: bool,
     pub audio_intimate: bool,
     pub doll_height_restricted: bool,
-    pub first_meeting: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,7 +267,6 @@ impl BodyCapabilityGate {
         Self {
             carrier,
             doll_height_restricted: flags.doll_carrier && flags.doll_height_restricted,
-            first_meeting: flags.first_meeting,
         }
     }
 
@@ -506,7 +502,6 @@ pub struct RuntimeHardwareState {
     pub doll_carrier_connected: bool,
     pub doll_height_restricted: bool,
     pub game_addon_active: bool,
-    pub first_meeting: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,7 +554,6 @@ impl CapabilitySet {
             doll_carrier: doll,
             audio_intimate,
             doll_height_restricted: hw.doll_height_restricted,
-            first_meeting: hw.first_meeting,
         });
         let mut flags = [false; 19];
         let mut set = |id: CapabilityId, on: bool| {

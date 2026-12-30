@@ -9,13 +9,9 @@ struct WifeWidgetBundle: WidgetBundle {
     var body: some Widget {
         WifeLiveActivityWidget()
         WifeStandByWidget()
-        #if compiler(>=6.0)
-        if #available(iOS 18.0, *) {
-            WifeLockLeftControl()
-            WifeLockRightControl()
-            WifeVoiceControl()
-        }
-        #endif
+        WifeLockLeftControl()
+        WifeLockRightControl()
+        WifeVoiceControl()
     }
 }
 
@@ -126,7 +122,6 @@ private var widgetAccentGradient: LinearGradient {
 
 /// Dynamic Island (strict Apple HIG bounds: compact 0 text, minimal 0 text, expanded <= 164pt)
 /// and Lock Screen Live Activity (~88pt warm frosted banner).
-@available(iOS 16.1, *)
 struct WifeLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: WifeActivityAttributes.self) { context in
@@ -168,27 +163,19 @@ struct WifeLiveActivityWidget: Widget {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                if #available(iOS 17.0, *) {
-                    Button(intent: WifeToggleVoiceIntent()) {
-                        Image(systemName: isVoiceOn ? "mic.fill" : "mic.slash")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(isVoiceOn ? Color(red: 1.0, green: 0.976, blue: 0.969) : Color(red: 0.91, green: 0.43, blue: 0.65))
-                            .frame(width: 44, height: 44)
-                            .background(
-                                isVoiceOn
-                                    ? AnyShapeStyle(widgetAccentGradient)
-                                    : AnyShapeStyle(Color(red: 0.91, green: 0.43, blue: 0.65).opacity(0.20)),
-                                in: Circle()
-                            )
-                    }
-                    .buttonStyle(.plain)
-                } else {
+                Button(intent: WifeToggleVoiceIntent()) {
                     Image(systemName: isVoiceOn ? "mic.fill" : "mic.slash")
                         .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(Color(red: 0.91, green: 0.43, blue: 0.65))
+                        .foregroundStyle(isVoiceOn ? Color(red: 1.0, green: 0.976, blue: 0.969) : Color(red: 0.91, green: 0.43, blue: 0.65))
                         .frame(width: 44, height: 44)
-                        .background(Color(red: 0.91, green: 0.43, blue: 0.65).opacity(0.20), in: Circle())
+                        .background(
+                            isVoiceOn
+                                ? AnyShapeStyle(widgetAccentGradient)
+                                : AnyShapeStyle(Color(red: 0.91, green: 0.43, blue: 0.65).opacity(0.20)),
+                            in: Circle()
+                        )
                 }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -257,21 +244,19 @@ struct WifeLiveActivityWidget: Widget {
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                         HStack(spacing: 7) {
-                            if #available(iOS 17.0, *) {
-                                Button(intent: WifeToggleVoiceIntent()) {
-                                    Image(systemName: isVoiceOn ? "mic.fill" : "mic.slash")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(isVoiceOn ? Color(red: 1.0, green: 0.976, blue: 0.969) : Color.white.opacity(0.86))
-                                        .frame(width: 36, height: 36)
-                                        .background(
-                                            isVoiceOn
-                                                ? AnyShapeStyle(widgetAccentGradient)
-                                                : AnyShapeStyle(Color.white.opacity(0.14)),
-                                            in: Circle()
-                                        )
-                                }
-                                .buttonStyle(.plain)
+                            Button(intent: WifeToggleVoiceIntent()) {
+                                Image(systemName: isVoiceOn ? "mic.fill" : "mic.slash")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(isVoiceOn ? Color(red: 1.0, green: 0.976, blue: 0.969) : Color.white.opacity(0.86))
+                                    .frame(width: 36, height: 36)
+                                    .background(
+                                        isVoiceOn
+                                            ? AnyShapeStyle(widgetAccentGradient)
+                                            : AnyShapeStyle(Color.white.opacity(0.14)),
+                                        in: Circle()
+                                    )
                             }
+                            .buttonStyle(.plain)
 
                             Link(destination: WifeQuickActionKind.type.url) {
                                 Image(systemName: "keyboard")
@@ -388,13 +373,8 @@ struct WifeStandByWidget: Widget {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .widgetURL(WifeQuickActionKind.wake.url)
 
-            if #available(iOS 17.0, *) {
-                content
-                    .containerBackground(Color(red: 0.027, green: 0.020, blue: 0.035), for: .widget)
-            } else {
-                content
-                    .background(Color(red: 0.027, green: 0.020, blue: 0.035))
-            }
+            content
+                .containerBackground(Color(red: 0.027, green: 0.020, blue: 0.035), for: .widget)
         }
         .configurationDisplayName(L("widget.standby.title"))
         .description(L("widget.standby.description"))
@@ -402,8 +382,6 @@ struct WifeStandByWidget: Widget {
     }
 }
 
-#if compiler(>=6.0)
-@available(iOS 18.0, *)
 struct WifeLockLeftControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "io.wife.mobile.control.lockLeft") {
@@ -416,7 +394,6 @@ struct WifeLockLeftControl: ControlWidget {
     }
 }
 
-@available(iOS 18.0, *)
 struct WifeLockRightControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "io.wife.mobile.control.lockRight") {
@@ -429,7 +406,6 @@ struct WifeLockRightControl: ControlWidget {
     }
 }
 
-@available(iOS 18.0, *)
 struct WifeVoiceControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "io.wife.mobile.control.voice") {
@@ -441,4 +417,3 @@ struct WifeVoiceControl: ControlWidget {
         .description(LocalizedStringResource("widget.voice.description"))
     }
 }
-#endif

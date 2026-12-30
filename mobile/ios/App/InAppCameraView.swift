@@ -623,7 +623,6 @@ struct InAppCameraSheet: View {
 
             if previewImage == nil && camera.authState == .authorized && camera.hasFlash {
                 Button {
-                    wife.playHaptic(.light)
                     camera.cycleFlash()
                 } label: {
                     overlayIconCircle(
@@ -666,7 +665,6 @@ struct InAppCameraSheet: View {
         HStack {
             if previewImage != nil {
                 Button {
-                    wife.playHaptic(.light)
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                         previewImage = nil
                     }
@@ -681,7 +679,6 @@ struct InAppCameraSheet: View {
 
                 Button {
                     guard let image = previewImage else { return }
-                    wife.playHaptic(.medium)
                     onSend(image)
                 } label: {
                     Image(systemName: "arrow.up")
@@ -708,7 +705,6 @@ struct InAppCameraSheet: View {
 
                 if camera.authState == .authorized && camera.canSwitchCamera {
                     Button {
-                        wife.playHaptic(.light)
                         camera.flipCamera()
                     } label: {
                         dockGlassIcon(systemName: "arrow.triangle.2.circlepath")
@@ -764,7 +760,6 @@ struct InAppCameraSheet: View {
     }
 
     private func triggerShutter() {
-        wife.playHaptic(.medium)
         if !reduceMotion {
             withAnimation(.easeOut(duration: 0.08)) {
                 shutterPressed = true

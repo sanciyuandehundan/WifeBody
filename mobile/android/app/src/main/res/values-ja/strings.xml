@@ -99,7 +99,6 @@
     <string name="settings_audio_short_speaker">スピーカー</string>
     <string name="settings_audio_listening_section">イヤホンとフィードバック</string>
     <string name="settings_audio_spatial">空間オーディオ</string>
-    <string name="settings_audio_haptics">触覚フィードバック</string>
     <string name="settings_voice_replies">音声で返事する</string>
     <string name="settings_audio_default_voice_section">音声ボタンの初期状態</string>
 

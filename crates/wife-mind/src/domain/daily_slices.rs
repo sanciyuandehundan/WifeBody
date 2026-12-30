@@ -586,7 +586,7 @@ pub fn load_today_lines(db: &Database, now: f64, tz_offset_secs: i32) -> Vec<Str
     state.render_lines()
 }
 
-/// Extracts morning/noon/evening slices from today's timeline (used by offline `wife_render` when `today_slices` is omitted).
+/// Extracts morning/noon/evening slices from today's timeline when `today_slices` is omitted.
 pub fn extract_from_timeline(timeline: &[TimelineItem], now: f64, tz_offset_secs: i32) -> Vec<String> {
     let today = local_day_key(now, tz_offset_secs);
     let mut slices: Vec<DailySlice> = Vec::new();

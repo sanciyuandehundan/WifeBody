@@ -430,14 +430,13 @@ fn validate_complete_v6_import(card: &Value) -> Result<CompiledCharacterCard> {
 /// Normalizes an imported Schema v6 JSON card:
 /// - Complete pure-JA cards (`her_lang == "ja"` + passes `validate_compiled_card`) keep all fields
 ///   and set `needs_card_compile = false`.
-/// - Incomplete or legacy non-JA (`zh`/`en`) cards preserve their source notes under `user_notes`,
-///   clear raw/incomplete L3 fields so non-JA prose never leaks into L3 prompts, and set
-///   `needs_card_compile = true` so the LLM card compiler converts them cleanly to pure Japanese.
+/// - Incomplete pure-JA cards preserve their source notes under `user_notes`, clear incomplete
+///   L3 fields, and set `needs_card_compile = true` for pure-Japanese compilation.
 fn normalize_imported_card(raw_json: &str) -> Result<(String, Value)> {
     let mut card: Value = serde_json::from_str(raw_json)?;
     anyhow::ensure!(
         card["schema_version"].as_u64() == Some(CHARACTER_SCHEMA_VERSION)
-            && matches!(card["her_lang"].as_str(), Some("zh" | "ja" | "en"))
+            && card["her_lang"].as_str() == Some("ja")
             && card["runtime_persona"].is_object(),
         "{}",
         wife_i18n::his().text(wife_i18n::UiKey::ProfileCardFormatError)
@@ -651,7 +650,7 @@ pub fn parse_card(text: &str) -> Result<Value> {
     let card: Value = serde_json::from_str(text)?;
     anyhow::ensure!(
         card["schema_version"].as_u64() == Some(CHARACTER_SCHEMA_VERSION)
-            && matches!(card["her_lang"].as_str(), Some("zh" | "ja" | "en"))
+            && card["her_lang"].as_str() == Some("ja")
             && card["runtime_persona"].is_object()
             && card["ui_display"].is_object(),
         "{}",

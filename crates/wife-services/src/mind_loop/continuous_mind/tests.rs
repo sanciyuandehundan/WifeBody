@@ -992,7 +992,6 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
     std::fs::create_dir_all(&tmp).unwrap();
     {
         let mind = make_test_mind(&tmp, "char_rl", "Aoi");
-        // Seed one prior event so first_meeting == false (testing SpatialCompanion daily redlines).
         let _ = mind.db.add_event("user", "hi", "user", Some(unix_now() - 10.0), serde_json::Map::new());
         let bus = OutputBus::new();
         let tts_captured = Arc::new(Mutex::new(Vec::<Value>::new()));

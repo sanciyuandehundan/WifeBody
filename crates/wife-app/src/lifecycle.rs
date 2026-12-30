@@ -1754,7 +1754,6 @@ pub fn ensure_portable_home(home: &AppHome) -> Result<()> {
     ) {
         wife_services::senses::cerebellum::bootstrap_continuous_dirs(home)?;
     }
-    let _ = wife_core::character::ensure_default_character(home)?;
     let cfg_file = home.config_file();
     if !cfg_file.exists() {
         let init = json!({

@@ -118,12 +118,6 @@ aliases_ja = "ja|jp|jpn|japanese"
 aliases_en = "en|eng|english"
 aliases_zh = "zh|cn|chn|zh-cn|zh-hans|chinese|mandarin"
 
-[model]
-provider = "Provider"
-address = "Endpoint URL"
-name = "Model"
-key_env = "Key Variable"
-
 [mobile]
 section = "Mobile Connection"
 enable = "Enable Mobile Connection"

@@ -35,8 +35,6 @@ struct ChatView: View {
     @State private var showJumpLatest = false
     @State private var scrollToLatestTrigger = 0
 
-    private static let holdHapticGenerator = UIImpactFeedbackGenerator(style: .medium)
-
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -61,7 +59,6 @@ struct ChatView: View {
                 LivingCoreView(avatar: wife.avatar, isSpeaking: isSpeakingVisual) {
                     voicePopoverOpen = false
                     wife.triggerSeaBurst(0.76)
-                    wife.playHaptic(.soft)
                 }
                 .frame(height: 126)
 
@@ -602,7 +599,6 @@ struct ChatView: View {
                         holdPointerDownAt = Date()
                         voiceButtonPressed = true
                         if wife.voiceMode == .hold {
-                            Self.holdHapticGenerator.prepare()
                             let work = DispatchWorkItem {
                                 beginHoldVoice()
                             }
@@ -629,7 +625,6 @@ struct ChatView: View {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                             voicePopoverOpen.toggle()
                         }
-                        wife.playHaptic(.light)
                     }
                 }
         )
@@ -653,9 +648,6 @@ struct ChatView: View {
                 isHoldingVoice = true
                 holdCancelling = false
                 wife.triggerSeaBurst(0.98)
-                if wife.hapticsEnabled {
-                    Self.holdHapticGenerator.impactOccurred()
-                }
             } catch {
                 wife.note = L("chat.record.mic_failed")
             }

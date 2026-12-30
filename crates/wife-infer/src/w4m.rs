@@ -2057,7 +2057,7 @@ pub struct RouterStatsGroup {
     pub decode_top8_hits: Vec<Vec<u64>>,
 }
 
-/// Compact per-group router statistics dump produced by `wife-eval --dump-router-stats`.
+/// Compact per-group router statistics dump.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RouterStatsDump {
     #[serde(default, skip_serializing_if = "String::is_empty")]

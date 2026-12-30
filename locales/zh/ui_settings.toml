@@ -118,12 +118,6 @@ aliases_ja = "ja|jp|jpn|japanese|日语|日文|日本语"
 aliases_en = "en|eng|english|英语|英文"
 aliases_zh = "zh|cn|chn|zh-cn|zh-hans|chinese|中文|汉语|简体中文|普通话"
 
-[model]
-provider = "服务商"
-address = "接口地址"
-name = "模型名称"
-key_env = "密钥变量名"
-
 [mobile]
 section = "手机连接"
 enable = "启用手机连接"

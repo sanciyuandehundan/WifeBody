@@ -118,12 +118,6 @@ aliases_ja = "ja|jp|jpn|japanese|日本語|にほんご"
 aliases_en = "en|eng|english|英語|えいご"
 aliases_zh = "zh|cn|chn|zh-cn|zh-hans|chinese|中国語|ちゅうごくご"
 
-[model]
-provider = "サービス"
-address = "接続先 URL"
-name = "モデル"
-key_env = "環境変数名"
-
 [mobile]
 section = "スマホ連携"
 enable = "スマホ連携を有効にする"

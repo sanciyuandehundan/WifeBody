@@ -716,7 +716,6 @@ pub fn compute_capabilities_hash(caps: &CapabilitySet) -> u64 {
         "flags": caps.enabled_ids(),
         "carrier": gate.carrier,
         "height_limited": gate.doll_height_restricted,
-        "first_meeting": gate.first_meeting,
         "closed": caps.closed_channels(),
     });
     fnv1a_64(payload.to_string().as_bytes())

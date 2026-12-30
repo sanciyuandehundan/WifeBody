@@ -339,14 +339,13 @@ pub use crate::core_types::capability::{
     DOLL_SAFE_HEADS, HANDS, HAND_ACTS, HEADS, LRS, MOODS, ORALS, PACES, PURSUES, SECTORS, TONES,
 };
 
-/// Unified body-capability boundary for the turn: drives visible prompt enums, JSON Schema, runtime admission, and `wife-render` phase-1 redline checks.
+/// Unified body-capability boundary for the turn: drives visible prompt enums, JSON Schema, and runtime admission.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BodyLimits {
     pub doll_carrier: bool,
     pub audio_intimate: bool,
     pub doll_height_restricted: bool,
-    pub first_meeting: bool,
 }
 
 impl BodyLimits {
@@ -355,7 +354,6 @@ impl BodyLimits {
             doll_carrier: self.doll_carrier,
             audio_intimate: self.audio_intimate,
             doll_height_restricted: self.doll_height_restricted,
-            first_meeting: self.first_meeting,
         })
     }
 
@@ -1679,19 +1677,6 @@ impl Decoder {
     }
 }
 
-/// First-meeting (S0) safety intersection sharing its source of truth with `BodyLimits::first_meeting`:
-/// forbids close physical contact, intimacy, oral actions, teasing tone, and non-doll physical hand actions.
-pub fn allowed_at_first_meeting(body: &Map<String, Value>) -> bool {
-    BodyLimits {
-        doll_carrier: false,
-        audio_intimate: false,
-        doll_height_restricted: false,
-        first_meeting: true,
-    }
-    .validate_raw_request(body)
-    .is_ok()
-}
-
 /// Whether `body` contains a physical posture, contact, or ASMR SFX action executable independently of speech (persists after speech stops).
 /// Checks both keys and values: explicit `none` / `stay` does not count as an independent action.
 pub fn has_independent_motion(body: &Map<String, Value>) -> bool {
@@ -2415,7 +2400,6 @@ mod tests {
             doll_carrier: true,
             audio_intimate: false,
             doll_height_restricted: false,
-            first_meeting: false,
         };
         let c = contract(
             BeatMode::Single,
@@ -2632,7 +2616,6 @@ mod tests {
             doll_carrier: true,
             audio_intimate: false,
             doll_height_restricted: false,
-            first_meeting: false,
         };
         assert!(doll.validate_raw_request(json!({"head":"far_seat"}).as_object().unwrap()).is_err());
         assert!(doll.validate_raw_request(json!({"head":"far_lie"}).as_object().unwrap()).is_err());
@@ -2643,7 +2626,6 @@ mod tests {
             doll_carrier: true,
             audio_intimate: false,
             doll_height_restricted: true,
-            first_meeting: false,
         };
         assert!(doll_seated.validate_raw_request(json!({"head":"chest_hug","oral":"deep_kiss"}).as_object().unwrap()).is_err());
         assert!(doll_seated.validate_raw_request(json!({"head":"front_close","contact":"heartbeat","oral":"kiss_lips"}).as_object().unwrap()).is_err());
@@ -2654,17 +2636,10 @@ mod tests {
             doll_carrier: false,
             audio_intimate: true,
             doll_height_restricted: false,
-            first_meeting: false,
         };
         assert!(audio.validate_raw_request(json!({"head":"leaning","tone":"breathy","contact":"heartbeat"}).as_object().unwrap()).is_err());
         assert!(audio.validate_raw_request(json!({"head":"ear","hand":"waist","tone":"whisper"}).as_object().unwrap()).is_err());
         assert!(audio.validate_raw_request(json!({"head":"ear","hand_act":"cup_ear","tone":"whisper"}).as_object().unwrap()).is_ok());
-
-        // S0 first-meeting unified safety intersection.
-        assert!(allowed_at_first_meeting(json!({"head":"leaning","tone":"whisper"}).as_object().unwrap()));
-        assert!(!allowed_at_first_meeting(json!({"head":"ear","oral":"ear_lick"}).as_object().unwrap()));
-        assert!(!allowed_at_first_meeting(json!({"head":"chest_hug"}).as_object().unwrap()));
-        assert!(!allowed_at_first_meeting(json!({"head":"lie_beside"}).as_object().unwrap()));
     }
 
     #[test]

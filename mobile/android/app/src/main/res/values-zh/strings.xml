@@ -99,7 +99,6 @@
     <string name="settings_audio_short_speaker">扬声器</string>
     <string name="settings_audio_listening_section">耳机与反馈</string>
     <string name="settings_audio_spatial">空间音效</string>
-    <string name="settings_audio_haptics">触感反馈</string>
     <string name="settings_voice_replies">她用语音回复</string>
     <string name="settings_audio_default_voice_section">语音按钮默认态</string>
 

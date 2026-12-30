@@ -482,7 +482,6 @@ impl ContinuousMind {
             policy,
             TurnInputPresence::default(),
             now,
-            true,
         );
         let caps = persistent_caps.with_turn_inputs(inputs);
         let mut slots = self.world.snapshot_sense_slots();

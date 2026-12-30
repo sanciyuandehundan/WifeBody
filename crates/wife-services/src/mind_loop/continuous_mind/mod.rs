@@ -1017,7 +1017,7 @@ impl ContinuousMind {
             photo_now: false,
             screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
-        self.derive_capability_set(&active, policy, inputs, now, false)
+        self.derive_capability_set(&active, policy, inputs, now)
     }
 
     /// Evaluates cross-modal external attention for proactive ticks without mutating epoch state.

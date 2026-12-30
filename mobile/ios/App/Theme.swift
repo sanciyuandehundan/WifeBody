@@ -91,24 +91,13 @@ enum T {
     }
 }
 
-/// Liquid-Glass floating surface with iOS 26 native glassEffect and soft warm specular fallback on iOS 16-18.
+/// Liquid-Glass floating surface using iOS 26 native glassEffect.
 extension View {
     @ViewBuilder
     func liquidGlass<S: InsettableShape>(_ shape: S, strong: Bool = false, opaque: Bool = false) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *), !opaque {
+        if opaque {
             self
-                .glassEffect(.regular.tint(strong ? T.glassStrongTint : T.glassTint), in: shape)
-        } else {
-            self
-                .background(
-                    ZStack {
-                        if !opaque {
-                            shape.fill(.ultraThinMaterial)
-                        }
-                        shape.fill(strong ? T.glassStrong : T.glassLiquid)
-                    }
-                )
+                .background(shape.fill(strong ? T.glassStrong : T.glassLiquid))
                 .overlay(
                     shape.strokeBorder(
                         LinearGradient(
@@ -119,28 +108,10 @@ extension View {
                         lineWidth: 0.5
                     )
                 )
+        } else {
+            self
+                .glassEffect(.regular.tint(strong ? T.glassStrongTint : T.glassTint), in: shape)
         }
-        #else
-        self
-            .background(
-                ZStack {
-                    if !opaque {
-                        shape.fill(.ultraThinMaterial)
-                    }
-                    shape.fill(strong ? T.glassStrong : T.glassLiquid)
-                }
-            )
-            .overlay(
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [T.rimSpecular.opacity(0.42), T.rimSubtle.opacity(0.65), .clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.5
-                )
-            )
-        #endif
     }
 }
 

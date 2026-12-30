@@ -920,7 +920,6 @@ pub fn resolve_body_plan(
         doll_carrier: plan.doll_carrier,
         audio_intimate: !plan.doll_carrier && !plan.daily_no_body,
         doll_height_restricted,
-        first_meeting: false,
     });
 
     let explicit_hand_none = plan.hand.as_deref() == Some("none");

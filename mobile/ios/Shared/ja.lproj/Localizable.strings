@@ -187,7 +187,6 @@
 "settings.audio.listening_section" = "イヤホンとフィードバック";
 "settings.audio.head_gestures" = "イヤホンのうなずき / 首振り応答";
 "settings.audio.spatial" = "空間オーディオ";
-"settings.audio.haptics" = "触覚フィードバック";
 "settings.appearance.voice_replies" = "音声で返事する";
 "settings.audio.default_voice_section" = "音声ボタンの初期状態";
 

@@ -584,11 +584,6 @@ impl WifeConfig {
             .unwrap_or_default()
     }
 
-    /// Deterministic local secret redaction level is fixed at maximum.
-    pub fn redaction_level(&self) -> &'static str {
-        "maximum"
-    }
-
     pub fn resolve_optional_path(&self, key: &str) -> Option<PathBuf> {
         let raw = self.get_str(key).trim();
         if raw.is_empty() {
@@ -976,15 +971,6 @@ mod tests {
         std::fs::write(&cfg_path, r#"{"vram_mode": "bogus"}"#).unwrap();
         assert!(WifeConfig::load(&dir, Some(&cfg_path)).is_err());
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_redaction_level_is_fixed_maximum() {
-        let dir = temp_dir("redaction_level");
-        let cfg_path = dir.join("config").join("wife_config.json");
-        let cfg = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
-        assert_eq!(cfg.redaction_level(), "maximum");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

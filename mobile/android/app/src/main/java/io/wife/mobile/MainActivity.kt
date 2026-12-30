@@ -12,7 +12,6 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
-import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -83,7 +82,6 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -335,7 +333,6 @@ private fun CompanionScreen(
     onLookPhoto: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    val view = LocalView.current
     val scope = rememberCoroutineScope()
     val recorder = remember { Recorder() }
     val playingId by Player.playing.collectAsState()
@@ -440,7 +437,6 @@ private fun CompanionScreen(
                     onTap = {
                         voicePopoverOpen = false
                         Wife.triggerSeaBurst(0.76f)
-                        if (screen.hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     },
                 )
             }
@@ -656,7 +652,6 @@ private fun CompanionScreen(
                         isHolding = isHoldingVoice,
                         palette = palette,
                         recorder = recorder,
-                        hapticsEnabled = screen.hapticsEnabled,
                         hasMicPermission = actions.hasMicrophone,
                         ensureMic = actions.ensureMicrophone,
                         onTogglePopover = { voicePopoverOpen = !voicePopoverOpen },
@@ -775,7 +770,6 @@ private fun VoiceDockSlot(
     isHolding: Boolean,
     palette: WifePalette,
     recorder: Recorder,
-    hapticsEnabled: Boolean,
     hasMicPermission: () -> Boolean,
     ensureMic: (() -> Unit) -> Boolean,
     onTogglePopover: () -> Unit,
@@ -783,7 +777,6 @@ private fun VoiceDockSlot(
     onSendVoice: (ByteArray, Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val view = LocalView.current
     val scope = rememberCoroutineScope()
     val modeState by rememberUpdatedState(voiceMode)
     val togglePopoverState by rememberUpdatedState(onTogglePopover)
@@ -816,7 +809,6 @@ private fun VoiceDockSlot(
                             if (hasMicPermission()) {
                                 recorder.start()
                                 startedRecording = true
-                                if (hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                                 holdingChangedState(true, false)
                             } else {
                                 ensureMic {}
@@ -847,7 +839,6 @@ private fun VoiceDockSlot(
                             sendVoiceState(bytes, ms)
                         }
                     } else if (System.currentTimeMillis() - downTime < 450) {
-                        if (hapticsEnabled) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         togglePopoverState()
                     }
                 }

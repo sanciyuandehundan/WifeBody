@@ -311,8 +311,6 @@ private struct AudioHeadphonesSubView: View {
                     groupDivider
                     switchRow(label: L("settings.audio.spatial"), isOn: $wife.spatialAudioEnabled)
                     groupDivider
-                    switchRow(label: L("settings.audio.haptics"), isOn: $wife.hapticsEnabled)
-                    groupDivider
                     switchRow(label: L("settings.appearance.voice_replies"), isOn: $wife.voiceReplies)
                     if relay.relayAvailable || relay.enabled || wife.connected {
                         groupDivider
@@ -369,7 +367,6 @@ private struct QuickWakeSubView: View {
                         if idx > 0 { groupDivider }
                         choiceRow(label: quickActionLabel(kind), selected: wife.actionButtonAction == kind) {
                             wife.actionButtonAction = kind
-                            wife.playHaptic(.light)
                         }
                     }
                 }
@@ -432,7 +429,6 @@ private struct QuickWakeSubView: View {
         } else {
             wife.lockRightAction = options[nextIdx]
         }
-        wife.playHaptic(.light)
     }
 }
 
@@ -549,7 +545,6 @@ private struct TerminalAppearanceSubView: View {
         let selected = wife.iconStyle == style
         return Button {
             wife.iconStyle = style
-            wife.playHaptic(.light)
         } label: {
             VStack(spacing: 8) {
                 WifeIconPreview(isDark: isDark, size: 60)

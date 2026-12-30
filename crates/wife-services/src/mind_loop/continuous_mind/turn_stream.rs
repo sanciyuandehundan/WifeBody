@@ -474,8 +474,7 @@ impl ContinuousMind {
         cancelled
     }
 
-    /// General `her_lang -> his_lang` subtitle translation request via `wife-i18n` using an explicit
-    /// `LocaleContext` so `wife-render --locales-dir` and live runtime share the exact same contract.
+    /// General `her_lang -> his_lang` subtitle translation request via `wife-i18n` using an explicit `LocaleContext`.
     pub fn build_subtitle_request_with_locale(req: &SubtitleRequestInput<'_>) -> AuxRequest {
         let her = req.locale_ctx.for_lang(req.her_lang);
         let system = her

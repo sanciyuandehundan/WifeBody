@@ -32,8 +32,6 @@ import android.os.Build
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
-import android.view.HapticFeedbackConstants
-import android.view.View
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -72,7 +70,6 @@ class AndroidSensors(
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
 
     private var spatialEnabled = true
-    private var hapticsEnabled = true
     private var sleepEnabled = false
     private var heartRateEnabled = false
     private var stepsEnabled = false
@@ -196,7 +193,6 @@ class AndroidSensors(
 
     data class SensorConfig(
         val spatialAudio: Boolean,
-        val haptics: Boolean,
         val sleep: Boolean,
         val heartRate: Boolean,
         val steps: Boolean,
@@ -206,7 +202,6 @@ class AndroidSensors(
 
     fun configure(config: SensorConfig) {
         spatialEnabled = config.spatialAudio
-        hapticsEnabled = config.haptics
         sleepEnabled = config.sleep
         heartRateEnabled = config.heartRate
         stepsEnabled = config.steps
@@ -240,16 +235,6 @@ class AndroidSensors(
         mediaSession?.isActive = false
         mediaSession?.release()
         mediaSession = null
-    }
-
-    fun playHaptic(strong: Boolean = false, view: View? = null) {
-        if (!hapticsEnabled) return
-        val flag = if (strong) {
-            HapticFeedbackConstants.LONG_PRESS
-        } else {
-            HapticFeedbackConstants.KEYBOARD_TAP
-        }
-        view?.performHapticFeedback(flag)
     }
 
     fun setHostUiLang(raw: String?) {

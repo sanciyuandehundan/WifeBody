@@ -100,7 +100,6 @@
     <string name="settings_audio_short_speaker">Speaker</string>
     <string name="settings_audio_listening_section">Headphones &amp; Feedback</string>
     <string name="settings_audio_spatial">Spatial Audio</string>
-    <string name="settings_audio_haptics">Haptics</string>
     <string name="settings_voice_replies">Spoken Voice Replies</string>
     <string name="settings_audio_default_voice_section">Default Voice Button State</string>
 

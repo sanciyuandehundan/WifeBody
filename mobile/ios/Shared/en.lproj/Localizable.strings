@@ -187,7 +187,6 @@
 "settings.audio.listening_section" = "Headphones & Feedback";
 "settings.audio.head_gestures" = "Headphone Nod / Shake Replies";
 "settings.audio.spatial" = "Spatial Audio";
-"settings.audio.haptics" = "Haptics";
 "settings.appearance.voice_replies" = "Spoken Voice Replies";
 "settings.audio.default_voice_section" = "Default Voice Button State";
 

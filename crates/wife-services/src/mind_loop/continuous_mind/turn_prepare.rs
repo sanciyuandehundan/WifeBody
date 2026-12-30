@@ -231,17 +231,9 @@ impl ContinuousMind {
         policy: &PreferencePolicy,
         inputs: TurnInputPresence,
         now: f64,
-        anticipating_user: bool,
     ) -> CapabilitySet {
         let health = self.world.health_snapshot();
         let is_active = |key: &str| matches!(health.get(key), Some(CapabilityHealth::Active));
-        // A user turn records the incoming message before rendering its
-        // system message. A preview does not write anything to the ledger.
-        let first_meeting = !anticipating_user
-            && mind
-                .db
-                .events(Some(&["user", "self"]), 0, 0.0, 1, None)
-                .is_empty();
         let camera_connected = is_active("sense.camera")
             || self.world.get_sense_value(SenseSlotId::CameraScene, now).is_some()
             || self.world.live_frame(FrameSource::Camera, now).is_some();
@@ -347,7 +339,6 @@ impl ContinuousMind {
             doll_carrier_connected,
             doll_height_restricted,
             game_addon_active,
-            first_meeting,
         };
         let mut caps = CapabilitySet::from_policy(policy, &hw).with_turn_inputs(inputs);
         if matches!(
@@ -519,7 +510,6 @@ impl ContinuousMind {
             policy,
             TurnInputPresence::default(),
             now,
-            read_only_speculative,
         );
         let caps = persistent_caps.with_turn_inputs(inputs);
         self.world.sync_active_spatiotemporal_trends(now);
@@ -785,7 +775,6 @@ impl ContinuousMind {
             doll_carrier: gate.doll_carrier(),
             audio_intimate: gate.audio_intimate(),
             doll_height_restricted: gate.doll_height_restricted,
-            first_meeting: gate.first_meeting,
         };
         AssembledTurnRequest {
             req: turn_req,

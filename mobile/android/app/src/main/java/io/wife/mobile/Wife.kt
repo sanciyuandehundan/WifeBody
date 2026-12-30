@@ -63,7 +63,6 @@ data class Screen(
     val lanDirectEnabled: Boolean = true,
     val awayReconnectEnabled: Boolean = true,
     val spatialAudioEnabled: Boolean = true,
-    val hapticsEnabled: Boolean = true,
     val overlayBubbleEnabled: Boolean = true,
     val qsTileEnabled: Boolean = true,
     val lockLiveNotificationEnabled: Boolean = true,
@@ -189,7 +188,6 @@ object Wife {
         sensors?.configure(
             AndroidSensors.SensorConfig(
                 spatialAudio = s.spatialAudioEnabled && s.hostAllows("motion_activity"),
-                haptics = s.hapticsEnabled,
                 sleep = s.sleepSenseEnabled && s.hostAllows("health_sleep"),
                 heartRate = s.heartRateSenseEnabled && s.hostAllows("heart_rate"),
                 steps = s.stepsSenseEnabled && s.hostAllows("health_sleep"),
@@ -197,10 +195,6 @@ object Wife {
                 location = s.locationSenseEnabled && s.hostAllows("location"),
             ),
         )
-    }
-
-    fun playHaptic(strong: Boolean = false) {
-        sensors?.playHaptic(strong)
     }
 
     private fun loadPreferences() {
@@ -224,7 +218,6 @@ object Wife {
                 lanDirectEnabled = prefs.getBoolean("lanDirectEnabled", true),
                 awayReconnectEnabled = prefs.getBoolean("awayReconnectEnabled", true),
                 spatialAudioEnabled = prefs.getBoolean("spatialAudioEnabled", true),
-                hapticsEnabled = prefs.getBoolean("hapticsEnabled", true),
                 overlayBubbleEnabled = prefs.getBoolean("overlayBubbleEnabled", true),
                 qsTileEnabled = prefs.getBoolean("qsTileEnabled", true),
                 lockLiveNotificationEnabled = prefs.getBoolean("lockLiveNotificationEnabled", true),
@@ -405,13 +398,6 @@ object Wife {
         settings().edit().putBoolean("spatialAudioEnabled", on).apply()
         screen.update { it.copy(spatialAudioEnabled = on) }
         syncSensors()
-    }
-
-    fun setHapticsEnabled(on: Boolean) {
-        settings().edit().putBoolean("hapticsEnabled", on).apply()
-        screen.update { it.copy(hapticsEnabled = on) }
-        syncSensors()
-        if (on) playHaptic(strong = false)
     }
 
     fun setOverlayBubbleEnabled(on: Boolean) {

@@ -439,13 +439,6 @@ private fun AudioSubBody(screen: Screen, palette: WifePalette) {
         )
         M3Divider(palette)
         M3SwitchRow(
-            label = stringResource(R.string.settings_audio_haptics),
-            checked = screen.hapticsEnabled,
-            palette = palette,
-            onCheckedChange = Wife::setHapticsEnabled,
-        )
-        M3Divider(palette)
-        M3SwitchRow(
             label = stringResource(R.string.settings_voice_replies),
             checked = screen.voiceReplies,
             palette = palette,
