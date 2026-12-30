@@ -16,14 +16,15 @@ use wife_mind::intuition::SensoryIntuition;
 use wife_mind::lived_attitudes::match_attitudes;
 use wife_mind::memory::{Memory, MemoryQueryChannels, RecallRequest};
 
-use crate::mind_loop::affective_kernel::{affective_dim_index, AffectiveKernel};
+use crate::mind_loop::affective_kernel::AffectiveKernel;
 use crate::models::rgb_frame::RgbFrame;
 use crate::models::traits::{MultimodalEmbedder, ServicesSpec};
 use crate::senses::world_state::{FrameSource, LiveWorld, SensoryPulse};
 
-/// Map canonical emotion name to its 0..15 index in the 16D lock-free `EmotionStateLink`.
+/// Map canonical emotion name to its 0..15 index in the 16D lock-free `EmotionStateLink`
+/// (strictly `wife_mind::steering::CANONICAL_EMOTIONS_16` / `W4CV_ORDER`).
 pub fn emotion_dim_index(feeling: &str) -> Option<usize> {
-    affective_dim_index(feeling)
+    wife_mind::steering::emotion_dim_index(feeling)
 }
 
 /// Snapshot of live subconscious attention & privacy state read by `ContinuousMind`.

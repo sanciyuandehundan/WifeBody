@@ -2455,3 +2455,93 @@ fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_ep
     bus.stop();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cerebellum_callbacks_wire_overdue_silence_and_expression_directive_to_arbiter_and_output_bus() {
+    use crate::senses::cerebellum::{ExpressionDirectiveEvent, MindPhase, OverdueSilenceEvent};
+    use wife_core::output_bus::{CapabilityHealth, OutputEvent, OutputId, OutputSink};
+
+    struct AuraSpy(Mutex<Vec<(String, f32)>>);
+    impl OutputSink for AuraSpy {
+        fn id(&self) -> OutputId {
+            OutputId::DesktopUi
+        }
+        fn health(&self) -> CapabilityHealth {
+            CapabilityHealth::Active
+        }
+        fn on_event(&self, event: &OutputEvent) -> anyhow::Result<()> {
+            if let OutputEvent::AuraShift { emotion, intensity } = event {
+                self.0.lock().push((emotion.clone(), *intensity));
+            }
+            Ok(())
+        }
+        fn abort_turn(&self, _turn_id: i64) {}
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_cerebellum_cb_wire_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mind = make_test_mind(&tmp, "cerebellum_cb_wire", "Yuki");
+    let bus = OutputBus::new();
+    let spy = Arc::new(AuraSpy(Mutex::new(Vec::new())));
+    bus.register_sink(Arc::clone(&spy) as Arc<dyn OutputSink>);
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let brain: Arc<dyn BrainClient> = Arc::new(FollowBeatBrain {
+        reply_json: r#"{"inner_thought":"ok","voice":"ok"}"#.into(),
+    });
+    let cm = ContinuousMind::with_client(mind, brain, voice_out, bus.clone(), rt.handle().clone());
+
+    let handles = cm.ticker_live_handles();
+    let on_overdue = handles
+        .callbacks
+        .on_overdue_silence
+        .expect("on_overdue_silence must be wired");
+    let on_dir = handles
+        .callbacks
+        .on_expression_directive
+        .expect("on_expression_directive must be wired");
+
+    on_overdue(OverdueSilenceEvent {
+        epoch: 1,
+        tick_count: 100,
+        wait_elapsed_secs: 14.5,
+        survival_prob: 0.12,
+        overdue_surprise: 0.88,
+        gdn_surprise_drift: 0.20,
+    });
+    assert_eq!(cm.proactive_arbiter().pending_len(), 1);
+    let queued = cm.proactive_arbiter().pop_pending().unwrap();
+    assert_eq!(queued.source, WakeSource::CerebellumOverdue);
+    assert!(queued.trigger_text.contains("overdue_silence:14.5s"));
+
+    on_dir(ExpressionDirectiveEvent {
+        epoch: 1,
+        tick_count: 101,
+        phase: MindPhase::Speaking,
+        action: wife_continuous::ExpressionAction::Pause,
+        surprise_scalar: 0.64,
+        gdn_surprise_drift: 0.30,
+        overdue_surprise: 0.10,
+    });
+    let shifts = spy.0.lock().clone();
+    assert_eq!(shifts.len(), 1);
+    assert_eq!(shifts[0].0, "shy");
+    assert!((shifts[0].1 - 0.64).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -7,6 +7,7 @@ use super::aux_branch::screen_schema;
 use super::client::DecodeCosts;
 use super::prompt_cache::{delivered_body, image_prompt};
 use super::*;
+use wife_mind::steering::ControlVectorScale;
 
 mod inference_regression {
     use super::*;

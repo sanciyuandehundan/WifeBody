@@ -107,6 +107,8 @@ pub struct TurnRequest {
     pub think_budget: Option<usize>,
     pub sampling: SamplingParams,
     pub adapter: String,
+    /// Observational snapshot of L1-capped steering weights committed by `AffectiveKernel`
+    /// (read-only telemetry; `AffectiveKernel` is the sole writer to `BrainClient::set_live_emotion`).
     pub control_vectors: Vec<ControlVectorScale>,
     /// Maps to the `ActiveUnionPlan` 256-bit task mask bitmap (e.g. `"speech_ja"` / `"vision"`).
     pub task_id: String,
@@ -150,7 +152,6 @@ pub struct SpeechPrefix {
     /// Previously accepted assistant wire text, never the incoming transcript.
     pub previous_reply: Option<String>,
     pub task: String,
-    pub control_vectors: Vec<ControlVectorScale>,
     pub epoch: u64,
 }
 

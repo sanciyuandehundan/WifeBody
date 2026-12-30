@@ -10,7 +10,9 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use wife_i18n::{Lang, LocaleContext};
-use wife_mind::acting::{self, ActRenderRequest, ToolMode};
+use wife_mind::acting::{
+    self, ActRenderTypedRequest, ActingCall, ActingRoundHistory, ActingRoundResult, ToolMode,
+};
 use wife_mind::brain::{AuxRequest, BrainClient, Mind, SamplingParams};
 use wife_mind::consolidation::{
     apply_deterministic_maintenance, consolidation_aux_request, episodic_bridge_aux_request,
@@ -718,13 +720,13 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                     // so UI, Addons (`sensory_gates`), Mobile (`HostStateSnapshot`), and active
                     // revocation hooks converge without waiting for a restart!
                     policy.reload_overrides_from_store(mind.db.as_ref());
-                    // Sync updated baseline emotions strictly through AffectiveKernel.
-                    let emo_pairs: Vec<(String, f64)> = mind
-                        .emotions
-                        .values(None)
-                        .into_iter()
-                        .collect();
-                    affective.sync_baseline_emotions(&emo_pairs, now);
+                    // Sync updated baseline emotions + love_substrate strictly through AffectiveKernel.
+                    let synced_eff = policy.snapshot();
+                    affective.sync_post_turn_from_mind(
+                        &mind,
+                        synced_eff.preferences.relationship_stage_override,
+                        now,
+                    );
 
                     if let Some(need) = obj.get("action_need").and_then(Value::as_str) {
                         action_need = need.to_string();
@@ -810,6 +812,150 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) -> Option<ActingLoopOutcome> {
     }
     if descriptors.is_empty() {
         return None;
+    }
+    let tool_specs = acting::tool_specs_from_descriptors(her, &descriptors);
+    let catalog = acting::format_tool_catalog_typed(her, &tool_specs);
+    let sys_base = acting::system_prompt(her, &catalog);
+    let sys_prompt = acting::who_she_is_with_locale(&sys_base, &mind.character, her);
+    let schema = acting::schema_for_descriptors(&descriptors);
+    let mut rounds: Vec<ActingRoundHistory> = Vec::new();
+    let trigger = if user_text.trim().is_empty() {
+        action_need.to_string()
+    } else {
+        format!("{action_need}: {user_text}")
+    };
+    let state_val = json!({ "at": now, "action_need": action_need });
+    let mut last_summary = String::new();
+    let mut share = false;
+    let mut executed_any = false;
+
+    for _step in 0..acting::STEPS {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let rendered = acting::render_typed(&ActRenderTypedRequest {
+            name: &mind.character.name,
+            address: &mind.character.address,
+            identity: &mind.character.id,
+            tools: &tool_specs,
+            state: &state_val,
+            wishes: &[],
+            recent_lines: &[],
+            trigger: &trigger,
+            rounds: &rounds,
+            notes_map: None,
+            state_label: "live",
+        });
+        let act_req = AuxRequest {
+            messages: acting::messages(sys_prompt.clone(), rendered),
+            schema: Some(schema.clone()),
+            max_tokens: wife_mind::brain::production_max_tokens("act"),
+            think: false,
+            think_budget: None,
+            sampling: SamplingParams::for_task("act"),
+            adapter: "act".into(),
+            control_vectors: Vec::new(),
+            task_id: "act".into(),
+            images: Vec::new(),
+        };
+        let Ok(raw) = brain.adapter_call(&act_req, cancel) else {
+            break;
+        };
+        let Some(plan) = acting::parse_plan_typed(&raw, &descriptors) else {
+            break;
+        };
+        if plan.share {
+            share = true;
+        }
+        if plan.calls.is_empty() {
+            break;
+        }
+        let mut executed_calls: Vec<ActingCall> = Vec::with_capacity(plan.calls.len());
+        let mut round_results: Vec<ActingRoundResult> = Vec::with_capacity(plan.calls.len());
+        let mut blocked = false;
+        for call in plan.calls {
+            if cancel.load(Ordering::Acquire) {
+                blocked = true;
+                break;
+            }
+            if !allow_his_pc_control && call.action.starts_with("pc_") {
+                tracing::warn!(
+                    turn_id,
+                    tool = call.action.as_str(),
+                    "blocked his_pc_control tool for AddonInteraction"
+                );
+                blocked = true;
+                break;
+            }
+            let invocation = ToolInvocation {
+                tool_name: call.action.clone(),
+                args: Value::Object(call.args.clone()),
+                turn_id,
+                policy: effective.preferences.clone(),
+            };
+            match tool_registry.execute(&invocation) {
+                Ok(out) => {
+                    executed_any = true;
+                    let _ = output_bus.emit(&OutputEvent::ToolExecuted {
+                        turn_id,
+                        tool_name: out.tool_name.clone(),
+                        ok: out.ok,
+                        summary: out.summary.clone(),
+                    });
+                    if out.ok && !out.summary.trim().is_empty() {
+                        last_summary = out.summary.clone();
+                        if out.tool_name == "calculate" {
+                            world.record_calculation(out.summary.clone(), now);
+                        } else {
+                            world.record_her_activity(out.summary.clone(), now);
+                        }
+                    }
+                    round_results.push(ActingRoundResult {
+                        action: out.tool_name,
+                        ok: out.ok,
+                        summary: out.summary,
+                    });
+                    executed_calls.push(call);
+                }
+                Err(err) => {
+                    round_results.push(ActingRoundResult {
+                        action: call.action.clone(),
+                        ok: false,
+                        summary: err.to_string(),
+                    });
+                    executed_calls.push(call);
+                }
+            }
+        }
+        if blocked {
+            break;
+        }
+        let thought = if !plan.thought.trim().is_empty() {
+            plan.thought
+        } else {
+            executed_calls
+                .iter()
+                .map(|c| c.action.as_str())
+                .collect::<Vec<_>>()
+                .join("+")
+        };
+        rounds.push(ActingRoundHistory {
+            thought,
+            calls: executed_calls,
+            results: round_results,
+        });
+        if !plan.should_continue {
+            break;
+        }
+    }
+
+    if executed_any || !last_summary.is_empty() {
+        Some(ActingLoopOutcome {
+            share,
+            summary: last_summary,
+        })
+    } else {
+        None
     }
 }
 

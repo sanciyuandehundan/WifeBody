@@ -468,7 +468,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
         // ---- AsyncErrand: HerWorld ----
         RegisteredTool {
             name: "her_world_start",
-            description: ToolDescription::Summary("Start her companion world server".into()),
+            description: ToolDescription::Localized(PromptKey::ToolHerWorldStart),
             parameters: empty_params(),
             policy_gate: gate_her_life,
             context_gate: ctx_her_world,
@@ -478,7 +478,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
         },
         RegisteredTool {
             name: "her_world_stop",
-            description: ToolDescription::Summary("Stop her companion world server".into()),
+            description: ToolDescription::Localized(PromptKey::ToolHerWorldStop),
             parameters: json!({
                 "type": "object",
                 "properties": { "wait_secs": { "type": "integer", "minimum": 1, "maximum": 300 } },
@@ -492,7 +492,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
         },
         RegisteredTool {
             name: "her_world_command",
-            description: ToolDescription::Summary("Send console or RCON command to her world server".into()),
+            description: ToolDescription::Localized(PromptKey::ToolHerWorldCommand),
             parameters: json!({
                 "type": "object",
                 "required": ["command"],
@@ -507,7 +507,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
         },
         RegisteredTool {
             name: "her_world_status",
-            description: ToolDescription::Summary("Check her companion world server status".into()),
+            description: ToolDescription::Localized(PromptKey::ToolHerWorldStatus),
             parameters: empty_params(),
             policy_gate: gate_her_life,
             context_gate: ctx_her_world,
@@ -517,7 +517,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
         },
         RegisteredTool {
             name: "her_world_backup",
-            description: ToolDescription::Summary("Create backup of her companion world save".into()),
+            description: ToolDescription::Localized(PromptKey::ToolHerWorldBackup),
             parameters: empty_params(),
             policy_gate: gate_her_life,
             context_gate: ctx_her_world,
@@ -527,7 +527,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
         },
         RegisteredTool {
             name: "her_world_logs",
-            description: ToolDescription::Summary("Read recent log lines from her companion world server".into()),
+            description: ToolDescription::Localized(PromptKey::ToolHerWorldLogs),
             parameters: json!({
                 "type": "object",
                 "properties": { "max_lines": { "type": "integer", "minimum": 1, "maximum": 500 } },
@@ -675,9 +675,14 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
     ]
 }
 
+enum ToolBackend {
+    Dispatcher(Arc<ToolDispatcher>),
+    Custom(Arc<dyn ToolExecutorBackend>),
+}
+
 /// Co-located single source of truth for tool discovery, policy gating, and execution.
 pub struct ToolRegistry {
-    dispatcher: Arc<ToolDispatcher>,
+    backend: ToolBackend,
     policy: Arc<PolicyAuthority>,
     builtins: Vec<RegisteredTool>,
     index: HashMap<&'static str, usize>,
@@ -685,21 +690,37 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn new(dispatcher: Arc<ToolDispatcher>, policy: Arc<PolicyAuthority>) -> Self {
+        Self::from_backend(ToolBackend::Dispatcher(dispatcher), policy)
+    }
+
+    /// Construct a `ToolRegistry` backed by any pluggable `ToolExecutorBackend` (e.g. sandboxed
+    /// or spy executor in end-to-end tests) while preserving 100% of `EffectivePolicy` gating.
+    pub fn with_backend(
+        backend: Arc<dyn ToolExecutorBackend>,
+        policy: Arc<PolicyAuthority>,
+    ) -> Self {
+        Self::from_backend(ToolBackend::Custom(backend), policy)
+    }
+
+    fn from_backend(backend: ToolBackend, policy: Arc<PolicyAuthority>) -> Self {
         let builtins = builtin_tools();
         let mut index = HashMap::with_capacity(builtins.len());
         for (i, tool) in builtins.iter().enumerate() {
             index.insert(tool.name, i);
         }
         Self {
-            dispatcher,
+            backend,
             policy,
             builtins,
             index,
         }
     }
 
-    pub fn dispatcher(&self) -> &Arc<ToolDispatcher> {
-        &self.dispatcher
+    pub fn context(&self) -> ToolContext {
+        match &self.backend {
+            ToolBackend::Dispatcher(d) => d.context(),
+            ToolBackend::Custom(_) => ToolContext::default(),
+        }
     }
 
     pub fn mode_of(&self, tool_name: &str) -> ToolMode {
@@ -716,21 +737,29 @@ impl ToolRegistry {
         effective: &EffectivePolicy,
         mode_filter: Option<ToolMode>,
     ) -> Vec<ToolDescriptor> {
-        let ctx = self.dispatcher.context();
+        let (ctx_opt, addon_tools) = match &self.backend {
+            ToolBackend::Dispatcher(d) => (Some(d.context()), d.declared_addon_tools()),
+            ToolBackend::Custom(b) => (None, b.declared_addon_tools()),
+        };
         let mut out = Vec::new();
         for tool in &self.builtins {
             if mode_filter.is_some_and(|m| tool.mode != m) {
                 continue;
             }
-            if !(tool.policy_gate)(effective) || !(tool.context_gate)(&ctx) {
+            if !(tool.policy_gate)(effective) {
                 continue;
+            }
+            if let Some(ref ctx) = ctx_opt {
+                if !(tool.context_gate)(ctx) {
+                    continue;
+                }
             }
             out.push(tool.descriptor());
         }
         if effective.preferences.addons_acting_allowed
             && mode_filter.is_none_or(|m| m == ToolMode::AsyncErrand)
         {
-            for raw in self.dispatcher.declared_addon_tools() {
+            for raw in addon_tools {
                 let Some(name) = raw.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
                 else {
                     continue;
@@ -764,7 +793,8 @@ impl ToolRegistry {
         out
     }
 
-    /// Executes a tool through the co-located `policy_gate` + `executor` (or addon delegate).
+    /// Executes a tool through the co-located `policy_gate` + `executor` (or pluggable backend /
+    /// addon delegate).
     pub fn execute(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
         let effective = self.policy.snapshot();
         if let Some(&idx) = self.index.get(req.tool_name.as_str()) {
@@ -772,7 +802,10 @@ impl ToolRegistry {
             if !(entry.policy_gate)(&effective) {
                 bail!("tool '{}' denied by EffectivePolicy", req.tool_name);
             }
-            return (entry.executor)(&self.dispatcher, req);
+            return match &self.backend {
+                ToolBackend::Dispatcher(d) => (entry.executor)(d, req),
+                ToolBackend::Custom(b) => b.execute(req),
+            };
         }
         if let Some((addon_id, tool_name)) = req.tool_name.split_once('/') {
             if !addon_id.is_empty() && !tool_name.is_empty() {
@@ -781,9 +814,12 @@ impl ToolRegistry {
                 {
                     bail!("addon tool '{}' denied by EffectivePolicy", req.tool_name);
                 }
-                return self
-                    .dispatcher
-                    .exec_addon_tool(req, addon_id, tool_name, req.args.clone());
+                return match &self.backend {
+                    ToolBackend::Dispatcher(d) => {
+                        d.exec_addon_tool(req, addon_id, tool_name, req.args.clone())
+                    }
+                    ToolBackend::Custom(b) => b.execute(req),
+                };
             }
         }
         bail!("unknown tool: {}", req.tool_name)
@@ -834,5 +870,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan["calls"][0]["action"], "calculate");
+    }
+
+    #[test]
+    fn her_world_tools_use_localized_prompt_keys_with_pure_ja_descriptions() {
+        let tools = builtin_tools();
+        let ctx = wife_i18n::LocaleContext::new(wife_i18n::Lang::Zh);
+        let ja = ctx.her();
+        let en = ctx.for_lang(wife_i18n::Lang::En);
+        let expected = [
+            "her_world_start",
+            "her_world_stop",
+            "her_world_command",
+            "her_world_status",
+            "her_world_backup",
+            "her_world_logs",
+        ];
+        for name in expected {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            assert!(
+                matches!(tool.description, ToolDescription::Localized(_)),
+                "{name} must use ToolDescription::Localized(PromptKey::...)"
+            );
+            let ja_text = tool.description.render(&ja);
+            let en_text = tool.description.render(&en);
+            assert!(!ja_text.is_empty() && !ja_text.is_ascii(), "{name} ja={ja_text}");
+            assert_ne!(ja_text, en_text, "{name} ja description must differ from en");
+        }
     }
 }

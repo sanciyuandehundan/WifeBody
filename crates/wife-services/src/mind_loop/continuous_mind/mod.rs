@@ -62,7 +62,7 @@ use wife_mind::slots::{
 use wife_mind::snapshot::BeatMode;
 use wife_mind::steering::{self, ControlVectorEntry, CANONICAL_EMOTIONS_16};
 
-use crate::mind_loop::affective_kernel::AffectiveKernel;
+use crate::mind_loop::affective_kernel::{default_steering_table, AffectiveKernel};
 use crate::mind_loop::external_attention::{
     AttentionSelectRequest, AttentionSelection, ExternalAttention,
 };
@@ -83,8 +83,8 @@ use crate::outputs::voice::spatial_presence::Presence;
 use crate::outputs::voice::voice_out::{RemotePlaybackReceipt, VoiceOutPipeline};
 use crate::senses::cerebellum::{
     AtomicMindPhase, CerebellumRuntime, ContinuousEventDirective, ContinuousRuntimeConfig,
-    ContinuousTelemetrySnapshot, ContinuousTickerCallbacks, ContinuousTickerMode, MindPhase,
-    TickerLiveHandles,
+    ContinuousTelemetrySnapshot, ContinuousTickerCallbacks, ContinuousTickerMode,
+    ExpressionDirectiveEvent, MindPhase, OverdueSilenceEvent, TickerLiveHandles,
 };
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld, SleepCompanionState};
 
@@ -131,16 +131,7 @@ pub fn default_abilities_for(policy: &PreferencePolicy) -> Vec<String> {
 
 /// Default canonical 16D steering control-vector table when a brain manifest does not override it.
 pub fn default_control_vector_table() -> Vec<ControlVectorEntry> {
-    CANONICAL_EMOTIONS_16
-        .iter()
-        .enumerate()
-        .map(|(i, name)| ControlVectorEntry {
-            emotion: (*name).to_string(),
-            index: Some(i),
-            per_unit: 1.5,
-            max: 3.0,
-        })
-        .collect()
+    default_steering_table()
 }
 
 /// Input medium classification for an incoming user turn.
@@ -464,8 +455,6 @@ pub struct ContinuousMind {
     busy: Arc<AtomicBool>,
     mind_phase: Arc<AtomicMindPhase>,
     cerebellum: Arc<CerebellumRuntime>,
-    cvec_table: Vec<ControlVectorEntry>,
-    total_l1_cap: Option<f64>,
     sleep_runner: Option<Arc<SleepAmbienceRunner>>,
     clinging_breath: Option<Arc<ClingingBreathPlayer>>,
     livekit_turn: Option<Arc<LiveKitTurnOrt>>,
@@ -511,15 +500,6 @@ impl ContinuousMind {
             );
         }
         let post_turn = PostTurnExecutor::new_with_mode(cfg.rt_handle, cfg.extras.sync_post_turn);
-        let cvec_table = if cfg.extras.cvec_table.is_empty() {
-            default_control_vector_table()
-        } else {
-            cfg.extras.cvec_table
-        };
-        let total_l1_cap = cfg
-            .extras
-            .total_l1_cap
-            .or_else(|| Some(steering::default_total_l1_cap()));
         Self {
             turn_lock: Mutex::new(()),
             inbox: Inbox::default(),
@@ -544,8 +524,6 @@ impl ContinuousMind {
             busy: Arc::new(AtomicBool::new(false)),
             mind_phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
             cerebellum: Arc::new(CerebellumRuntime::new_default(init_epoch)),
-            cvec_table,
-            total_l1_cap,
             sleep_runner: cfg.extras.sleep_runner,
             clinging_breath: cfg.extras.clinging_breath,
             livekit_turn: cfg.extras.livekit_turn,
@@ -607,9 +585,11 @@ impl ContinuousMind {
             HardwareMasterPolicy::default(),
             CharacterPolicyOverrides::from_store(&mind.db),
         ));
-        let affective = Arc::new(AffectiveKernel::new(
+        let affective = Arc::new(AffectiveKernel::with_steering(
             Arc::clone(&world),
             Arc::clone(&brain),
+            extras.cvec_table.clone(),
+            extras.total_l1_cap,
         ));
         let proactive_arbiter = Arc::new(ProactiveArbiter::new(
             Arc::clone(&policy),
@@ -678,6 +658,10 @@ impl ContinuousMind {
     fn ticker_live_handles(&self) -> TickerLiveHandles {
         let affective_emo = Arc::clone(&self.affective);
         let affective_axes = Arc::clone(&self.affective);
+        let affective_dir = Arc::clone(&self.affective);
+        let arbiter_overdue = Arc::clone(&self.proactive_arbiter);
+        let owner_overdue = self.activation();
+        let output_bus_dir = self.output_bus.clone();
         TickerLiveHandles {
             world: Arc::clone(self.world.spatiotemporal()),
             brain: self.brain(),
@@ -686,8 +670,49 @@ impl ContinuousMind {
             initial_speaking: self.voice_out.is_speaking(),
             initial_epoch: self.activation().character_activation_epoch.max(1),
             callbacks: ContinuousTickerCallbacks {
-                on_overdue_silence: None,
-                on_expression_directive: None,
+                on_overdue_silence: Some(Arc::new(move |ev: OverdueSilenceEvent| {
+                    let trigger = format!(
+                        "overdue_silence:{:.1}s(surprise={:.2})",
+                        ev.wait_elapsed_secs, ev.overdue_surprise
+                    );
+                    let mut candidate = WakeCandidate::new(
+                        WakeSource::CerebellumOverdue,
+                        trigger,
+                        ev.overdue_surprise.clamp(0.0, 1.0),
+                    );
+                    candidate.expected_owner = Some(Arc::clone(&owner_overdue));
+                    arbiter_overdue.enqueue_candidate(candidate);
+                })),
+                on_expression_directive: Some(Arc::new(move |ev: ExpressionDirectiveEvent| {
+                    let snap = affective_dir.snapshot();
+                    let (dom_idx, dom_val) = snap
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .fold((5usize, 0.0f32), |best, (i, v)| {
+                            if v > best.1 { (i, v) } else { best }
+                        });
+                    let emotion = if dom_val >= 0.15 {
+                        CANONICAL_EMOTIONS_16[dom_idx].to_string()
+                    } else {
+                        match ev.action {
+                            wife_continuous::ExpressionAction::Stop => "anxious",
+                            wife_continuous::ExpressionAction::Pause
+                            | wife_continuous::ExpressionAction::Slow => "shy",
+                            wife_continuous::ExpressionAction::Revise
+                            | wife_continuous::ExpressionAction::Replan => "puzzled",
+                            wife_continuous::ExpressionAction::Wait => "longing",
+                            wife_continuous::ExpressionAction::Continue => "relaxed",
+                        }
+                        .to_string()
+                    };
+                    let surprise = ev
+                        .surprise_scalar
+                        .max(ev.gdn_surprise_drift)
+                        .max(ev.overdue_surprise);
+                    let intensity = dom_val.max(surprise).clamp(0.0, 1.0);
+                    let _ = output_bus_dir.emit(&OutputEvent::AuraShift { emotion, intensity });
+                })),
                 on_emotion_delta: Some(Arc::new(move |fast_16| {
                     affective_emo.apply_cerebellum_fast(fast_16, unix_now());
                 })),
@@ -1151,7 +1176,7 @@ impl ContinuousMind {
     }
 
     pub fn tool_context(&self) -> ToolContext {
-        self.tool_registry.dispatcher().context()
+        self.tool_registry.context()
     }
 
     pub fn active_tool_descriptors(&self) -> Vec<ToolDescriptor> {

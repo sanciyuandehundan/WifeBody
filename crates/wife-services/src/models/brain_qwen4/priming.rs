@@ -1,7 +1,7 @@
 //! Prime system or confirmed history without staging the pending utterance.
 //! The foreground must revalidate the entire execution identity.
 
-use super::{resolve_mask_key, BrainCore, ContextLayer, EmotionStateLink, Ordering, Part,
+use super::{resolve_mask_key, BrainCore, ContextLayer, Ordering, Part,
     PrefixCacheKey, PrefixKeyInput, WifeBrainKernel, ASSISTANT_START};
 use wife_infer::qwen4_runner::PrimedPrefix;
 use wife_mind::brain::{SpeechPrefix, SpeechPrefixCache};
@@ -106,10 +106,8 @@ impl SpeechPrefixCache for WifeBrainKernel {
         let mask = resolve_mask_key(&living.union_plan, &prefix.task,
             self.current_language().code(), self.his_language().code());
         let lora = self.lora_scales_for_task("speech", &prefix.task);
-        // Predict the scales locally without altering the live emotion link.
-        let controls = EmotionStateLink::new(self.emotions.total_l1_cap);
-        self.write_control_vectors(&controls, &prefix.control_vectors);
-        let cv = controls.snapshot_capped_scales();
+        // Snapshot the live L1-capped emotion steering committed by AffectiveKernel.
+        let cv = self.emotions.snapshot_capped_scales();
         let key = self.prefix_key(
             &living,
             PrefixKeyInput {

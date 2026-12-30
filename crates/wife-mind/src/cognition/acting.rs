@@ -56,6 +56,66 @@ impl ToolDescriptor {
     }
 }
 
+/// One strongly-typed tool invocation parsed from an acting plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActingCall {
+    pub action: String,
+    #[serde(default)]
+    pub args: serde_json::Map<String, Value>,
+}
+
+/// Strongly-typed acting plan decoded from model output (compile-time eliminates `"action"` vs
+/// `"calls"` key mismatches).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParsedActingPlan {
+    pub thought: String,
+    pub calls: Vec<ActingCall>,
+    pub should_continue: bool,
+    pub share: bool,
+}
+
+/// Strongly-typed tool specification rendered into acting prompts (compile-time eliminates
+/// `"name"` vs `"action"` key mismatches).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActingToolSpec {
+    pub action: String,
+    pub mutates: bool,
+    pub mode: ToolMode,
+    pub description: String,
+    pub args: serde_json::Map<String, Value>,
+}
+
+/// Strongly-typed execution result for a single tool call within an acting round.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActingRoundResult {
+    pub action: String,
+    pub ok: bool,
+    pub summary: String,
+}
+
+/// Strongly-typed history record for one completed acting round fed into subsequent rounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActingRoundHistory {
+    pub thought: String,
+    pub calls: Vec<ActingCall>,
+    pub results: Vec<ActingRoundResult>,
+}
+
+/// Strongly-typed render input for `acting::render_typed`.
+pub struct ActRenderTypedRequest<'a> {
+    pub name: &'a str,
+    pub address: &'a str,
+    pub identity: &'a str,
+    pub tools: &'a [ActingToolSpec],
+    pub state: &'a Value,
+    pub wishes: &'a [String],
+    pub recent_lines: &'a [String],
+    pub trigger: &'a str,
+    pub rounds: &'a [ActingRoundHistory],
+    pub notes_map: Option<&'a [(String, Vec<String>)]>,
+    pub state_label: &'a str,
+}
+
 pub struct ActRenderRequest<'a> {
     pub name: &'a str,
     pub address: &'a str,
@@ -220,6 +280,12 @@ fn localized_tool_desc(her: &HerLocale<'_>, tool_name: &str, declared: &Value) -
         "message_phone" => Some(PromptKey::ToolMessagePhone),
         "interest" => Some(PromptKey::SandboxToolsInterestDesc),
         "presence" => Some(PromptKey::SandboxToolsPresenceDesc),
+        "her_world_start" => Some(PromptKey::ToolHerWorldStart),
+        "her_world_stop" => Some(PromptKey::ToolHerWorldStop),
+        "her_world_command" => Some(PromptKey::ToolHerWorldCommand),
+        "her_world_status" => Some(PromptKey::ToolHerWorldStatus),
+        "her_world_backup" => Some(PromptKey::ToolHerWorldBackup),
+        "her_world_logs" => Some(PromptKey::ToolHerWorldLogs),
         n if n.starts_with("pc_") => Some(PromptKey::ToolHisPc),
         n if n.starts_with("her_pc_") || n == "show_her_window" => Some(PromptKey::ToolHerPc),
         n if n.starts_with("her_box_") => Some(PromptKey::ToolHerSandbox),
@@ -254,8 +320,12 @@ pub fn schema_for_descriptors(descriptors: &[ToolDescriptor]) -> Value {
     schema(&declared)
 }
 
-/// Projects generic `&[ToolDescriptor]` into prompt tool entries uniformly (zero hardcoded tool-name outages).
-pub fn tools_from_descriptors(her: &HerLocale<'_>, descriptors: &[ToolDescriptor]) -> Vec<Value> {
+/// Projects generic `&[ToolDescriptor]` into strongly-typed `ActingToolSpec` entries uniformly
+/// (compile-time impossible to mismatch `"name"` vs `"action"`).
+pub fn tool_specs_from_descriptors(
+    her: &HerLocale<'_>,
+    descriptors: &[ToolDescriptor],
+) -> Vec<ActingToolSpec> {
     descriptors
         .iter()
         .filter(|d| !d.name.trim().is_empty())
@@ -280,33 +350,157 @@ pub fn tools_from_descriptors(her: &HerLocale<'_>, descriptors: &[ToolDescriptor
                     param_map.insert(k.clone(), Value::String(type_str));
                 }
             }
-            let desc = d.description.render(her);
+            ActingToolSpec {
+                action: d.name.clone(),
+                mutates: d.mutates,
+                mode: d.mode,
+                description: d.description.render(her),
+                args: param_map,
+            }
+        })
+        .collect()
+}
+
+/// Formats strongly-typed `&[ActingToolSpec]` into the localized acting system tool catalog.
+pub fn format_tool_catalog_typed(her: &HerLocale<'_>, tools: &[ActingToolSpec]) -> String {
+    tools
+        .iter()
+        .map(|t| {
+            let args = py_json_dumps(&Value::Object(t.args.clone()));
+            her.fmt_tool_entry(&args, &t.description, &t.action)
+                .into_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Projects generic `&[ToolDescriptor]` into prompt tool entries uniformly (zero hardcoded tool-name outages).
+pub fn tools_from_descriptors(her: &HerLocale<'_>, descriptors: &[ToolDescriptor]) -> Vec<Value> {
+    tool_specs_from_descriptors(her, descriptors)
+        .into_iter()
+        .map(|spec| {
             json!({
-                "action": d.name,
-                "mutates": d.mutates,
-                "mode": d.mode,
-                "description": desc,
-                "args": Value::Object(param_map),
+                "action": spec.action,
+                "mutates": spec.mutates,
+                "mode": spec.mode,
+                "description": spec.description,
+                "args": Value::Object(spec.args),
             })
         })
         .collect()
 }
 
+/// Strictly validates and parses an acting plan directly into `ParsedActingPlan`.
+/// Supports both single-step schema wire form (`{"action": "...", "args": {...}}` / `{"action": null}`)
+/// and multi-call form (`{"calls": [{"action": "...", "args": {...}}]}`), strictly validating every
+/// call against `schema_for_descriptors(descriptors)` (fail-closed on unknown tools or invalid args).
+pub fn parse_plan_typed(raw: &str, descriptors: &[ToolDescriptor]) -> Option<ParsedActingPlan> {
+    let step = task_object(raw)?;
+    let obj = step.as_object()?;
+    let schema = schema_for_descriptors(descriptors);
+
+    if obj.contains_key("action") {
+        let mut schema_step = obj.clone();
+        let thought = schema_step
+            .remove("thought")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let check_val = Value::Object(schema_step);
+        if !wife_infer::grammar::validate_against_schema(&check_val, &schema) {
+            return None;
+        }
+        if check_val["action"].is_null() {
+            return Some(ParsedActingPlan {
+                thought,
+                calls: Vec::new(),
+                should_continue: false,
+                share: false,
+            });
+        }
+        let action = check_val["action"].as_str()?.to_string();
+        let args = check_val
+            .get("args")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let should_continue = check_val["continue"] == true;
+        let share = check_val["share"] == true;
+        return Some(ParsedActingPlan {
+            thought,
+            calls: vec![ActingCall { action, args }],
+            should_continue,
+            share,
+        });
+    }
+
+    if let Some(calls_arr) = obj.get("calls").and_then(Value::as_array) {
+        if !obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "calls" | "thought" | "continue" | "share"))
+        {
+            return None;
+        }
+        let thought = match obj.get("thought") {
+            None => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return None,
+        };
+        let should_continue = match obj.get("continue") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return None,
+        };
+        let share = match obj.get("share") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return None,
+        };
+        let mut calls = Vec::with_capacity(calls_arr.len());
+        for entry in calls_arr {
+            let entry_obj = entry.as_object()?;
+            if !entry_obj
+                .keys()
+                .all(|k| matches!(k.as_str(), "action" | "args"))
+            {
+                return None;
+            }
+            if entry_obj.get("action").is_none_or(Value::is_null) {
+                return None;
+            }
+            if !wife_infer::grammar::validate_against_schema(entry, &schema) {
+                return None;
+            }
+            let action = entry_obj.get("action")?.as_str()?.to_string();
+            let args = entry_obj
+                .get("args")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            calls.push(ActingCall { action, args });
+        }
+        return Some(ParsedActingPlan {
+            thought,
+            calls,
+            should_continue,
+            share,
+        });
+    }
+
+    None
+}
+
 /// Validates and parses a single-step tool plan directly against generic `&[ToolDescriptor]`.
 pub fn parse_plan_for_descriptors(raw: &str, descriptors: &[ToolDescriptor]) -> Option<Value> {
-    let step = task_object(raw)?;
-    if !wife_infer::grammar::validate_against_schema(&step, &schema_for_descriptors(descriptors)) {
-        return None;
-    }
-    if step["action"].is_null() {
-        return Some(json!({"calls": [], "continue": false, "share": false}));
-    }
-    let name = step["action"].as_str()?;
-    let args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+    let plan = parse_plan_typed(raw, descriptors)?;
+    let calls: Vec<Value> = plan
+        .calls
+        .into_iter()
+        .map(|c| json!({"action": c.action, "args": Value::Object(c.args)}))
+        .collect();
     Some(json!({
-        "calls": [{"action": name, "args": args}],
-        "continue": step["continue"] == true,
-        "share": step["share"] == true
+        "calls": calls,
+        "continue": plan.should_continue,
+        "share": plan.share
     }))
 }
 
@@ -416,6 +610,84 @@ pub fn calculator_messages_for_lang(
 ) -> Vec<(String, String)> {
     let ctx = LocaleContext::new(his_lang);
     calculator_messages_with_locale(&ctx, his_lang, trigger, second)
+}
+
+/// Renders an acting user prompt from strongly-typed tool specs and round histories.
+pub fn render_typed(req: &ActRenderTypedRequest<'_>) -> String {
+    let mut out = vec![
+        format!("[self] {} ({}); {}", req.name, req.address, req.identity),
+        String::new(),
+        "[tools]".to_string(),
+    ];
+    for t in req.tools {
+        let mode = if t.mutates { "write" } else { "read" };
+        let args_str = if !t.args.is_empty() {
+            format!("; args={}", py_json_dumps(&Value::Object(t.args.clone())))
+        } else {
+            String::new()
+        };
+        out.push(format!("- {} ({mode}): {}{args_str}", t.action, t.description));
+    }
+    if !req.wishes.is_empty() {
+        out.push(String::new());
+        out.push("[requirements]".to_string());
+        out.extend(req.wishes.iter().cloned());
+    }
+    if let Some(nmap) = req.notes_map {
+        for (title, lines) in nmap {
+            if !lines.is_empty() {
+                out.push(String::new());
+                out.push(format!("[{title}]"));
+                out.extend(lines.iter().cloned());
+            }
+        }
+    }
+    if !req.recent_lines.is_empty() {
+        out.push(String::new());
+        out.push("[recent]".to_string());
+        for line in req.recent_lines {
+            out.push(format!("  {line}"));
+        }
+    }
+    let state_json = if req.state.is_null() {
+        json!({})
+    } else {
+        req.state.clone()
+    };
+    out.push(String::new());
+    out.push(format!("[{}] {}", req.state_label, py_json_dumps(&state_json)));
+    out.push(String::new());
+    out.push(format!("[task] {}", req.trigger));
+    if !req.rounds.is_empty() {
+        out.push(String::new());
+        out.push("[rounds]".to_string());
+        for (idx, r) in req.rounds.iter().enumerate() {
+            let calls_str = if r.calls.is_empty() {
+                "none".to_string()
+            } else {
+                r.calls
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{}{}",
+                            c.action,
+                            py_json_dumps(&Value::Object(c.args.clone()))
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            let res_val = serde_json::to_value(&r.results).unwrap_or_else(|_| json!([]));
+            out.push(format!(
+                "  #{}: {} -> {} -> {}",
+                idx + 1,
+                r.thought,
+                calls_str,
+                py_json_dumps(&res_val)
+            ));
+        }
+    }
+    out.join("\n")
 }
 
 pub fn render(req: &ActRenderRequest<'_>) -> String {
@@ -742,5 +1014,109 @@ mod plan_tests {
         )
         .unwrap();
         assert_eq!(parsed_world["calls"][0]["action"], "her_world_status");
+    }
+
+    #[test]
+    fn typed_acting_render_and_parse_eliminate_action_name_and_calls_mismatches() {
+        let ctx = LocaleContext::new(Lang::Zh);
+        let her = ctx.her();
+        let descriptors = vec![
+            ToolDescriptor {
+                name: "calculate".into(),
+                description: ToolDescription::Localized(PromptKey::ToolCalculate),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"expression": {"type": "string", "minLength": 1}},
+                    "required": ["expression"],
+                    "additionalProperties": false
+                }),
+                mode: ToolMode::SyncQuery,
+                mutates: false,
+            },
+            ToolDescriptor {
+                name: "her_pc_open".into(),
+                description: ToolDescription::Localized(PromptKey::ToolHerPc),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {"url": {"type": "string", "minLength": 1}},
+                    "required": ["url"],
+                    "additionalProperties": false
+                }),
+                mode: ToolMode::AsyncErrand,
+                mutates: true,
+            },
+        ];
+
+        let specs = tool_specs_from_descriptors(&her, &descriptors);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].action, "calculate");
+        assert_eq!(specs[0].args.get("expression"), Some(&json!("string")));
+
+        let history = vec![ActingRoundHistory {
+            thought: "check math first".into(),
+            calls: vec![ActingCall {
+                action: "calculate".into(),
+                args: serde_json::from_value(json!({"expression": "12*34"})).unwrap(),
+            }],
+            results: vec![ActingRoundResult {
+                action: "calculate".into(),
+                ok: true,
+                summary: "408".into(),
+            }],
+        }];
+        let rendered = render_typed(&ActRenderTypedRequest {
+            name: "Yuki",
+            address: "dear",
+            identity: "yuki",
+            tools: &specs,
+            state: &json!({"mode": "sync_query"}),
+            wishes: &[],
+            recent_lines: &[],
+            trigger: "compute 12*34",
+            rounds: &history,
+            notes_map: None,
+            state_label: "live",
+        });
+        assert!(rendered.contains("- calculate (read):"));
+        assert!(rendered.contains("args={\"expression\": \"string\"}"));
+        assert!(rendered.contains("- her_pc_open (write):"));
+        assert!(rendered.contains("[rounds]"));
+        assert!(rendered.contains("check math first -> calculate{\"expression\": \"12*34\"}"));
+
+        let single = parse_plan_typed(
+            &json!({"action": "calculate", "args": {"expression": "12*34"}, "continue": false, "share": true}).to_string(),
+            &descriptors,
+        )
+        .unwrap();
+        assert_eq!(single.calls.len(), 1);
+        assert_eq!(single.calls[0].action, "calculate");
+        assert_eq!(single.calls[0].args.get("expression"), Some(&json!("12*34")));
+        assert!(!single.should_continue);
+        assert!(single.share);
+
+        let multi = parse_plan_typed(
+            &json!({
+                "thought": "run two steps",
+                "calls": [
+                    {"action": "calculate", "args": {"expression": "2+2"}},
+                    {"action": "her_pc_open", "args": {"url": "https://example.com"}}
+                ],
+                "continue": true,
+                "share": false
+            })
+            .to_string(),
+            &descriptors,
+        )
+        .unwrap();
+        assert_eq!(multi.thought, "run two steps");
+        assert_eq!(multi.calls.len(), 2);
+        assert!(multi.should_continue);
+        assert!(!multi.share);
+
+        assert!(parse_plan_typed(
+            &json!({"calls": [{"action": "unknown_tool", "args": {}}]}).to_string(),
+            &descriptors,
+        )
+        .is_none());
     }
 }

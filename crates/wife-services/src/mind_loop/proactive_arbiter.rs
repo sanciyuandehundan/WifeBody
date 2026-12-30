@@ -14,6 +14,7 @@
 //! 4. Global anti-nagging cooldown budget with atomic in-flight reservation,
 //! and writes `SenseSlotId::DueThread` / `SenseSlotId::ProactiveTrigger` cleanly before dispatch.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -115,7 +116,10 @@ struct ArbiterState {
     last_wake_at: Option<f64>,
     last_source: Option<WakeSource>,
     in_flight: bool,
+    pending_wakes: VecDeque<WakeCandidate>,
 }
+
+const MAX_PENDING_WAKES: usize = 8;
 
 /// RAII lease preventing concurrent TOCTOU cooldown races while a proactive turn is executing.
 struct WakeLease<'a> {
@@ -285,6 +289,48 @@ impl ProactiveArbiter {
                 );
             }
         }
+    }
+
+    /// Non-blocking submission of a `WakeCandidate` (safe from real-time threads such as the
+    /// 20Hz cerebellum ticker). Deduplicates back-to-back `CerebellumOverdue` candidates so only
+    /// the freshest overdue signal is retained.
+    pub fn enqueue_candidate(&self, candidate: WakeCandidate) {
+        let mut st = self.state.lock();
+        if candidate.source == WakeSource::CerebellumOverdue {
+            st.pending_wakes
+                .retain(|c| c.source != WakeSource::CerebellumOverdue);
+        }
+        while st.pending_wakes.len() >= MAX_PENDING_WAKES {
+            st.pending_wakes.pop_front();
+        }
+        st.pending_wakes.push_back(candidate);
+    }
+
+    /// Pop the next queued wake candidate submitted via `enqueue_candidate`.
+    pub fn pop_pending(&self) -> Option<WakeCandidate> {
+        self.state.lock().pending_wakes.pop_front()
+    }
+
+    /// Current number of queued wake candidates awaiting dispatch.
+    pub fn pending_len(&self) -> usize {
+        self.state.lock().pending_wakes.len()
+    }
+
+    /// Drain all pending queued wake candidates and dispatch them through the unified
+    /// policy/privacy/cooldown gate. Returns the count of approved & executed wakes.
+    pub fn dispatch_pending(
+        &self,
+        mind_loop: &crate::mind_loop::continuous_mind::ContinuousMind,
+        local_hour: u8,
+        now: f64,
+    ) -> usize {
+        let mut approved = 0usize;
+        while let Some(candidate) = self.pop_pending() {
+            if self.try_dispatch(mind_loop, candidate, local_hour, now) == WakeVerdict::Approved {
+                approved += 1;
+            }
+        }
+        approved
     }
 
     /// Record the candidate's owning sense slot (`DueThread` or `ProactiveTrigger`) and

@@ -34,7 +34,7 @@ pub use wife_infer::vram_guard::{VramPoolSizing, DAILY_SLOT_CTX, GAME_SLOT_CTX};
 use wife_infer::vram_guard::VramGuard;
 use wife_infer::w4m::{ActiveUnionPlan, W4mFile};
 use wife_mind::brain::SamplingParams;
-use wife_mind::steering::{self, ControlVectorEntry, ControlVectorScale};
+use wife_mind::steering::{self, ControlVectorEntry};
 
 use crate::models::catalog::{brain_layout_error, BrainManifest};
 
@@ -690,17 +690,8 @@ impl WifeBrainKernel {
         self.prompt_cache.lock().encode(&living, messages).ids.len()
     }
 
-    fn write_control_vectors(&self, target: &EmotionStateLink, scales: &[ControlVectorScale]) {
-        for i in 0..NUM_EMOTION_DIMS {
-            target.set_emotion(i, 0.0);
-        }
-        for cv in scales {
-            if let Some(dim) = self.cvec_table.get(cv.id)
-                .and_then(|entry| steering::emotion_dim_index(&entry.emotion))
-            {
-                target.set_emotion(dim, cv.scale);
-            }
-        }
+    pub fn cvec_table(&self) -> &[ControlVectorEntry] {
+        &self.cvec_table
     }
 
     fn prefix_key(&self, core: &BrainCore, input: PrefixKeyInput<'_>) -> PrefixCacheKey {

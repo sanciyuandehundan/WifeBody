@@ -66,6 +66,7 @@ use super::assets::is_foreground_dialogue_task;
 use super::aux_branch::screen_schema;
 use super::prompt_cache::{delivered_body, effective_assistant_prefill};
 use super::*;
+use wife_mind::steering::ControlVectorScale;
 use serde_json::Value;
 use wife_infer::vision::{Qwen4VitConfig, VitBlockWeightsF32};
 
@@ -859,6 +860,7 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
     let cache = kernel.speech_prefix_cache().unwrap();
     let assembled = test_assembled_input("Hello", &[]);
     let system = assembled.messages()[0].1.clone();
+    kernel.set_live_emotion(0, 0.75);
     let req = TurnRequest {
         input: assembled,
         max_tokens: 8, think: true, think_budget: None,
@@ -883,7 +885,7 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
     // suffix remains provisional while that history is being prepared.
     let prior = |reply: String| SpeechPrefix {
         system: system.clone(), previous_reply: Some(reply), task: req.task_id.clone(),
-        control_vectors: req.control_vectors.clone(), epoch: 7,
+        epoch: 7,
     };
     kernel.speculative_prefill_asr("Draft");
     assert!(cache.needs_prefix());
@@ -932,15 +934,22 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
         let count = kernel.exact_token_count();
         let mut predicted = SpeechPrefix {
             system: system.clone(), previous_reply: None, task: req.task_id.clone(),
-            control_vectors: req.control_vectors.clone(), epoch: 7,
+            epoch: 7,
         };
+        let mut restore_steering: Option<(usize, f32)> = None;
         match mode {
             "tokens" => predicted.system.push('!'),
             "epoch" => predicted.epoch += 1,
             "steering" => {
-                // Resolve the actual direction rather than assuming every shelf uses id zero.
-                if let Some(id) = kernel.cvec_table.iter().position(|c| steering::emotion_dim_index(&c.emotion).is_some()) {
-                    predicted.control_vectors.push(ControlVectorScale { id, scale: -0.2 });
+                // Prime under a different live steering weight, then restore before foreground render.
+                if let Some(dim) = kernel
+                    .cvec_table()
+                    .iter()
+                    .find_map(|c| steering::emotion_dim_index(&c.emotion))
+                {
+                    let prev = kernel.emotions.snapshot_capped_scales()[dim];
+                    kernel.set_live_emotion(dim, -0.2);
+                    restore_steering = Some((dim, prev));
                 } else {
                     continue;
                 }
@@ -951,6 +960,9 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
         cache.prepare(predicted).unwrap();
         assert!(!cache.needs_prefix());
         assert_eq!(kernel.emotions.snapshot_capped_scales(), before);
+        if let Some((dim, prev)) = restore_steering {
+            kernel.set_live_emotion(dim, prev);
+        }
         assert_eq!(kernel.exact_token_count(), count);
         assert_eq!(kernel.brain.lock().gpu_runner.as_ref().unwrap().seq_pos, 0);
         if mode == "owner" { kernel.set_his_language(Lang::Zh).unwrap(); }

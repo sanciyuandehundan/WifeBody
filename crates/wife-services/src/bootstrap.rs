@@ -1612,12 +1612,17 @@ impl CharacterSession {
         let tool_registry = Arc::new(ToolRegistry::new(dispatcher, Arc::clone(&host.policy)));
 
         // Domain 2: Single AffectiveKernel + Single ProactiveArbiter + SubconsciousAttention.
-        let affective = Arc::new(AffectiveKernel::new(
+        let affective = Arc::new(AffectiveKernel::with_steering(
             Arc::clone(&world),
             Arc::clone(&host.brain_client),
+            host.control_vectors.clone(),
+            host.total_l1_cap,
         ));
-        let init_emo_pairs: Vec<(String, f64)> = mind.emotions.values(None).into_iter().collect();
-        affective.sync_baseline_emotions(&init_emo_pairs, unix_now());
+        affective.sync_from_mind(
+            &mind,
+            eff_policy.preferences.relationship_stage_override,
+            unix_now(),
+        );
         let proactive_arbiter = Arc::new(ProactiveArbiter::new(
             Arc::clone(&host.policy),
             Arc::clone(&world),

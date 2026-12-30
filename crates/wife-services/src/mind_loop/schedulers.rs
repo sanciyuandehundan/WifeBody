@@ -787,6 +787,14 @@ impl ThinkingScheduler {
                     let eff = mind_w.policy_authority().snapshot();
                     let policy = &eff.preferences;
                     let local_hour = mind_w.local_hour_at(now);
+                    if !mind_w.is_busy()
+                        && mind_w
+                            .proactive_arbiter()
+                            .dispatch_pending(&mind_w, local_hour, now)
+                            > 0
+                    {
+                        return;
+                    }
                     if !mind_w.is_busy() && now - mind_w.last_turn_at() >= 60.0 {
                         let due = active.threads.due(Some(now), true);
                         if let Some(th) = due.first() {

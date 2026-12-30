@@ -267,6 +267,17 @@ mod tests {
     }
 
     #[test]
+    fn test_canonical_emotions_16_matches_w4cv_order_identically() {
+        assert_eq!(CANONICAL_EMOTIONS_16, wife_infer::qwen4_runner::W4CV_ORDER);
+        assert_eq!(CANONICAL_EMOTIONS_16.len(), 16);
+        assert_eq!(emotion_dim_index("love"), Some(0));
+        assert_eq!(emotion_dim_index("shy"), Some(3));
+        assert_eq!(emotion_dim_index("aroused"), Some(6));
+        assert_eq!(emotion_dim_index("anxious"), Some(9));
+        assert_eq!(emotion_dim_index("angry"), Some(15));
+    }
+
+    #[test]
     fn test_protocol_contract_parity() {
         let c: serde_json::Value =
             serde_json::from_str(wife_core::embedded_assets::PROTOCOL_CONTRACT_JSON)

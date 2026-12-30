@@ -500,7 +500,6 @@ impl ContinuousMind {
             system: system.message,
             previous_reply,
             task: "speech_ja".into(),
-            control_vectors,
             epoch,
         })
     }

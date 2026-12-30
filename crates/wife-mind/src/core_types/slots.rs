@@ -1244,7 +1244,7 @@ impl SlotPowerState {
 /// - `AntiHallucination`: the 5 physically falsifiable channels return their own localized
 ///   anti-hallucination line and `StateAnchor` glyph when OFF, and map declaratively to their
 ///   corresponding `ClosedChannel` for `CapabilitySet` synchronization.
-/// - `Empty`: the 42 low-hallucination channels emit nothing when OFF (zero pink-elephant effect).
+/// - `Empty`: the 51 low-hallucination channels emit nothing when OFF (zero pink-elephant effect).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OffPolicy {
     AntiHallucination {

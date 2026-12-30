@@ -10,7 +10,7 @@ use chrono::{FixedOffset, TimeZone};
 use serde_json::{json, Value};
 use wife_i18n::{Lang, LocaleContext};
 use wife_infer::w4m::{DialogueVisual, TaskId};
-use wife_mind::acting::ToolMode;
+use wife_mind::acting::{self, ActRenderTypedRequest, ToolMode};
 use wife_mind::brain::{
     default_control, AuxRequest, BrainImageRef, Mind, SamplingParams, Turn, TurnRequest, TurnRoute,
 };
@@ -355,6 +355,89 @@ impl ContinuousMind {
         if descriptors.is_empty() {
             return None;
         }
+        let locale_ctx = LocaleContext::new(self.his_lang());
+        let her = locale_ctx.her();
+        let tool_specs = acting::tool_specs_from_descriptors(&her, &descriptors);
+        let catalog = acting::format_tool_catalog_typed(&her, &tool_specs);
+        let sys_base = acting::system_prompt(&her, &catalog);
+        let sys_prompt = acting::who_she_is_with_locale(&sys_base, &mind.character, &her);
+        let schema = acting::schema_for_descriptors(&descriptors);
+        let rendered = acting::render_typed(&ActRenderTypedRequest {
+            name: &mind.character.name,
+            address: &mind.character.address,
+            identity: &mind.character.id,
+            tools: &tool_specs,
+            state: &json!({ "at": now, "mode": "sync_query" }),
+            wishes: &[],
+            recent_lines: &[],
+            trigger: user_text,
+            rounds: &[],
+            notes_map: None,
+            state_label: "live",
+        });
+        let act_req = AuxRequest {
+            messages: acting::messages(sys_prompt, rendered),
+            schema: Some(schema),
+            max_tokens: wife_mind::brain::production_max_tokens("act"),
+            think: false,
+            think_budget: None,
+            sampling: SamplingParams::for_task("act"),
+            adapter: "act".into(),
+            control_vectors: Vec::new(),
+            task_id: "act".into(),
+            images: Vec::new(),
+        };
+        let raw = self.brain.adapter_call(&act_req, cancel).ok()?;
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let plan = acting::parse_plan_typed(&raw, &descriptors)?;
+        if plan.calls.is_empty() {
+            return None;
+        }
+        let mut last_grounded: Option<(String, String)> = None;
+        for call in plan.calls {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            if !allow_his_pc_control && call.action.starts_with("pc_") {
+                tracing::warn!(
+                    turn_id,
+                    tool = call.action.as_str(),
+                    "blocked his_pc_control SyncQuery tool for AddonInteraction"
+                );
+                continue;
+            }
+            let Ok(out) = self.tool_registry.execute(&ToolInvocation {
+                tool_name: call.action,
+                args: Value::Object(call.args),
+                turn_id,
+                policy: eff.preferences.clone(),
+            }) else {
+                continue;
+            };
+            let _ = self.output_bus.emit(&OutputEvent::ToolExecuted {
+                turn_id,
+                tool_name: out.tool_name.clone(),
+                ok: out.ok,
+                summary: out.summary.clone(),
+            });
+            if out.ok && !out.summary.trim().is_empty() {
+                let tag = if out.tool_name == "calculate" {
+                    "calculated"
+                } else {
+                    "searched"
+                };
+                if out.tool_name == "calculate" {
+                    self.world.record_calculation(out.summary.clone(), now);
+                } else {
+                    self.world
+                        .record_her_activity(format!("{tag}: {}", out.summary), now);
+                }
+                last_grounded = Some((tag.to_string(), out.summary));
+            }
+        }
+        last_grounded
     }
 
     pub(super) fn assemble_turn_request(
@@ -592,7 +675,12 @@ impl ContinuousMind {
         let epoch_id = snap.epoch.epoch_id.max(1);
         if !read_only_speculative {
             self.epoch_counter.store(epoch_id, Ordering::Release);
+            // Single steering writer: commit live baseline + love_substrate + clamps + L1-capped
+            // scaling directly to GPU EmotionStateLink via AffectiveKernel before decode starts.
+            self.affective
+                .sync_from_mind(&mind, policy.relationship_stage_override, now);
         }
+        let control_vectors = self.affective.published_control_vectors();
         let task_id = visual.route(her_lang, &images);
         let turn_req = TurnRequest {
             input: final_assembled,
