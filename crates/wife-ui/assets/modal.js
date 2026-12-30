@@ -1076,7 +1076,7 @@
   function renderTabPerf(pane) {
     const b = DATA.brain;
     const brainOptions = [{ value: "", label: t("settings.auto_select") }].concat(
-      b.brains.map(function (br) { return { value: br.manifest_path, label: br.title }; })
+      b.brains.map(function (br) { return { value: br.folder, label: br.title }; })
     );
     pane.innerHTML =
       '<div class="sec-title">' + escapeHtml(t("settings.brain_section")) + '</div>' +
@@ -1086,7 +1086,7 @@
         '</div>' +
         '<div class="divider"></div>' +
         '<div class="row-col"><label class="row-label">' + escapeHtml(t("settings.local_brain_label")) + '</label>' +
-          renderGlassSelectHtml("selBrain", brainOptions, b.selected_manifest || "") + '</div>' +
+          renderGlassSelectHtml("selBrain", brainOptions, b.active_brain || "") + '</div>' +
         '<div class="divider"></div>' +
         '<div class="row"><div><div class="row-label">' + escapeHtml(t("settings.vram_mode")) + '</div><div class="row-desc">' + escapeHtml(t("settings.vram_auto_hint")) + '</div></div>' +
           '<div class="seg-group" id="vramSeg">' +
@@ -1139,8 +1139,8 @@
         }).join("") +
       '</div>';
 
-    mountGlassSelect(pane, "selBrain", brainOptions, b.selected_manifest || "", function (val) {
-      post({ type: "set_brain_config", manifest_path: val });
+    mountGlassSelect(pane, "selBrain", brainOptions, b.active_brain || "", function (val) {
+      post({ type: "set_brain_config", active_brain: val });
     });
     pane.querySelectorAll("#vramSeg .seg-btn").forEach(function (btn) {
       btn.addEventListener("click", function () { post({ type: "set_brain_config", vram_mode: btn.dataset.vm }); });

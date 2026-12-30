@@ -718,6 +718,9 @@ fn test_zero_native_select_elements_and_glass_dropdowns_mounted() {
     );
     assert!(!MODAL_JS.contains("runLocSeg"));
     assert!(!MODAL_JS.contains("data-cperm"));
+    assert!(!MODAL_JS.contains("br.manifest_path"));
+    assert!(!MODAL_JS.contains("selected_manifest"));
+    assert!(!MODAL_JS.contains("manifest_path:"));
     assert!(!MODAL_JS.contains("edHerLang"));
     assert!(!MODAL_JS.contains("wLang"));
     assert!(THEME_CSS.contains(".wife-select-menu"));

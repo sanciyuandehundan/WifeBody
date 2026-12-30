@@ -203,7 +203,7 @@ pub enum UiCommand {
     },
     ClearVoiceprint,
     SetBrainConfig {
-        manifest_path: Option<String>,
+        active_brain: Option<String>,
         vram_mode: Option<String>,
     },
     ToggleIgpuApp {
@@ -531,7 +531,6 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
             json!({
                 "folder": folder_name,
                 "title": b.title,
-                "manifest_path": b.manifest_path.display().to_string(),
             })
         })
         .collect();
@@ -724,7 +723,6 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
         },
         "brain": {
             "active_brain": st.config.get_str("active_brain"),
-            "selected_manifest": st.config.get_str("active_brain"),
             "vram_mode": st.config.vram_mode().unwrap_or("auto"),
             "brains": brains,
             "igpu_assigned": igpu_assigned,
@@ -1378,11 +1376,11 @@ pub fn handle_ui_command(
                 fx.sync_modal = true;
             }
             UiCommand::SetBrainConfig {
-                manifest_path,
+                active_brain,
                 vram_mode,
             } => {
-                if let Some(mp) = manifest_path {
-                    let trimmed = mp.trim();
+                if let Some(folder) = active_brain {
+                    let trimmed = folder.trim();
                     if trimmed.is_empty() {
                         st.config.values.insert("active_brain".into(), json!(""));
                     } else {
@@ -2453,6 +2451,9 @@ mod tests {
 
     #[test]
     fn ipc_brain_config_is_strictly_local_only() {
+        use std::collections::BTreeMap;
+        use wife_services::models_shelf::BrainShelfItem;
+
         let ws = wife_core::TestWorkspace::new("ipc_local_brain_only");
         let root = ws.path();
         let state = Arc::new(Mutex::new(
@@ -2460,10 +2461,45 @@ mod tests {
                 .unwrap(),
         ));
 
+        let abs_manifest = root
+            .join("models")
+            .join("brains")
+            .join("qwen4_brain")
+            .join("manifest.json");
+        {
+            let mut st = state.lock();
+            st.devices.brains.push(BrainShelfItem {
+                manifest_path: abs_manifest,
+                display_name: "Qwen4 Local".into(),
+                model: "qwen4_brain".into(),
+                title: "Qwen4 Local".into(),
+                resource_profile: "daily".into(),
+                input_layout: "w4m_v2".into(),
+                startable: true,
+                layout_error: None,
+                capabilities: vec!["text".into()],
+                control_vector_count: 0,
+                registered_sha256: BTreeMap::new(),
+            });
+        }
+
+        let snap0 = build_modal_snapshot(&state.lock(), true);
+        let brain0 = snap0["brain"].as_object().expect("brain snapshot object");
+        assert!(!brain0.contains_key("selected_manifest"));
+        let brains = brain0["brains"].as_array().expect("brains array");
+        assert_eq!(brains.len(), 1);
+        let item = brains[0].as_object().expect("brain item object");
+        let mut item_keys: Vec<&str> = item.keys().map(String::as_str).collect();
+        item_keys.sort_unstable();
+        assert_eq!(item_keys, vec!["folder", "title"]);
+        let folder = item["folder"].as_str().expect("folder string").to_string();
+        assert_eq!(folder, "qwen4_brain");
+        assert!(!item.contains_key("manifest_path"));
+
         let fx = handle_ui_command(
             &state,
             UiCommand::SetBrainConfig {
-                manifest_path: Some("qwen4_brain".into()),
+                active_brain: Some(folder.clone()),
                 vram_mode: Some("low".into()),
             },
             false,
@@ -2472,8 +2508,7 @@ mod tests {
 
         let snap = build_modal_snapshot(&state.lock(), true);
         let brain = snap["brain"].as_object().expect("brain snapshot object");
-        assert_eq!(brain["active_brain"], "qwen4_brain");
-        assert_eq!(brain["selected_manifest"], "qwen4_brain");
+        assert_eq!(brain["active_brain"], folder);
         assert_eq!(brain["vram_mode"], "low");
         let mut keys: Vec<&str> = brain.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -2484,7 +2519,6 @@ mod tests {
                 "brains",
                 "igpu_assigned",
                 "igpu_candidates",
-                "selected_manifest",
                 "vram_mode",
             ]
         );
