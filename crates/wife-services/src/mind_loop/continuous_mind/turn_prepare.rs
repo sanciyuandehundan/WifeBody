@@ -294,10 +294,28 @@ impl ContinuousMind {
                     .world
                     .get_sense_value(SenseSlotId::PhoneNight, now)
                     .is_some());
-        let audio_intimate_active = self
+        let stop_locked = self.affective.is_stop_locked();
+        let rel = RelationshipState::load(&mind.db);
+        let stage = rel.effective_stage(policy.relationship_stage_override);
+        let tz_offset = mind.tz.local_minus_utc();
+        let mind_aroused = mind
+            .emotions
+            .values_for_stage_with_tz(stage, Some(now), tz_offset)
+            .get(wife_mind::emotion_constants::FeelingId::Aroused.as_str())
+            .copied()
+            .unwrap_or(0.0);
+        let live_aroused = f64::from(
+            self.affective.snapshot()[crate::mind_loop::affective_kernel::DIM_AROUSED],
+        );
+        let aroused = mind_aroused.max(live_aroused);
+        let intimate_phase_active = self
             .world
             .get_sense_payload(SenseSlotId::IntimatePhase, now)
             .is_some();
+        let doll_carrier_connected = !stop_locked && policy.doll_carrier;
+        let audio_intimate_active = !stop_locked
+            && !doll_carrier_connected
+            && (intimate_phase_active || aroused >= 0.35 || stage >= 2);
         let game_addon_active = self
             .world
             .get_sense_value(SenseSlotId::AddonState, now)
@@ -314,7 +332,7 @@ impl ContinuousMind {
                 ..
             })
         );
-        let doll_height_restricted = policy.doll_carrier
+        let doll_height_restricted = doll_carrier_connected
             && is_seated
             && (self.user_height_cm() - self.doll_height_cm()) >= 8.0;
 
@@ -325,7 +343,7 @@ impl ContinuousMind {
             motion_head_available,
             device_state_available,
             audio_intimate_active,
-            doll_carrier_connected: policy.doll_carrier,
+            doll_carrier_connected,
             doll_height_restricted,
             game_addon_active,
             first_meeting,
@@ -495,9 +513,60 @@ impl ContinuousMind {
                         && self.world.live_frame(FrameSource::Camera, now).is_some())),
             screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
-        let caps = self.derive_capability_set(&mind, policy, inputs, now, read_only_speculative);
+        let persistent_caps = self.derive_capability_set(
+            &mind,
+            policy,
+            TurnInputPresence::default(),
+            now,
+            read_only_speculative,
+        );
+        let caps = persistent_caps.with_turn_inputs(inputs);
         self.world.sync_active_spatiotemporal_trends(now);
-        let mut slots = self.world.snapshot_sense_slots();
+        let time_anchor = format_time_anchor(now, mind.tz);
+        let mut slots = if read_only_speculative {
+            let mut s = self.world.snapshot_sense_slots();
+            if !self.world.has_applied_capabilities() {
+                s.apply_capabilities(&persistent_caps);
+            }
+            if inputs.photo_now {
+                s.set_turn_scoped_on(SenseSlotId::CameraScene, 0);
+            }
+            if inputs.screen_now {
+                s.set_turn_scoped_on(SenseSlotId::ScreenVision, 0);
+            }
+            if !time_anchor.is_empty() {
+                s.set_payload(
+                    SenseSlotId::TimeAnchor,
+                    wife_mind::slots::SensePayload::Value(SlotValue::TimeAnchor {
+                        anchor: time_anchor.clone(),
+                    }),
+                    now,
+                );
+            }
+            s
+        } else {
+            // Sync persistent hardware/policy connectivity directly onto `self.world` BEFORE
+            // snapshotting so unchanged OFF anti-hallucination slots keep stable `power_revision`.
+            self.world.apply_capabilities(&persistent_caps);
+            if !time_anchor.is_empty() {
+                self.world.record_time_anchor(time_anchor.clone(), now);
+            }
+            let turn_scope_id = turn.id.max(1) as u64;
+            let opened_turn_scope = inputs.photo_now || inputs.screen_now;
+            if inputs.photo_now {
+                self.world
+                    .set_turn_scoped_on(SenseSlotId::CameraScene, turn_scope_id);
+            }
+            if inputs.screen_now {
+                self.world
+                    .set_turn_scoped_on(SenseSlotId::ScreenVision, turn_scope_id);
+            }
+            let s = self.world.snapshot_sense_slots();
+            if opened_turn_scope {
+                let _ = self.world.end_turn_scoped(turn_scope_id);
+            }
+            s
+        };
         let SpeechBackground {
             card,
             stage,
@@ -555,17 +624,7 @@ impl ContinuousMind {
             }
         }
 
-        // Write structured turn context into their canonical 56-slot SenseSlotIds (ZERO ad-hoc injection).
-        let time_anchor = format_time_anchor(now, mind.tz);
-        if !time_anchor.is_empty() {
-            slots.set_payload(
-                SenseSlotId::TimeAnchor,
-                wife_mind::slots::SensePayload::Value(SlotValue::TimeAnchor {
-                    anchor: time_anchor,
-                }),
-                now,
-            );
-        }
+        // Write structured turn-local context into their canonical SenseSlotIds (ZERO ad-hoc injection).
         let seen_joined: String = visual
             .seen
             .iter()
@@ -824,6 +883,7 @@ impl ContinuousMind {
             if created && !is_addon_interaction {
                 let tz = mind.tz.local_minus_utc();
                 daily_slices::record_user(&mind.db, Some(&mind.memory), eid, "", tz);
+                self.record_user_turn_companion_state(&mind, text, Some(eid), now);
             }
             Some(eid)
         };

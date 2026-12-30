@@ -57,7 +57,8 @@ use wife_mind::provenance::{
     AddonInteraction, DesktopOwnerChannel, MobileOwnerChannel, VerifiedOwnerUtterance,
 };
 use wife_mind::slots::{
-    InputKind as SlotInputKind, SenseSlotId, SleepPhaseKind, SleepVoiceMode, SlotValue,
+    ExperienceLevel, InputKind as SlotInputKind, IntimacyPhaseKind, SenseSlotId, SleepPhaseKind,
+    SleepVoiceMode, SlotValue, SomaticKind,
 };
 use wife_mind::snapshot::BeatMode;
 use wife_mind::steering::{self, ControlVectorEntry, CANONICAL_EMOTIONS_16};
@@ -118,6 +119,167 @@ fn format_time_anchor(now: f64, tz: FixedOffset) -> String {
         .single()
         .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_default()
+}
+
+struct StopLockTargets<'a> {
+    state: &'a Mutex<MindLoopState>,
+    world: &'a LiveWorld,
+    affective: &'a AffectiveKernel,
+    clinging_breath: Option<&'a ClingingBreathPlayer>,
+    db: &'a wife_mind::db::Database,
+}
+
+struct CompanionSlotSync<'a> {
+    world: &'a LiveWorld,
+    rel: &'a wife_mind::relationship::RelationshipState,
+    somatic: &'a wife_mind::emotions::SomaticState,
+    aroused: f64,
+    stop_locked: bool,
+    now: f64,
+}
+
+struct ProactiveCompanionCommit<'a> {
+    mind: &'a Mind,
+    world: &'a LiveWorld,
+    affective: &'a AffectiveKernel,
+    policy: &'a PolicyAuthority,
+    event_id: Option<i64>,
+    now: f64,
+}
+
+fn project_somatic_kind(
+    somatic: &wife_mind::emotions::SomaticState,
+    aroused: f64,
+    stop_locked: bool,
+) -> Option<SomaticKind> {
+    use wife_mind::emotion_constants::{
+        FeelingId, AFTERGLOW_RENDER_MIN, AROUSED_USER, SLEEPINESS_RENDER_MIN,
+    };
+    if !stop_locked && somatic.afterglow >= AFTERGLOW_RENDER_MIN {
+        Some(SomaticKind::Afterglow)
+    } else if !stop_locked && aroused >= AROUSED_USER {
+        Some(SomaticKind::Arousal)
+    } else if somatic.sleepiness >= SLEEPINESS_RENDER_MIN {
+        Some(SomaticKind::Sleepiness)
+    } else if let Some((ref name, _, _)) = somatic.mood_inertia {
+        FeelingId::from_ascii_id(name).map(SomaticKind::Inertia)
+    } else {
+        None
+    }
+}
+
+fn experience_level_from_sex_count(sex_count: u32) -> ExperienceLevel {
+    match sex_count {
+        0 => ExperienceLevel::L0,
+        1..=2 => ExperienceLevel::L1,
+        3..=7 => ExperienceLevel::L2,
+        _ => ExperienceLevel::L3,
+    }
+}
+
+fn shared_phase_to_slot(
+    phase: wife_mind::relationship::SharedPhase,
+) -> IntimacyPhaseKind {
+    use wife_mind::relationship::SharedPhase;
+    match phase {
+        SharedPhase::Approach => IntimacyPhaseKind::Approach,
+        SharedPhase::Mutual => IntimacyPhaseKind::Mutual,
+        SharedPhase::Slower => IntimacyPhaseKind::Slower,
+        SharedPhase::Aftercare => IntimacyPhaseKind::Aftercare,
+    }
+}
+
+fn sync_somatic_and_warm_slots(ctx: &CompanionSlotSync<'_>) {
+    if let Some(kind) = project_somatic_kind(ctx.somatic, ctx.aroused, ctx.stop_locked) {
+        ctx.world.record_her_somatic(kind, ctx.now);
+    } else {
+        ctx.world.clear_sense_slot(SenseSlotId::HerSomatic);
+    }
+    if !ctx.stop_locked && ctx.rel.is_climate_warm(ctx.now) {
+        ctx.world.record_climate_warm(ctx.now);
+    } else {
+        ctx.world.clear_sense_slot(SenseSlotId::ClimateWarm);
+    }
+}
+
+fn engage_stop_lock_inner(targets: &StopLockTargets<'_>, now: f64) {
+    targets.affective.set_stop_lock(true, now);
+    targets.world.clear_sense_slot(SenseSlotId::IntimatePhase);
+    wife_mind::relationship::SharedMoment::clear(targets.db);
+    let mut somatic = wife_mind::emotions::SomaticState::load(targets.db);
+    if somatic.afterglow > 0.0 {
+        somatic.afterglow = 0.0;
+        somatic.save(targets.db);
+    }
+    if matches!(
+        targets.world.get_sense_value(SenseSlotId::HerSomatic, now),
+        Some(SlotValue::HerSomatic(
+            SomaticKind::Afterglow | SomaticKind::Arousal
+        ))
+    ) {
+        targets.world.clear_sense_slot(SenseSlotId::HerSomatic);
+    }
+    {
+        let mut st = targets.state.lock();
+        st.presence.hand = "none".into();
+        st.presence.hand_action = "none".into();
+        st.presence.contact = "none".into();
+        if crate::outputs::voice::spatial_presence::INTIMATE_HEADS
+            .contains(&st.presence.pose.as_str())
+        {
+            st.presence.pose = "beside".into();
+        }
+    }
+    if let Some(cb) = targets.clinging_breath {
+        cb.cancel_body_sfx();
+    }
+}
+
+fn record_proactive_turn_companion_state(ctx: &ProactiveCompanionCommit<'_>) {
+    use wife_mind::emotion_constants::FeelingId;
+    let stop_locked = ctx.affective.is_stop_locked();
+    let allows = |feeling: &str| !(stop_locked && feeling == FeelingId::Aroused.as_str());
+    ctx.mind.emotions.on_event(
+        "proactive_output",
+        "",
+        ctx.event_id,
+        Some(ctx.now),
+        Some(&allows),
+    );
+    let tz = ctx.mind.tz.local_minus_utc();
+    let rel = wife_mind::relationship::RelationshipState::load(&ctx.mind.db);
+    let stage = rel.effective_stage(
+        ctx.policy
+            .snapshot()
+            .preferences
+            .relationship_stage_override,
+    );
+    let emo_vals = ctx
+        .mind
+        .emotions
+        .values_for_stage_with_tz(stage, Some(ctx.now), tz);
+    let aroused = if stop_locked {
+        0.0
+    } else {
+        emo_vals
+            .get(FeelingId::Aroused.as_str())
+            .copied()
+            .unwrap_or(0.0)
+    };
+    let mut somatic = wife_mind::emotions::SomaticState::load(&ctx.mind.db);
+    somatic.decay_with_tz(ctx.now, tz);
+    if stop_locked {
+        somatic.afterglow = 0.0;
+    }
+    somatic.save(&ctx.mind.db);
+    sync_somatic_and_warm_slots(&CompanionSlotSync {
+        world: ctx.world,
+        rel: &rel,
+        somatic: &somatic,
+        aroused,
+        stop_locked,
+        now: ctx.now,
+    });
 }
 
 /// Default host ability list derived strictly from `PreferencePolicy`.
@@ -561,6 +723,74 @@ impl ContinuousMind {
 
     pub fn affective(&self) -> &Arc<AffectiveKernel> {
         &self.affective
+    }
+
+    /// Atomically engages the STOP safety lock: zeroes GPU `DIM_AROUSED` + `DIM_LOVE`,
+    /// clears `SenseSlotId::IntimatePhase` and persisted `SharedMoment`, resets `Presence`
+    /// contact fields to `"none"`, and cancels any in-flight intimate SFX/haptics.
+    pub fn engage_stop_lock(&self, now: f64) {
+        let mind = self.active_mind();
+        engage_stop_lock_inner(
+            &StopLockTargets {
+                state: &self.state,
+                world: &self.world,
+                affective: &self.affective,
+                clinging_breath: self.clinging_breath.as_deref(),
+                db: &mind.db,
+            },
+            now,
+        );
+    }
+
+    pub(super) fn record_user_turn_companion_state(
+        &self,
+        mind: &Mind,
+        user_text: &str,
+        user_event_id: Option<i64>,
+        now: f64,
+    ) {
+        use wife_mind::emotion_constants::FeelingId;
+        let stop_locked = self.affective.is_stop_locked();
+        let allows = |feeling: &str| !(stop_locked && feeling == FeelingId::Aroused.as_str());
+        mind.emotions
+            .on_event("user", user_text, user_event_id, Some(now), Some(&allows));
+        let tz = mind.tz.local_minus_utc();
+        let rel_before = wife_mind::relationship::RelationshipState::load(&mind.db);
+        let stage_override = self.policy.snapshot().preferences.relationship_stage_override;
+        let stage = rel_before.effective_stage(stage_override);
+        let emo_vals = mind.emotions.values_for_stage_with_tz(stage, Some(now), tz);
+        let aroused = if stop_locked {
+            0.0
+        } else {
+            emo_vals
+                .get(FeelingId::Aroused.as_str())
+                .copied()
+                .unwrap_or(0.0)
+        };
+        let intimate_peak = if stop_locked { 0.0 } else { aroused };
+        let _milestone = wife_mind::relationship::RelationshipState::record_turn(
+            &mind.db,
+            &emo_vals,
+            intimate_peak,
+            now,
+            tz,
+        );
+        let mut somatic = wife_mind::emotions::SomaticState::load(&mind.db);
+        let pose = self.state.lock().presence.pose.clone();
+        somatic.record_turn_with_tz(&emo_vals, intimate_peak, Some(pose.as_str()), now, tz);
+        if stop_locked {
+            somatic.afterglow = 0.0;
+        }
+        somatic.save(&mind.db);
+        let rel_after = wife_mind::relationship::RelationshipState::load(&mind.db);
+        sync_somatic_and_warm_slots(&CompanionSlotSync {
+            world: &self.world,
+            rel: &rel_after,
+            somatic: &somatic,
+            aroused,
+            stop_locked,
+            now,
+        });
     }
 
     pub fn proactive_arbiter(&self) -> &Arc<ProactiveArbiter> {

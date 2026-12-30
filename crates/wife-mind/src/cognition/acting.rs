@@ -65,6 +65,46 @@ impl ToolDescriptor {
             "parameters": self.parameters,
         })
     }
+
+    /// Parses a declared JSON tool specification (`name`, `description`, `parameters`, `reads`/`mutates`, `mode`)
+    /// into a canonical `ToolDescriptor`.
+    pub fn from_declared_json(v: &Value) -> Option<Self> {
+        let name = v.get("name").and_then(Value::as_str)?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let description = v
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let parameters = v
+            .get("parameters")
+            .cloned()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        let mutates = v
+            .get("mutates")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| !v.get("reads").and_then(Value::as_bool).unwrap_or(false));
+        let mode = v
+            .get("mode")
+            .and_then(|m| serde_json::from_value::<ToolMode>(m.clone()).ok())
+            .unwrap_or_else(|| {
+                if matches!(name, "calculate" | "weather" | "look_up" | "pc_list_windows") {
+                    ToolMode::SyncQuery
+                } else {
+                    ToolMode::AsyncErrand
+                }
+            });
+        Some(Self {
+            name: name.to_string(),
+            description: ToolDescription::Summary(description),
+            parameters,
+            mode,
+            mutates,
+        })
+    }
 }
 
 /// One strongly-typed tool invocation parsed from an acting plan.
@@ -331,22 +371,6 @@ pub fn format_tool_catalog_typed(her: &HerLocale<'_>, tools: &[ActingToolSpec]) 
         .join("\n")
 }
 
-/// Projects generic `&[ToolDescriptor]` into prompt tool entries uniformly (zero hardcoded tool-name outages).
-pub fn tools_from_descriptors(her: &HerLocale<'_>, descriptors: &[ToolDescriptor]) -> Vec<Value> {
-    tool_specs_from_descriptors(her, descriptors)
-        .into_iter()
-        .map(|spec| {
-            json!({
-                "action": spec.action,
-                "mutates": spec.mutates,
-                "mode": spec.mode,
-                "description": spec.description,
-                "args": Value::Object(spec.args),
-            })
-        })
-        .collect()
-}
-
 /// Strictly validates and parses an acting plan directly into `ParsedActingPlan`.
 /// Supports both single-step schema wire form (`{"action": "...", "args": {...}}` / `{"action": null}`)
 /// and multi-call form (`{"calls": [{"action": "...", "args": {...}}]}`), strictly validating every
@@ -391,6 +415,9 @@ pub fn parse_plan_typed(raw: &str, descriptors: &[ToolDescriptor]) -> Option<Par
     }
 
     if let Some(calls_arr) = obj.get("calls").and_then(Value::as_array) {
+        if calls_arr.is_empty() {
+            return None;
+        }
         if !obj
             .keys()
             .all(|k| matches!(k.as_str(), "calls" | "thought" | "continue" | "share"))
@@ -444,19 +471,6 @@ pub fn parse_plan_typed(raw: &str, descriptors: &[ToolDescriptor]) -> Option<Par
     }
 
     None
-}
-
-pub fn format_tool_catalog(her: &HerLocale<'_>, tools: &[Value]) -> String {
-    tools
-        .iter()
-        .map(|t| {
-            let name = t["action"].as_str().unwrap_or("");
-            let desc = t["description"].as_str().unwrap_or("");
-            let args = py_json_dumps(&t["args"]);
-            her.fmt_tool_entry(&args, desc, name).into_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 pub fn messages(system: String, request: String) -> Vec<(String, String)> {
@@ -623,24 +637,6 @@ pub fn moment_from_timeline(
     )
 }
 
-/// Validates strictly against the declared tool schema and converts to the executor call list.
-pub fn parse_plan(raw: &str, tools: &[Value]) -> Option<Value> {
-    let step = task_object(raw)?;
-    if !wife_infer::grammar::validate_against_schema(&step, &schema(tools)) {
-        return None;
-    }
-    if step["action"].is_null() {
-        return Some(json!({"calls": [], "continue": false, "share": false}));
-    }
-    let name = step["action"].as_str()?;
-    let args = step.get("args").cloned().unwrap_or_else(|| json!({}));
-    Some(json!({
-        "calls": [{"action": name, "args": args}],
-        "continue": step["continue"] == true,
-        "share": step["share"] == true
-    }))
-}
-
 pub fn kept_in(db: &Database, thought: &str) {
     let payload = json!({"inner_thought": thought});
     let _ = db.add_thought(&NewThought {
@@ -660,12 +656,15 @@ mod plan_tests {
 
     #[test]
     fn each_step_has_one_declared_tool_or_no_action() {
-        let tools = crate::domain::sandbox::tools_for(
+        let descriptors: Vec<ToolDescriptor> = crate::domain::sandbox::tools_for(
             crate::domain::sandbox::SandboxToolCapabilities {
                 his_pc: true,
                 ..Default::default()
             },
-        );
+        )
+        .iter()
+        .filter_map(ToolDescriptor::from_declared_json)
+        .collect();
         for bad in [
             json!({"calls": []}),
             json!({"tool": "calculate", "args": {"expression": "1+2"}}),
@@ -678,15 +677,17 @@ mod plan_tests {
             json!({"action": "pc_media", "args": {"action": "next", "extra": false}}),
             json!({"action": "pc_media", "args": {"action": "anything"}}),
         ] {
-            assert!(parse_plan(&bad.to_string(), &tools).is_none(), "{bad}");
+            assert!(parse_plan_typed(&bad.to_string(), &descriptors).is_none(), "{bad}");
         }
         let sample = json!({"action": "calculate", "args": {"expression": "1+2"}, "continue": true});
-        let valid = parse_plan(&sample.to_string(), &tools).unwrap();
-        assert_eq!(valid["calls"][0], json!({"action": "calculate", "args": {"expression": "1+2"}}));
-        assert_eq!(valid["continue"], true);
-        assert!(parse_plan(&json!({"action": null}).to_string(), &tools).unwrap()["calls"]
-            .as_array()
+        let valid = parse_plan_typed(&sample.to_string(), &descriptors).unwrap();
+        assert_eq!(valid.calls.len(), 1);
+        assert_eq!(valid.calls[0].action, "calculate");
+        assert_eq!(valid.calls[0].args.get("expression"), Some(&json!("1+2")));
+        assert!(valid.should_continue);
+        assert!(parse_plan_typed(&json!({"action": null}).to_string(), &descriptors)
             .unwrap()
+            .calls
             .is_empty());
     }
 
@@ -695,11 +696,18 @@ mod plan_tests {
         let ctx = LocaleContext::new(Lang::Zh);
         let ja_view = ctx.her();
         let zh_view = ctx.for_lang(Lang::Zh);
-        let tools = tools_from_locale(&ja_view, &[crate::sandbox::calculate_tool()]).unwrap();
-        let catalog = format_tool_catalog(&ja_view, &tools);
+        let calc_desc = vec![ToolDescriptor {
+            name: "calculate".into(),
+            description: ToolDescription::Localized(PromptKey::ToolCalculate),
+            parameters: crate::sandbox::calculate_tool()["parameters"].clone(),
+            mode: ToolMode::SyncQuery,
+            mutates: false,
+        }];
+        let tools = tool_specs_from_descriptors(&ja_view, &calc_desc);
+        let catalog = format_tool_catalog_typed(&ja_view, &tools);
         let sys = system_prompt(&ja_view, &catalog);
-        let zh_tools = tools_from_locale(&zh_view, &[crate::sandbox::calculate_tool()]).unwrap();
-        let zh_catalog = format_tool_catalog(&zh_view, &zh_tools);
+        let zh_tools = tool_specs_from_descriptors(&zh_view, &calc_desc);
+        let zh_catalog = format_tool_catalog_typed(&zh_view, &zh_tools);
         let zh_sys = system_prompt(&zh_view, &zh_catalog);
         assert_eq!(sys, ja_view.fmt_aux_act(&catalog).into_string());
         assert_ne!(sys, zh_sys);
@@ -708,7 +716,11 @@ mod plan_tests {
         let calc = calculator_messages_for_lang(Lang::Ja, "1+2", true);
         assert_eq!(calc[0].1, ja_view.text(PromptKey::AuxCalculatorCheck).into_string());
         assert_ne!(calc[0].1, zh_view.text(PromptKey::AuxCalculatorCheck).into_string());
-        assert!(tools_from_locale(&ja_view, &[json!({"name": "unknown_tool", "reads": true})]).is_err());
+        assert!(parse_plan_typed(
+            &json!({"action": "unknown_tool", "args": {}}).to_string(),
+            &calc_desc,
+        )
+        .is_none());
     }
 
     #[test]
@@ -811,27 +823,27 @@ mod plan_tests {
             },
         ];
 
-        let rendered = tools_from_descriptors(&her, &descriptors);
-        assert_eq!(rendered.len(), 3);
-        let catalog = format_tool_catalog(&her, &rendered);
+        let specs = tool_specs_from_descriptors(&her, &descriptors);
+        assert_eq!(specs.len(), 3);
+        let catalog = format_tool_catalog_typed(&her, &specs);
         assert!(catalog.contains("her_world_status"));
         assert!(catalog.contains("mc_wave"));
         assert!(catalog.contains("calculate"));
 
-        let parsed = parse_plan_for_descriptors(
+        let parsed = parse_plan_typed(
             &json!({"action": "mc_wave", "args": {"hand": "right"}, "share": true}).to_string(),
             &descriptors,
         )
         .unwrap();
-        assert_eq!(parsed["calls"][0]["action"], "mc_wave");
-        assert_eq!(parsed["share"], true);
+        assert_eq!(parsed.calls[0].action, "mc_wave");
+        assert!(parsed.share);
 
-        let parsed_world = parse_plan_for_descriptors(
+        let parsed_world = parse_plan_typed(
             &json!({"action": "her_world_status"}).to_string(),
             &descriptors,
         )
         .unwrap();
-        assert_eq!(parsed_world["calls"][0]["action"], "her_world_status");
+        assert_eq!(parsed_world.calls[0].action, "her_world_status");
     }
 
     #[test]

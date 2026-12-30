@@ -835,7 +835,7 @@ impl ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wife_mind::acting::{parse_plan_for_descriptors, tools_from_descriptors};
+    use wife_mind::acting::{parse_plan_typed, tool_specs_from_descriptors};
     use wife_mind::policy::HardwareMasterPolicy;
 
     #[test]
@@ -867,15 +867,15 @@ mod tests {
         assert!(!sync_tools.iter().any(|t| t.name == "pc_list_windows"));
 
         let ctx = wife_i18n::LocaleContext::new(wife_i18n::Lang::Zh);
-        let rendered = tools_from_descriptors(&ctx.her(), &sync_tools);
+        let rendered = tool_specs_from_descriptors(&ctx.her(), &sync_tools);
         assert_eq!(rendered.len(), sync_tools.len());
 
-        let plan = parse_plan_for_descriptors(
+        let plan = parse_plan_typed(
             &json!({"action": "calculate", "args": {"expression": "10+5"}}).to_string(),
             &sync_tools,
         )
         .unwrap();
-        assert_eq!(plan["calls"][0]["action"], "calculate");
+        assert_eq!(plan.calls[0].action, "calculate");
     }
 
     #[test]

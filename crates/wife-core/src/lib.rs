@@ -13,6 +13,19 @@ pub mod proc;
 pub mod projection;
 pub mod text;
 
+#[cfg(any(test, feature = "test-workspace"))]
+pub(crate) fn unique_temp_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}_{}_{}", std::process::id(), nanos, seq)
+}
+
 /// Created before DB, UI, and runtime and dropped last; for isolated local tests only.
 #[cfg(feature = "test-workspace")]
 pub struct TestWorkspace(std::path::PathBuf);
@@ -21,7 +34,10 @@ pub struct TestWorkspace(std::path::PathBuf);
 impl TestWorkspace {
     pub fn new(label: &str) -> Self {
         assert!(label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-        let root = std::env::temp_dir().join(format!("wife_test_{label}_{}", rand::random::<u64>()));
+        let root = std::env::temp_dir().join(format!(
+            "wife_test_{label}_{}",
+            unique_temp_suffix()
+        ));
         std::fs::create_dir(&root).unwrap();
         Self(root)
     }

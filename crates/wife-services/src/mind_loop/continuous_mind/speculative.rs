@@ -477,8 +477,21 @@ impl ContinuousMind {
             photo_now: false,
             screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
-        let caps = self.derive_capability_set(&mind, policy, inputs, now, true);
-        let slots = self.world.snapshot_sense_slots();
+        let persistent_caps = self.derive_capability_set(
+            &mind,
+            policy,
+            TurnInputPresence::default(),
+            now,
+            true,
+        );
+        let caps = persistent_caps.with_turn_inputs(inputs);
+        let mut slots = self.world.snapshot_sense_slots();
+        if !self.world.has_applied_capabilities() {
+            slots.apply_capabilities(&persistent_caps);
+        }
+        if inputs.screen_now {
+            slots.set_turn_scoped_on(SenseSlotId::ScreenVision, 0);
+        }
         let bg = SpeechBackground::read(&mind, policy, &her);
         let system = InputAssembler::render_system(&BrainSystemInput {
             her: &her,

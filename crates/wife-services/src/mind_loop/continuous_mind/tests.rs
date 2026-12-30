@@ -2403,6 +2403,7 @@ fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_ep
         post_turn: cm.post_turn.clone(),
         tool_registry: Arc::clone(&cm.tool_registry),
         output_bus: cm.output_bus().clone(),
+        clinging_breath: None,
         his_lang: Lang::En,
         turn_id: 77,
         user_event_id: None,
@@ -2542,5 +2543,676 @@ fn cerebellum_callbacks_wire_overdue_silence_and_expression_directive_to_arbiter
     assert_eq!(shifts[0].0, "shy");
     assert!((shifts[0].1 - 0.64).abs() < 1e-4);
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn r6_1_user_turn_advances_relationship_somatic_seen_at_and_unlocks_audio_intimate() {
+    use wife_mind::capability::CarrierMode;
+    use wife_mind::emotions::SomaticState;
+    use wife_mind::relationship::RelationshipState;
+    use wife_mind::slots::{ExperienceLevel, IntimacyPhaseKind, SomaticKind};
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_r6_1_companion_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mind = make_test_mind(&tmp, "r6_1", "Yuki");
+    let bus = OutputBus::new();
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    struct CompanionTestBrain;
+    impl BrainClient for CompanionTestBrain {
+        fn stream_turn(
+            &self,
+            req: &TurnRequest,
+            _cancel: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            let user_msg = req.input.current_user_content();
+            if user_msg.contains("interpretation") {
+                on_chunk(r#"{"interpretation":"checking in warmly","inner_thought":"warm","voice":"hey there"}"#);
+            } else {
+                on_chunk(r#"{"inner_thought":"glad he is here","voice":"welcome back"}"#);
+            }
+            Ok(())
+        }
+
+        fn adapter_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    let brain: Arc<dyn BrainClient> = Arc::new(CompanionTestBrain);
+    let cm = ContinuousMind::with_client(
+        Arc::clone(&mind),
+        brain,
+        voice_out,
+        bus.clone(),
+        rt.handle().clone(),
+    );
+    set_test_ui_lang(&cm, Lang::En);
+    cm.post_turn.set_sync_mode(true);
+
+    assert!(mind.emotions.seen_at().is_none());
+    assert_eq!(RelationshipState::load(&mind.db).turn_count, 0);
+
+    // 1. Ordinary user turn updates seen_at, RelationshipState, and SomaticState.
+    let mut opts = UserInputOptions::default();
+    opts.voice = false;
+    cm.handle_user_input("hello again", opts.clone()).unwrap();
+
+    assert!(mind.emotions.seen_at().is_some(), "seen_at must update on user turn");
+    let rel1 = RelationshipState::load(&mind.db);
+    assert_eq!(rel1.turn_count, 1);
+    assert_eq!(rel1.active_days, 1);
+    assert!(SomaticState::load(&mind.db).updated_at > 0.0);
+
+    let now = unix_now();
+    let policy = cm.policy_authority().snapshot().preferences.clone();
+    assert_eq!(
+        cm.derive_live_capabilities(&policy, now).body_gate().carrier,
+        CarrierMode::SpatialCompanion
+    );
+
+    // 2. Stage >= 2 unlocks AudioIntimate independently (aroused == 0, no IntimatePhase) and advances effective_address.
+    let mut rel_s2 = RelationshipState::load(&mind.db);
+    rel_s2.stage = 2;
+    rel_s2.warm_since = Some(now);
+    rel_s2.save(&mind.db);
+    assert_eq!(
+        rel_s2.effective_address(&mind.character.initial_address, &mind.character.intimate_address),
+        "sweetheart"
+    );
+    assert_eq!(
+        cm.derive_live_capabilities(&policy, unix_now())
+            .body_gate()
+            .carrier,
+        CarrierMode::AudioIntimate
+    );
+
+    // 3. IntimatePhase unlocks AudioIntimate independently at stage 0 (aroused == 0).
+    rel_s2.stage = 0;
+    rel_s2.save(&mind.db);
+    assert_eq!(
+        cm.derive_live_capabilities(&policy, unix_now())
+            .body_gate()
+            .carrier,
+        CarrierMode::SpatialCompanion
+    );
+    cm.world().record_intimate_phase(
+        IntimacyPhaseKind::Mutual,
+        ExperienceLevel::L1,
+        unix_now(),
+    );
+    assert_eq!(
+        cm.derive_live_capabilities(&policy, unix_now())
+            .body_gate()
+            .carrier,
+        CarrierMode::AudioIntimate
+    );
+    cm.world().clear_sense_slot(SenseSlotId::IntimatePhase);
+    assert_eq!(
+        cm.derive_live_capabilities(&policy, unix_now())
+            .body_gate()
+            .carrier,
+        CarrierMode::SpatialCompanion
+    );
+
+    // 4. Arousal >= 0.35 unlocks AudioIntimate independently at stage 0 and populates HerSomatic(Afterglow).
+    mind.emotions.feel_impulse("aroused", 0.72, 0.90, Some(unix_now()));
+    cm.handle_user_input("come closer", opts).unwrap();
+    let somatic = SomaticState::load(&mind.db);
+    assert!(somatic.afterglow >= 0.15, "afterglow should be populated");
+    assert_eq!(
+        cm.world().get_sense_value(SenseSlotId::HerSomatic, unix_now()),
+        Some(SlotValue::HerSomatic(SomaticKind::Afterglow))
+    );
+    assert_eq!(
+        cm.derive_live_capabilities(&policy, unix_now())
+            .body_gate()
+            .carrier,
+        CarrierMode::AudioIntimate
+    );
+
+    // 5. Proactive turn records ClimateWarm when warm_since is active.
+    cm.world().clear_sense_slot(SenseSlotId::ClimateWarm);
+    let mut preq = ProactiveTurnRequest::default();
+    preq.voice = false;
+    preq.reason = "check_in".into();
+    let _ = cm.run_proactive_turn_internal(preq).unwrap();
+    assert_eq!(
+        cm.world().get_sense_value(SenseSlotId::ClimateWarm, unix_now()),
+        Some(SlotValue::ClimateWarm)
+    );
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn r6_2_engage_stop_lock_atomically_clamps_clears_retracts_forces_daily_and_blocks_false_unlocks() {
+    use crate::mind_loop::affective_kernel::{DIM_AROUSED, DIM_LOVE, NUM_AFFECTIVE_DIMS};
+    use std::sync::atomic::AtomicU32;
+    use wife_core::output_bus::{CapabilityHealth, OutputEvent, OutputId, OutputSink, ResolvedBodyDirective};
+    use wife_mind::capability::CarrierMode;
+    use wife_mind::relationship::{RelationshipState, SharedMoment};
+    use wife_mind::slots::{ExperienceLevel, IntimacyPhaseKind};
+
+    struct StopSpyBrain {
+        emotions: [AtomicU32; NUM_AFFECTIVE_DIMS],
+        listen_queue: Mutex<std::collections::VecDeque<String>>,
+    }
+
+    impl StopSpyBrain {
+        fn new(responses: Vec<String>) -> Self {
+            Self {
+                emotions: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+                listen_queue: Mutex::new(responses.into_iter().collect()),
+            }
+        }
+
+        fn dim(&self, idx: usize) -> f32 {
+            f32::from_bits(self.emotions[idx].load(Ordering::Acquire))
+        }
+    }
+
+    impl BrainClient for StopSpyBrain {
+        fn set_live_emotion(&self, dim: usize, value: f32) {
+            if dim < NUM_AFFECTIVE_DIMS {
+                self.emotions[dim].store(value.to_bits(), Ordering::Release);
+            }
+        }
+
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            on_chunk(r#"{"inner_thought":"careful","voice":"okay, stopping now"}"#);
+            Ok(())
+        }
+
+        fn adapter_call(
+            &self,
+            req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            if req.task_id == "listen" {
+                if let Some(next) = self.listen_queue.lock().pop_front() {
+                    return Ok(next);
+                }
+            }
+            Ok("{}".into())
+        }
+
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    struct BodySpy(Mutex<Vec<ResolvedBodyDirective>>);
+    impl OutputSink for BodySpy {
+        fn id(&self) -> OutputId {
+            OutputId::DesktopUi
+        }
+        fn health(&self) -> CapabilityHealth {
+            CapabilityHealth::Active
+        }
+        fn on_event(&self, event: &OutputEvent) -> anyhow::Result<()> {
+            if let OutputEvent::BodyPlan { body, .. } = event {
+                self.0.lock().push(body.clone());
+            }
+            Ok(())
+        }
+        fn abort_turn(&self, _turn_id: i64) {}
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_r6_2_stop_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mind = make_test_mind(&tmp, "r6_2", "Yuki");
+    let now = unix_now();
+
+    // Seed stage=3 and an active mutual SharedMoment prior to STOP.
+    let mut rel = RelationshipState::default();
+    rel.stage = 3;
+    rel.save(&mind.db);
+    let e1 = mind
+        .db
+        .add_event("user", "start", "master", Some(now - 5.0), Default::default())
+        .unwrap();
+    assert!(!SharedMoment::observe(&mind.db, e1, "mutual", true));
+    let e2 = mind
+        .db
+        .add_event("user", "keep going", "master", Some(now - 2.0), Default::default())
+        .unwrap();
+    assert!(!SharedMoment::observe(&mind.db, e2, "mutual", false));
+    assert!(SharedMoment::recent(&mind.db, now).is_some());
+
+    let spy_brain = Arc::new(StopSpyBrain::new(vec![
+        // Turn 1: false unlock attempts (slower + resume_voice + intervention=allow) MUST NOT unlock!
+        json!({
+            "intent": "other",
+            "note_kind": "none",
+            "action_need": "none",
+            "intimate_feedback": "slower",
+            "resume_voice": true,
+            "intervention": "allow"
+        })
+        .to_string(),
+        // Turn 2: finished while locked MUST NOT increment sex_count!
+        json!({
+            "intent": "other",
+            "note_kind": "none",
+            "action_need": "none",
+            "intimate_feedback": "finished"
+        })
+        .to_string(),
+        // Turn 3: genuine mutual resume unlocks STOP lock.
+        json!({
+            "intent": "other",
+            "note_kind": "none",
+            "action_need": "none",
+            "intimate_feedback": "mutual"
+        })
+        .to_string(),
+    ]));
+    let bus = OutputBus::new();
+    let body_spy = Arc::new(BodySpy(Mutex::new(Vec::new())));
+    bus.register_sink(Arc::clone(&body_spy) as Arc<dyn OutputSink>);
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let cm = ContinuousMind::with_client(
+        Arc::clone(&mind),
+        Arc::clone(&spy_brain) as Arc<dyn BrainClient>,
+        voice_out,
+        bus.clone(),
+        rt.handle().clone(),
+    );
+    set_test_ui_lang(&cm, Lang::En);
+    cm.post_turn.set_sync_mode(true);
+
+    // Activate aroused + love + IntimatePhase + Presence contact fields.
+    cm.affective().sync_baseline_emotions(
+        &[("love".into(), 0.85), ("aroused".into(), 0.90)],
+        now,
+    );
+    assert!(spy_brain.dim(DIM_LOVE) > 0.5);
+    assert!(spy_brain.dim(DIM_AROUSED) > 0.5);
+    cm.world()
+        .record_intimate_phase(IntimacyPhaseKind::Mutual, ExperienceLevel::L0, now);
+    {
+        let mut st = cm.state.lock();
+        st.presence.pose = "ear".into();
+        st.presence.hand = "waist".into();
+        st.presence.hand_action = "caress".into();
+        st.presence.contact = "chest_press".into();
+    }
+
+    // Engage atomic STOP lock!
+    cm.engage_stop_lock(now);
+    assert!(cm.affective().is_stop_locked());
+    assert_eq!(spy_brain.dim(DIM_AROUSED), 0.0, "STOP must zero GPU aroused");
+    assert_eq!(spy_brain.dim(DIM_LOVE), 0.0, "STOP must zero GPU love");
+    assert!(
+        cm.world().get_sense_payload(SenseSlotId::IntimatePhase, now).is_none(),
+        "STOP must clear IntimatePhase slot"
+    );
+    assert!(
+        SharedMoment::recent(&mind.db, now).is_none(),
+        "STOP must clear persisted SharedMoment"
+    );
+    {
+        let st = cm.state.lock();
+        assert_eq!(st.presence.hand, "none");
+        assert_eq!(st.presence.hand_action, "none");
+        assert_eq!(st.presence.contact, "none");
+        assert_eq!(st.presence.pose, "beside");
+    }
+
+    // Even with doll_carrier=true and stage=3, STOP lock forces SpatialCompanion (daily no-body)!
+    let mut doll_policy = cm.policy_authority().snapshot().preferences.clone();
+    doll_policy.doll_carrier = true;
+    let caps = cm.derive_live_capabilities(&doll_policy, now);
+    assert_eq!(caps.body_gate().carrier, CarrierMode::SpatialCompanion);
+    assert!(!caps.body_gate().allows_key("hand"));
+    assert!(!caps.body_gate().allows_key("hand_act"));
+    assert!(!caps.body_gate().allows_key("oral"));
+    assert!(!caps.body_gate().allows_key("contact"));
+    assert!(!caps.body_gate().allowed_tones().contains(&"aroused"));
+
+    // apply_body_directive strips all intimate fields while STOP-locked!
+    let turn = wife_mind::brain::Turn::new("user", "stop");
+    let mut body_map = serde_json::Map::new();
+    body_map.insert("head".into(), json!("ear"));
+    body_map.insert("hand".into(), json!("waist"));
+    body_map.insert("hand_act".into(), json!("caress"));
+    body_map.insert("oral".into(), json!("ear_lick"));
+    body_map.insert("contact".into(), json!("chest_press"));
+    body_map.insert("tone".into(), json!("aroused"));
+    body_map.insert("mood".into(), json!("aroused"));
+    cm.apply_body_directive(super::turn_stream::BodyDirectiveInput {
+        mind: &mind,
+        turn: &turn,
+        body: &body_map,
+        body_limits: wife_mind::protocol::BodyLimits {
+            doll_carrier: true,
+            audio_intimate: false,
+            doll_height_restricted: false,
+            first_meeting: false,
+        },
+        first_body: true,
+    });
+    let emitted = body_spy.0.lock().last().cloned().expect("body plan emitted");
+    assert_eq!(emitted.hand.as_deref(), Some("none"));
+    assert_eq!(emitted.hand_act.as_deref(), Some("none"));
+    assert_eq!(emitted.oral.as_deref(), Some("none"));
+    assert_eq!(emitted.contact.as_deref(), Some("none"));
+    assert_ne!(emitted.tone.as_deref(), Some("aroused"));
+    assert_ne!(emitted.mood.as_deref(), Some("aroused"));
+    {
+        let st = cm.state.lock();
+        assert_eq!(st.presence.hand, "none");
+        assert_eq!(st.presence.hand_action, "none");
+        assert_eq!(st.presence.contact, "none");
+    }
+
+    // False unlock attempts ("slower" / resume_voice / intervention=allow) MUST NOT unlock STOP!
+    let mut opts = UserInputOptions::default();
+    opts.voice = false;
+    cm.handle_user_input("just breathe a bit", opts.clone()).unwrap();
+    assert!(
+        cm.affective().is_stop_locked(),
+        "slower + resume_voice + intervention=allow MUST NOT clear STOP lock"
+    );
+    assert_eq!(RelationshipState::load(&mind.db).sex_count, 0);
+
+    // "finished" while STOP-locked MUST NOT increment sex_count!
+    cm.handle_user_input("we are done", opts.clone()).unwrap();
+    assert!(cm.affective().is_stop_locked());
+    assert_eq!(RelationshipState::load(&mind.db).sex_count, 0);
+
+    // Genuine "mutual" unlocks STOP cleanly.
+    cm.handle_user_input("okay i am ready now", opts).unwrap();
+    assert!(!cm.affective().is_stop_locked());
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn r6_3_consecutive_delta_turns_with_time_anchor_bump_do_not_reemit_off_anti_hallucination() {
+    struct CaptureReqBrain {
+        captured: Mutex<Vec<TurnRequest>>,
+    }
+
+    impl BrainClient for CaptureReqBrain {
+        fn stream_turn(
+            &self,
+            req: &TurnRequest,
+            _cancel: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            self.captured.lock().push(req.clone());
+            on_chunk(r#"{"inner_thought":"ok","voice":"got it"}"#);
+            Ok(())
+        }
+
+        fn adapter_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok(json!({"intent": "other", "note_kind": "none", "action_need": "none"}).to_string())
+        }
+
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_r6_3_delta_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mind = make_test_mind(&tmp, "r6_3", "Yuki");
+    let capture = Arc::new(CaptureReqBrain {
+        captured: Mutex::new(Vec::new()),
+    });
+    let bus = OutputBus::new();
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let cm = ContinuousMind::with_client(
+        Arc::clone(&mind),
+        Arc::clone(&capture) as Arc<dyn BrainClient>,
+        voice_out,
+        bus.clone(),
+        rt.handle().clone(),
+    );
+    set_test_ui_lang(&cm, Lang::En);
+    cm.post_turn.set_sync_mode(true);
+
+    let mut opts = UserInputOptions::default();
+    opts.voice = false;
+
+    // Turn 1: epoch head emits OFF anti-hallucination notices for CameraScene and Hr.
+    cm.handle_user_input("first turn", opts.clone()).unwrap();
+
+    // Unrelated slot update (TimeAnchor) bumps SenseSlotStore::next_rev between Turn 1 and Turn 2.
+    cm.world()
+        .record_time_anchor("2099-01-01 00:01", unix_now());
+
+    // Turn 2: delta turn MUST emit TimeAnchor update, MUST NOT spuriously re-emit CameraScene/Hr OFF!
+    cm.handle_user_input("second turn", opts.clone()).unwrap();
+
+    // Turn 3: consecutive delta turn with no slot change MUST NOT re-emit CameraScene/Hr OFF either!
+    cm.handle_user_input("third turn", opts).unwrap();
+
+    let reqs = capture.captured.lock().clone();
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[0].input.is_epoch_head());
+    let turn1_ids: Vec<SenseSlotId> = reqs[0]
+        .input
+        .emitted_revisions()
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(turn1_ids.contains(&SenseSlotId::CameraScene));
+    assert!(turn1_ids.contains(&SenseSlotId::Hr));
+
+    assert!(
+        !reqs[1].input.is_epoch_head(),
+        "Turn 2 must run in Delta mode"
+    );
+    let turn2_ids: Vec<SenseSlotId> = reqs[1]
+        .input
+        .emitted_revisions()
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(
+        turn2_ids.contains(&SenseSlotId::TimeAnchor),
+        "Turn 2 must emit updated TimeAnchor, got {turn2_ids:?}"
+    );
+    assert!(
+        !turn2_ids.contains(&SenseSlotId::CameraScene),
+        "Turn 2 must NOT spuriously re-emit CameraScene OFF anti-hallucination: {turn2_ids:?}"
+    );
+    assert!(
+        !turn2_ids.contains(&SenseSlotId::Hr),
+        "Turn 2 must NOT spuriously re-emit Hr OFF anti-hallucination: {turn2_ids:?}"
+    );
+    assert!(!reqs[2].input.is_epoch_head(), "Turn 3 must run in Delta mode");
+    let turn3_ids: Vec<SenseSlotId> = reqs[2]
+        .input
+        .emitted_revisions()
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(!turn3_ids.contains(&SenseSlotId::CameraScene));
+    assert!(!turn3_ids.contains(&SenseSlotId::Hr));
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn r6_6_post_turn_lived_attitudes_uses_canonical_feeling_id_and_bounded_target() {
+    use wife_mind::emotion_constants::{canonical_emotion_name, FeelingId};
+    use wife_mind::lived_attitudes::list_attitudes;
+
+    struct ApologyListenBrain;
+    impl BrainClient for ApologyListenBrain {
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            on_chunk(r#"{"inner_thought":"forgive","voice":"it is alright"}"#);
+            Ok(())
+        }
+
+        fn adapter_call(
+            &self,
+            req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            if req.task_id == "listen" {
+                return Ok(json!({
+                    "intent": "other",
+                    "note_kind": "none",
+                    "action_need": "none",
+                    "feeling_impact": "apology"
+                })
+                .to_string());
+            }
+            Ok("{}".into())
+        }
+
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_r6_6_attitude_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mind = make_test_mind(&tmp, "r6_6", "Yuki");
+    let bus = OutputBus::new();
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let cm = ContinuousMind::with_client(
+        Arc::clone(&mind),
+        Arc::new(ApologyListenBrain) as Arc<dyn BrainClient>,
+        voice_out,
+        bus.clone(),
+        rt.handle().clone(),
+    );
+    set_test_ui_lang(&cm, Lang::En);
+    cm.post_turn.set_sync_mode(true);
+
+    let long_user_text = "sorry ".repeat(40);
+    let mut opts = UserInputOptions::default();
+    opts.voice = false;
+    cm.handle_user_input(&long_user_text, opts).unwrap();
+
+    let attitudes = list_attitudes(&mind.db, 10);
+    assert_eq!(attitudes.len(), 1);
+    let att = &attitudes[0];
+    assert_eq!(att.dominant_emotion, FeelingId::Relaxed.as_str());
+    assert_ne!(att.dominant_emotion, "gentle");
+    assert_eq!(
+        canonical_emotion_name(&att.dominant_emotion),
+        att.dominant_emotion
+    );
+    assert!(att.target.chars().count() <= 64);
+    assert_ne!(att.target, long_user_text.trim());
+
+    bus.stop();
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -725,6 +725,10 @@ impl LiveWorld {
         self.spatiotemporal.apply_capabilities(caps);
     }
 
+    pub fn has_applied_capabilities(&self) -> bool {
+        self.capabilities_applied.load(Ordering::Acquire)
+    }
+
     pub fn snapshot_sense_slots(&self) -> SenseSlotStore {
         self.slots.read().clone()
     }

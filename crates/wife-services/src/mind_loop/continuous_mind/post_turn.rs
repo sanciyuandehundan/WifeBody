@@ -20,13 +20,15 @@ use wife_mind::consolidation::{
 };
 use wife_mind::context_epoch::{ContextEpochState, StageArchiveInput};
 use wife_mind::core_types::spec::MindSpec;
+use wife_mind::emotion_constants::{canonical_emotion_name, FeelingId};
+use wife_mind::emotions::SomaticState;
 use wife_mind::listening::{self, extract_online_turn_signals, ListenApplyRequest};
 use wife_mind::lived_attitudes::{record_exposure, ExposureInput};
 use wife_mind::policy::{EffectivePolicy, PolicyAuthority};
 use wife_mind::reflection::{
     self, ApplyReflectionRequest, ProfileApplyRequest, ProfilePromptRequest,
 };
-use wife_mind::relationship::RelationshipState;
+use wife_mind::relationship::{RelationshipState, SharedMoment};
 use wife_mind::slots::SenseSlotId;
 
 use crate::mind_loop::affective_kernel::AffectiveKernel;
@@ -34,10 +36,15 @@ use crate::mind_loop::proactive_arbiter::{ProactiveArbiter, WakeCandidate, WakeS
 use crate::models::traits::ServicesSpec;
 use crate::outputs::tools::registry::ToolRegistry;
 use crate::outputs::tools::tool_dispatcher::ToolInvocation;
+use crate::outputs::voice::companionship_beds::ClingingBreathPlayer;
 use crate::outputs::{OutputBus, OutputEvent};
 use crate::senses::world_state::{Activation, LiveWorld};
 
-use super::{format_time_anchor, ContinuousMind, MindLoopState};
+use super::{
+    engage_stop_lock_inner, experience_level_from_sex_count, format_time_anchor,
+    shared_phase_to_slot, sync_somatic_and_warm_slots, CompanionSlotSync, ContinuousMind,
+    MindLoopState, StopLockTargets,
+};
 
 /// Aligned blocking helper executing a mind-scoped auxiliary brain call without stale-character leakage.
 pub fn aligned_mind_call(
@@ -150,6 +157,8 @@ pub(super) struct PostTurnJob<'a> {
     pub(super) tool_registry: Arc<ToolRegistry>,
     pub(super) output_bus: OutputBus,
     pub(super) world: Arc<LiveWorld>,
+    pub(super) state: Arc<Mutex<MindLoopState>>,
+    pub(super) clinging_breath: Option<Arc<ClingingBreathPlayer>>,
     pub(super) his_lang: Lang,
     pub(super) payload: PostTurnPayload,
 }
@@ -214,6 +223,8 @@ impl ContinuousMind {
             tool_registry: Arc::clone(&self.tool_registry),
             output_bus: self.output_bus.clone(),
             world: Arc::clone(&self.world),
+            state: Arc::clone(&self.state),
+            clinging_breath: self.clinging_breath.clone(),
             his_lang: self.his_lang(),
             payload,
         });
@@ -615,6 +626,8 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
         tool_registry,
         output_bus,
         world,
+        state,
+        clinging_breath,
         his_lang,
         payload,
     } = job;
@@ -694,7 +707,16 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     if online.stop_requested {
-                        affective.set_stop_lock(true, now);
+                        engage_stop_lock_inner(
+                            &StopLockTargets {
+                                state: &state,
+                                world: &world,
+                                affective: &affective,
+                                clinging_breath: clinging_breath.as_deref(),
+                                db: &mind.db,
+                            },
+                            now,
+                        );
                     } else if affective.is_stop_locked()
                         && (intimate_fb == "mutual" || feeling_impact == "intimate")
                     {
@@ -717,8 +739,75 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                     // so UI, Addons (`sensory_gates`), Mobile (`HostStateSnapshot`), and active
                     // revocation hooks converge without waiting for a restart!
                     policy.reload_overrides_from_store(mind.db.as_ref());
-                    // Sync updated baseline emotions + love_substrate strictly through AffectiveKernel.
                     let synced_eff = policy.snapshot();
+
+                    // Post-turn intimate progression: strictly gated on `!stop_locked && !online.stop_requested`
+                    // so STOP lock atomically prevents stale `IntimatePhase` and `sex_count` increments.
+                    let stop_locked_now = affective.is_stop_locked() || online.stop_requested;
+                    if !stop_locked_now {
+                        let intimate_expression = feeling_impact == "intimate"
+                            || matches!(intimate_fb, "mutual" | "slower" | "finished");
+                        let observed_intimate = !intimate_fb.is_empty() || intimate_expression;
+                        if observed_intimate {
+                            if let Some(eid) = user_event_id {
+                                let _ = SharedMoment::observe(
+                                    &mind.db,
+                                    eid,
+                                    intimate_fb,
+                                    intimate_expression,
+                                );
+                            }
+                        }
+                        let rel = RelationshipState::load(&mind.db);
+                        if let Some(moment) = SharedMoment::recent(&mind.db, now) {
+                            let exp = experience_level_from_sex_count(rel.effective_sex_count(None));
+                            world.record_intimate_phase(shared_phase_to_slot(moment.phase), exp, now);
+                        } else if observed_intimate {
+                            world.clear_sense_slot(SenseSlotId::IntimatePhase);
+                        }
+                        let stage =
+                            rel.effective_stage(synced_eff.preferences.relationship_stage_override);
+                        let emo_vals =
+                            mind.emotions
+                                .values_for_stage_with_tz(stage, Some(now), tz_offset);
+                        let aroused = emo_vals
+                            .get(FeelingId::Aroused.as_str())
+                            .copied()
+                            .unwrap_or(0.0);
+                        let intimate_peak = if feeling_impact == "intimate"
+                            || matches!(intimate_fb, "mutual" | "finished")
+                        {
+                            aroused.max(0.65)
+                        } else {
+                            aroused
+                        };
+                        let mut somatic = SomaticState::load(&mind.db);
+                        if intimate_peak >= 0.45 {
+                            somatic.record_turn_with_tz(
+                                &emo_vals,
+                                intimate_peak,
+                                None,
+                                now,
+                                tz_offset,
+                            );
+                            somatic.save(&mind.db);
+                        } else {
+                            somatic.decay_with_tz(now, tz_offset);
+                        }
+                        sync_somatic_and_warm_slots(&CompanionSlotSync {
+                            world: &world,
+                            rel: &rel,
+                            somatic: &somatic,
+                            aroused,
+                            stop_locked: false,
+                            now,
+                        });
+                    } else {
+                        world.clear_sense_slot(SenseSlotId::IntimatePhase);
+                        SharedMoment::clear(&mind.db);
+                    }
+
+                    // Sync updated baseline emotions + love_substrate strictly through AffectiveKernel.
                     affective.sync_post_turn_from_mind(
                         &mind,
                         synced_eff.preferences.relationship_stage_override,
@@ -733,25 +822,50 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                         .and_then(Value::as_str)
                         .filter(|s| *s != "none" && !s.is_empty())
                     {
-                        let target = obj
+                        let bounded_content = obj
                             .get("content")
                             .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(&user_text);
-                        let dom = match impact {
-                            "affection" | "intimate" | "praise" | "spoil" => "happy",
-                            "scold" => "sad",
-                            "unwell" => "worried",
-                            _ => "gentle",
+                            .map(wife_mind::sanitize::sanitize_untrusted_external_text)
+                            .filter(|s| !s.is_empty());
+                        let target_key: String = match bounded_content.as_deref() {
+                            Some(c) => c.chars().take(64).collect(),
+                            None => format!("feeling_{impact}"),
+                        };
+                        let summary_text: String = match bounded_content.as_deref() {
+                            Some(c) => c.chars().take(160).collect(),
+                            None => impact.to_string(),
+                        };
+                        let raw_dom = match impact {
+                            "affection" | "praise" => FeelingId::Happy.as_str(),
+                            "intimate" => {
+                                if stop_locked_now {
+                                    FeelingId::Relaxed.as_str()
+                                } else {
+                                    FeelingId::Aroused.as_str()
+                                }
+                            }
+                            "scold" | "spoil" => FeelingId::Sad.as_str(),
+                            "unwell" => FeelingId::Worried.as_str(),
+                            _ => FeelingId::Relaxed.as_str(),
+                        };
+                        let dom = canonical_emotion_name(raw_dom);
+                        let dom_str = if dom.is_empty() {
+                            FeelingId::Relaxed.as_str()
+                        } else {
+                            dom.as_str()
                         };
                         let _ = record_exposure(
                             &mind.db,
                             &ExposureInput {
-                                target,
+                                target: &target_key,
                                 arousal_intensity: 0.65,
-                                valence_bias: if impact == "scold" { -0.45 } else { 0.55 },
-                                dominant_emotion: dom,
-                                attitude_summary: target,
+                                valence_bias: if matches!(impact, "scold" | "spoil") {
+                                    -0.45
+                                } else {
+                                    0.55
+                                },
+                                dominant_emotion: dom_str,
+                                attitude_summary: &summary_text,
                                 source_event_id: user_event_id,
                                 embedding: None,
                                 now: Some(now),

@@ -201,6 +201,10 @@ impl Emotions {
         self.tz_offset_secs = Some(tz_offset_secs);
     }
 
+    pub fn seen_at(&self) -> Option<f64> {
+        self.state.lock().seen_at
+    }
+
     fn effective_tz_offset_secs(&self) -> i32 {
         self.tz_offset_secs.unwrap_or_else(local_tz_offset_secs)
     }

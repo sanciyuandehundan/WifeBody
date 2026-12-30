@@ -52,6 +52,10 @@ impl SharedMoment {
         self.mutual || self.phase == SharedPhase::Mutual
     }
 
+    pub fn clear(db: &Database) {
+        db.set_kv(MOMENT, &serde_json::Value::Null);
+    }
+
     pub fn recent(db: &Database, now: f64) -> Option<Self> {
         let m: Self = serde_json::from_value(db.get_kv(MOMENT)?).ok()?;
         (m.at >= run_started(db)
@@ -246,6 +250,11 @@ impl RelationshipState {
 
     pub fn effective_stage(&self, stage_override: Option<u8>) -> u8 {
         stage_override.map(|s| s.min(4)).unwrap_or(self.stage.min(4))
+    }
+
+    pub fn is_climate_warm(&self, now: f64) -> bool {
+        self.warm_since
+            .is_some_and(|since| now >= since && (now - since) < CLIMATE_TTL_SECS)
     }
 
     /// Picks the character card's explicit `initial_address` / `intimate_address` directly from relationship stage (no hardcoded blocklist).

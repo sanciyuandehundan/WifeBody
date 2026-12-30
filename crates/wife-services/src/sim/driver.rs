@@ -22,7 +22,7 @@ use wife_core::output_bus::{
 };
 use wife_i18n::{HerLocale, Lang};
 use wife_infer::w4m::{DialogueVisual, RouterStatsDumpBuilder, TaskId};
-use wife_mind::acting::{self, ActRenderRequest};
+use wife_mind::acting::{self, ActRenderTypedRequest, ActingRoundHistory, ToolDescriptor};
 use wife_mind::brain::{
     production_max_tokens, AuxRequest, BrainClient, BrainImageRef, Mind, SamplingParams,
     TurnRequest,
@@ -1727,8 +1727,12 @@ impl SenseSimDriver {
                             .collect()
                     })
                     .unwrap_or_else(|| vec![sandbox::calculate_tool_for_locale(&her)]);
-                let tools = acting::tools_from_locale(&her, &declared)?;
-                let catalog = acting::format_tool_catalog(&her, &tools);
+                let descriptors: Vec<ToolDescriptor> = declared
+                    .iter()
+                    .filter_map(ToolDescriptor::from_declared_json)
+                    .collect();
+                let tools = acting::tool_specs_from_descriptors(&her, &descriptors);
+                let catalog = acting::format_tool_catalog_typed(&her, &tools);
                 let sys = acting::who_she_is_for_profile(
                     &acting::system_prompt(&her, &catalog),
                     &self.mind.character.profile,
@@ -1756,14 +1760,20 @@ impl SenseSimDriver {
                         .or_else(|| payload.get("user"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let rounds: Vec<Value> = payload
+                    let rounds: Vec<ActingRoundHistory> = payload
                         .get("rounds")
                         .and_then(Value::as_array)
-                        .cloned()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| {
+                                    serde_json::from_value::<ActingRoundHistory>(v.clone()).ok()
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let wishes = strings("wishes");
                     let recent_lines = strings("recent_lines");
-                    acting::render(&ActRenderRequest {
+                    acting::render_typed(&ActRenderTypedRequest {
                         name: her_name,
                         address: his_addr,
                         identity: "companion",
@@ -1777,7 +1787,11 @@ impl SenseSimDriver {
                         state_label: "state",
                     })
                 };
-                make_aux_req("act", acting::messages(sys, user_prompt), acting::schema(&declared))
+                make_aux_req(
+                    "act",
+                    acting::messages(sys, user_prompt),
+                    acting::schema_for_descriptors(&descriptors),
+                )
             }
             "calculator" => {
                 let trigger = payload

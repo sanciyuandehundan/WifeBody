@@ -796,10 +796,8 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "wife_core_cfg_{}_{}_{}",
-            tag,
-            std::process::id(),
-            rand::random::<u32>()
+            "wife_core_cfg_{tag}_{}",
+            crate::unique_temp_suffix()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir

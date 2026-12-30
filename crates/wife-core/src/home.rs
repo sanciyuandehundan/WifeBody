@@ -207,9 +207,8 @@ mod tests {
     #[test]
     fn bootstrap_creates_portable_tree_in_empty_dir() {
         let tmp = std::env::temp_dir().join(format!(
-            "wife_home_test_{}_{}",
-            std::process::id(),
-            rand::random::<u32>()
+            "wife_home_test_{}",
+            crate::unique_temp_suffix()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
