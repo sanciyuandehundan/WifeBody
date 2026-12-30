@@ -78,20 +78,6 @@ pub const AUDIO_INTIMATE_HEADS: &[&str] = &[
 ];
 pub const DOLL_SAFE_HEADS: &[&str] = &["beside", "leaning", "behind"];
 pub const AUDIO_HAND_ACTS: &[&str] = &["none", "cup_ear"];
-pub const SAFE_TONES: &[&str] = &["normal", "whisper", "breathy"];
-pub const SAFE_MOODS: &[&str] = &[
-    "warm",
-    "playful",
-    "shy",
-    "coy",
-    "tender",
-    "sleepy",
-    "excited",
-    "pouting",
-    "worried",
-    "longing",
-    "calm",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -265,7 +251,7 @@ impl BodyCapabilityGate {
     pub fn from_flags(flags: BodyGateFlags) -> Self {
         let carrier = if flags.doll_carrier {
             CarrierMode::DollCarrier
-        } else if flags.audio_intimate && !flags.first_meeting {
+        } else if flags.audio_intimate {
             CarrierMode::AudioIntimate
         } else {
             CarrierMode::SpatialCompanion
@@ -281,28 +267,19 @@ impl BodyCapabilityGate {
         match key {
             "head" | "lr" | "sector" | "tone" | "mood" | "pace" | "whisper_tail" => true,
             "pursue" => !self.doll_carrier(),
-            "hand" => self.doll_carrier() && !self.first_meeting,
+            "hand" => self.doll_carrier(),
             "hand_act" => {
-                !self.first_meeting
-                    && matches!(self.carrier, CarrierMode::AudioIntimate | CarrierMode::DollCarrier)
+                matches!(self.carrier, CarrierMode::AudioIntimate | CarrierMode::DollCarrier)
             }
             "oral" => {
-                !self.first_meeting
-                    && matches!(self.carrier, CarrierMode::AudioIntimate | CarrierMode::DollCarrier)
+                matches!(self.carrier, CarrierMode::AudioIntimate | CarrierMode::DollCarrier)
             }
-            "contact" => self.doll_carrier() && !self.first_meeting,
+            "contact" => self.doll_carrier(),
             _ => false,
         }
     }
 
     pub fn allowed_heads(self) -> Vec<&'static str> {
-        if self.first_meeting {
-            return if self.doll_carrier() {
-                DOLL_SAFE_HEADS.to_vec()
-            } else {
-                DAILY_SAFE_HEADS.to_vec()
-            };
-        }
         match self.carrier {
             CarrierMode::SpatialCompanion => DAILY_SAFE_HEADS.to_vec(),
             CarrierMode::AudioIntimate => AUDIO_INTIMATE_HEADS.to_vec(),
@@ -324,19 +301,11 @@ impl BodyCapabilityGate {
     }
 
     pub fn allowed_tones(self) -> Vec<&'static str> {
-        if self.first_meeting || matches!(self.carrier, CarrierMode::SpatialCompanion) {
-            SAFE_TONES.to_vec()
-        } else {
-            TONES.to_vec()
-        }
+        TONES.to_vec()
     }
 
     pub fn allowed_moods(self) -> Vec<&'static str> {
-        if self.first_meeting || matches!(self.carrier, CarrierMode::SpatialCompanion) {
-            SAFE_MOODS.to_vec()
-        } else {
-            MOODS.to_vec()
-        }
+        MOODS.to_vec()
     }
 
     pub fn allowed_paces(self) -> Vec<&'static str> {
@@ -574,7 +543,7 @@ impl CapabilitySet {
 
     pub fn from_policy(policy: &PreferencePolicy, hw: &RuntimeHardwareState) -> Self {
         let doll = policy.doll_carrier && hw.doll_carrier_connected;
-        let audio_intimate = !doll && hw.audio_intimate_active && !hw.first_meeting;
+        let audio_intimate = !doll && hw.audio_intimate_active;
         let gate = BodyCapabilityGate::from_flags(BodyGateFlags {
             doll_carrier: doll,
             audio_intimate,
@@ -727,9 +696,6 @@ mod tests {
         assert!(!daily.allows_key("oral"));
         assert!(!daily.allows_key("contact"));
         assert!(!daily.allowed_heads().contains(&"ear"));
-        assert_eq!(daily.allowed_tones(), vec!["normal", "whisper", "breathy"]);
-        assert_eq!(daily.allowed_moods(), SAFE_MOODS.to_vec());
-        assert!(!daily.allowed_moods().contains(&"aroused"));
         assert_eq!(daily.allowed_paces(), PACES.to_vec());
 
         let audio = BodyCapabilityGate::from_flags(BodyGateFlags {
@@ -923,9 +889,7 @@ mod tests {
         check("audio_hand_acts", AUDIO_HAND_ACTS);
         check("orals", ORALS);
         check("contacts", CONTACTS);
-        check("tones", SAFE_TONES);
         check("tones_all", TONES);
-        check("safe_moods", SAFE_MOODS);
         check("moods", MOODS);
         check("paces", PACES);
         check("pursues", PURSUES);

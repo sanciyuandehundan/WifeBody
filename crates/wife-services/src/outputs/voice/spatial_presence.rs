@@ -327,9 +327,6 @@ impl BodySpace {
         if self.doll {
             return Carrier::SpatialIntimate;
         }
-        if self.stage == 0 {
-            return Carrier::DailyNoBody;
-        }
         let non_ear_head_explicit = matches!(
             input.head.as_deref(),
             Some("beside" | "leaning" | "behind" | "lie_beside" | "far_seat" | "far_lie")
@@ -364,9 +361,6 @@ impl BodySpace {
         }
         if !is_valid_spot(&cur.sector) {
             cur.sector = if self.doll { String::new() } else { "back_diag".into() };
-        }
-        if self.stage == 0 {
-            cur.retract();
         }
         if self.stage <= 1 && matches!(cur.head.as_str(), "behind_close" | "embrace_back") {
             cur.head = "beside".into();
@@ -599,8 +593,7 @@ impl BodySpace {
         input.doll_height_cm = self.doll_height;
         input.user_posture = self.posture.clone();
         let lying_beside = input.head.as_deref().unwrap_or(&current.head) == "lie_beside";
-        input.daily_no_body = self.stage == 0
-            || (mode == Carrier::DailyNoBody && !lying_beside);
+        input.daily_no_body = mode == Carrier::DailyNoBody && !lying_beside;
         if mode != Carrier::AudioIntimate {
             return resolve_body_plan(&input, Some(current));
         }

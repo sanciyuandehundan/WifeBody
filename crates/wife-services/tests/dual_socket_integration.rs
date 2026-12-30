@@ -48,7 +48,7 @@ use wife_services::mind_loop::continuous_mind::{
 use wife_services::mind_loop::proactive_arbiter::{
     ProactiveArbiter, WakeCandidate, WakeSource, WakeVerdict,
 };
-use wife_services::mind_loop::subconscious::{emotion_dim_index, SubconsciousAttention};
+use wife_services::mind_loop::subconscious::SubconsciousAttention;
 use wife_services::models::rgb_frame::RgbFrame;
 use wife_services::models::traits::{CapabilityHealth, ImageSemantic, TextCondenser};
 use wife_services::models::tts_zonos3::{TTSClient, TtsOptions};
@@ -397,14 +397,6 @@ fn continuous_living_mind_affective_kernel_and_camera_third_person_privacy() {
         .unwrap();
     assert!(!obs.description.is_empty());
     assert!(world.third_person_present(100.5));
-
-    // 20Hz cerebellum fast delta attempting to push aroused MUST NEVER bypass ThirdPersonPrivacy clamp!
-    let mut fast = [0.0f32; 16];
-    let aroused_idx = emotion_dim_index("aroused").unwrap();
-    fast[aroused_idx] = 0.95;
-    affective.engage_third_person_privacy(120.0, 100.0);
-    affective.apply_cerebellum_fast(&fast, 100.05);
-    assert_eq!(affective.snapshot()[aroused_idx], 0.0);
 
     // Conscious turn attaches the live camera frame cleanly.
     let bus = OutputBus::new();

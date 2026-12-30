@@ -336,8 +336,7 @@ pub const PAUSE_MS: (i64, i64) = (800, 1600);
 
 pub use crate::core_types::capability::{
     BodyCapabilityGate, AUDIO_HAND_ACTS, AUDIO_INTIMATE_HEADS, CONTACTS, DAILY_SAFE_HEADS,
-    DOLL_SAFE_HEADS, HANDS, HAND_ACTS, HEADS, LRS, MOODS, ORALS, PACES, PURSUES, SAFE_MOODS,
-    SAFE_TONES, SECTORS, TONES,
+    DOLL_SAFE_HEADS, HANDS, HAND_ACTS, HEADS, LRS, MOODS, ORALS, PACES, PURSUES, SECTORS, TONES,
 };
 
 /// Unified body-capability boundary for the turn: drives visible prompt enums, JSON Schema, runtime admission, and `wife-render` phase-1 redline checks.
@@ -2808,19 +2807,7 @@ mod tests {
 
     #[test]
     fn body_validates_breathy_all_12_moods_all_3_paces_whisper_tail_and_voice_kana() {
-        let daily = BodyLimits::default();
-        for &mood in SAFE_MOODS {
-            let b = json!({"tone": "breathy", "mood": mood, "whisper_tail": true});
-            let valid = validate_body(&b, false).expect("valid body");
-            daily.validate_raw_request(&valid).expect("daily allows all 11 safe moods & breathy");
-        }
-        assert_eq!(SAFE_MOODS.len(), 11);
         assert_eq!(MOODS.len(), 12);
-        let daily_aroused = validate_body(&json!({"mood": "aroused"}), false).expect("valid enum");
-        assert!(
-            daily.validate_raw_request(&daily_aroused).is_err(),
-            "daily SpatialCompanion must reject mood=aroused"
-        );
         for intimate in [
             BodyLimits { audio_intimate: true, ..BodyLimits::default() },
             BodyLimits { doll_carrier: true, ..BodyLimits::default() },

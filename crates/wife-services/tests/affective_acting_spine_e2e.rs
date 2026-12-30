@@ -1,7 +1,6 @@
 //! End-to-end integration tests for R3 Flaws 1, 2, 3, 6, and 7:
 //! - Flaw 1: Single canonical 16D emotion basis (`CANONICAL_EMOTIONS_16` == `W4CV_ORDER`),
-//!   `RelationshipState::love_substrate` -> dim 0 (`"love"`), ThirdPersonPrivacy clamping dim 6
-//!   (`aroused`=0), dim 3 (`shy`>=0.75), dim 9 (`anxious`>=0.55), and `HerMood` slot indexing via
+//!   `RelationshipState::love_substrate` -> dim 0 (`"love"`), and `HerMood` slot indexing via
 //!   canonical 16D order.
 //! - Flaw 2: `AffectiveKernel` as sole L1-capped steering writer to GPU `EmotionStateLink`
 //!   with zero dual-writer clobbering across turn start and 20Hz cerebellum updates.
@@ -36,7 +35,7 @@ use wife_mind::steering::{
 };
 use wife_mind::threads::Threads;
 use wife_services::mind_loop::affective_kernel::{
-    AffectiveKernel, DIM_ANXIOUS, DIM_AROUSED, DIM_LOVE, DIM_SHY, NUM_AFFECTIVE_DIMS,
+    AffectiveKernel, DIM_AROUSED, DIM_LOVE, NUM_AFFECTIVE_DIMS,
 };
 use wife_services::mind_loop::continuous_mind::{
     ContinuousMind, ContinuousMindConfig, ContinuousMindExtras, SyncQueryRequest, UserInputOptions,
@@ -401,15 +400,7 @@ fn flaw1_and_2_canonical_16d_basis_love_substrate_clamps_and_single_writer_l1_ca
         other => panic!("expected HerMood slot, got {other:?}"),
     }
 
-    // 2. Engage ThirdPersonPrivacy: dim 6=0, dim 3>=0.75, dim 9>=0.55.
-    affective.engage_third_person_privacy(120.0, t0 + 4.0);
-    assert_eq!(brain.read_dim(DIM_AROUSED), 0.0);
-    assert!(affective.snapshot()[DIM_SHY] >= 0.75);
-    assert!(affective.snapshot()[DIM_ANXIOUS] >= 0.55);
-    assert!(brain.read_dim(DIM_SHY) > 0.75);
-    assert!(brain.read_dim(DIM_ANXIOUS) > 0.55);
-
-    // Turn start syncs via AffectiveKernel cleanly without clobbering active privacy clamp or exceeding L1 cap.
+    // Turn start syncs via AffectiveKernel cleanly without exceeding L1 cap.
     let outcome = cm
         .handle_user_input(
             "hi",
@@ -423,7 +414,6 @@ fn flaw1_and_2_canonical_16d_basis_love_substrate_clamps_and_single_writer_l1_ca
     let gpu_after = brain.snapshot_emotions();
     let l1_after: f32 = gpu_after.iter().map(|v| v.abs()).sum();
     assert!(l1_after <= DEFAULT_TOTAL_L1_CAP as f32 + 1e-4);
-    assert_eq!(gpu_after[DIM_AROUSED], 0.0);
 }
 
 #[test]

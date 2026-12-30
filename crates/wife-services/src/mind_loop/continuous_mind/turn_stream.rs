@@ -642,8 +642,6 @@ impl ContinuousMind {
             // `motion["mood"]` + `motion["sustained_emotions"]` drive the 0.75/0.25 blend cleanly.
             if motion.voice == "aroused" {
                 opts.emotion = "aroused".into();
-            } else if motion.voice == "whisper" || sleep_mode {
-                opts.emotion = "gentle".into();
             }
             if is_asmr {
                 opts.closeness = Some(opts.closeness.unwrap_or(0.92).max(0.88));

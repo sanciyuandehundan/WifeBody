@@ -116,15 +116,6 @@ impl SubconsciousAttention {
         }
     }
 
-    fn engage_privacy_clamp(&self, hold_secs: f64, at: f64) {
-        self.affective.engage_third_person_privacy(hold_secs, at);
-        let mut st = self.state.write();
-        st.live_emotions = self.affective.snapshot();
-        if let Some(dim) = emotion_dim_index("shy") {
-            st.last_emotion_push = Some((dim, "shy".to_string(), st.live_emotions[dim]));
-        }
-    }
-
     /// Absorb one `SensoryPulse`, consulting `WifeMemory v2` (`lived_attitudes` habituation +
     /// Proust flash recall) and `SensoryIntuition`, then pushing lock-free live emotions.
     pub fn absorb_pulse(
@@ -154,8 +145,6 @@ impl SubconsciousAttention {
                         st.third_person_reason = description.clone();
                         st.attention_tension = (st.attention_tension + 0.72).clamp(0.0, 1.0);
                     }
-                    // Shift live emotion immediately: suppress aroused, raise shy/anxious privacy awareness.
-                    self.engage_privacy_clamp(spec.third_person_privacy_hold_secs, *at);
                 } else {
                     self.evaluate_cue_text(description, Some(frame), db, memory, *at);
                 }
@@ -168,7 +157,6 @@ impl SubconsciousAttention {
                     st.third_person_reason = description.clone();
                     st.attention_tension = (st.attention_tension + 0.75).clamp(0.0, 1.0);
                 }
-                self.engage_privacy_clamp(spec.third_person_privacy_hold_secs, *at);
             }
             SensoryPulse::ThirdPersonAudio {
                 speaker_cluster,
@@ -181,7 +169,6 @@ impl SubconsciousAttention {
                     st.third_person_reason = format!("third_person_voice:{speaker_cluster}");
                     st.attention_tension = (st.attention_tension + 0.65).clamp(0.0, 1.0);
                 }
-                self.engage_privacy_clamp(spec.third_person_privacy_hold_secs, *at);
             }
             SensoryPulse::ScreenFrame {
                 frame,
@@ -223,7 +210,6 @@ impl SubconsciousAttention {
                         st.third_person_reason = description.clone();
                         st.attention_tension = (st.attention_tension + 0.70).clamp(0.0, 1.0);
                     }
-                    self.engage_privacy_clamp(spec.third_person_privacy_hold_secs, *at);
                 } else {
                     self.evaluate_cue_text(description, None, db, memory, *at);
                 }

@@ -12,8 +12,6 @@
 //! 1. Slow `Emotions` baseline + `RelationshipState::love_substrate` (dim 0 `"love"`),
 //! 2. Subconscious impulses (`lived_attitudes` habituation / Proust recall / `SensoryIntuition`),
 //! 3. Fast 20Hz `CerebellumRuntime` affective deltas,
-//! enforces hard acute privacy clamp (`ThirdPersonPrivacy` -> `aroused = 0.0`, `shy >= 0.75`,
-//! `anxious >= 0.55`) strictly AFTER fusion,
 //! and applies per-unit `.w4cv` scaling + `total_l1_cap` before committing to GPU
 //! `EmotionStateLink` via `BrainClient::set_live_emotion(dim, scaled_weight)`.
 
@@ -82,7 +80,6 @@ struct AffectiveState {
     published: [f32; NUM_AFFECTIVE_DIMS],
     published_scales: [f32; NUM_AFFECTIVE_DIMS],
     has_published: bool,
-    third_person_privacy_until: f64,
     last_mood_key: Vec<(FeelingId, Degree)>,
 }
 
@@ -96,7 +93,6 @@ impl Default for AffectiveState {
             published: [0.0; NUM_AFFECTIVE_DIMS],
             published_scales: [0.0; NUM_AFFECTIVE_DIMS],
             has_published: false,
-            third_person_privacy_until: f64::NEG_INFINITY,
             last_mood_key: Vec::new(),
         }
     }
@@ -259,19 +255,6 @@ impl AffectiveKernel {
         }
     }
 
-    /// Engage hard acute third-person privacy clamp (`aroused = 0.0`, `shy >= 0.75`,
-    /// `anxious >= 0.55`) for `hold_secs`. Immune to 20Hz cerebellum overwrites.
-    pub fn engage_third_person_privacy(&self, hold_secs: f64, at: f64) {
-        let mut st = self.state.lock();
-        let until = at + hold_secs.max(1.0);
-        if until > st.third_person_privacy_until {
-            st.third_person_privacy_until = until;
-        }
-        st.baseline[DIM_AROUSED] = 0.0;
-        st.subconscious[DIM_AROUSED] = (0.0, f64::NEG_INFINITY);
-        self.recompute_and_publish(&mut st, at);
-    }
-
     /// Reset all affective state to neutral zero (e.g. on session teardown).
     pub fn reset(&self, at: f64) {
         let mut st = self.state.lock();
@@ -306,11 +289,6 @@ impl AffectiveKernel {
                 (scale.abs() > 1e-6).then_some(ControlVectorScale { id, scale })
             })
             .collect()
-    }
-
-    /// Returns true if acute third-person privacy clamp is currently active at `now`.
-    pub fn is_third_person_clamped(&self, now: f64) -> bool {
-        now < self.state.lock().third_person_privacy_until
     }
 
     fn compute_scaled_steering(
@@ -367,18 +345,7 @@ impl AffectiveKernel {
             };
         }
 
-        // Hard acute privacy clamp applied strictly AFTER fusion so 20Hz cerebellum
-        // updates can NEVER clobber it 50 ms later.
-        if at < st.third_person_privacy_until {
-            fused[DIM_AROUSED] = 0.0;
-            fused[DIM_SHY] = fused[DIM_SHY].max(0.75);
-            fused[DIM_ANXIOUS] = fused[DIM_ANXIOUS].max(0.55);
-        }
-
-        let mut scaled = self.compute_scaled_steering(&fused);
-        if at < st.third_person_privacy_until {
-            scaled[DIM_AROUSED] = 0.0;
-        }
+        let scaled = self.compute_scaled_steering(&fused);
 
         for dim in 0..NUM_AFFECTIVE_DIMS {
             if !st.has_published || (scaled[dim] - st.published_scales[dim]).abs() > 1e-4 {
@@ -482,35 +449,6 @@ mod tests {
         assert_eq!(affective_dim_index("anxious"), Some(DIM_ANXIOUS));
         assert_eq!(DIM_ANXIOUS, 9);
         assert_eq!(affective_dim_index("angry"), Some(15));
-    }
-
-    #[test]
-    fn cerebellum_20hz_delta_can_never_clobber_third_person_privacy_clamp() {
-        let world = Arc::new(LiveWorld::new());
-        let brain = Arc::new(SpyBrain::new());
-        let kernel =
-            AffectiveKernel::new(Arc::clone(&world), Arc::clone(&brain) as Arc<dyn BrainClient>);
-
-        // 1. Baseline has high aroused; engaging third-person privacy clamps dim 6 aroused=0.0 immediately.
-        kernel.apply_subconscious_impulse("aroused", 0.90, 100.0);
-        assert!(brain.read_raw_dim(DIM_AROUSED) > 1.0);
-
-        kernel.engage_third_person_privacy(120.0, 101.0);
-        assert_eq!(brain.read_raw_dim(DIM_AROUSED), 0.0);
-        assert!(kernel.snapshot()[DIM_SHY] >= 0.75);
-        assert!(kernel.snapshot()[DIM_ANXIOUS] >= 0.55);
-        assert!(brain.read_raw_dim(DIM_SHY) >= 1.1);
-        assert!(brain.read_raw_dim(DIM_ANXIOUS) >= 0.8);
-
-        // 2. 50 ms later, 20Hz cerebellum pushes aroused=0.99 -> MUST remain hard-clamped at 0.0!
-        let mut fast = [0.0f32; NUM_AFFECTIVE_DIMS];
-        fast[DIM_AROUSED] = 0.99;
-        kernel.apply_cerebellum_fast(&fast, 101.05);
-        assert_eq!(
-            brain.read_raw_dim(DIM_AROUSED),
-            0.0,
-            "20Hz cerebellum MUST NEVER clobber ThirdPersonPrivacy aroused=0.0 clamp"
-        );
     }
 
     #[test]
