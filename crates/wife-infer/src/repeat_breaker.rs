@@ -3,14 +3,19 @@
 
 use std::collections::{HashMap, VecDeque};
 
-const REPEAT_WINDOW: usize = 512;
+const REPEAT_HISTORY_WINDOW: usize = 1024;
+const REPEAT_FOURGRAM_WINDOW: usize = 512;
 const REPEAT_FOURGRAM_LIMIT: usize = 16;
 const REPEAT_MAX_PERIOD: usize = 16;
 const REPEAT_CYCLE_LIMIT: usize = 32;
+const REPEAT_LONG_MIN_PERIOD: usize = 17;
+const REPEAT_LONG_MAX_PERIOD: usize = 256;
+const REPEAT_LONG_CYCLE_LIMIT: usize = 3;
 
-/// Stops runaway token loops matching `fsm_decode.py`:
-/// triggers if any 4-gram occurs >= 16 times within the latest 512 tokens
-/// OR any period in `1..=16` repeats >= 32 consecutive cycles.
+/// Stops runaway token loops matching `fsm_decode.py` plus long-block cycles:
+/// triggers if any 4-gram occurs >= 16 times within the latest 512 tokens,
+/// any short period in `1..=16` repeats >= 32 consecutive cycles,
+/// OR any long-block period in `17..=256` repeats >= 3 consecutive cycles.
 #[derive(Debug, Clone, Default)]
 pub struct RepeatLoopBreaker {
     recent: VecDeque<u32>,
@@ -23,12 +28,16 @@ impl RepeatLoopBreaker {
     }
 
     pub fn push(&mut self, token: u32) -> bool {
-        if self.recent.len() == REPEAT_WINDOW {
+        if self.recent.len() == REPEAT_HISTORY_WINDOW {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= REPEAT_FOURGRAM_WINDOW {
+            let base = self.recent.len() - REPEAT_FOURGRAM_WINDOW;
             let expired = [
-                self.recent[0],
-                self.recent[1],
-                self.recent[2],
-                self.recent[3],
+                self.recent[base],
+                self.recent[base + 1],
+                self.recent[base + 2],
+                self.recent[base + 3],
             ];
             if let Some(count) = self.fourgram_counts.get_mut(&expired) {
                 *count -= 1;
@@ -36,7 +45,6 @@ impl RepeatLoopBreaker {
                     self.fourgram_counts.remove(&expired);
                 }
             }
-            self.recent.pop_front();
         }
         self.recent.push_back(token);
         let n = self.recent.len();
@@ -59,6 +67,25 @@ impl RepeatLoopBreaker {
     pub fn push_slice(&mut self, tokens: &[u32]) -> bool {
         for &tok in tokens {
             if self.push(tok) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_harmonic_of_short_period(&self, tail_start: usize, period: usize) -> bool {
+        for q in 1..=REPEAT_MAX_PERIOD {
+            if period % q != 0 {
+                continue;
+            }
+            let mut periodic = true;
+            for offset in 0..(period - q) {
+                if self.recent[tail_start + offset] != self.recent[tail_start + offset + q] {
+                    periodic = false;
+                    break;
+                }
+            }
+            if periodic {
                 return true;
             }
         }
@@ -88,6 +115,34 @@ impl RepeatLoopBreaker {
             }
             if matched {
                 return true;
+            }
+        }
+
+        let max_long_period = REPEAT_LONG_MAX_PERIOD.min(n / REPEAT_LONG_CYCLE_LIMIT);
+        if max_long_period >= REPEAT_LONG_MIN_PERIOD {
+            let prev = self.recent[n - 2];
+            for period in REPEAT_LONG_MIN_PERIOD..=max_long_period {
+                if self.recent[n - 1 - period] != last
+                    || self.recent[n - 1 - 2 * period] != last
+                    || self.recent[n - 2 - period] != prev
+                    || self.recent[n - 2 - 2 * period] != prev
+                {
+                    continue;
+                }
+                let start = n - period * REPEAT_LONG_CYCLE_LIMIT;
+                let mid_start = n - period * 2;
+                let tail_start = n - period;
+                let mut matched = true;
+                for offset in 0..period {
+                    let t = self.recent[tail_start + offset];
+                    if self.recent[mid_start + offset] != t || self.recent[start + offset] != t {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched && !self.is_harmonic_of_short_period(tail_start, period) {
+                    return true;
+                }
             }
         }
         false
@@ -168,6 +223,36 @@ mod tests {
         }
         p5_exact.recent.push_back(pattern[4]);
         assert!(p5_exact.has_exact_cycle());
+    }
+
+    #[test]
+    fn long_block_cycle_breaker_triggers_on_third_consecutive_repeat_for_periods_17_to_256() {
+        for period in [17usize, 64, 250, 256] {
+            let mut breaker = RepeatLoopBreaker::new();
+            // Leading non-repeating prefix verifies ring rollover inside the 1024-token buffer.
+            for prefix in 0..400u32 {
+                assert!(!breaker.push(90_000 + prefix));
+            }
+            let block: Vec<u32> = (0..period as u32).map(|i| 1_000 + i).collect();
+            for rep in 0..2 {
+                for &tok in &block {
+                    assert!(
+                        !breaker.push(tok),
+                        "period={period} must not trigger during repetition {rep}"
+                    );
+                }
+            }
+            for &tok in &block[..period - 1] {
+                assert!(
+                    !breaker.push(tok),
+                    "period={period} must not trigger before completing 3rd cycle"
+                );
+            }
+            assert!(
+                breaker.push(block[period - 1]),
+                "period={period} must trigger on exact completion of 3rd cycle"
+            );
+        }
     }
 
     #[test]

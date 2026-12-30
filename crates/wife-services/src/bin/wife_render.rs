@@ -194,6 +194,8 @@ struct RenderResponse {
     messages: Vec<MessageOut>,
     role_card: String,
     effective_senses: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_limits: Option<protocol::BodyLimits>,
     schema: Value,
     stable_prefix: String,
     prompt_locales_hash: String,
@@ -584,6 +586,7 @@ fn render_aux_with_ctx(ctx: AuxRenderCtx<'_>) -> Result<RenderResponse> {
             "her_lang": her_lang.code(),
             "his_lang": his_lang.code(),
         }),
+        body_limits: None,
         schema,
         stable_prefix,
         prompt_locales_hash: locale_ctx.prompt_locales_hash(),
@@ -774,17 +777,18 @@ fn render_with_ctx(
         .collect();
     let stable_prefix = messages.first().map(|m| m.content.clone()).unwrap_or_default();
 
+    let body_limits = protocol::BodyLimits {
+        doll_carrier,
+        audio_intimate,
+        doll_height_restricted: height_limited,
+        first_meeting,
+    };
     let contract = protocol::SpeechContract::from_beat_mode(
         beat_mode,
         SpeechContractOptions {
             mobile: req.mobile,
             allow_body: true,
-            body_limits: protocol::BodyLimits {
-                doll_carrier,
-                audio_intimate,
-                doll_height_restricted: height_limited,
-                first_meeting,
-            },
+            body_limits,
         },
     );
     let schema = contract.fsm_schema();
@@ -811,6 +815,7 @@ fn render_with_ctx(
             "doll_height_restricted": height_limited,
             "first_meeting": first_meeting,
             "body_mode": if doll_carrier { "doll_carrier" } else if audio_intimate { "audio_intimate" } else { "daily" },
+            "body_limits": body_limits,
             "her_lang": her_lang.code(),
             "his_lang": his_lang.code(),
             "epoch_head": assembled.is_epoch_head,
@@ -820,6 +825,7 @@ fn render_with_ctx(
             "emitted_slot_revisions": assembled.emitted_revisions,
             "emitted_memory_ids": assembled.emitted_memory_ids,
         }),
+        body_limits: Some(body_limits),
         schema,
         stable_prefix,
         prompt_locales_hash: locale_ctx.prompt_locales_hash(),
@@ -1239,6 +1245,32 @@ mod tests {
         // doll carrier and first meeting never run on the audio-only carrier
         assert!(!has(&render(json!({"audio_intimate_active": true, "doll_carrier": true}))?));
         assert!(!has(&render(json!({"audio_intimate_active": true, "relationship": {"stage": 0}}))?));
+
+        // Exact per-probe body_limits emitted at top-level and inside effective_senses.
+        let expected_daily = protocol::BodyLimits::default();
+        assert_eq!(daily.body_limits, Some(expected_daily));
+        assert_eq!(daily.effective_senses["body_limits"], json!(expected_daily));
+
+        let expected_audio = protocol::BodyLimits {
+            audio_intimate: true,
+            ..Default::default()
+        };
+        assert_eq!(active.body_limits, Some(expected_audio));
+        assert_eq!(active.effective_senses["body_limits"], json!(expected_audio));
+
+        let doll_restricted = render(json!({
+            "doll_carrier": true,
+            "capabilities": ["doll_carrier", "doll_carrier_height_limited"],
+            "relationship": {"stage": 0}
+        }))?;
+        let expected_doll = protocol::BodyLimits {
+            doll_carrier: true,
+            audio_intimate: false,
+            doll_height_restricted: true,
+            first_meeting: true,
+        };
+        assert_eq!(doll_restricted.body_limits, Some(expected_doll));
+        assert_eq!(doll_restricted.effective_senses["body_limits"], json!(expected_doll));
         Ok(())
     }
 

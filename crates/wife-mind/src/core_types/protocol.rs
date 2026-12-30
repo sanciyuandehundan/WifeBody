@@ -341,7 +341,8 @@ pub use crate::core_types::capability::{
 };
 
 /// Unified body-capability boundary for the turn: drives visible prompt enums, JSON Schema, runtime admission, and `wife-render` phase-1 redline checks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BodyLimits {
     pub doll_carrier: bool,
     pub audio_intimate: bool,
@@ -528,6 +529,18 @@ pub fn parse_thought_field(key: &str, raw: &str) -> Result<String, ProtocolError
     Ok(raw.to_owned())
 }
 
+fn is_cjk_ideograph(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x4E00..=0x9FFF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0x20000..=0x2A6DF).contains(&cp)
+        || (0x2A700..=0x2EBEF).contains(&cp)
+        || (0x2F800..=0x2FA1F).contains(&cp)
+        || (0x30000..=0x323AF).contains(&cp)
+        || cp == 0x3005
+}
+
 pub fn parse_voice_kana_field(raw: &str) -> Result<String, ProtocolError> {
     if contains_native_think_tag(raw) {
         return Err(ProtocolError(
@@ -537,6 +550,11 @@ pub fn parse_voice_kana_field(raw: &str) -> Result<String, ProtocolError> {
     if raw.bytes().any(|b| b.is_ascii_alphabetic()) {
         return Err(ProtocolError(
             "voice_kana must not contain ASCII letters".into(),
+        ));
+    }
+    if raw.chars().any(is_cjk_ideograph) {
+        return Err(ProtocolError(
+            "voice_kana must not contain CJK kanji".into(),
         ));
     }
     let cleaned = raw.trim();
@@ -2896,6 +2914,37 @@ mod tests {
         assert!(ja_single
             .decode(r#"{"inner_thought":"x","voice":"16GB","voice_kana":"16GB"}"#)
             .is_err());
+        // CJK Kanji inside voice_kana (single, Ext-A, Compatibility, or double follow_beat) must be rejected.
+        for bad_key in [
+            "voice_kana_bad_kanji_single",
+            "voice_kana_bad_kanji_ext",
+            "voice_kana_bad_kanji_compat",
+        ] {
+            let err = ja_single
+                .decode(fx[bad_key].as_str().unwrap())
+                .expect_err("kanji in voice_kana must fail");
+            assert!(
+                err.0.contains("kanji"),
+                "expected kanji error for {bad_key}, got: {}",
+                err.0
+            );
+        }
+        assert!(
+            ja_double
+                .decode(fx["voice_kana_bad_kanji_double_fb"].as_str().unwrap())
+                .is_err(),
+            "kanji inside follow_beat.voice_kana must fail"
+        );
+        // Pure katakana/hiragana/punctuation inside voice_kana must pass.
+        for ok_key in [
+            "voice_kana_ok_katakana_punct",
+            "voice_kana_ok_pure_katakana",
+        ] {
+            let res = ja_single
+                .decode(fx[ok_key].as_str().unwrap())
+                .expect("pure kana voice_kana must pass");
+            assert!(res.voice_kana.is_some(), "missing voice_kana for {ok_key}");
+        }
         // Retired Route-A reply field must be rejected.
         assert!(ja_single
             .decode(r#"{"inner_thought":"x","reply":"hi"}"#)

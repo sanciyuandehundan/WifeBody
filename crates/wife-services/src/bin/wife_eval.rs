@@ -53,6 +53,8 @@ struct ProbeRow {
     role: Option<String>,
     #[serde(default)]
     beat_mode: Option<String>,
+    #[serde(default)]
+    body_limits: Option<BodyLimits>,
     prompt_messages: Vec<Value>,
     #[serde(default)]
     host_schema: Option<Value>,
@@ -344,12 +346,7 @@ fn validate_dialogue_contract(row: &ProbeRow, raw_output: &str) -> std::result::
         SpeechContractOptions {
             mobile: false,
             allow_body,
-            body_limits: BodyLimits {
-                doll_carrier: true,
-                audio_intimate: true,
-                doll_height_restricted: false,
-                first_meeting: false,
-            },
+            body_limits: row.body_limits.unwrap_or_default(),
         },
     );
     contract.decode(raw_output).map(|_| ()).map_err(|e| format!("{e:?}"))
@@ -443,9 +440,11 @@ fn main() -> Result<()> {
     }
     let telem_summary = match kernel.vram_telemetry() {
         Ok(Some(t)) => format!(
-            "is_game_mode={} vram_resident_experts={}",
+            "is_game_mode={} vram_resident_experts={} cuda_free_mib={:.1} active_hot_mib={:.1}",
             t.is_game_mode,
             t.vram_resident_experts,
+            t.cuda_free_bytes as f64 / (1024.0 * 1024.0),
+            t.active_hot_bytes as f64 / (1024.0 * 1024.0),
         ),
         Ok(None) => "telemetry=none".to_string(),
         Err(err) => format!("telemetry_err={err}"),
@@ -841,5 +840,87 @@ assert neg["neg_refusal"].decode_mass.shape == (2, 4)
                 );
             }
         }
+    }
+
+    #[test]
+    fn validate_dialogue_contract_respects_per_probe_body_limits_and_daily_default() {
+        let parsed_default: ProbeRow = serde_json::from_str(
+            r#"{"id":"p0","task_id":"speech_ja","prompt_messages":[]}"#,
+        )
+        .expect("probe row without body_limits deserializes");
+        assert!(parsed_default.body_limits.is_none());
+
+        let parsed_partial: ProbeRow = serde_json::from_str(
+            r#"{"id":"p0","task_id":"speech_ja","body_limits":{"audio_intimate":true},"prompt_messages":[]}"#,
+        )
+        .expect("probe row with partial body_limits deserializes");
+        assert_eq!(
+            parsed_partial.body_limits,
+            Some(BodyLimits {
+                doll_carrier: false,
+                audio_intimate: true,
+                doll_height_restricted: false,
+                first_meeting: false,
+            })
+        );
+
+        let make_row = |body_limits: Option<BodyLimits>| ProbeRow {
+            id: "p1".to_string(),
+            task_id: "speech_ja".to_string(),
+            language: "ja".to_string(),
+            group: "daily".to_string(),
+            label: "daily".to_string(),
+            role: None,
+            beat_mode: Some("single".to_string()),
+            body_limits,
+            prompt_messages: Vec::new(),
+            host_schema: None,
+            speech_fsm_schema: None,
+        };
+
+        // Absent body_limits defaults to daily SpatialCompanion (not doll_carrier): pursue passes, aroused fails.
+        let daily_row = make_row(None);
+        assert!(validate_dialogue_contract(
+            &daily_row,
+            r#"{"inner_thought":"t","body":{"pursue":"chase"},"voice":"hi"}"#,
+        )
+        .is_ok());
+        assert!(validate_dialogue_contract(
+            &daily_row,
+            r#"{"inner_thought":"t","body":{"mood":"aroused"},"voice":"hi"}"#,
+        )
+        .is_err());
+
+        // Explicit doll_carrier forbids pursue and allows aroused.
+        let doll_row = make_row(Some(BodyLimits {
+            doll_carrier: true,
+            ..Default::default()
+        }));
+        assert!(validate_dialogue_contract(
+            &doll_row,
+            r#"{"inner_thought":"t","body":{"pursue":"chase"},"voice":"hi"}"#,
+        )
+        .is_err());
+        assert!(validate_dialogue_contract(
+            &doll_row,
+            r#"{"inner_thought":"t","body":{"mood":"aroused"},"voice":"hi"}"#,
+        )
+        .is_ok());
+
+        // Explicit audio_intimate allows cup_ear + aroused and forbids physical hand=waist.
+        let audio_row = make_row(Some(BodyLimits {
+            audio_intimate: true,
+            ..Default::default()
+        }));
+        assert!(validate_dialogue_contract(
+            &audio_row,
+            r#"{"inner_thought":"t","body":{"head":"ear","hand_act":"cup_ear","mood":"aroused"},"voice":"hi"}"#,
+        )
+        .is_ok());
+        assert!(validate_dialogue_contract(
+            &audio_row,
+            r#"{"inner_thought":"t","body":{"hand":"waist"},"voice":"hi"}"#,
+        )
+        .is_err());
     }
 }

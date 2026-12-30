@@ -70,5 +70,11 @@
   "pro_part1": "{\"interpretation\":\"彼が映画を見ている\",",
   "pro_part2": "\"inner_thought\":\"邪魔しないでおこう\",\"voice\":\"\"}",
   "pro_expected_interp": "彼が映画を見ている",
-  "pro_expected_inner": "邪魔しないでおこう"
+  "pro_expected_inner": "邪魔しないでおこう",
+  "voice_kana_bad_kanji_single": "{\"inner_thought\":\"x\",\"voice\":\"三日の夜八時半、ボス戦と鮟鱇鍋だよ\",\"voice_kana\":\"三号ノ夜八時半、ボス戦ト鮟鱇魚鍋ダヨ\"}",
+  "voice_kana_bad_kanji_ext": "{\"inner_thought\":\"x\",\"voice\":\"テスト\",\"voice_kana\":\"テスト㐀テスト\"}",
+  "voice_kana_bad_kanji_compat": "{\"inner_thought\":\"x\",\"voice\":\"テスト\",\"voice_kana\":\"テスト豈テスト\"}",
+  "voice_kana_bad_kanji_double_fb": "{\"voice\":\"十一月十八日だよ\",\"voice_kana\":\"じゅういちがつじゅうはちにちだよ\",\"follow_beat\":{\"pause_ms\":900,\"voice\":\"ボス戦だよ\",\"voice_kana\":\"ボス戦だよ\"},\"inner_thought\":\"x\"}",
+  "voice_kana_ok_katakana_punct": "{\"inner_thought\":\"x\",\"voice\":\"三日の夜八時半、ボス戦と鮟鱇鍋だよ！\",\"voice_kana\":\"みっかのよるはちじはん、ボスせんとあんこうなべだよ！\"}",
+  "voice_kana_ok_pure_katakana": "{\"inner_thought\":\"x\",\"voice\":\"16GB届くよ\",\"voice_kana\":\"ジュウロクギガバイトトドクヨ、ホントニ！\"}"
 }
