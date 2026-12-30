@@ -1297,21 +1297,19 @@ impl CharacterSession {
         let initial_ui_lang = wife_cfg.ui_language();
         wife_i18n::global().set_his_lang(initial_ui_lang);
 
-        let effective_char_id = char_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| wife_cfg.get_str("active_character").to_string());
-        let mut character = if effective_char_id.is_empty() {
-            load_character(&wife_cfg).context("load active character")?
-        } else {
-            let mut override_cfg = wife_cfg.clone();
-            let resolved_profile = resolve_character_profile_value(&host.home, &effective_char_id);
-            override_cfg
-                .values
-                .insert("active_character_profile".into(), json!(resolved_profile));
-            load_character(&override_cfg)
-                .with_context(|| format!("load character {effective_char_id:?}"))?
+        let effective_char_id = char_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut character = match effective_char_id {
+            None => load_character(&wife_cfg).context("load active character")?,
+            Some(effective_char_id) => {
+                let mut override_cfg = wife_cfg.clone();
+                let resolved_profile =
+                    resolve_character_profile_value(&host.home, effective_char_id);
+                override_cfg
+                    .values
+                    .insert("active_character_profile".into(), json!(resolved_profile));
+                load_character(&override_cfg)
+                    .with_context(|| format!("load character {effective_char_id:?}"))?
+            }
         };
 
         // Compile pending character user_notes into pure-JA Schema v6 card before constructing Mind.
@@ -1471,20 +1469,14 @@ impl CharacterSession {
                 output_bus: host.output_bus.clone(),
                 tts: tts_client,
                 sink: Arc::clone(&host.configured_voice_sink) as Arc<dyn AudioSink>,
-                ref_audio_path: ref_audio_path.clone(),
+                ref_audio_path,
                 speak_enabled,
                 rt_handle: host.rt_handle.clone(),
             })
             .with_policy_authority(Arc::clone(&host.policy)),
         );
-        voice_out.set_project_root(host.home.root().to_path_buf());
-        voice_out.set_voice_dir(active_voice_dir.to_string_lossy().to_string());
-        voice_out.set_ref_audio(ref_audio_path);
-        voice_out.set_head_pose(Some(Arc::clone(&host.shared_head_pose)));
-        voice_out.set_emit_bus_replies(false);
 
         let sleep_ambience = Arc::new(SleepAmbience::new(host.enable_tts));
-        voice_out.set_sleep_ambience(Arc::clone(&sleep_ambience));
         let sleep_runner = Arc::new(SleepAmbienceRunner::new(
             Arc::clone(&sleep_ambience),
             Arc::clone(&host.configured_sleep_sink) as Arc<dyn AudioSink>,

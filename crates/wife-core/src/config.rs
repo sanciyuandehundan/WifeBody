@@ -215,9 +215,7 @@ pub const CLASS_B_KEYS: &[&str] = &[
     "doll_carrier",
     "user_height_cm",
     "doll_height_cm",
-    // E4B audio frontend, TTS CPU threads & non-secret privacy toggles
-    "e4b_audio_frontend",
-    "e4b_audio_threads",
+    // TTS CPU threads & non-secret privacy toggles
     "tts_cpu_threads",
     "sees_screen", "screen_text_enabled", "system_audio_focus_only", "asr_language",
     "her_life_enabled", "her_pc", "his_pc_control", "her_sandbox_install",
@@ -233,8 +231,6 @@ pub const CLASS_C_KEYS: &[&str] = &[
     "brain_think_when_needed",
     "brain_start_early",
     "mood_before_reply",
-    "e4b_mic_tone",
-    "e4b_mic_wait_ms",
     "go_on_after_pause",
     "asr_unsure_below",
     "away_minutes",
@@ -294,11 +290,7 @@ pub fn default_config_map() -> Map<String, Value> {
         ("brain_think_when_needed", json!(true)),
         ("brain_start_early", json!(true)),
         ("mood_before_reply", json!(true)),
-        ("e4b_audio_frontend", json!(true)),
-        ("e4b_audio_threads", json!(8)),
         ("tts_cpu_threads", Value::Null),
-        ("e4b_mic_tone", json!(true)),
-        ("e4b_mic_wait_ms", json!(0)),
         ("go_on_after_pause", json!(false)),
         ("asr_unsure_below", Value::Null),
         ("away_minutes", json!(30)),
@@ -730,7 +722,7 @@ impl WifeConfig {
     }
 
     /// Atomically persist `self.values` to `self.config_file`:
-    /// preserves existing non-secret keys already on disk (such as `e4b_*`), updates all
+    /// preserves existing non-secret keys already on disk, updates all
     /// `CLASS_B_KEYS` from `self.values`, strips all API keys, and refuses to overwrite an
     /// existing corrupted JSON file.
     pub fn save(&self) -> anyhow::Result<()> {
@@ -881,13 +873,11 @@ mod tests {
     fn test_save_only_persists_class_b_and_defaults_rctrl() {
         let dir = temp_dir("class_b_only");
         let cfg_path = dir.join("config").join("wife_config.json");
-        // Seed disk config with valid local/E4B entries and secrets; save() strips only secrets.
+        // Seed disk config with valid local entries and secrets; save() strips only secrets.
         std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
         std::fs::write(
             &cfg_path,
             serde_json::to_string_pretty(&json!({
-                "e4b_audio_frontend": true,
-                "e4b_audio_threads": 6,
                 "xai_api_key": "sk-must-be-stripped",
                 "auto_wake": true,
                 "spotlight_pinned": true,
@@ -903,7 +893,7 @@ mod tests {
         assert!(cfg.get_bool("spotlight_pinned", false));
         assert_eq!(cfg.get_str("bilibili_room_id"), "22637261");
 
-        // Updating Class B hardware keys must not wipe existing local/E4B entries.
+        // Updating Class B hardware keys must not wipe existing local entries.
         cfg.values.insert("tts_output_volume_percent".into(), json!(75));
         cfg.save().unwrap();
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
@@ -914,43 +904,9 @@ mod tests {
         assert_eq!(obj.get("bilibili_room_id"), Some(&json!("22637261")));
         assert_eq!(obj.get("hotkey_toggle_window"), Some(&json!("rctrl")));
         assert_eq!(obj.get("tts_output_volume_percent"), Some(&json!(75)));
-        // Existing non-secret valid config entries must remain intact.
-        assert_eq!(obj.get("e4b_audio_frontend"), Some(&json!(true)));
-        assert_eq!(obj.get("e4b_audio_threads"), Some(&json!(6)));
         // Secrets and untouched non-B defaults must not be persisted.
         assert!(!obj.contains_key("xai_api_key"));
         assert!(!obj.contains_key("away_minutes"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_e4b_audio_frontend_defaults_and_override() {
-        let dir = temp_dir("e4b_defaults");
-        let cfg_path = dir.join("config").join("wife_config.json");
-        let cfg = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
-        assert!(cfg.get_bool("e4b_audio_frontend", false));
-        assert_eq!(cfg.get_u64("e4b_audio_threads", 0), 8);
-        assert!(cfg.get_bool("e4b_mic_tone", false));
-        assert_eq!(cfg.get_u64("e4b_mic_wait_ms", 99), 0);
-
-        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &cfg_path,
-            serde_json::to_string_pretty(&json!({
-                "e4b_audio_frontend": false,
-                "e4b_audio_threads": 6,
-                "e4b_mic_tone": true,
-                "e4b_mic_wait_ms": 50
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let loaded = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
-        assert!(!loaded.get_bool("e4b_audio_frontend", true));
-        assert_eq!(loaded.get_u64("e4b_audio_threads", 8), 6);
-        assert!(loaded.get_bool("e4b_mic_tone", false));
-        assert_eq!(loaded.get_u64("e4b_mic_wait_ms", 0), 50);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1046,10 +1002,8 @@ mod tests {
     }
 
     #[test]
-    fn test_fresh_save_persists_doll_carrier_and_e4b_switches() {
+    fn test_fresh_save_persists_doll_carrier_switches() {
         assert!(CLASS_B_KEYS.contains(&"doll_carrier"));
-        assert!(CLASS_B_KEYS.contains(&"e4b_audio_frontend"));
-        assert!(CLASS_B_KEYS.contains(&"e4b_audio_threads"));
         assert_eq!(default_config_map().get("doll_carrier"), Some(&json!(false)));
 
         let dir = temp_dir("fresh_save_class_b");
@@ -1062,16 +1016,12 @@ mod tests {
         cfg.values.insert("her_sandbox_enabled".into(), json!(true));
         cfg.values.insert("mic_recordings_enabled".into(), json!(false));
         cfg.values.insert("doll_carrier".into(), json!(true));
-        cfg.values.insert("e4b_audio_frontend".into(), json!(false));
-        cfg.values.insert("e4b_audio_threads".into(), json!(4));
         cfg.save().unwrap();
 
         let mut reloaded = WifeConfig::load(&dir, Some(&cfg_path)).unwrap();
         assert!(reloaded.get_bool("her_sandbox_enabled", false));
         assert!(!reloaded.get_bool("mic_recordings_enabled", true));
         assert!(reloaded.get_bool("doll_carrier", false));
-        assert!(!reloaded.get_bool("e4b_audio_frontend", true));
-        assert_eq!(reloaded.get_u64("e4b_audio_threads", 8), 4);
         reloaded.values.insert("her_sandbox_enabled".into(), json!(false));
         reloaded.save().unwrap();
         assert!(!WifeConfig::load(&dir, Some(&cfg_path)).unwrap().get_bool("her_sandbox_enabled", true));

@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 wife-i18n = { path = "../wife-i18n" }
 anyhow.workspace = true
-chrono.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
 serde.workspace = true

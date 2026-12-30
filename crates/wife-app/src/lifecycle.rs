@@ -1055,14 +1055,11 @@ impl LifecycleActor {
 
     fn handle_clear_voiceprint(&mut self) {
         let native = NativeAsrPaths::from_base_dir(self.cfg.home.root());
-        let legacy_dir = self.character.state_dir.join("voiceprint");
-        for dir in [&native.speaker_dir, &legacy_dir] {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) == Some("npy") {
-                        let _ = std::fs::remove_file(path);
-                    }
+        if let Ok(entries) = std::fs::read_dir(&native.speaker_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("npy") {
+                    let _ = std::fs::remove_file(path);
                 }
             }
         }
@@ -1224,16 +1221,13 @@ fn open_character_db(character: &Character) -> Result<Database> {
     Database::open(&db_path)
 }
 
-fn count_pc_voiceprint_templates(home: &AppHome, character: &Character) -> usize {
+fn count_pc_voiceprint_templates(home: &AppHome) -> usize {
     let native = NativeAsrPaths::from_base_dir(home.root());
-    let legacy = character.state_dir.join("voiceprint");
     let mut count = 0usize;
-    for dir in [&native.speaker_dir, &legacy] {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if entry.path().extension().and_then(|e| e.to_str()) == Some("npy") {
-                    count += 1;
-                }
+    if let Ok(entries) = std::fs::read_dir(&native.speaker_dir) {
+        for entry in entries.flatten() {
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("npy") {
+                count += 1;
             }
         }
     }
@@ -1284,7 +1278,7 @@ fn build_desktop_projection(inp: &ProjectionInput<'_>) -> DesktopProjection {
     let characters = scan_characters(&chars_dir, inp.home.root()).unwrap_or_default();
     let active_vdir = resolve_active_voice_dir(&inp.character.voice_dir, &inp.character.id);
     let voice_assets = scan_voice_samples(&active_vdir);
-    let voiceprint_sample_count = count_pc_voiceprint_templates(inp.home, inp.character);
+    let voiceprint_sample_count = count_pc_voiceprint_templates(inp.home);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())

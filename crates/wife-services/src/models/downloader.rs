@@ -1528,7 +1528,7 @@ mod tests {
         let root = PathBuf::from(std::env::var_os("WIFE_TEST_MODEL_ROOT").context("asset root")?);
         let tmp = std::env::temp_dir().join(format!("wb-asset-live-{}", std::process::id()));
         let home = AppHome::from_root(tmp).with_extra_model_dirs(vec![root]);
-        for slot in ["embedding", "asr_audio_frontend"] {
+        for slot in ["embedding"] {
             let path = runtime_manifest(&home, slot)?.context("manifest")?;
             assert!(path.is_file());
             assert_eq!(runtime_manifest(&home, slot)?, Some(path));
@@ -1614,8 +1614,6 @@ mod tests {
         assert!(slot_paths("asr_audio_tagging")
             .contains(&models_root.join("asr/ced-audio-tagging/model.onnx")));
         assert!(slot_paths("asr_ser").contains(&native.emotion2vec_onnx));
-        assert!(slot_paths("asr_audio_frontend")
-            .contains(&models_root.join("asr/gemma4-e4b-audio/e4b-audio-lora.gguf")));
         assert!(slot_paths("embedding")
             .contains(&models_root.join("embedding/embeddinggemma-2-gguf/embeddinggemma-2-BF16.gguf")));
         assert!(slot_paths("tts_engine")
@@ -1623,28 +1621,10 @@ mod tests {
         assert!(slot_paths("vision_semantic").contains(
             &models_root.join("vision_semantic/siglip2-base-patch16-224/ba1f3b0843f24bc5417d38e19c37b287d719b2f4/ONNX-Q4/model_q4.onnx")
         ));
-
-        // Verify e4b managed manifest has zero parent traversal escapes
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap();
-        let e4b_manifest = repo_root.join(crate::models::audio_gemma4_e4b::DEFAULT_E4B_MANIFEST_REL);
-        if e4b_manifest.is_file() {
-            let raw = std::fs::read_to_string(&e4b_manifest).unwrap();
-            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-            let lora = v["lora_file"].as_str().unwrap_or("");
-            assert!(
-                !lora.contains("..") && !lora.contains("WifeModels"),
-                "lora_file must be manifest-dir-relative without traversal: {lora}"
-            );
-            assert_eq!(lora, "e4b-audio-lora.gguf");
-        }
     }
 
     #[test]
-    fn runtime_manifest_returns_in_folder_manifest_directly_for_e4b_and_embedding() {
+    fn runtime_manifest_returns_in_folder_manifest_directly_for_embedding() {
         let ws = wife_core::TestWorkspace::new("folder_manifest_direct");
         let root = ws.path();
         let home = AppHome::from_root(&root);
@@ -1699,20 +1679,6 @@ mod tests {
             }
             dir
         };
-
-        // Populate e4b audio folder with exact catalog sizes + repo manifest.json
-        let e4b_dir = seed_slot("asr_audio_frontend");
-        let e4b_manifest = e4b_dir.join("manifest.json");
-        std::fs::copy(
-            repo_root.join("models/asr/gemma4-e4b-audio/manifest.json"),
-            &e4b_manifest,
-        )
-        .unwrap();
-        let resolved_e4b = runtime_manifest(&home, "asr_audio_frontend")
-            .unwrap()
-            .expect("e4b runtime_manifest should resolve");
-        assert_eq!(resolved_e4b, e4b_manifest);
-        assert!(!resolved_e4b.to_string_lossy().contains("model-metadata"));
 
         // Populate embedding + projector folders with exact catalog sizes + repo manifest.json
         let emb_dir = seed_slot("embedding");

@@ -8,7 +8,6 @@ pub mod asr_qwen3;
 pub mod asr_sensevoice;
 pub mod audio_ced;
 pub mod audio_dsp;
-pub mod audio_gemma4_e4b;
 #[cfg(not(cpu_only))]
 pub mod brain_qwen4;
 pub mod catalog;
