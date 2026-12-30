@@ -2398,7 +2398,7 @@ pub fn render_scene(
 
 mod voice_renderer_impl {
     use super::*;
-    use crate::engines::tts_zonos::{DryVoiceSpatializer, DryVoiceStreamRenderer, TtsOptions};
+    use crate::models::tts_zonos3::{DryVoiceSpatializer, DryVoiceStreamRenderer, TtsOptions};
     use crate::outputs::voice::binaural_physics::{
         apply_ear_pressure, apply_listener_head_yaw, dynamic_scene, finish_window_with_reflections,
         live_listener_yaw_deg, named_scene, norm3, render_path_inner, resolve_foley_dir,

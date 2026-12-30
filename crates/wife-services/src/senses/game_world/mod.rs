@@ -13,7 +13,7 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use wife_mind::slots::{ExternalSourceKind, SlotId, SlotValue};
 
-use crate::engines::traits::{CapabilityHealth, ServicesSpec, TextCondenser};
+use crate::models::traits::{CapabilityHealth, ServicesSpec, TextCondenser};
 use crate::senses::spatiotemporal::{SenseDomain, TextSemanticCheckpointInput};
 use crate::senses::text_sanitize::{clamp_chars, sanitize_external_data_field};
 use crate::senses::world_state::{LiveWorld, SensoryPulse};

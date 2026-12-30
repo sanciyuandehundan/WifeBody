@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use wife_infer::codec::f16_to_f32;
-use wife_infer::state::{GDN_CONV_HIST_STEPS, PLE_CONV_HIST_STEPS};
+use wife_infer::types::{GDN_CONV_HIST_STEPS, PLE_CONV_HIST_STEPS};
 use wife_infer::vision::{
     compute_grid_hw, preprocess_rgb24_patches_cpu, Qwen4VitConfig, RgbFrameView,
 };

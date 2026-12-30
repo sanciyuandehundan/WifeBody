@@ -18,12 +18,12 @@ use crate::drivers::win32_screen::{
     is_own_process, ScreenCapturer,
 };
 use crate::drivers::win32_window::{capture_window, foreground_window, ForegroundSnapshot};
-use crate::engines::ort_vision::{
+use crate::models::vision_ocr::{
     ocr_policy_allowed, rank_ocr_by_cursor, redact_tiered_ocr, OcrLine, OcrReader,
-    Siglip2ImageEmbedder, Siglip2SemanticTag,
 };
-use crate::engines::rgb_frame::{RgbFrame, THUMB_H, THUMB_W};
-use crate::engines::traits::{CapabilityHealth, ImageSemantic, ServicesSpec, TextCondenser};
+use crate::models::vision_siglip2::{Siglip2ImageEmbedder, Siglip2SemanticTag};
+use crate::models::rgb_frame::{RgbFrame, THUMB_H, THUMB_W};
+use crate::models::traits::{CapabilityHealth, ImageSemantic, ServicesSpec, TextCondenser};
 use crate::senses::spatiotemporal::{SenseDomain, TextSemanticCheckpointInput};
 use crate::senses::text_sanitize::{clamp_chars, clean_sensor_line};
 use crate::senses::world_state::{FrameSource, LiveWorld, SensoryPulse};
@@ -1218,7 +1218,7 @@ impl Drop for ScreenSense {
 mod tests {
     use super::*;
     use crate::drivers::win32_screen::MockScreenCapturer;
-    use crate::engines::ort_vision::MockOcrReader;
+    use crate::models::vision_ocr::MockOcrReader;
 
     struct FakeScreenVlm;
     impl ImageSemantic for FakeScreenVlm {
@@ -1302,7 +1302,7 @@ mod tests {
 
     #[test]
     fn screen_sense_wires_text_semantic_checkpoint_via_condenser() {
-        use crate::engines::traits::TextCondenser;
+        use crate::models::traits::TextCondenser;
         use crate::senses::spatiotemporal::SenseDomain;
         use std::sync::atomic::AtomicUsize;
 

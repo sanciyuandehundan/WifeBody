@@ -44,7 +44,7 @@ impl Default for DuplexVoiceSpec {
 impl DuplexVoiceSpec {
     pub fn global() -> &'static Self {
         static SPEC: std::sync::OnceLock<DuplexVoiceSpec> = std::sync::OnceLock::new();
-        SPEC.get_or_init(|| Self::parse_toml(crate::engines::traits::SERVICES_SPEC_TOML))
+        SPEC.get_or_init(|| Self::parse_toml(crate::models::traits::SERVICES_SPEC_TOML))
     }
 
     pub fn parse_toml(raw: &str) -> Self {

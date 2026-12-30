@@ -9,26 +9,25 @@ pub fn generation_budget(requested: usize, occupied: usize, context: usize) -> u
 
 pub mod arch7_seka;
 pub mod audio_llm_cpu;
-pub mod cloud;
 pub mod codec;
 pub mod cpu_simd;
 pub mod cuda_ffi;
 pub mod dma_pipeline;
 pub mod embed_cpu;
-pub mod engine;
 pub mod grammar;
-pub mod kv_cache;
 pub mod onnx_simd;
 pub mod qwen4_runner;
 pub mod repeat_breaker;
 pub mod sampler;
-pub mod state;
 pub mod tokenizer;
+pub mod types;
 pub mod vision;
 pub mod vmm;
 pub mod vram_guard;
 pub mod w4m;
 pub mod zonos3_tts;
+#[cfg(all(test, not(cpu_only)))]
+mod cuda_kernel_alignment;
 
 pub use arch7_seka::{
     angular_norm_preserving_rotate_cpu, apply_cvec_v2_layer_steering_cpu, apply_seka_key_edit_cpu,
@@ -73,14 +72,16 @@ pub use dma_pipeline::{
 };
 #[cfg(not(cpu_only))]
 pub use dma_pipeline::{ProMoECleanOffloadEngine, ProMoELayerOffloadBinding};
-pub use engine::{
-    ActiveLoraSlot, ActiveLoraSlots, BranchAuxResult, BranchHandle, ContextLayer,
-    EmotionStateLink, LivingBrain, LivingBrainConfig, LivingStream, SpeechStreamRequest, VramMode,
+pub use types::{
+    ActiveLoraSlot, ActiveLoraSlots, BranchAuxResult, ContextLayer, ContextStream,
+    EmotionStateLink, VramMode, GDN_CONV_HIST_STEPS, MAX_ACTIVE_LORA_SLOTS, NUM_EMOTION_DIMS,
+    PLE_CONV_HIST_STEPS,
 };
+#[cfg(not(cpu_only))]
+pub use types::{run_fsm_branch_slice, BranchProgress, BranchSliceRequest};
 pub use grammar::{
     FsmCheckpoint, JsonFieldRegionCheckpoint, JsonFieldRegionTracker, JsonSchemaFsm,
 };
-pub use kv_cache::{KvPage, LayerPagedKv, PagedKvPool, PAGE_TOKENS};
 pub use onnx_simd::{NativeOnnxSession, OnnxInput, SUPPORTED_ONNX_OPS};
 pub use qwen4_runner::{load_vit_from_w4m, load_w4lora, Qwen4RuntimeConfig};
 #[cfg(not(cpu_only))]
@@ -91,9 +92,6 @@ pub use sampler::{
     sample_token, sample_token_enhanced, speculative_accept_or_resample_regional,
     AdaptiveLatbBias, DecodeFieldRegion, EdtConfig, EnhancedSamplingConfig,
     MtpRelaxedRegionConfig, RegionalSpeculativeInput, SamplerRng, SamplingConfig,
-};
-pub use state::{
-    AnchorPool, MtpPendingReplay, RecurrentStateSnapshot, QWEN4_35B_RECURRENT_SNAPSHOT_BYTES,
 };
 pub use tokenizer::{Qwen4Tokenizer, SpecialTokens, StreamDecoder};
 pub use vision::{

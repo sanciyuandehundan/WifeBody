@@ -18,7 +18,7 @@ use wife_infer::arch7_seka::{
     W4CV_FLAG_HAS_AXIS_META, W4CV_FLAG_HAS_JA_LOCK, W4CV_V2_CONTAINER_VERSION,
     W4CV_V2_SCHEMA_VERSION,
 };
-use wife_infer::engine::{EmotionStateLink, LivingBrain, LivingBrainConfig};
+use wife_infer::types::{EmotionStateLink, VramMode};
 use wife_infer::qwen4_runner::Qwen4GpuRunner;
 use wife_infer::w4m::{
     ActiveUnionPlan, TaskMaskTable, W4mFile, WeightCodec, ARCH_ID_QWEN4_35B_A3B,
@@ -27,7 +27,7 @@ use wife_infer::w4m::{
 use wife_infer::Qwen4Tokenizer;
 use wife_mind::brain::BrainClient;
 use wife_mind::steering::CANONICAL_EMOTIONS_16;
-use wife_services::engines::brain_native::{WifeBrainKernel, DAILY_SLOT_CTX};
+use wife_services::models::brain_qwen4::{BrainCore, WifeBrainKernel, DAILY_SLOT_CTX};
 
 const ONE_GIB_BYTES: usize = 1024 * 1024 * 1024;
 const QWEN4_QSA_LAYERS: [usize; 10] = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39];
@@ -304,10 +304,10 @@ fn arch8_live_qwen4_memory_inception_and_cvec_v2_coupling() {
         .expect("load Qwen4GpuRunner");
 
     let emotions = EmotionStateLink::new(DEFAULT_TOTAL_L1_CAP);
-    let mut living = LivingBrain::new(LivingBrainConfig::qwen4_35b_daily("ja"), plan, emotions);
-    living.set_tokenizer(tokenizer.clone());
-    living.attach_gpu_runner(runner);
-    let kernel = WifeBrainKernel::from_living_brain(living, DAILY_SLOT_CTX, None, Vec::new());
+    let mut core = BrainCore::new("ja", VramMode::Daily, plan, emotions);
+    core.set_tokenizer(tokenizer.clone());
+    core.attach_gpu_runner(runner);
+    let kernel = WifeBrainKernel::from_core(core, DAILY_SLOT_CTX, None, Vec::new());
 
     // Install unified .w4cv v2 bundle and GDN DeltaS surprise tracking via BrainClient pass-through.
     let cvec_bundle = match cvec_path.as_deref().filter(|p| p.is_file()) {
@@ -349,7 +349,7 @@ fn arch8_live_qwen4_memory_inception_and_cvec_v2_coupling() {
             .expect("set World A .w4cv v2 axes");
     }
     let logits_a = {
-        let lb = kernel.living_brain();
+        let lb = kernel.core();
         let mut g = lb.lock();
         let r = g.gpu_runner.as_mut().expect("gpu runner");
         r.reset_state().expect("reset state A");
@@ -375,7 +375,7 @@ fn arch8_live_qwen4_memory_inception_and_cvec_v2_coupling() {
             .expect("set World B .w4cv v2 axes");
     }
     let (logits_b, vram) = {
-        let lb = kernel.living_brain();
+        let lb = kernel.core();
         let mut g = lb.lock();
         let r = g.gpu_runner.as_mut().expect("gpu runner");
         r.reset_state().expect("reset state B");

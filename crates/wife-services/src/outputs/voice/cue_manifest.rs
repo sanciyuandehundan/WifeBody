@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use wife_core::config::write_text_atomic;
 
-use crate::engines::traits::AudioChunk;
+use crate::models::traits::AudioChunk;
 use crate::outputs::voice::vocal_presets::{
     leak_sv, tts_presets_meta, CUE_MANIFEST_REL_PATH, CUE_MAX_CLIPS_PER_SCENE,
     CUE_MIN_CLIPS_PER_SCENE, CUE_SCENE_COUNT, VOICE_VERSIONS_INDEX_FILE,
@@ -483,7 +483,7 @@ impl VoiceVersionIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engines::tts_zonos::TtsOptions;
+    use crate::models::tts_zonos3::TtsOptions;
     use crate::outputs::voice::vocal_presets::*;
 
     #[test]

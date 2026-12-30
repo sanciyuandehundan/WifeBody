@@ -14,7 +14,7 @@ use wife_infer::zonos3_tts::{
     Zonos3Runtime,
 };
 
-use crate::engines::tts_zonos::TTSClient;
+use crate::models::tts_zonos3::TTSClient;
 use crate::outputs::voice::spatial_presence::BinauralVoiceSpatializer;
 use crate::outputs::voice::vocal_presets::ZonosPresetPlanner;
 
@@ -67,7 +67,7 @@ impl TtsManagerConfig {
         if let Some(custom) = &self.model_dir {
             return custom.clone();
         }
-        let catalog_rel = crate::engines::model_downloader::slot_rel_dir("tts_engine")
+        let catalog_rel = crate::models::downloader::slot_rel_dir("tts_engine")
             .unwrap_or_else(|| PathBuf::from(wife_infer::zonos3_tts::zonos3_catalog_rel_dir()));
         let leaf = catalog_rel
             .file_name()
@@ -322,7 +322,7 @@ mod tests {
         let mut cfg = TtsManagerConfig::new(root.clone());
         assert_eq!(cfg.execution_mode(), Zonos3ExecutionMode::Auto);
         assert_eq!(cfg.cpu_threads, None);
-        let expected_rel = crate::engines::model_downloader::slot_rel_dir("tts_engine").unwrap();
+        let expected_rel = crate::models::downloader::slot_rel_dir("tts_engine").unwrap();
         assert!(cfg.resolved_model_dir().ends_with(&expected_rel));
         let voice_dir = root.join(r"data\characters\Wife\voice");
         cfg.voice_assets_dir = Some(voice_dir.clone());

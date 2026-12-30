@@ -30,8 +30,8 @@ use wife_mind::snapshot::{
 };
 use wife_mind::steering;
 
-use crate::engines::rgb_frame::RgbFrame;
-use crate::engines::traits::{CapabilityHealth, ServicesSpec};
+use crate::models::rgb_frame::RgbFrame;
+use crate::models::traits::{CapabilityHealth, ServicesSpec};
 use crate::mind_loop::external_attention::AttentionSelectRequest;
 use crate::senses::spatiotemporal::SenseDomain;
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld};
@@ -544,7 +544,7 @@ impl ContinuousMind {
             .record_input_mode(opts.input_kind.to_slot_kind(), now);
 
         let mut turn = Turn::new("user", text);
-        crate::engines::timing::mark(turn.id, "input", opts.input_kind.as_str());
+        crate::models::timing::mark(turn.id, "input", opts.input_kind.as_str());
         if let Some(timing) = opts.voice_timing {
             timing.record(turn.id);
         }

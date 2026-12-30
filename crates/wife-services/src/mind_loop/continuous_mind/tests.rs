@@ -8,7 +8,7 @@ use crate::outputs::ExpressionEvent;
 use wife_mind::brain::TurnRequest;
 use wife_mind::context_epoch::{HistoryTurn, HistoryTurnInput};
 use crate::drivers::waveout_sink::NullAudioSink;
-use crate::engines::tts_zonos::{AudioChunk, TTSClient};
+use crate::models::tts_zonos3::{AudioChunk, TTSClient};
 use crate::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline};
 use std::sync::mpsc as std_mpsc;
 use wife_core::bus::Topic;
@@ -433,8 +433,8 @@ impl crate::outputs::OutputSink for EventRecorderSink {
     fn name(&self) -> &'static str {
         "output.test_recorder"
     }
-    fn health(&self) -> crate::engines::traits::CapabilityHealth {
-        crate::engines::traits::CapabilityHealth::Active
+    fn health(&self) -> crate::models::traits::CapabilityHealth {
+        crate::models::traits::CapabilityHealth::Active
     }
     fn emit(&self, event: &ExpressionEvent) -> Result<()> {
         self.events.lock().push(event.clone());
@@ -805,10 +805,10 @@ fn pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_override
         let bus = Bus::new();
         let tts_captured = Arc::new(Mutex::new(Vec::<Value>::new()));
         let tts_cb = Arc::clone(&tts_captured);
-        let mock_tts = crate::engines::tts_zonos::TTSClient::with_mock(Arc::new(
+        let mock_tts = crate::models::tts_zonos3::TTSClient::with_mock(Arc::new(
             move |payload, _cancel, emit| {
                 tts_cb.lock().push(payload.clone());
-                emit(crate::engines::traits::AudioChunk {
+                emit(crate::models::traits::AudioChunk {
                     pcm: vec![2u8; 4410 * 4],
                     sample_rate: 44_100,
                     channels: 2,
@@ -944,10 +944,10 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
         let bus = Bus::new();
         let tts_captured = Arc::new(Mutex::new(Vec::<Value>::new()));
         let tts_cb = Arc::clone(&tts_captured);
-        let mock_tts = crate::engines::tts_zonos::TTSClient::with_mock(Arc::new(
+        let mock_tts = crate::models::tts_zonos3::TTSClient::with_mock(Arc::new(
             move |payload, _cancel, emit| {
                 tts_cb.lock().push(payload.clone());
-                emit(crate::engines::traits::AudioChunk {
+                emit(crate::models::traits::AudioChunk {
                     pcm: vec![2u8; 1024],
                     sample_rate: 44_100,
                     channels: 2,
@@ -1353,11 +1353,11 @@ fn p0_3_remote_receipt_promotes_once_and_never_regresses() {
             _: &AtomicBool,
             _: i64,
             _: &TurnRoute,
-        ) -> anyhow::Result<crate::engines::traits::Delivery> {
-            Ok(crate::engines::traits::Delivery::Forwarded)
+        ) -> anyhow::Result<crate::models::traits::Delivery> {
+            Ok(crate::models::traits::Delivery::Forwarded)
         }
-        fn drain(&self, _: i64, _: &AtomicBool) -> crate::engines::traits::Delivery {
-            crate::engines::traits::Delivery::Forwarded
+        fn drain(&self, _: i64, _: &AtomicBool) -> crate::models::traits::Delivery {
+            crate::models::traits::Delivery::Forwarded
         }
         fn stop(&self) {}
     }
@@ -1482,18 +1482,18 @@ fn p0_3_due_thread_marked_asked_only_after_confirmed_delivery() {
             _: &AtomicBool,
             _: i64,
             _: &TurnRoute,
-        ) -> anyhow::Result<crate::engines::traits::Delivery> {
+        ) -> anyhow::Result<crate::models::traits::Delivery> {
             if self.0.load(Ordering::Acquire) {
-                Ok(crate::engines::traits::Delivery::Forwarded)
+                Ok(crate::models::traits::Delivery::Forwarded)
             } else {
-                Ok(crate::engines::traits::Delivery::Failed)
+                Ok(crate::models::traits::Delivery::Failed)
             }
         }
-        fn drain(&self, _: i64, _: &AtomicBool) -> crate::engines::traits::Delivery {
+        fn drain(&self, _: i64, _: &AtomicBool) -> crate::models::traits::Delivery {
             if self.0.load(Ordering::Acquire) {
-                crate::engines::traits::Delivery::Forwarded
+                crate::models::traits::Delivery::Forwarded
             } else {
-                crate::engines::traits::Delivery::Failed
+                crate::models::traits::Delivery::Failed
             }
         }
         fn stop(&self) {}
@@ -1609,7 +1609,7 @@ fn p1_2_async_delivery_commit_during_turn2_prep_never_loses_turn1_epoch() {
         entered_tx: Mutex<Option<std_mpsc::Sender<()>>>,
         release_rx: Mutex<Option<std_mpsc::Receiver<()>>>,
     }
-    impl crate::engines::traits::MultimodalEmbedder for BarrierEmbedder {
+    impl crate::models::traits::MultimodalEmbedder for BarrierEmbedder {
         fn embed_texts(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
             if self.armed.swap(false, Ordering::AcqRel) {
                 if let Some(tx) = self.entered_tx.lock().take() {
@@ -1636,11 +1636,11 @@ fn p1_2_async_delivery_commit_during_turn2_prep_never_loses_turn1_epoch() {
             _: &AtomicBool,
             _: i64,
             _: &TurnRoute,
-        ) -> anyhow::Result<crate::engines::traits::Delivery> {
-            Ok(crate::engines::traits::Delivery::Forwarded)
+        ) -> anyhow::Result<crate::models::traits::Delivery> {
+            Ok(crate::models::traits::Delivery::Forwarded)
         }
-        fn drain(&self, _: i64, _: &AtomicBool) -> crate::engines::traits::Delivery {
-            crate::engines::traits::Delivery::Forwarded
+        fn drain(&self, _: i64, _: &AtomicBool) -> crate::models::traits::Delivery {
+            crate::models::traits::Delivery::Forwarded
         }
         fn stop(&self) {}
     }
@@ -1690,7 +1690,7 @@ fn p1_2_async_delivery_commit_during_turn2_prep_never_loses_turn1_epoch() {
     let sub = Arc::new(SubconsciousAttention::new(
         Arc::clone(&world),
         brain.clone() as Arc<dyn BrainClient>,
-        Some(embedder.clone() as Arc<dyn crate::engines::traits::MultimodalEmbedder>),
+        Some(embedder.clone() as Arc<dyn crate::models::traits::MultimodalEmbedder>),
         None,
     ));
     let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
@@ -1778,7 +1778,7 @@ fn p1_2_set_context_tier_during_offlock_prep_is_never_overwritten() {
         entered_tx: Mutex<Option<std_mpsc::Sender<()>>>,
         release_rx: Mutex<Option<std_mpsc::Receiver<()>>>,
     }
-    impl crate::engines::traits::MultimodalEmbedder for TierBarrierEmbedder {
+    impl crate::models::traits::MultimodalEmbedder for TierBarrierEmbedder {
         fn embed_texts(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
             if self.armed.swap(false, Ordering::AcqRel) {
                 if let Some(tx) = self.entered_tx.lock().take() {
@@ -1831,7 +1831,7 @@ fn p1_2_set_context_tier_during_offlock_prep_is_never_overwritten() {
     let sub = Arc::new(SubconsciousAttention::new(
         Arc::clone(&world),
         brain.clone() as Arc<dyn BrainClient>,
-        Some(embedder.clone() as Arc<dyn crate::engines::traits::MultimodalEmbedder>),
+        Some(embedder.clone() as Arc<dyn crate::models::traits::MultimodalEmbedder>),
         None,
     ));
     let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));

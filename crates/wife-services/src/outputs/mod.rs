@@ -22,7 +22,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::engines::traits::{CapabilityHealth, Delivery};
+use crate::models::traits::{CapabilityHealth, Delivery};
 use crate::senses::world_state::LiveWorld;
 
 /// Unique identifier for each plug-and-play output socket.

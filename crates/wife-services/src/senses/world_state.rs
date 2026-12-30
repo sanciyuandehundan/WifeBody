@@ -22,7 +22,7 @@ use wife_mind::slots::{
     PostureKind, SensorySlotStore, SleepPhaseKind, SleepVoiceMode, SlotId, SlotValue, SomaticKind,
 };
 
-use crate::engines::traits::{CapabilityHealth, RgbFrame, ServicesSpec, VocalEventKind};
+use crate::models::traits::{CapabilityHealth, RgbFrame, ServicesSpec, VocalEventKind};
 use crate::senses::spatiotemporal::{
     SenseDomain, SpatiotemporalKind, SpatiotemporalObservation, SpatiotemporalWorld,
 };
@@ -59,7 +59,7 @@ pub enum SensoryPulse {
         at: f64,
     },
     UserVoice {
-        timing: Option<crate::engines::timing::VoiceTiming>,
+        timing: Option<crate::models::timing::VoiceTiming>,
         text: String,
         alt_hint: String,
         prosody: String,

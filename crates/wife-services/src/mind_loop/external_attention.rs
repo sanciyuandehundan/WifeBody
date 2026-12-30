@@ -38,7 +38,7 @@ use wife_mind::slots::{
 };
 use wife_mind::snapshot::BeatMode;
 
-use crate::engines::traits::{ExternalAttentionSpec, MultimodalEmbedder, ServicesSpec};
+use crate::models::traits::{ExternalAttentionSpec, MultimodalEmbedder, ServicesSpec};
 use crate::mind_loop::subconscious::SubconsciousSnapshot;
 use crate::senses::spatiotemporal::{
     domain_for_slot, SenseDomain, SpatiotemporalKind, SpatiotemporalObservation,
@@ -799,7 +799,7 @@ mod tests {
                 self.0.lock().push(texts.to_vec());
                 Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
             }
-            fn embed_image_rgb(&self, _: &crate::engines::traits::RgbFrame) -> anyhow::Result<Vec<f32>> {
+            fn embed_image_rgb(&self, _: &crate::models::traits::RgbFrame) -> anyhow::Result<Vec<f32>> {
                 unreachable!()
             }
         }

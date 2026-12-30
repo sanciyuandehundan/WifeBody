@@ -11,7 +11,7 @@ use wife_core::config::WifeConfig;
 use wife_infer::vram_guard::{TierResidency, DAILY_FREE_BYTES, GAME_FREE_BYTES};
 use wife_mind::brain::BrainClient;
 
-use crate::engines::traits::SERVICES_SPEC_TOML;
+use crate::models::traits::SERVICES_SPEC_TOML;
 
 /// Single-source VRAM timing specification parsed from `[vram]` in `resources/runtime_spec.toml`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -466,7 +466,7 @@ pub(crate) fn query_nvidia_vram_mib_public() -> Option<(u64, u64, Option<String>
                             let mut buf = [0i8; 96];
                             if get_uuid(dev, buf.as_mut_ptr(), 95) != 0 { return None; }
                             let uuid = std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().ok()?;
-                            crate::engines::gpu_mem::adapter_luid(uuid)
+                            crate::models::gpu_mem::adapter_luid(uuid)
                         });
                         Some((mem.free >> 20, mem.total >> 20, luid))
                     } else {
@@ -519,7 +519,7 @@ pub fn sample_vram_and_game() -> VramSample {
     let own_mib = match (free_mib, total_mib, luid) {
         #[cfg(windows)]
         (Some(free), Some(total), Some(luid)) => {
-            crate::engines::gpu_mem::wife_own_vram_mib(total.saturating_sub(free), &luid)
+            crate::models::gpu_mem::wife_own_vram_mib(total.saturating_sub(free), &luid)
         }
         _ => None,
     };

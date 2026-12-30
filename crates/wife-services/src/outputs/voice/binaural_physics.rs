@@ -14,10 +14,9 @@
 use parking_lot::Mutex;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-pub use crate::engines::traits::SpatialTrack;
+pub use crate::models::traits::SpatialTrack;
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 pub const HEAD_RADIUS_M: f64 = 0.0875;
@@ -2206,56 +2205,9 @@ pub(crate) fn write_stereo_pcm16(stereo: &[[f32; 2]], out: &mut Vec<u8>) {
     }
 }
 
-/// Collect ordered candidate foley directories for `base` plus `extra_dirs`.
-pub fn foley_candidate_dirs(
-    base: &Path,
-    extra_dirs: &[std::path::PathBuf],
-) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    let mut push = |p: std::path::PathBuf| {
-        if !out.contains(&p) {
-            out.push(p);
-        }
-    };
-    push(base.to_path_buf());
-    push(base.join("models").join("foley"));
-    push(base.join("resources").join("foley"));
-    for extra in extra_dirs {
-        push(extra.join("foley"));
-        push(extra.join("models").join("foley"));
-        push(extra.join("resources").join("foley"));
-        push(extra.clone());
-    }
-    out
-}
-
-/// Locate a complete, coherent `foley_pack` directory under `home` (`models/foley`,
-/// `resources/foley`, `WIFE_EXTRA_MODEL_DIRS`, and `wife_config.json` `model_search_dirs`).
-/// Partial or interrupted directories never shadow a complete foley bundle.
-pub fn resolve_foley_dir_for_home(
-    home: &wife_core::home::AppHome,
-) -> Option<std::path::PathBuf> {
-    let mut extra_dirs = home.extra_model_dirs().to_vec();
-    if let Ok(cfg) = wife_core::config::WifeConfig::load(home.root(), None) {
-        for dir in cfg.model_search_dirs() {
-            if !extra_dirs.contains(&dir) {
-                extra_dirs.push(dir);
-            }
-        }
-    }
-    foley_candidate_dirs(home.root(), &extra_dirs)
-        .into_iter()
-        .find(|cand| crate::engines::model_downloader::is_complete_foley_dir(cand))
-}
-
-/// Locate a complete, coherent `foley_pack` directory under an explicit foley dir or AppHome root
-/// (including `WIFE_EXTRA_MODEL_DIRS` and `wife_config.json` `model_search_dirs`).
-/// Partial or interrupted directories never shadow a complete foley bundle.
-pub fn resolve_foley_dir(base: Option<&Path>) -> Option<std::path::PathBuf> {
-    let p = base?;
-    let home = wife_core::home::AppHome::from_root(p);
-    resolve_foley_dir_for_home(&home)
-}
+pub use crate::models::downloader::{
+    foley_candidate_dirs, resolve_foley_dir, resolve_foley_dir_for_home,
+};
 
 // -- Tier 1 Acoustic DSP: 5-Distance EQ, Split-Band De-Esser, Room Tone, Bedroom Early Reflections, Atomic Sidechain Bus --
 

@@ -3,11 +3,11 @@
 
 use anyhow::Result;
 
-use crate::engines::livekit_turn::{adaptive_eou_silence_ms, AdaptiveEouWindow};
-use crate::engines::ort_speech::{
+use crate::models::turn_livekit::{adaptive_eou_silence_ms, AdaptiveEouWindow};
+use crate::models::turn_sense::{
     LocalTurn, PcmSpan, TurnPrediction, TurnTrackerConfig, TurnTrackerEvent,
 };
-use crate::engines::traits::ASR_SAMPLE_RATE;
+use crate::models::traits::ASR_SAMPLE_RATE;
 
 use super::duplex_gate::DuplexVoiceSpec;
 use super::MicVoiceCore;

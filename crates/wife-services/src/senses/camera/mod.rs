@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::slots::{ExpressionKind, SlotId, SlotValue};
 
-use crate::engines::rgb_frame::RgbFrame;
-use crate::engines::traits::{is_dark_image_bytes, CapabilityHealth, ImageSemantic, ServicesSpec};
+use crate::models::rgb_frame::RgbFrame;
+use crate::models::traits::{is_dark_image_bytes, CapabilityHealth, ImageSemantic, ServicesSpec};
 use crate::senses::spatiotemporal::{
     CameraPhysicalInput, CameraSemanticCheckpointInput, SenseDomain,
 };

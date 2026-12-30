@@ -8,10 +8,10 @@ use anyhow::Result;
 use wife_mind::slots::{ProsodyKind, SlotId, SlotValue};
 
 use crate::drivers::wasapi_in::UtteranceProsody;
-use crate::engines::emotion2vec::EMOTION2VEC_MAX_SAMPLES;
-use crate::engines::livekit_turn::normalize_turn_lang;
-use crate::engines::qwen3_asr::{HighAccuracyAsrEngine, Qwen3AsrResult};
-use crate::engines::traits::{VocalEmotionScore, ASR_SAMPLE_RATE};
+use crate::models::ser_emotion2vec::EMOTION2VEC_MAX_SAMPLES;
+use crate::models::turn_livekit::normalize_turn_lang;
+use crate::models::asr_qwen3::{HighAccuracyAsrEngine, Qwen3AsrResult};
+use crate::models::traits::{VocalEmotionScore, ASR_SAMPLE_RATE};
 use crate::senses::text_sanitize::clean_sensor_line;
 use crate::senses::world_state::RefinedUserTranscript;
 

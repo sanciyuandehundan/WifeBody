@@ -27,7 +27,7 @@ use crate::drivers::wasapi_in::{
     AecReferenceRing, AudioCaptureSource, LoopbackConfig, ProcessLoopbackCapture, VoiceInputGate,
 };
 use crate::drivers::win32_window::foreground_window;
-use crate::engines::traits::{
+use crate::models::traits::{
     AsrEngine, AudioTagger, CapabilityHealth, ServicesSpec, TextCondenser, VadEngine,
     ASR_SAMPLE_RATE,
 };

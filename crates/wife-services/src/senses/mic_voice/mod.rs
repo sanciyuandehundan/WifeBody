@@ -57,16 +57,20 @@ use crate::drivers::wasapi_in::{
     UtteranceProsodyAnalyzer, VoiceInputGate, WasapiMicCapture,
     PHONE_SPEAKER_THRESHOLD_STATE_FILE, SPEAKER_THRESHOLD_STATE_FILE,
 };
-use crate::engines::asr_guard::{judge_transcript_with, AsrGuardConfig, SpeechEvidence};
-use crate::engines::livekit_turn::normalize_turn_lang;
-use crate::engines::ort_speech::{
-    trim_voice, CamPlusPlusOrt, EndpointReason, PcmSpan, SenseVoiceOrt, SenseVoiceResult,
-    SpeakerVerificationConfig, SpeakerVerifier, StreamingTurnTracker, TurnSenseOrt,
-    TurnTrackerConfig, TurnTrackerEvent,
+use crate::models::asr_guard::{judge_transcript_with, AsrGuardConfig, SpeechEvidence};
+use crate::models::turn_livekit::normalize_turn_lang;
+use crate::models::asr_sensevoice::{SenseVoiceOrt, SenseVoiceResult};
+use crate::models::audio_dsp::trim_voice;
+use crate::models::speaker_campplus::{
+    CamPlusPlusOrt, SpeakerVerificationConfig, SpeakerVerifier,
 };
-use crate::engines::qwen3_asr::HighAccuracyAsrEngine;
-use crate::engines::timing::{self, VoiceTiming};
-use crate::engines::traits::{
+use crate::models::turn_sense::{
+    EndpointReason, PcmSpan, StreamingTurnTracker, TurnSenseOrt, TurnTrackerConfig,
+    TurnTrackerEvent,
+};
+use crate::models::asr_qwen3::HighAccuracyAsrEngine;
+use crate::models::timing::{self, VoiceTiming};
+use crate::models::traits::{
     AsrEngine, CapabilityHealth, SemanticTurnEngine, ServicesSpec, SpeakerEmbedder,
     SpeechEmotionRecognizer, TurnEndpointEngine, VadEngine, ASR_SAMPLE_RATE,
 };

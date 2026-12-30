@@ -10,11 +10,11 @@ use anyhow::{bail, Result};
 use wife_mind::brain::TurnRoute;
 
 use crate::drivers::wasapi_in::audio_dbfs;
-use crate::engines::ort_speech::{
+use crate::models::turn_sense::{
     EndpointReason, PcmSpan, StreamingTurnTracker, TurnTrackerEvent,
 };
-use crate::engines::timing::VoiceTiming;
-use crate::engines::traits::{CapabilityHealth, VadEngine, ASR_SAMPLE_RATE};
+use crate::models::timing::VoiceTiming;
+use crate::models::traits::{CapabilityHealth, VadEngine, ASR_SAMPLE_RATE};
 use crate::senses::world_state::SensoryPulse;
 
 use super::duplex_gate::{

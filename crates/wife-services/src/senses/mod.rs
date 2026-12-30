@@ -25,7 +25,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use parking_lot::RwLock;
 
-use crate::engines::traits::CapabilityHealth;
+use crate::models::traits::CapabilityHealth;
 use crate::senses::world_state::LiveWorld;
 
 /// Unique identifier for each plug-and-play sensory socket.

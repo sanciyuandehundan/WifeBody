@@ -1,7 +1,7 @@
 //! Incremental streaming clause splitter, TTS text sanitization, kana guards, and beat text helpers.
 
 use super::duplex::{VoiceDuplexSpec, FIRST_STRONG_MIN_CHARS};
-use crate::engines::tts_zonos::{
+use crate::models::tts_zonos3::{
     split_tts_text_with_limits, tts_segment_limits, TtsOptions, TtsSegmentLimits,
 };
 use serde_json::{json, Value};

@@ -57,8 +57,8 @@ use wife_mind::slots::{
 use wife_mind::snapshot::BeatMode;
 use wife_mind::steering::{self, ControlVectorEntry, CANONICAL_EMOTIONS_16};
 
-use crate::engines::livekit_turn::LiveKitTurnOrt;
-use crate::engines::rgb_frame::RgbFrame;
+use crate::models::turn_livekit::LiveKitTurnOrt;
+use crate::models::rgb_frame::RgbFrame;
 use crate::mind_loop::continuous_bridge::{
     AtomicMindPhase, ContinuousEventDirective, ContinuousMindBridge, MindPhase,
 };
@@ -170,7 +170,7 @@ pub struct UserInputOptions {
     pub route: TurnRoute,
     pub voice: bool,
     pub input_kind: InputKind,
-    pub voice_timing: Option<crate::engines::timing::VoiceTiming>,
+    pub voice_timing: Option<crate::models::timing::VoiceTiming>,
     pub about: Option<String>,
     pub alt_hint: String,
     pub prosody: String,

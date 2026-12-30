@@ -30,7 +30,7 @@ use wife_mind::life;
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::snapshot::BeatMode;
 
-use crate::engines::traits::VocalEventKind;
+use crate::models::traits::VocalEventKind;
 use crate::mind_loop::continuous_bridge::VocalBurstEvalInput;
 use crate::mind_loop::continuous_mind::{
     ContinuousMind, InputKind, ProactiveTurnRequest, UserInputOptions,
@@ -1014,7 +1014,7 @@ impl Drop for OfflineMemoryScheduler {
 mod tests {
     use super::*;
     use crate::drivers::waveout_sink::NullAudioSink;
-    use crate::engines::rgb_frame::RgbFrame;
+    use crate::models::rgb_frame::RgbFrame;
     use crate::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline};
     use chrono::FixedOffset;
     use wife_core::bus::Bus;

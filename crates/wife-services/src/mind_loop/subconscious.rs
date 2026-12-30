@@ -19,8 +19,8 @@ use wife_mind::lived_attitudes::match_attitudes;
 use wife_mind::memory::{Memory, MemoryQueryChannels, RecallRequest};
 use wife_mind::slots::Degree;
 
-use crate::engines::rgb_frame::RgbFrame;
-use crate::engines::traits::{MultimodalEmbedder, ServicesSpec};
+use crate::models::rgb_frame::RgbFrame;
+use crate::models::traits::{MultimodalEmbedder, ServicesSpec};
 use crate::senses::world_state::{FrameSource, LiveWorld, SensoryPulse};
 
 /// Map canonical emotion name to its 0..15 index in the 16D lock-free `EmotionStateLink`.

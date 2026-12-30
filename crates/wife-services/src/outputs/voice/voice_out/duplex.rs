@@ -1,6 +1,6 @@
 //! Duplex voice configuration, backchannel soft-ducking DSP, and pre-speech audio masking.
 
-use crate::engines::tts_zonos::AudioChunk;
+use crate::models::tts_zonos3::AudioChunk;
 use crate::outputs::voice::cue_manifest::CueAudioCache;
 
 pub(super) const FIRST_SOFT_MIN_CHARS: usize = 8;
@@ -46,7 +46,7 @@ impl Default for VoiceDuplexSpec {
 impl VoiceDuplexSpec {
     pub fn global() -> &'static Self {
         static SPEC: std::sync::OnceLock<VoiceDuplexSpec> = std::sync::OnceLock::new();
-        SPEC.get_or_init(|| Self::parse_toml(crate::engines::traits::SERVICES_SPEC_TOML))
+        SPEC.get_or_init(|| Self::parse_toml(crate::models::traits::SERVICES_SPEC_TOML))
     }
 
     pub fn parse_toml(raw: &str) -> Self {

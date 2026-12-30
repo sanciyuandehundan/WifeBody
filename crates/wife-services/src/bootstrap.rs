@@ -27,7 +27,6 @@ use wife_core::bus::{Bus, SubscriptionId, Topic};
 use wife_core::character::{load_character, Character};
 use wife_core::config::{SharedListenerHeadPose, WifeConfig};
 use wife_core::home::AppHome;
-use wife_infer::cloud::CloudEndpoint;
 use wife_mind::brain::{BrainClient, Mind};
 use wife_mind::db::Database;
 use wife_mind::emotions::Emotions;
@@ -44,25 +43,25 @@ use crate::drivers::vram_nvml::{
 use crate::drivers::wasapi_in::{encode_wav_pcm16, VoiceInputGate};
 use crate::drivers::waveout_sink::{AudioSink, NullAudioSink, WaveOutPlayer};
 use crate::drivers::win32_screen::Win32GdiCapturer;
-use crate::engines::brain_cloud::CloudBrainClient;
-use crate::engines::native::{self, NativeKernel};
-use crate::engines::ced_audio::CedAudioTagger;
-use crate::engines::gemma4_e4b::{E4bAudioFrontend, DEFAULT_E4B_MANIFEST_REL};
-use crate::engines::memory_cache::EmbeddingCache;
-use crate::engines::models_shelf;
-use crate::engines::ort_speech::{
-    CamPlusPlusOrt, NativeAsrPaths, SenseVoiceOrt, SpeakerVerifier, SpeechModels, TurnSenseOrt,
-    VoiceprintCondition,
-};
-use crate::engines::ort_vision::{NativeOcrEngine, OcrReader, Siglip2Config, Siglip2ImageEmbedder};
-use crate::engines::qwen3_asr::{HighAccuracyAsrEngine, Qwen3AsrOnnx, Qwen3AsrResult};
-use crate::engines::rgb_frame::RgbFrame;
-use crate::engines::traits::{
+use crate::models::native::{self, NativeKernel};
+use crate::models::audio_ced::CedAudioTagger;
+use crate::models::audio_gemma4_e4b::{E4bAudioFrontend, DEFAULT_E4B_MANIFEST_REL};
+use crate::models::embed_gemma2::EmbeddingCache;
+use crate::models::catalog;
+use crate::models::asr_sensevoice::SenseVoiceOrt;
+use crate::models::speaker_campplus::{CamPlusPlusOrt, SpeakerVerifier, VoiceprintCondition};
+use crate::models::turn_sense::TurnSenseOrt;
+use crate::models::vision_ocr::{NativeOcrEngine, OcrReader};
+use crate::models::vision_siglip2::{Siglip2Config, Siglip2ImageEmbedder};
+use crate::models::{NativeAsrPaths, SpeechModels};
+use crate::models::asr_qwen3::{HighAccuracyAsrEngine, Qwen3AsrOnnx, Qwen3AsrResult};
+use crate::models::rgb_frame::RgbFrame;
+use crate::models::traits::{
     base64_encode, is_dark_image_bytes, AsrEngine, AudioUnderstander, CapabilityHealth,
     ImageSemantic, MultimodalEmbedder, SemanticTurnEngine, ServicesSpec, SpeakerEmbedder,
     SpeechEmotionRecognizer, TextCondenser, TurnEndpointEngine, VadEngine,
 };
-use crate::engines::tts_zonos::TTSClient;
+use crate::models::tts_zonos3::TTSClient;
 use crate::mind_loop::characters::VoiceBank;
 use crate::mind_loop::continuous_mind::{
     ContinuousMind, ContinuousMindConfig, InputKind, UserInputOptions,
@@ -113,7 +112,7 @@ use crate::senses::screen::{ScreenSense, ScreenSenseConfig, VisionPipeline};
 use crate::senses::world_state::{FrameSource, LiveWorld};
 use crate::senses::SenseRegistry;
 
-pub use crate::engines::traits::{scale_pcm16_le, stereo_f32_block_to_pcm16};
+pub use crate::models::traits::{scale_pcm16_le, stereo_f32_block_to_pcm16};
 
 fn unix_now() -> f64 {
     SystemTime::now()
@@ -146,11 +145,11 @@ where
 pub fn default_manifest_path(home: &AppHome) -> Result<PathBuf> {
     let cfg = WifeConfig::load(home.root(), None)?;
     let active = cfg.get_str("active_brain").trim().to_string();
-    let shelves = models_shelf::brain_search_dirs(home.root(), Some(&cfg));
+    let shelves = catalog::brain_search_dirs(home.root(), Some(&cfg));
     if !active.is_empty() {
         let mut last_err: Option<anyhow::Error> = None;
         for shelf in &shelves {
-            match models_shelf::resolve_active_brain(shelf, &active, home.root()) {
+            match catalog::resolve_active_brain(shelf, &active, home.root()) {
                 Ok(Some(item)) => return Ok(item.manifest_path),
                 Ok(None) => {}
                 Err(e) => last_err = Some(e),
@@ -164,7 +163,7 @@ pub fn default_manifest_path(home: &AppHome) -> Result<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
     let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     for shelf in &shelves {
-        for item in models_shelf::offered_brains(shelf)? {
+        for item in catalog::offered_brains(shelf)? {
             let canon = std::fs::canonicalize(&item.manifest_path)
                 .unwrap_or_else(|_| item.manifest_path.clone());
             if seen_canon.insert(canon) {
@@ -1011,60 +1010,8 @@ struct BrainSelection {
     condenser: Option<Arc<dyn TextCondenser>>,
     image_semantic: Option<Arc<dyn ImageSemantic>>,
     kernel: Option<Arc<dyn NativeKernel>>,
-    cloud: Option<Arc<CloudBrainClient>>,
     control_vectors: Vec<wife_mind::steering::ControlVectorEntry>,
     total_l1_cap: Option<f64>,
-}
-
-fn build_cloud_brain(
-    wife_cfg: &WifeConfig,
-    rt_handle: tokio::runtime::Handle,
-    db: Arc<Database>,
-) -> Result<Arc<CloudBrainClient>> {
-    let base_url = wife_cfg
-        .get_str("cloud_base_url")
-        .trim()
-        .trim_end_matches('/')
-        .to_string();
-    let model = wife_cfg.get_str("cloud_model").trim().to_string();
-    let key_env = wife_cfg.get_str("cloud_key_env").trim();
-    let address = url::Url::parse(&base_url).map_err(|_| {
-        anyhow::anyhow!(
-            "{}",
-            wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcRtBadCloudUrl)
-        )
-    })?;
-    anyhow::ensure!(
-        address.scheme() == "https"
-            || matches!(
-                address.host_str(),
-                Some("localhost" | "127.0.0.1" | "[::1]")
-            ),
-        "{}",
-        wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcRtCloudHttps)
-    );
-    let api_key = if key_env.is_empty() {
-        String::new()
-    } else {
-        std::env::var(key_env).unwrap_or_default()
-    };
-    anyhow::ensure!(
-        !model.is_empty() && !api_key.is_empty(),
-        "{}",
-        wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcRtCloudKey)
-    );
-    let endpoint = CloudEndpoint {
-        base_url,
-        api_key,
-        model,
-    };
-    Ok(Arc::new(CloudBrainClient::new(
-        endpoint,
-        rt_handle,
-        db,
-        wife_cfg.privacy_mode(),
-        wife_cfg.redaction_level(),
-    )))
 }
 
 struct SpeechEngineBundle {
@@ -1073,7 +1020,7 @@ struct SpeechEngineBundle {
     endpoint: Option<Arc<dyn TurnEndpointEngine>>,
     turn_sense: Option<Arc<TurnSenseOrt>>,
     semantic_turn: Option<Arc<dyn SemanticTurnEngine>>,
-    livekit_turn: Option<Arc<crate::engines::livekit_turn::LiveKitTurnOrt>>,
+    livekit_turn: Option<Arc<crate::models::turn_livekit::LiveKitTurnOrt>>,
     asr: Option<Arc<dyn AsrEngine>>,
     sensevoice: Option<Arc<SenseVoiceOrt>>,
     qwen3_asr: Option<Arc<Qwen3AsrOnnx>>,
@@ -1283,7 +1230,6 @@ pub struct WifeRuntime {
     policy: Arc<RwLock<PreferencePolicy>>,
     embed_cache: Option<Arc<EmbeddingCache>>,
     brain_kernel: Option<Arc<dyn NativeKernel>>,
-    cloud_client: Option<Arc<CloudBrainClient>>,
     voice_out: Arc<VoiceOutPipeline>,
     mic_voice: Arc<MicVoiceSense>,
     pc_audio: Arc<PcAudioSense>,
@@ -1340,7 +1286,7 @@ impl WifeRuntime {
         // 3. Engines (Layer 0) publish explicit capability health.
         let embed_manifest = home
             .root()
-            .join(crate::engines::memory_cache::default_gemma_embedding_manifest_rel());
+            .join(crate::models::embed_gemma2::default_gemma_embedding_manifest_rel());
         let embed_cache: Option<Arc<EmbeddingCache>> = if embed_manifest.is_file() {
             match EmbeddingCache::from_gemma_manifest(&embed_manifest, 4, 4096) {
                 Ok(c) => {
@@ -1366,12 +1312,10 @@ impl WifeRuntime {
             None
         };
 
-        // P0-8 + P1-4: Probe initial game/VRAM tier BEFORE loading local WifeBrainKernel,
-        // and branch cleanly on `cognition_execution_mode == "full_cloud"`.
+        // Probe initial game/VRAM tier BEFORE loading local WifeBrainKernel.
         let vram_setting = VramModeSetting::from_config(&wife_cfg)?;
         let initial_low_vram =
             VramAutoSwitcher::initial_low_vram(vram_setting, sample_vram_and_game());
-        let is_full_cloud = wife_cfg.get_str("cognition_execution_mode") == "full_cloud";
 
         // Set his_lang BEFORE opening native WifeBrainKernel so initial masks/adapters match the user's real language.
         let initial_ui_lang = wife_cfg.ui_language();
@@ -1385,29 +1329,16 @@ impl WifeRuntime {
                 condenser: None,
                 image_semantic: None,
                 kernel: None,
-                cloud: None,
-                control_vectors: Vec::new(),
-                total_l1_cap: None,
-            }
-        } else if is_full_cloud {
-            let cloud = build_cloud_brain(&wife_cfg, cfg.rt_handle.clone(), Arc::clone(&db))?;
-            world.set_health("engine.brain", CapabilityHealth::Active);
-            BrainSelection {
-                client: Arc::clone(&cloud) as Arc<dyn BrainClient>,
-                condenser: Some(Arc::clone(&cloud) as Arc<dyn TextCondenser>),
-                image_semantic: None,
-                kernel: None,
-                cloud: Some(cloud),
                 control_vectors: Vec::new(),
                 total_l1_cap: None,
             }
         } else {
             let manifest_path = match cfg.brain_manifest.clone() {
-                Some(p) if p.is_dir() => p.join(models_shelf::BRAIN_MANIFEST_FILENAME),
+                Some(p) if p.is_dir() => p.join(catalog::BRAIN_MANIFEST_FILENAME),
                 Some(p) => p,
                 None => default_manifest_path(&home)?,
             };
-            let mut manifest = models_shelf::read_manifest(&manifest_path)?;
+            let mut manifest = catalog::read_manifest(&manifest_path)?;
             manifest.game_coexist_mode = Some(initial_low_vram);
             let control_vectors = manifest.control_vectors.clone();
             let total_l1_cap = manifest.total_l1_cap;
@@ -1424,7 +1355,6 @@ impl WifeRuntime {
                 condenser: Some(Arc::clone(&kernel) as Arc<dyn TextCondenser>),
                 image_semantic: Some(Arc::clone(&kernel) as Arc<dyn ImageSemantic>),
                 kernel: Some(kernel),
-                cloud: None,
                 control_vectors,
                 total_l1_cap,
             }
@@ -1794,7 +1724,7 @@ impl WifeRuntime {
         let vision_pipe = Arc::new(Mutex::new(VisionPipeline::new(
             Arc::new(Win32GdiCapturer),
             vision_gate,
-            Some(ocr_engine as Arc<dyn crate::engines::ort_vision::OcrReader>),
+            Some(ocr_engine as Arc<dyn crate::models::vision_ocr::OcrReader>),
             siglip2,
         )));
 
@@ -1923,7 +1853,7 @@ impl WifeRuntime {
             text_condenser.clone(),
             speech_engines
                 .ced
-                .map(|c| c as Arc<dyn crate::engines::traits::AudioTagger>),
+                .map(|c| c as Arc<dyn crate::models::traits::AudioTagger>),
             PcAudioConfig {
                 asr: pc_audio_asr,
                 vad: speech_engines.pc_vad,
@@ -2090,7 +2020,6 @@ impl WifeRuntime {
             policy,
             embed_cache,
             brain_kernel: brain_sel.kernel,
-            cloud_client: brain_sel.cloud,
             voice_out,
             mic_voice: mic_voice_sense,
             pc_audio: pc_audio_sense,
@@ -2109,10 +2038,6 @@ impl WifeRuntime {
 
     pub fn verify_startup_health(&self) -> HashMap<String, CapabilityHealth> {
         self.world.health_snapshot()
-    }
-
-    pub fn has_cloud_brain(&self) -> bool {
-        self.cloud_client.is_some()
     }
 
     pub fn active_voice_dir(&self) -> String {
@@ -2159,9 +2084,6 @@ impl WifeRuntime {
         *self.voice_in_gate.write() = VoiceInputGate::from_policy(&next);
         self.voice_out.sync_policy(&next);
         self.addon.set_policy(next);
-        if let Some(ref cc) = self.cloud_client {
-            cc.set_privacy(wife_cfg.privacy_mode(), wife_cfg.redaction_level());
-        }
         Ok(())
     }
 
@@ -2201,15 +2123,12 @@ impl WifeRuntime {
 
         let mut brain_switch_err: Option<String> = None;
         self.coordinator.replace_mind(new_mind, || {
-            // Reset brain state for new character & sync cloud DB handle.
+            // Reset brain state for new character.
             let his_lang = wife_i18n::global().his().lang();
             if let Some(ref kernel) = self.brain_kernel {
                 if let Err(e) = kernel.set_his_language(his_lang) {
                     brain_switch_err = Some(e);
                 }
-            }
-            if let Some(ref cc) = self.cloud_client {
-                cc.set_db(Arc::clone(&db));
             }
 
             // Refresh active character voice directory & reference audio.

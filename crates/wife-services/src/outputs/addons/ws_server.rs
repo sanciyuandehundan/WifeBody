@@ -37,7 +37,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use wife_mind::preference_policy::PreferencePolicy;
 
-use crate::engines::traits::{CapabilityHealth, Delivery};
+use crate::models::traits::{CapabilityHealth, Delivery};
 use crate::outputs::addons::actions::{
     ActionDispatchRequest, ActionResult, ActionStatus, AddonActions,
 };

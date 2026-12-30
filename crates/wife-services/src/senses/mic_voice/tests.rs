@@ -16,12 +16,13 @@ use crate::drivers::wasapi_in::{
     AudioCaptureSource, MockAudioSource, UtteranceProsody, PHONE_SPEAKER_THRESHOLD_STATE_FILE,
     SPEAKER_THRESHOLD_STATE_FILE,
 };
-use crate::engines::ort_speech::{
+use crate::models::speaker_campplus::VoiceprintCondition;
+use crate::models::turn_sense::{
     EndpointReason, PcmSpan, StreamingTurnTracker, TurnPrediction, TurnTrackerConfig,
-    TurnTrackerEvent, VoiceprintCondition,
+    TurnTrackerEvent,
 };
-use crate::engines::qwen3_asr::{HighAccuracyAsrEngine, Qwen3AsrResult};
-use crate::engines::traits::{
+use crate::models::asr_qwen3::{HighAccuracyAsrEngine, Qwen3AsrResult};
+use crate::models::traits::{
     AsrEngine, CapabilityHealth, SemanticTurnEngine, SpeakerEmbedder, SpeechEmotionRecognizer,
     TurnEndpointEngine, VadEngine, VocalEmotionScore, ASR_SAMPLE_RATE,
 };

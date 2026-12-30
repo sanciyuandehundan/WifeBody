@@ -36,8 +36,8 @@ use wife_mind::slots::{
     PostureKind, ProsodyKind, SlotId, SlotValue, SpatiotemporalCue, VocalKind,
 };
 
-use crate::engines::rgb_frame::{RgbFrame, THUMB_H, THUMB_W};
-use crate::engines::traits::{
+use crate::models::rgb_frame::{RgbFrame, THUMB_H, THUMB_W};
+use crate::models::traits::{
     AudioUnderstander, ImageSemantic, ServicesSpec, SpatiotemporalSpec, TextCondenser,
 };
 use crate::senses::text_sanitize::{clamp_chars, sanitize_sensor_output};

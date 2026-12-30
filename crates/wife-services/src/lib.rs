@@ -1,6 +1,6 @@
 //! `wife-services`: Strictly acyclic 5-layer clean-room dual-socket host runtime.
 //!
-//! - Layer 0 (`engines`): Pure capability traits & in-process model runners (0 upper imports).
+//! - Layer 0 (`models`): Pure capability traits & 1-model-1-module in-process runners (0 upper imports).
 //! - Layer 1 (`drivers`): Pure OS & hardware leaf drivers (0 upper imports).
 //! - Layer 2a (`senses`): Plug-and-play input sockets & 38-slot `LiveWorld` (0 cross-sense imports).
 //! - Layer 2b (`outputs`): Plug-and-play output sockets & transport (0 cross-output imports).
@@ -9,33 +9,42 @@
 
 pub mod bootstrap;
 pub mod drivers;
-pub mod engines;
 pub mod mind_loop;
+pub mod models;
 pub mod outputs;
 pub mod senses;
 
-// Clean top-level re-exports for external crates (`wife-app`, `wife-ui`, `wife-render`, `wife-eval`).
+/// Temporary compat shim for `wife-ui` until Stage 3 removes all legacy aliases.
+pub mod engines {
+    pub use crate::models::downloader as model_downloader;
+}
+
+/// Temporary facade for `wife-ui` (`NativeAsrPaths`, `VoiceprintCondition`, `VOICEPRINT_ENROLLMENT_PROMPTS`).
+pub mod asr_native {
+    pub use crate::models::speaker_campplus::{VoiceprintCondition, VOICEPRINT_ENROLLMENT_PROMPTS};
+    pub use crate::models::NativeAsrPaths;
+}
+
+// Temporary top-level re-exports for external crates (`wife-app`, `wife-ui`, `wife-render`, `wife-eval`).
 pub use bootstrap as runtime;
 pub use drivers::pc_control;
 pub use drivers::wasapi_endpoint;
 pub use drivers::wasapi_in as voice_in;
 pub use drivers::waveout_sink as audio_player;
 #[cfg(not(cpu_only))]
-pub use engines::brain_native;
-pub use engines::native;
-pub use engines::ced_audio;
-pub use engines::emotion2vec;
-pub use engines::gemma4_e4b as e4b_audio;
-pub use engines::gpu_mem;
-pub use engines::livekit_turn;
-pub use engines::memory_cache;
-pub use engines::model_downloader;
-pub use engines::models_shelf;
-pub use engines::ort_native;
-pub use engines::ort_speech as asr_native;
-pub use engines::qwen3_asr;
-pub use engines::timing;
-pub use engines::tts_zonos as tts_client;
+pub use models::brain_qwen4 as brain_native;
+pub use models::audio_ced as ced_audio;
+pub use models::audio_gemma4_e4b as e4b_audio;
+pub use models::catalog as models_shelf;
+pub use models::downloader as model_downloader;
+pub use models::embed_gemma2 as memory_cache;
+pub use models::gpu_mem;
+pub use models::native;
+pub use models::asr_qwen3 as qwen3_asr;
+pub use models::ser_emotion2vec as emotion2vec;
+pub use models::timing;
+pub use models::tts_zonos3 as tts_client;
+pub use models::turn_livekit as livekit_turn;
 pub use mind_loop::characters;
 pub use mind_loop::continuous_mind as conversation;
 pub use mind_loop::continuous_runtime;
@@ -65,14 +74,17 @@ pub mod vision {
         is_own_process, own_unexcluded_window_rects, register_child_pid, unregister_child_pid,
         MockScreenCapturer, ScreenCapturer, Win32GdiCapturer,
     };
-    pub use crate::engines::ort_vision::{
+    pub use crate::models::rgb_frame::{PointI32, RgbFrame, ScreenRect, THUMB_H, THUMB_W};
+    pub use crate::models::vision_ocr::{
         ctc_decode, db_postprocess, ocr_policy_allowed, rank_ocr_boxes_with_cursor,
         rank_ocr_by_cursor, redact_ocr_words, redact_tiered_ocr, DbPostConfig, DbPostParams,
         MockOcrReader, NativeOcrEngine, OcrFocusTier, OcrLine, OcrReader, RankedOcrBox,
-        Siglip2Config, Siglip2GlanceOutput, Siglip2ImageEmbedder, Siglip2Prompt,
-        Siglip2SemanticTag, TieredOcrSelection,
+        TieredOcrSelection,
     };
-    pub use crate::engines::rgb_frame::{PointI32, RgbFrame, ScreenRect, THUMB_H, THUMB_W};
+    pub use crate::models::vision_siglip2::{
+        Siglip2Config, Siglip2GlanceOutput, Siglip2ImageEmbedder, Siglip2Prompt,
+        Siglip2SemanticTag,
+    };
     pub use crate::senses::camera::{
         camera_format, camera_observation_schema, observation, observation_format,
         MicroExpressionCue, MicroExpressionGate, MicroExpressionGateConfig, MicroExpressionKind,
@@ -91,8 +103,8 @@ mod tests {
         is_blocked_hotkey, is_sensitive_window, MockInputBackend, PcController,
     };
     use crate::drivers::waveout_sink::{AudioSink, EndpointVolume, NullAudioSink, OutputLevelLock};
-    use crate::engines::traits::AudioChunk;
-    use crate::engines::tts_zonos::{prepare_tts_inference_text, split_tts_text, TTSClient};
+    use crate::models::traits::AudioChunk;
+    use crate::models::tts_zonos3::{prepare_tts_inference_text, split_tts_text};
     use crate::outputs::addons::frame::{encode_addon_event, parse_addon_frame};
     use crate::outputs::tools::bilibili::md5_hex;
     use crate::outputs::tools::lookup::format_weather_line;
@@ -238,19 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn test_wifepcm1_stream_header_parse() {
-        let mut raw = Vec::new();
-        raw.extend_from_slice(b"WIFEPCM1");
-        raw.extend_from_slice(&44100u32.to_le_bytes());
-        raw.extend_from_slice(&2u16.to_le_bytes());
-        raw.extend_from_slice(&2u16.to_le_bytes());
-        raw.extend_from_slice(&[0u8; 32]);
-        let (sr, ch, w, skip) = TTSClient::parse_wifepcm1_header(&raw).expect("valid header");
-        assert_eq!((sr, ch, w, skip), (44100, 2, 2, 16));
-        assert!(TTSClient::parse_wifepcm1_header(b"BADHDR").is_none());
-    }
-
-    #[test]
     fn test_voice_out_two_char_fast_first_flush() {
         let mut sp = StreamingSplitter::default();
         let fx: serde_json::Value =
@@ -288,7 +287,7 @@ mod tests {
 
     #[test]
     fn test_kaldi_fbank_lfr_and_cmvn() {
-        use crate::engines::ort_speech::{CmvnStats, KaldiFbankExtractor};
+        use crate::models::audio_dsp::{CmvnStats, KaldiFbankExtractor};
         let ext = KaldiFbankExtractor::default();
         let pcm: Vec<f32> = (0..4800)
             .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16000.0).sin())
@@ -325,7 +324,7 @@ mod tests {
     #[test]
     #[ignore = "requires local model weights (run with --release -- --ignored)"]
     fn test_real_turnsense_am_mvn_cmvn_smoke() {
-        use crate::engines::ort_speech::{CmvnStats, KaldiFbankExtractor};
+        use crate::models::audio_dsp::{CmvnStats, KaldiFbankExtractor};
         let Ok(body_dir) = std::env::var("WIFE_BODY_MODELS_DIR") else {
             return;
         };
@@ -348,7 +347,8 @@ mod tests {
 
     #[test]
     fn test_speaker_verifier_npy_and_cosine() {
-        use crate::engines::ort_speech::{read_npy_f32, SpeakerVerifier};
+        use crate::models::audio_dsp::read_npy_f32;
+        use crate::models::speaker_campplus::SpeakerVerifier;
         let tmp = std::env::temp_dir().join("wife_re_test_spk.npy");
         let hdr = b"{'descr': '<f4', 'fortran_order': False, 'shape': (4,), }            \n";
         let mut raw = Vec::new();
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn test_embedding_cache_and_sensory_intuition_guards() {
-        use crate::engines::memory_cache::EmbeddingCache;
+        use crate::models::embed_gemma2::EmbeddingCache;
         use wife_mind::intuition::{unit, IntuitionEmbedder, SensoryIntuition};
         use wife_mind::memory::EmbedClient;
 

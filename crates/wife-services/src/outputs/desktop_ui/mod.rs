@@ -13,7 +13,7 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::json;
 use wife_core::bus::{Bus, Topic};
 
-use crate::engines::traits::CapabilityHealth;
+use crate::models::traits::CapabilityHealth;
 use crate::outputs::{ExpressionEvent, OutputId, OutputSink};
 
 #[derive(Default)]

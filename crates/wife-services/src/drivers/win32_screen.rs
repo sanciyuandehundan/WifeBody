@@ -31,7 +31,7 @@ extern "system" {
 }
 
 use crate::drivers::win32_window::cached_process_category;
-use crate::engines::rgb_frame::{
+use crate::models::rgb_frame::{
     PointI32, RgbFrame, ScreenRect, DEFAULT_CURSOR_ROI_H, DEFAULT_CURSOR_ROI_W,
 };
 

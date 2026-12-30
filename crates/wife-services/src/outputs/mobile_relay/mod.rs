@@ -12,7 +12,7 @@ use wife_mind::brain::TurnRoute;
 
 use crate::drivers::wasapi_in::AecReferenceRing;
 use crate::drivers::waveout_sink::AudioSink;
-use crate::engines::traits::{AudioChunk, CapabilityHealth, Delivery};
+use crate::models::traits::{AudioChunk, CapabilityHealth, Delivery};
 use crate::outputs::{DownlinkAudioPacket, DownlinkAudioTransport, ExpressionEvent, OutputId, OutputSink};
 
 /// Configuration for constructing `ConfiguredAudioSink` (zero post-construction `.set_*()` wiring).

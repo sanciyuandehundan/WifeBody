@@ -6,7 +6,7 @@
 use crate::drivers::waveout_sink::AudioSink;
 use crate::outputs::voice::binaural_physics::{apply_biquads, randn_vec, stereo_f32_to_pcm16, Biquad, VoiceSidechainBus};
 use crate::outputs::voice::foley::load_wav_mono;
-use crate::engines::tts_zonos::AudioChunk;
+use crate::models::tts_zonos3::AudioChunk;
 use anyhow::Result;
 use parking_lot::Mutex;
 use rand::rngs::StdRng;

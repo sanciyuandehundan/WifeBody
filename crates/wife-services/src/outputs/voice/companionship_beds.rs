@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use wife_mind::brain::TurnRoute;
 
 use crate::drivers::waveout_sink::{AudioSink, Delivery, WaveOutPlayer};
-use crate::engines::traits::{stereo_f32_block_to_pcm16, AudioChunk};
+use crate::models::traits::{stereo_f32_block_to_pcm16, AudioChunk};
 use crate::outputs::voice::binaural_physics::{
     HeadsetSplLock, RoomToneGenerator, VoiceSidechainBus, HEADSET_NOMINAL_FULLSCALE_SPL_DB,
 };

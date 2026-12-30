@@ -28,7 +28,7 @@ use wife_mind::reflection::{
 use wife_mind::relationship::RelationshipState;
 use wife_mind::slots::SlotId;
 
-use crate::engines::traits::ServicesSpec;
+use crate::models::traits::ServicesSpec;
 use crate::outputs::tools::tool_dispatcher::{
     ToolContext, ToolExecutorBackend, ToolInvocation,
 };

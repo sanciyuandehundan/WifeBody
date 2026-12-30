@@ -3,7 +3,7 @@
 //!
 //! Faithful pure-Rust port of `WifeBody/services/windows_wave_player.py` & `output_level.py`.
 
-pub use crate::engines::traits::AudioChunk;
+pub use crate::models::traits::AudioChunk;
 pub use crate::drivers::wasapi_endpoint::{
     classify_audio_error, classify_audio_error_message, classify_winmm_result, enumerate_endpoints,
     normalize_endpoint_identity, read_render_volume, resolve_wave_output_device_for_recovery,
@@ -327,7 +327,7 @@ pub fn apply_fade_out_pcm16(pcm: &mut [u8], channels: u16, sample_rate: u32, fad
 }
 
 
-pub use crate::engines::traits::Delivery;
+pub use crate::models::traits::Delivery;
 
 pub trait AudioSink: Send + Sync {
     fn play_chunk(&self, chunk: &AudioChunk, cancel: &AtomicBool) -> Result<bool>;
@@ -1030,7 +1030,7 @@ impl WaveOutPlayer {
                         }
                     }
                     if let Some((turn, submitted)) = slots[head].first_write.take() {
-                        if let Some(done) = crate::engines::timing::now() {
+                        if let Some(done) = crate::models::timing::now() {
                             let mut st = lock.lock();
                             if st.accepts(turn, active_gen) && !st.reset_needed && !stop_flag.load(Ordering::Acquire) {
                                 st.first_buffers.entry(turn).or_insert((submitted, done));
@@ -1207,7 +1207,7 @@ impl WaveOutPlayer {
                                     aec_monotonic_us(),
                                 );
                             }
-                            slots[tail].first_write = slice.first_turn.and_then(|id| crate::engines::timing::now().map(|us| (id, us)));
+                            slots[tail].first_write = slice.first_turn.and_then(|id| crate::models::timing::now().map(|us| (id, us)));
                             active_gen = slice.gen;
                             tail = (tail + 1) % WAVEOUT_PIPELINE_SLOTS;
                             in_flight += 1;
@@ -1256,7 +1256,7 @@ impl WaveOutPlayer {
                                                     aec_monotonic_us(),
                                                 );
                                             }
-                                            slots[tail].first_write = slice.first_turn.and_then(|id| crate::engines::timing::now().map(|us| (id, us)));
+                                            slots[tail].first_write = slice.first_turn.and_then(|id| crate::models::timing::now().map(|us| (id, us)));
                                             active_gen = slice.gen;
                                             tail = (tail + 1) % WAVEOUT_PIPELINE_SLOTS;
                                             in_flight += 1;
@@ -1609,8 +1609,8 @@ impl AudioSink for WaveOutPlayer {
         let result = st.take_playback_failure().unwrap_or(Delivery::Played);
         drop(st);
         if let Some((written, done)) = times {
-            crate::engines::timing::at(turn, "device_write", "local", Some(written));
-            crate::engines::timing::at(turn, "device_first_done", "local", Some(done));
+            crate::models::timing::at(turn, "device_write", "local", Some(written));
+            crate::models::timing::at(turn, "device_first_done", "local", Some(done));
         }
         result
     }
@@ -1884,8 +1884,8 @@ mod tests {
         let chunk = AudioChunk {
             pcm: vec![0; 4 * 4410], sample_rate: 44100, channels: 2, spatial: None, scene: None,
         };
-        crate::engines::timing::mark(turn, "input", "probe");
-        crate::engines::timing::mark(turn, "route", "desktop");
+        crate::models::timing::mark(turn, "input", "probe");
+        crate::models::timing::mark(turn, "route", "desktop");
         assert!(player.enqueue_chunk(&chunk, &cancel, turn, 1.)?);
         assert_eq!(player.drain(turn, &cancel), Delivery::Played);
         let rows = std::fs::read_to_string(dir.join("turns.jsonl"))?;

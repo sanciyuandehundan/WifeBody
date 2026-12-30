@@ -27,7 +27,7 @@ use wife_mind::slots::{
     PostureKind, SlotId, SlotValue, StepsActivity, TurnKind, WorkoutKind,
 };
 
-use crate::engines::traits::CapabilityHealth;
+use crate::models::traits::CapabilityHealth;
 use crate::senses::world_state::{EarbudObservation, LiveWorld, SensoryPulse};
 use crate::senses::{SenseId, SenseSocket};
 
@@ -387,7 +387,7 @@ impl MobileSense {
                 .and_then(Value::as_f64)
                 .filter(|v| v.is_finite() && *v > 0.0)
             {
-                let hyst = crate::engines::traits::ServicesSpec::global()
+                let hyst = crate::models::traits::ServicesSpec::global()
                     .mobile
                     .geofence_hysteresis_m;
                 if dist_m >= hyst {

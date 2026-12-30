@@ -18,7 +18,7 @@ use wife_mind::relationship::RelationshipState;
 use wife_mind::slots::{PostureKind, SlotId};
 use wife_mind::snapshot::BeatMode;
 
-use crate::engines::livekit_turn::LiveKitTurnOrt;
+use crate::models::turn_livekit::LiveKitTurnOrt;
 use crate::mind_loop::continuous_bridge::MindPhase;
 use crate::mind_loop::external_attention::ExternalAttention;
 use crate::outputs::tools::tool_dispatcher::{ToolContext, ToolExecutorBackend};
@@ -781,8 +781,8 @@ impl ContinuousMind {
         } else {
             "desktop"
         };
-        crate::engines::timing::mark(turn.id, "route", destination);
-        crate::engines::timing::mark(turn.id, "speech", "");
+        crate::models::timing::mark(turn.id, "route", destination);
+        crate::models::timing::mark(turn.id, "speech", "");
         let sink_started = turn.voice && self.voice_out.begin(&turn, &control);
         let is_voiced = sink_started && self.voice_out.is_turn_voiced(turn.id);
 
@@ -812,7 +812,7 @@ impl ContinuousMind {
 
         let mut receive = |piece: &str| {
             if raw_stream.is_empty() && !piece.is_empty() {
-                crate::engines::timing::mark(turn.id, "model_piece", "");
+                crate::models::timing::mark(turn.id, "model_piece", "");
             }
             raw_stream.push_str(piece);
             if let Ok(events) = decoder.feed(piece) {
@@ -820,7 +820,7 @@ impl ContinuousMind {
                     if streamed_voice.is_empty()
                         && matches!(&ev, DecoderEvent::Voice(s) if !s.is_empty())
                     {
-                        crate::engines::timing::mark(turn.id, "content", "");
+                        crate::models::timing::mark(turn.id, "content", "");
                     }
                     match ev {
                         DecoderEvent::InnerThought(thought_text) => {
@@ -881,7 +881,7 @@ impl ContinuousMind {
                 }
             }
         };
-        let stream_res = crate::engines::timing::with_model_turn(turn.id, || {
+        let stream_res = crate::models::timing::with_model_turn(turn.id, || {
             brain.stream_turn(&req, &turn.cancel, &mut receive)
         });
 

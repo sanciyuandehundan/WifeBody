@@ -4070,7 +4070,7 @@ impl Qwen4GpuRunner {
         self.graph_exec_mtp_m2 = None;
     }
 
-    /// Bind a shared lock-free `AtomicU32` handle so `LivingBrain` and `WifeBrainKernel` can read
+    /// Bind a shared lock-free `AtomicU32` handle so `WifeBrainKernel` can read
     /// the latest bounded GDN `DeltaS` surprise drift scalar in `[0.0, 1.0]` without locking.
     pub fn bind_gdn_surprise_drift_handle(
         &mut self,
@@ -5230,7 +5230,7 @@ impl Qwen4GpuRunner {
         self.reset_state_async()
     }
 
-    pub(crate) fn replay_context(&mut self, tokens: &[u32], task: &str, cv: &[f32; 16], lora: &[f32; 4]) -> Result<()> {
+    pub fn replay_context(&mut self, tokens: &[u32], task: &str, cv: &[f32; 16], lora: &[f32; 4]) -> Result<()> {
         anyhow::ensure!(!self.branching && tokens.len() <= self.cfg.max_seq_len, "invalid replay");
         self.begin_replay(tokens.len().saturating_sub(self.active_rows()))?;
         if !tokens.is_empty() {

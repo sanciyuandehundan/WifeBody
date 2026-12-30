@@ -26,7 +26,7 @@ use workers::{
 
 use crate::drivers::wasapi_in::{global_aec_reference_ring, AecRefSource, AecReferenceRing};
 use crate::drivers::waveout_sink::AudioSink;
-use crate::engines::tts_zonos::{AudioChunk, TTSClient, TtsOptions};
+use crate::models::tts_zonos3::{AudioChunk, TTSClient, TtsOptions};
 use crate::outputs::voice::binaural_physics::{
     stereo_f32_to_pcm16, ContinuousStreamStitcher, HeadsetSplLock, VoiceSidechainBus,
 };
@@ -1632,7 +1632,7 @@ impl VoiceOutPipeline {
                 let was_done = cur.audio_done.swap(true, Ordering::SeqCst);
                 let notify = if !was_done {
                     self.last_cancelled.store(cur.turn_id, Ordering::Release);
-                    crate::engines::timing::mark(cur.turn_id, "cancel", "");
+                    crate::models::timing::mark(cur.turn_id, "cancel", "");
                     let n = cur.playback.lock().finish_with_notify("cancelled");
                     self.sink.cancel_turn(cur.turn_id);
                     n
@@ -1652,7 +1652,7 @@ impl VoiceOutPipeline {
             cur.follow_beat_pre_synth.take();
             if !was_done {
                 self.turn_audio_cache.entries.lock().retain(|r| r.turn != cur.turn_id);
-                crate::engines::timing::mark(cur.turn_id, "cancel_return", "");
+                crate::models::timing::mark(cur.turn_id, "cancel_return", "");
             }
             if let Some(tx) = cur.sent_tx.take() {
                 let _ = tx.send(None);
@@ -1960,7 +1960,7 @@ impl ReplySink for VoiceOutPipeline {
             if !defer_done_to_audio {
                 if let Some(status) = immediate_played {
                     end_notify = cur.playback.lock().finish_with_notify(status);
-                    crate::engines::timing::mark(turn.id, "output_end", status);
+                    crate::models::timing::mark(turn.id, "output_end", status);
                 }
                 let display = cur.bilingual_sync.state.lock().complete();
                 if let Some(reply) = &display {
@@ -2014,15 +2014,15 @@ impl ReplySink for VoiceOutPipeline {
 /// Plug-and-play `OutputSink` adapter wrapping `VoiceOutPipeline` for Layer-2b `OutputRegistry`.
 pub struct VoiceOutputSink {
     pipeline: Arc<VoiceOutPipeline>,
-    health: parking_lot::RwLock<crate::engines::traits::CapabilityHealth>,
+    health: parking_lot::RwLock<crate::models::traits::CapabilityHealth>,
 }
 
 impl VoiceOutputSink {
     pub fn new(pipeline: Arc<VoiceOutPipeline>) -> Self {
         let health = if pipeline.tts.as_ref().is_some_and(|t| t.is_ready_sync()) {
-            crate::engines::traits::CapabilityHealth::Active
+            crate::models::traits::CapabilityHealth::Active
         } else {
-            crate::engines::traits::CapabilityHealth::unavailable("Zonos3 TTS engine unavailable")
+            crate::models::traits::CapabilityHealth::unavailable("Zonos3 TTS engine unavailable")
         };
         Self {
             pipeline,
@@ -2044,7 +2044,7 @@ impl crate::outputs::OutputSink for VoiceOutputSink {
         "output.voice"
     }
 
-    fn health(&self) -> crate::engines::traits::CapabilityHealth {
+    fn health(&self) -> crate::models::traits::CapabilityHealth {
         self.health.read().clone()
     }
 

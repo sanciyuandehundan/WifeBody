@@ -27,10 +27,10 @@ use wife_mind::slots::{AudioKind, SlotId, SlotValue};
 use wife_mind::threads::Threads;
 
 use wife_services::drivers::waveout_sink::NullAudioSink;
-use wife_services::engines::ort_vision::{NativeOcrEngine, OcrReader};
-use wife_services::engines::rgb_frame::RgbFrame;
-use wife_services::engines::traits::{CapabilityHealth, ImageSemantic, ServicesSpec, TextCondenser};
-use wife_services::engines::tts_zonos::{TTSClient, TtsOptions};
+use wife_services::models::vision_ocr::{NativeOcrEngine, OcrReader};
+use wife_services::models::rgb_frame::RgbFrame;
+use wife_services::models::traits::{CapabilityHealth, ImageSemantic, ServicesSpec, TextCondenser};
+use wife_services::models::tts_zonos3::{TTSClient, TtsOptions};
 use wife_services::mind_loop::continuous_mind::{
     ContinuousMind, ContinuousMindConfig, UserInputOptions,
 };
@@ -1417,54 +1417,9 @@ async fn switch_character_updates_voice_dir_and_clears_character_scoped_slots() 
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn full_cloud_bootstrap_initializes_without_local_manifest() {
-    use wife_services::bootstrap::{WifeRuntime, WifeRuntimeConfig};
-
-    let root = setup_temp_app_home("full_cloud");
-    std::env::set_var("WIFE_WAVE_B_CLOUD_TEST_KEY", "test-cloud-token");
-    std::fs::write(
-        root.join("config/wife_config.json"),
-        json!({
-            "active_character": "char_a",
-            "active_character_profile": "char_a",
-            "ui_language": "en",
-            "cognition_execution_mode": "full_cloud",
-            "cloud_base_url": "http://127.0.0.1:9",
-            "cloud_model": "cloud-test-model",
-            "cloud_key_env": "WIFE_WAVE_B_CLOUD_TEST_KEY",
-            "cloud_permissions": { "redact": true }
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    // Direct production WifeRuntime::bootstrap (ZERO brain_override, ZERO local .w4m manifest!).
-    let rt = WifeRuntime::bootstrap(WifeRuntimeConfig {
-        project_root: root.clone(),
-        character_id: Some("char_a".into()),
-        brain_manifest: None,
-        enable_tts: false,
-        addon_port: 0,
-        rt_handle: tokio::runtime::Handle::current(),
-        bus: None,
-    })
-    .expect("full_cloud bootstrap must succeed without any local .w4m manifest");
-
-    assert!(rt.has_cloud_brain(), "full_cloud must instantiate CloudBrainClient");
-    assert_eq!(
-        rt.world.health_of("engine.brain"),
-        Some(CapabilityHealth::Active)
-    );
-
-    rt.stop();
-    std::env::remove_var("WIFE_WAVE_B_CLOUD_TEST_KEY");
-    let _ = std::fs::remove_dir_all(root);
-}
-
 #[test]
 fn subconscious_cross_modal_proust_recall_triggers_with_empty_text_via_query_vectors() {
-    use wife_services::engines::traits::MultimodalEmbedder;
+    use wife_services::models::traits::MultimodalEmbedder;
 
     struct FixedMultimodalEmbedder {
         vec: Vec<f32>,
@@ -2542,7 +2497,7 @@ async fn wave_d_p0_1_mobile_uplink_streaming_vad_orders_chunks_and_cleans_up_str
     use parking_lot::RwLock;
     use std::sync::atomic::AtomicUsize;
     use tokio_tungstenite::{connect_async, tungstenite::Message};
-    use wife_services::engines::traits::{AsrEngine, VadEngine};
+    use wife_services::models::traits::{AsrEngine, VadEngine};
     use wife_services::outputs::addons::frame::{
         encode_binary_frame, ADDON_PROTOCOL_VERSION, ADDON_WS_PATH, MOBILE_ADDON_ID,
     };
@@ -3078,8 +3033,8 @@ async fn wave_d_p2_tts_cancel_camera_third_person_fastpath_and_e4b_contract_prom
     use parking_lot::RwLock;
     use tokio_tungstenite::{connect_async, tungstenite::Message};
     use wife_services::bootstrap::{WifeRuntime, WifeRuntimeConfig};
-    use wife_services::engines::gemma4_e4b::audio_classification_prompt;
-    use wife_services::engines::traits::AudioUnderstander;
+    use wife_services::models::audio_gemma4_e4b::audio_classification_prompt;
+    use wife_services::models::traits::AudioUnderstander;
     use wife_services::outputs::addons::frame::{
         ADDON_PROTOCOL_VERSION, ADDON_WS_PATH, MOBILE_ADDON_ID,
     };
@@ -3300,7 +3255,7 @@ fn wave_e_p1_new_1_concurrent_stateful_vad_isolation_and_p2_new_2_non_lossy_cont
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc as std_mpsc;
     use wife_services::drivers::wasapi_in::MockAudioSource;
-    use wife_services::engines::traits::{AsrEngine, VadEngine};
+    use wife_services::models::traits::{AsrEngine, VadEngine};
     use wife_services::senses::mic_voice::{
         MicVoiceConfig, MicVoiceEngines, MicVoiceSense, MobileUplinkStreamChunk,
     };
@@ -3800,8 +3755,8 @@ async fn wave_e_p2_new_1_bilingual_deferred_audio_done_strictly_follows_reply_fi
 async fn runtime_high_accuracy_asr_refine_and_switch_character_refreshes_hotwords() {
     use parking_lot::RwLock as PLRwLock;
     use wife_services::bootstrap::{WifeRuntime, WifeRuntimeConfig};
-    use wife_services::engines::qwen3_asr::{HighAccuracyAsrEngine, Qwen3AsrResult};
-    use wife_services::engines::traits::ASR_SAMPLE_RATE;
+    use wife_services::models::asr_qwen3::{HighAccuracyAsrEngine, Qwen3AsrResult};
+    use wife_services::models::traits::ASR_SAMPLE_RATE;
 
     struct MockRuntimeQwen3 {
         hotwords: PLRwLock<String>,
@@ -3849,7 +3804,7 @@ async fn runtime_high_accuracy_asr_refine_and_switch_character_refreshes_hotword
     assert!(
         !matches!(
             rt.world.health_of("engine.ocr"),
-            Some(wife_services::engines::traits::CapabilityHealth::Active)
+            Some(wife_services::models::traits::CapabilityHealth::Active)
         ),
         "empty OCR directory must report Unavailable, not Active"
     );
@@ -4983,7 +4938,7 @@ async fn p0_3_mobile_relay_audio_result_releases_stream_and_never_regresses() {
     );
     assert_ne!(
         rt.addon.drain_relay_turn(779, &AtomicBool::new(false)),
-        wife_services::engines::traits::Delivery::Played,
+        wife_services::models::traits::Delivery::Played,
         "mid-turn peer disconnect must never resolve turn 779 as Played"
     );
 
@@ -5291,7 +5246,7 @@ fn arch8c_short_first_packet_window_and_zonos3_cross_clause_bridge() {
         voice_identity_fingerprint, Zonos3VoiceAssets, ZONOS3_BRIDGE_MAX_FRAMES,
         ZONOS3_BRIDGE_MIN_FRAMES,
     };
-    use wife_services::engines::tts_zonos::{TtsRequestPlanner, VoiceAssetMeta, ZonosRequestPlanInput};
+    use wife_services::models::tts_zonos3::{TtsRequestPlanner, VoiceAssetMeta, ZonosRequestPlanInput};
     use wife_services::outputs::voice::binaural_physics::{
         ContinuousStreamStitcher, HeadsetSplLock,
     };

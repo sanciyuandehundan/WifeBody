@@ -7,11 +7,12 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 
-use crate::engines::ort_speech::{
-    trim_voice, AutoCollectProbe, SpeakerVerifier, VoiceprintCondition, VoiceprintExtractor,
+use crate::models::audio_dsp::trim_voice;
+use crate::models::speaker_campplus::{
+    AutoCollectProbe, SpeakerVerifier, VoiceprintCondition, VoiceprintExtractor,
     VOICEPRINT_ENROLLMENT_PROMPTS,
 };
-use crate::engines::traits::{ServicesSpec, ASR_SAMPLE_RATE};
+use crate::models::traits::{ServicesSpec, ASR_SAMPLE_RATE};
 use crate::senses::world_state::SensoryPulse;
 
 use super::{mic_unix_now, MicAmbientPacket, MicVoiceCore, MicVoiceSense};

@@ -3,7 +3,7 @@
 //! Breaks `vision -> e4b_audio` coupling: every sense calls `senses::text_sanitize` directly
 //! with ZERO cross-sense imports, ZERO regular expressions, and ZERO programmatic NLP.
 
-pub use crate::engines::traits::{
+pub use crate::models::traits::{
     has_char_repeat_loop, sanitize_external_data_field, sanitize_sensor_output,
 };
 

@@ -35,7 +35,7 @@ pub use crate::drivers::win32_window::{
     ProcessClassifierCache, ProcessFlags, WindowRect, DESKTOP_TITLES, DWELL_SECONDS,
     VALID_PROCESS_CATEGORIES,
 };
-use crate::engines::traits::{CapabilityHealth, ServicesSpec};
+use crate::models::traits::{CapabilityHealth, ServicesSpec};
 use crate::senses::world_state::{LiveWorld, SensoryPulse};
 use crate::senses::{SenseId, SenseSocket};
 

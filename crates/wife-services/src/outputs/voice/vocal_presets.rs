@@ -9,7 +9,7 @@ use wife_infer::zonos3_tts::{
     Zonos3ControlSpan, Zonos3LaciOptions, Zonos3ShortTextMode, Zonos3SynthRequest,
 };
 
-use crate::engines::tts_zonos::{
+use crate::models::tts_zonos3::{
     ellipsis_onset_spans, tts_emotion_options, TtsOptions, TtsRequestPlanner, ZonosRequestPlanInput,
 };
 
@@ -1605,7 +1605,7 @@ fn cross_clause_context_frames_from_spec() -> usize {
     static FRAMES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
         let mut in_section = false;
-        for raw_line in crate::engines::traits::SERVICES_SPEC_TOML.lines() {
+        for raw_line in crate::models::traits::SERVICES_SPEC_TOML.lines() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
@@ -1644,7 +1644,7 @@ impl TtsRequestPlanner for ZonosPresetPlanner {
 #[cfg(test)]
 mod tier2_vocal_tests {
     use super::*;
-    use crate::engines::tts_zonos::VoiceAssetMeta;
+    use crate::models::tts_zonos3::VoiceAssetMeta;
     use serde_json::json;
     use wife_infer::zonos3_tts::Zonos3VoiceAssets;
 

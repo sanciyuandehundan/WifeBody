@@ -27,8 +27,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::drivers::wasapi_in::encode_wav_pcm16_mono;
-use crate::engines::ort_speech::{NativeAsrPaths, SenseVoiceOrt, SpeechModels};
-use crate::engines::traits::{
+use crate::models::asr_sensevoice::SenseVoiceOrt;
+use crate::models::{NativeAsrPaths, SpeechModels};
+use crate::models::traits::{
     AsrEngine, SpeakerEmbedder, SpeechEmotionRecognizer, VadEngine, VocalEmotionScore,
     ASR_SAMPLE_RATE,
 };

@@ -14,7 +14,7 @@ use super::{UtteranceHandle, VoiceOutPipeline};
 use crate::drivers::wasapi_endpoint::classify_audio_error;
 use crate::drivers::wasapi_in::{aec_monotonic_us, AecRefSource};
 use crate::drivers::waveout_sink::Delivery;
-use crate::engines::tts_zonos::{AudioChunk, TtsOptions};
+use crate::models::tts_zonos3::{AudioChunk, TtsOptions};
 use crate::outputs::voice::binaural_physics::{
     stereo_f32_to_pcm16, write_stereo_pcm16, ContinuousStreamStitcher, HeadsetSplLock,
 };
@@ -555,7 +555,7 @@ impl VoiceOutPipeline {
                     break;
                 }
             }
-            crate::engines::timing::mark(turn, "tts_follow_stopped", "");
+            crate::models::timing::mark(turn, "tts_follow_stopped", "");
         });
     }
 
@@ -611,7 +611,7 @@ impl VoiceOutPipeline {
                         tracing::debug!(turn, %err, "voice reference not prepared");
                     }
                 } else {
-                    crate::engines::timing::mark(turn, "tts_reference_ready", "");
+                    crate::models::timing::mark(turn, "tts_reference_ready", "");
                 }
             }
             let mut masked_first_clause = false;
@@ -716,7 +716,7 @@ impl VoiceOutPipeline {
                             Ok(())
                         },
                     ).is_ok();
-                    crate::engines::timing::mark(turn, "tts_clause_stopped", "");
+                    crate::models::timing::mark(turn, "tts_clause_stopped", "");
                     if pcm_tx.tx.is_closed() {
                         break;
                     }
@@ -813,7 +813,7 @@ impl VoiceOutPipeline {
                         cached_pcm.clear();
                     }
                 }
-                let submitted = (first_in_beat.get() != 0).then(crate::engines::timing::now).flatten();
+                let submitted = (first_in_beat.get() != 0).then(crate::models::timing::now).flatten();
                 let mut delivery = sink.play_for(chunk, &cancel, meta.turn_id, &route);
                 let needs_hotswap_recovery = match &delivery {
                     Ok(Delivery::Failed) => !cancel.load(Ordering::Acquire),
@@ -831,8 +831,8 @@ impl VoiceOutPipeline {
                     let result =
                         if matches!(&delivery, Ok(Delivery::Played)) { "local" } else { "forwarded" };
                     let ack = if event == "first_pcm" { "first_pcm_ack" } else { "second_pcm_ack" };
-                    crate::engines::timing::mark(meta.turn_id, ack, result);
-                    crate::engines::timing::at(meta.turn_id, event, result, submitted);
+                    crate::models::timing::mark(meta.turn_id, ack, result);
+                    crate::models::timing::at(meta.turn_id, event, result, submitted);
                 }
                 match delivery {
                     Ok(Delivery::Played) => {
@@ -1095,7 +1095,7 @@ impl VoiceOutPipeline {
                             deferred_heard.clear();
                         }
                         receipt.lock().beat(false, first);
-                        crate::engines::timing::mark(meta.turn_id, "first_end", first);
+                        crate::models::timing::mark(meta.turn_id, "first_end", first);
                         let _ = ack_tx.send(delivered);
                         continue;
                     }
@@ -1353,7 +1353,7 @@ impl VoiceOutPipeline {
                 delivery.finish_with_notify(result)
             };
             notify.dispatch();
-            crate::engines::timing::mark(meta.turn_id, "output_end", result);
+            crate::models::timing::mark(meta.turn_id, "output_end", result);
             backchannel_duck_play.store(false, Ordering::Release);
             if let Some(ref rt) = tts_rt_play {
                 rt.clear_bridge_tail();
