@@ -795,7 +795,7 @@ final class LifeStateMonitor {
         let focus = Self.probeFocusActive() ?? lastFocusActive
         if let focus {
             lastFocusActive = focus
-            device["focus_active"] = focus
+            device["focus_mode"] = focus
         }
         for (k, v) in extra { device[k] = v }
         var sections: [String: Any] = ["device": device]

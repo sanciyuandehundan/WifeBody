@@ -2510,6 +2510,7 @@ fn sanitize_life_section(key: &str, section: &Map<String, Value>) -> Map<String,
                 "above_face",
                 "earbud_connected",
                 "earbud_just_connected",
+                "focus_mode",
             ] {
                 if clean.get(bkey).is_some_and(|v| !v.is_boolean()) {
                     clean.remove(bkey);

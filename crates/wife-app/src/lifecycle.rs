@@ -25,7 +25,7 @@ use wife_core::config::{
     detect_os_ui_language, resolve_project_path, write_text_atomic, WifeConfig,
 };
 use wife_core::home::AppHome;
-use wife_core::output_bus::{OutputBus, OutputEvent};
+use wife_core::output_bus::{OutputBus, OutputEvent, OutputEventKind, OutputSubscriptionId};
 use wife_core::projection::{HostStateSnapshot, UiProjection};
 use wife_i18n::{his, ErrKey, Lang, UiKey};
 use wife_mind::db::Database;
@@ -127,8 +127,45 @@ impl PreparedLifecycle {
     }
 
     /// Starts the serialized `LifecycleActor` thread with an optional weak UI reference
-    /// (used strictly for voice preview playback and live Her-PC preview polling).
+    /// (used strictly for voice preview playback, Her-PC modal open notifications, and live
+    /// Her-PC preview polling).
     pub fn spawn(mut self, ui_state: Option<Weak<Mutex<WifeUiState>>>) -> Result<LifecycleHandle> {
+        if let Some(ref ui_weak) = ui_state {
+            let ui_sub = ui_weak.clone();
+            let sub_id = self.actor.cfg.bus.subscribe_kinds(
+                &[OutputEventKind::Notify],
+                Arc::new(move |ev| {
+                    let OutputEvent::Notify { notice, payload } = ev else {
+                        return;
+                    };
+                    let kind = payload
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(notice.as_str());
+                    if kind != "open_her_pc" {
+                        return;
+                    }
+                    let Some(ui) = ui_sub.upgrade() else {
+                        return;
+                    };
+                    let mut st = ui.lock();
+                    let target = payload
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(st.character.id.as_str());
+                    if target == st.character.id
+                        && st.policy.her_life_enabled
+                        && st.policy.her_pc_enabled
+                    {
+                        st.open_her_pc();
+                    }
+                }),
+            );
+            self.actor.her_pc_bus_sub = Some(sub_id);
+        }
         self.actor.ui_state = ui_state;
         let cmd_tx = self.cmd_tx;
         let cmd_rx = self.cmd_rx;
@@ -210,6 +247,7 @@ pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
         shutdown_flag: Arc::clone(&shutdown_flag),
         ui_state: None,
         ui_forward_task: None,
+        her_pc_bus_sub: None,
     };
 
     Ok(PreparedLifecycle {
@@ -239,6 +277,7 @@ struct LifecycleActor {
     shutdown_flag: Arc<AtomicBool>,
     ui_state: Option<Weak<Mutex<WifeUiState>>>,
     ui_forward_task: Option<tokio::task::JoinHandle<()>>,
+    her_pc_bus_sub: Option<OutputSubscriptionId>,
 }
 
 impl LifecycleActor {
@@ -254,6 +293,9 @@ impl LifecycleActor {
     }
 
     fn teardown_all(&mut self) {
+        if let Some(id) = self.her_pc_bus_sub.take() {
+            self.cfg.bus.unsubscribe(id);
+        }
         if let Some(h) = self.ui_forward_task.take() {
             h.abort();
         }
@@ -645,6 +687,7 @@ impl LifecycleActor {
     fn handle_config_patch(&mut self, patch: serde_json::Map<String, Value>, reload_policy: bool) {
         let mobile_changed = patch.contains_key("mobile_enabled");
         let live_runtime_changed = mobile_changed
+            || patch.contains_key("audio_input_device")
             || patch.contains_key("audio_output_device")
             || patch.contains_key("tts_output_volume_percent")
             || patch.contains_key("vram_mode")
@@ -767,10 +810,6 @@ impl LifecycleActor {
             .strip_prefix(self.cfg.home.root())
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| profile_path.to_string_lossy().to_string());
-        self.wife_cfg
-            .values
-            .insert("active_character_profile".into(), json!(rel));
-        let _ = self.wife_cfg.save();
 
         if let Some(ref rt) = self.runtime {
             let char_id = char_dir
@@ -779,6 +818,10 @@ impl LifecycleActor {
                 .unwrap_or("Wife");
             match rt.switch_character(char_id) {
                 Ok(ch) => {
+                    self.wife_cfg
+                        .values
+                        .insert("active_character_profile".into(), json!(rel));
+                    let _ = self.wife_cfg.save();
                     self.character = ch;
                     self.publish_projection(Some(
                         his()
@@ -792,14 +835,29 @@ impl LifecycleActor {
                 }
             }
         } else {
-            if let Ok(ch) = load_character(&self.wife_cfg) {
-                self.character = ch;
-                self.reopen_offline_db();
-                self.publish_projection(Some(
-                    his()
-                        .fmt_main_switched_to(&self.character.name)
-                        .into_string(),
-                ));
+            let mut candidate_cfg = self.wife_cfg.clone();
+            candidate_cfg
+                .values
+                .insert("active_character_profile".into(), json!(rel));
+            match load_character(&candidate_cfg) {
+                Ok(ch) => {
+                    self.wife_cfg = candidate_cfg;
+                    let _ = self.wife_cfg.save();
+                    self.character = ch;
+                    self.reopen_offline_db();
+                    self.publish_projection(Some(
+                        his()
+                            .fmt_main_switched_to(&self.character.name)
+                            .into_string(),
+                    ));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "offline character switch failed ({}): {e}",
+                        char_dir.display()
+                    );
+                    self.publish_projection(Some(e.to_string()));
+                }
             }
         }
     }
@@ -1757,5 +1815,123 @@ mod tests {
         assert!(db.finish_settings(&rows[1], Some(&widen)));
         let proj_review = build_sleeping_ui_projection(&cfg, &character, &policy, &db);
         assert_eq!(proj_review.pending_review_preferences, 1);
+    }
+
+    #[test]
+    fn handle_switch_character_does_not_persist_config_when_switch_fails() {
+        use std::time::Instant;
+        let ws = wife_core::TestWorkspace::new("lifecycle_switch_fail_no_persist");
+        let home = AppHome::from_root(&ws.path());
+        ensure_portable_home(&home).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bus = OutputBus::new();
+
+        // Persist a valid initial character profile explicitly so we can assert it is preserved.
+        let initial_dir = home.characters_dir().join("Yuki");
+        std::fs::create_dir_all(&initial_dir).unwrap();
+        let mut initial_profile: Value =
+            serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON).unwrap();
+        initial_profile["runtime_persona"]["character_name"] = json!("Yuki");
+        std::fs::write(
+            initial_dir.join("character_profile.json"),
+            serde_json::to_string_pretty(&initial_profile).unwrap(),
+        )
+        .unwrap();
+        let mut cfg0 = WifeConfig::load(home.root(), None).unwrap();
+        cfg0.values.insert(
+            "active_character_profile".into(),
+            json!("data/characters/Yuki/character_profile.json"),
+        );
+        cfg0.save().unwrap();
+
+        // Create a broken target character whose JSON fails load_character / switch_character.
+        let broken_dir = home.characters_dir().join("BrokenChar");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        std::fs::write(broken_dir.join("character_profile.json"), "{ invalid json").unwrap();
+
+        let mut prepared = prepare_lifecycle(LifecycleConfig {
+            home: home.clone(),
+            manifest: None,
+            enable_tts: false,
+            addon_port: 0,
+            bus,
+            rt_handle: rt.handle().clone(),
+        })
+        .unwrap();
+        let channels = prepared.channels().unwrap();
+        let desk_rx = channels.desktop_projection_rx.clone();
+        let handle = prepared.spawn(None).unwrap();
+
+        assert_eq!(desk_rx.borrow().character.id, "Yuki");
+        let rev0 = desk_rx.borrow().revision;
+        assert!(handle.send(RuntimeCommand::SwitchCharacter {
+            char_dir: broken_dir.clone(),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while desk_rx.borrow().revision == rev0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Character must remain Yuki AND wife_config.json must NOT be overwritten to BrokenChar.
+        assert_eq!(desk_rx.borrow().character.id, "Yuki");
+        let after_cfg = WifeConfig::load(home.root(), None).unwrap();
+        assert_eq!(
+            after_cfg.get_str("active_character_profile"),
+            "data/characters/Yuki/character_profile.json",
+            "failed switch_character must never overwrite active_character_profile"
+        );
+
+        assert!(handle.shutdown(Duration::from_secs(3)));
+        rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn open_her_pc_notify_opens_modal_mode_her_pc_on_ui_state() {
+        let ws = wife_core::TestWorkspace::new("lifecycle_open_her_pc_notify");
+        let home = AppHome::from_root(&ws.path());
+        ensure_portable_home(&home).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bus = OutputBus::new();
+        bus.start();
+
+        let mut prepared = prepare_lifecycle(LifecycleConfig {
+            home: home.clone(),
+            manifest: None,
+            enable_tts: false,
+            addon_port: 0,
+            bus: bus.clone(),
+            rt_handle: rt.handle().clone(),
+        })
+        .unwrap();
+        let channels = prepared.channels().unwrap();
+        let ui_state = Arc::new(Mutex::new(WifeUiState::with_channels(
+            home.root().to_path_buf(),
+            home.root().join("wife.exe"),
+            bus.clone(),
+            channels,
+            None,
+        )));
+        let char_id = ui_state.lock().character.id.clone();
+        let handle = prepared.spawn(Some(Arc::downgrade(&ui_state))).unwrap();
+
+        bus.post(OutputEvent::Notify {
+            notice: "open_her_pc".into(),
+            payload: json!({
+                "kind": "open_her_pc",
+                "character_id": char_id,
+            }),
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ui_state.lock().modal_mode != wife_ui::ModalMode::HerPc
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ui_state.lock().modal_mode, wife_ui::ModalMode::HerPc);
+        assert!(ui_state.lock().her_pc_preview.open);
+
+        assert!(handle.shutdown(Duration::from_secs(3)));
+        rt.shutdown_timeout(Duration::from_secs(1));
     }
 }

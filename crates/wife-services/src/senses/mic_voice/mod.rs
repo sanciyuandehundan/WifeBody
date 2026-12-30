@@ -299,14 +299,23 @@ fn default_mic_factory(preferred_device: Option<&str>) -> Result<Box<dyn AudioCa
     Ok(Box::new(cap))
 }
 
-fn sleep_interruptible(running: &AtomicBool, wake: &(StdMutex<()>, Condvar), dur: Duration) {
-    if !running.load(Ordering::Acquire) || dur.is_zero() {
+fn sleep_interruptible(
+    core: &MicVoiceCore,
+    seen_gen: u64,
+    wake: &(StdMutex<()>, Condvar),
+    dur: Duration,
+) {
+    if !core.running.load(Ordering::Acquire)
+        || core.device_gen.load(Ordering::Acquire) != seen_gen
+        || dur.is_zero()
+    {
         return;
     }
     if let Ok(g) = wake.0.lock() {
-        let _ = wake
-            .1
-            .wait_timeout_while(g, dur, |_| running.load(Ordering::Acquire));
+        let _ = wake.1.wait_timeout_while(g, dur, |_| {
+            core.running.load(Ordering::Acquire)
+                && core.device_gen.load(Ordering::Acquire) == seen_gen
+        });
     }
 }
 
@@ -314,6 +323,8 @@ struct MicVoiceCore {
     world: Arc<LiveWorld>,
     engines: MicVoiceEngines,
     paths: MicVoicePaths,
+    preferred_device: RwLock<Option<String>>,
+    device_gen: AtomicU64,
     tuning: MicVoiceTuning,
     gates: MicVoiceGates,
     tts_duck_counter: RwLock<Option<Arc<AtomicUsize>>>,
@@ -705,11 +716,20 @@ impl MicVoiceSense {
             None => SpeakerThresholdCalibrator::new_with_config(config.tuning.calibration),
         };
 
+        let initial_preferred_device = config
+            .paths
+            .preferred_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let initial_high_acc = engines.high_accuracy_asr.clone();
         let core = Arc::new(MicVoiceCore {
             world,
             engines,
             paths: config.paths,
+            preferred_device: RwLock::new(initial_preferred_device),
+            device_gen: AtomicU64::new(0),
             tuning: config.tuning,
             gates: config.gates,
             tts_duck_counter: RwLock::new(None),
@@ -745,6 +765,34 @@ impl MicVoiceSense {
     pub fn with_tts_duck_counter(self, counter: Arc<AtomicUsize>) -> Self {
         *self.core.tts_duck_counter.write() = Some(counter);
         self
+    }
+
+    /// Returns the currently configured preferred audio input device (or `None` for OS default).
+    pub fn input_device(&self) -> Option<String> {
+        self.core.preferred_device.read().clone()
+    }
+
+    /// Live-updates the preferred microphone capture device and signals the capture loop
+    /// to drop the existing capture stream and rebind cleanly on change.
+    pub fn set_input_device(&self, device: Option<String>) {
+        let normalized = device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let changed = {
+            let mut cur = self.core.preferred_device.write();
+            if *cur != normalized {
+                *cur = normalized;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.core.device_gen.fetch_add(1, Ordering::AcqRel);
+            self.wake.1.notify_all();
+        }
     }
 
     /// Feed pre-AGC raw 16 kHz mono samples into the prosody analyzer buffer.
@@ -874,8 +922,23 @@ impl SenseSocket for MicVoiceSense {
                 let mut non_speech_buf: Vec<f32> = Vec::with_capacity(ASR_SAMPLE_RATE * 2);
                 let mut non_speech_quiet_frames: usize = 0;
                 let mut capture: Option<Box<dyn AudioCaptureSource>> = None;
+                let mut bound_device_gen = core.device_gen.load(Ordering::Acquire);
 
                 while core.running.load(Ordering::Acquire) {
+                    let cur_device_gen = core.device_gen.load(Ordering::Acquire);
+                    if cur_device_gen != bound_device_gen {
+                        if let Some(mut old) = capture.take() {
+                            old.stop();
+                        }
+                        pending_i16.clear();
+                        utt_pre_agc.clear();
+                        backchannel_gate.reset();
+                        active_duck = None;
+                        early_probe.reset();
+                        let _ = tracker.stop_utterance();
+                        bound_device_gen = cur_device_gen;
+                    }
+
                     if !core.mic_capture_allowed() {
                         if let Some(mut c) = capture.take() {
                             c.stop();
@@ -886,12 +949,19 @@ impl SenseSocket for MicVoiceSense {
                         active_duck = None;
                         early_probe.reset();
                         let _ = tracker.stop_utterance();
-                        sleep_interruptible(&core.running, &wake, Duration::from_millis(80));
+                        sleep_interruptible(
+                            &core,
+                            bound_device_gen,
+                            &wake,
+                            Duration::from_millis(80),
+                        );
                         continue;
                     }
 
                     if capture.is_none() {
-                        match (core.source_factory)(core.paths.preferred_device.as_deref()) {
+                        bound_device_gen = core.device_gen.load(Ordering::Acquire);
+                        let target_device = core.preferred_device.read().clone();
+                        match (core.source_factory)(target_device.as_deref()) {
                             Ok(src) => {
                                 core.mark_health(CapabilityHealth::Active);
                                 capture = Some(src);
@@ -901,7 +971,8 @@ impl SenseSocket for MicVoiceSense {
                                     "mic device unavailable: {e}"
                                 )));
                                 sleep_interruptible(
-                                    &core.running,
+                                    &core,
+                                    bound_device_gen,
                                     &wake,
                                     Duration::from_millis(500),
                                 );
@@ -1318,7 +1389,12 @@ impl SenseSocket for MicVoiceSense {
                             pending_i16.drain(..consumed);
                         }
                         Ok(_) => {
-                            sleep_interruptible(&core.running, &wake, Duration::from_millis(15));
+                            sleep_interruptible(
+                                &core,
+                                bound_device_gen,
+                                &wake,
+                                Duration::from_millis(15),
+                            );
                         }
                         Err(e) => {
                             tracing::debug!("mic capture read ended: {e}");
@@ -1327,7 +1403,12 @@ impl SenseSocket for MicVoiceSense {
                             if let Some(mut old) = capture.take() {
                                 old.stop();
                             }
-                            sleep_interruptible(&core.running, &wake, Duration::from_millis(250));
+                            sleep_interruptible(
+                                &core,
+                                bound_device_gen,
+                                &wake,
+                                Duration::from_millis(250),
+                            );
                         }
                     }
                 }

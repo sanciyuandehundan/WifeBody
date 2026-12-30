@@ -46,6 +46,76 @@ pub fn peer_id_from_session_hex(session_hex: &str) -> u64 {
     h.finish()
 }
 
+fn filter_telemetry_by_policy(
+    kind: &str,
+    payload: &Value,
+    prefs: &wife_mind::policy::PreferencePolicy,
+) -> Option<Value> {
+    match kind {
+        "biometrics" => prefs.heart_rate_enabled.then(|| payload.clone()),
+        "health" => prefs.health_sleep_enabled.then(|| payload.clone()),
+        "motion" | "head" => prefs.motion_activity_enabled.then(|| payload.clone()),
+        "location" => prefs.location_enabled.then(|| payload.clone()),
+        "device" => {
+            if !prefs.device_state_enabled {
+                return None;
+            }
+            let mut obj = payload.as_object()?.clone();
+            if !prefs.motion_activity_enabled {
+                obj.remove("head_pose");
+            }
+            let has_data = obj.keys().any(|k| k != "ts" && k != "timestamp");
+            has_data.then_some(Value::Object(obj))
+        }
+        "life_state" => {
+            let obj = payload.as_object()?;
+            let mut out = serde_json::Map::new();
+            for meta in ["ts", "timestamp"] {
+                if let Some(v) = obj.get(meta) {
+                    out.insert(meta.to_owned(), v.clone());
+                }
+            }
+            let mut kept_sections = 0usize;
+            if prefs.motion_activity_enabled {
+                for key in ["motion", "head"] {
+                    if let Some(v) = obj.get(key) {
+                        out.insert(key.to_owned(), v.clone());
+                        kept_sections += 1;
+                    }
+                }
+            }
+            if prefs.device_state_enabled {
+                if let Some(dev_val) = obj.get("device") {
+                    if let Some(dev_obj) = dev_val.as_object() {
+                        let mut dev_clean = dev_obj.clone();
+                        if !prefs.motion_activity_enabled {
+                            dev_clean.remove("head_pose");
+                        }
+                        if !dev_clean.is_empty() {
+                            out.insert("device".to_owned(), Value::Object(dev_clean));
+                            kept_sections += 1;
+                        }
+                    }
+                }
+                for key in ["network", "ble_returned_room"] {
+                    if let Some(v) = obj.get(key) {
+                        out.insert(key.to_owned(), v.clone());
+                        kept_sections += 1;
+                    }
+                }
+            }
+            if prefs.location_enabled {
+                if let Some(v) = obj.get("location") {
+                    out.insert("location".to_owned(), v.clone());
+                    kept_sections += 1;
+                }
+            }
+            (kept_sections > 0).then_some(Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
 /// Transport admission policy for mobile audio relay leases (honors non-USB transports,
 /// ZERO USB-only hardcode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,11 +453,37 @@ impl MobileHostSink for DirectMobileHostSink {
         payload: Value,
     ) -> RelayBoxFuture<'_, Result<Value>> {
         Box::pin(async move {
+            let Some(pol) = self.policy.read().clone() else {
+                return Ok(json!({ "ok": false, "accepted": false, "reason": "policy_unbound" }));
+            };
+            let Some(sense) = self.mobile_sense.read().clone() else {
+                return Ok(json!({ "ok": false, "accepted": false, "reason": "session_unavailable" }));
+            };
+            let eff = pol.snapshot();
+            let prefs = &eff.preferences;
+            let filtered = match filter_telemetry_by_policy(kind, &payload, prefs) {
+                Some(v) => v,
+                None => {
+                    return Ok(json!({
+                        "ok": false,
+                        "accepted": false,
+                        "reason": "policy_disabled",
+                    }));
+                }
+            };
             let now = service_unix_now();
-            if let Some(ref sense) = *self.mobile_sense.read() {
-                let _ = sense.ingest_telemetry_json(kind, &payload, now);
+            let _ = sense.ingest_telemetry_json(kind, &filtered, now);
+            let mut resp = json!({ "ok": true, "accepted": true });
+            if kind == "health" {
+                if let Some(nk) = filtered
+                    .get("sleep")
+                    .and_then(|s| s.get("night_key"))
+                    .and_then(Value::as_str)
+                {
+                    resp["sleep_accepted"] = Value::from(nk);
+                }
             }
-            Ok(json!({ "ok": true }))
+            Ok(resp)
         })
     }
 
@@ -399,6 +495,12 @@ impl MobileHostSink for DirectMobileHostSink {
         roll_deg: f32,
         ts_ms: u64,
     ) {
+        let Some(pol) = self.policy.read().clone() else {
+            return;
+        };
+        if !pol.snapshot().preferences.motion_activity_enabled {
+            return;
+        }
         if let Some(ref sense) = *self.mobile_sense.read() {
             let _ = sense.ingest(crate::senses::mobile::MobileTelemetryEvent::ListenerHeadPose {
                 yaw_deg,

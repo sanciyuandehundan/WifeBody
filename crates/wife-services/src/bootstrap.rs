@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use chrono::FixedOffset;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use wife_core::character::{load_character, Character};
 use wife_core::config::{SharedListenerHeadPose, WifeConfig};
 use wife_core::home::AppHome;
@@ -54,6 +54,9 @@ use crate::mind_loop::characters::VoiceBank;
 use crate::mind_loop::continuous_mind::{
     ContinuousMind, ContinuousMindConfig, ContinuousMindExtras, InputKind, UserInputOptions,
 };
+use crate::mind_loop::preference_settings::{
+    PreferenceSettingsWorker, SettingsUpdatedCallback,
+};
 use crate::mind_loop::proactive_arbiter::ProactiveArbiter;
 use crate::mind_loop::schedulers::{
     OfflineMemoryScheduler, SubconsciousPump, ThinkingScheduler,
@@ -78,7 +81,7 @@ use crate::models::vision_ocr::{NativeOcrEngine, OcrReader};
 use crate::models::vision_siglip2::{Siglip2Config, Siglip2ImageEmbedder};
 use crate::models::{NativeAsrPaths, SpeechModels};
 use crate::outputs::addons::frame::{
-    is_valid_addon_id, ExpressionSnapshot, SpatialAudioMeta,
+    is_valid_addon_id, ExpressionSnapshot, SpatialAudioMeta, ADDON_MANIFEST_NAME,
 };
 use crate::outputs::addons::process_mgr::discover_addons;
 use crate::outputs::addons::ws_server::{
@@ -1293,6 +1296,7 @@ pub struct HostHardwareContext {
 pub struct CharacterSession {
     pub session_epoch: u64,
     pub character: Character,
+    pub db: Arc<Database>,
     pub world: Arc<LiveWorld>,
     pub policy: Arc<PolicyAuthority>,
     pub affective: Arc<AffectiveKernel>,
@@ -1322,6 +1326,8 @@ pub struct CharacterSession {
     pub thinking: Arc<ThinkingScheduler>,
     pub offline_memory: Arc<OfflineMemoryScheduler>,
     subconscious_pump: SubconsciousPump,
+    pref_settings_notify: Arc<Notify>,
+    pref_settings_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     policy_revocation_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     addon: Arc<AddonApiServer>,
     mobile_relay_sink: Arc<MobileRelayOutputSink>,
@@ -1464,15 +1470,51 @@ impl CharacterSession {
         } = prepared;
         wife_i18n::global().set_his_lang(initial_ui_lang);
 
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let projection_dirty = Arc::new(Notify::new());
+
         // Single-source PolicyAuthority updated atomically from config + character DB overrides,
-        // and hooked directly to DB preference updates so EVERY requirement edit propagates live.
+        // paired with PreferenceSettingsWorker so startup Pending rows and live edits both translate
+        // through the native JSON-Schema FSM immediately.
         host.policy.update_from_config(&wife_cfg);
         host.policy.reload_overrides_from_store(db.as_ref());
+        let on_pref_updated: SettingsUpdatedCallback = {
+            let bus_cb = host.output_bus.clone();
+            let db_cb = Arc::clone(&db);
+            let dirty_cb = Arc::clone(&projection_dirty);
+            let char_id_cb = character.id.clone();
+            Arc::new(move || {
+                dirty_cb.notify_one();
+                let any_failed = db_cb
+                    .active_preferences()
+                    .iter()
+                    .any(|r| r.settings_state == SettingsState::Failed);
+                bus_cb.post(OutputEvent::Notify {
+                    notice: "requirement_resolved".into(),
+                    payload: json!({
+                        "kind": "requirement_resolved",
+                        "character_id": char_id_cb,
+                        "ok": !any_failed,
+                    }),
+                });
+            })
+        };
+        let pref_settings_worker = Arc::new(PreferenceSettingsWorker::new(
+            Arc::clone(&db),
+            Arc::clone(&host.policy),
+            Arc::clone(&host.brain_client),
+            Arc::clone(&cancelled),
+            Some(on_pref_updated),
+        ));
+        let (pref_settings_notify, pref_settings_task) =
+            pref_settings_worker.spawn(&host.rt_handle);
         {
             let policy_cb = Arc::clone(&host.policy);
             let db_cb = Arc::clone(&db);
+            let notify_cb = Arc::clone(&pref_settings_notify);
             let reload: wife_mind::db::ChangedCallback = Arc::new(move || {
                 policy_cb.reload_overrides_from_store(db_cb.as_ref());
+                notify_cb.notify_one();
             });
             db.set_requirement_changed(Some(reload));
         }
@@ -1617,6 +1659,33 @@ impl CharacterSession {
         let chrome_search = Some(Arc::new(ChromeGoogleSearch::new(
             host.home.data_dir().join("chrome_search_profile"),
         )));
+        let watcher = Arc::new(PerceptionWatcher::with_policy_authority(
+            host.output_bus.clone(),
+            Arc::clone(&host.policy),
+        ));
+        let bus_for_her_pc = host.output_bus.clone();
+        let policy_for_her_pc = Arc::clone(&host.policy);
+        let session_char_for_her_pc = character.id.clone();
+        let show_her_pc: Arc<dyn Fn(&str) -> Result<()> + Send + Sync> =
+            Arc::new(move |char_id: &str| {
+                let prefs = &policy_for_her_pc.snapshot().preferences;
+                if !prefs.her_life_enabled || !prefs.her_pc_enabled {
+                    anyhow::bail!("her_pc preview denied by user PreferencePolicy");
+                }
+                let target = if char_id.trim().is_empty() {
+                    session_char_for_her_pc.as_str()
+                } else {
+                    char_id.trim()
+                };
+                bus_for_her_pc.post(OutputEvent::Notify {
+                    notice: "open_her_pc".into(),
+                    payload: json!({
+                        "kind": "open_her_pc",
+                        "character_id": target,
+                    }),
+                });
+                Ok(())
+            });
         let tool_ctx = ToolContext {
             pc_control: Some(Arc::clone(&pc_control)),
             her_pc: Some(Arc::clone(&her_pc)),
@@ -1627,13 +1696,17 @@ impl CharacterSession {
                 host.home.data_dir().join("bilibili_cookies.bin"),
                 false,
             ))),
-            show_her_pc: None,
+            show_her_pc: Some(show_her_pc),
         };
+        let watcher_for_game = Arc::clone(&watcher);
         let dispatcher = Arc::new(
             ToolDispatcher::new(tool_ctx)
                 .with_rt_handle(host.rt_handle.clone())
                 .with_user_location(Arc::clone(&host.user_location))
-                .with_addon_delegate(Arc::clone(&host.addon) as Arc<dyn AddonToolDelegate>),
+                .with_addon_delegate(Arc::clone(&host.addon) as Arc<dyn AddonToolDelegate>)
+                .with_game_target_provider(Arc::new(move || {
+                    watcher_for_game.game_target(unix_now())
+                })),
         );
         host.output_bus
             .register_sink(Arc::clone(&dispatcher) as Arc<dyn OutputSink>);
@@ -1815,7 +1888,12 @@ impl CharacterSession {
             let _ = addon_for_final.publish_voice_final(text, session);
         });
 
-        // Per-character calibrator paths inside `character.state_dir` (fixing first-character leak!).
+        // Per-character calibrator paths inside `character.state_dir` + configured input device.
+        let initial_input_device = {
+            let raw = wife_cfg.get_str("audio_input_device");
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
         let mic_voice = Arc::new(
             MicVoiceSense::with_config(
                 Arc::clone(&world),
@@ -1853,7 +1931,7 @@ impl CharacterSession {
                         &character.state_dir,
                         host.asr_paths.speaker_dir.clone(),
                         host.asr_paths.phone_speaker_dir.clone(),
-                        None,
+                        initial_input_device,
                     ),
                     tuning: MicVoiceTuning::default(),
                     gates: MicVoiceGates {
@@ -1922,10 +2000,6 @@ impl CharacterSession {
                 segmentation: LoopbackSegmentConfig::default(),
                 source_factory: None,
             },
-        ));
-        let watcher = Arc::new(PerceptionWatcher::with_policy_authority(
-            host.output_bus.clone(),
-            Arc::clone(&host.policy),
         ));
         let desktop_os = Arc::new(DesktopOsSense::new(Arc::clone(&world), watcher));
         desktop_os.wire_native_process_classifier(
@@ -2009,10 +2083,10 @@ impl CharacterSession {
             Arc::clone(&mic_voice),
         ));
 
-        // Domain 1: Active Revocation Subscriber Task listening to `policy.subscribe()`.
-        let cancelled = Arc::new(AtomicBool::new(false));
+        // Domain 1: Active Revocation Subscriber Task listening to `policy.subscribe()` & `projection_dirty`.
         let mut policy_rx = host.policy.subscribe();
         let cancel_rev = Arc::clone(&cancelled);
+        let dirty_rev = Arc::clone(&projection_dirty);
         let pc_rev = Arc::clone(&pc_control);
         let her_pc_rev = Arc::clone(&her_pc);
         let sandbox_rev = Arc::clone(&her_sandbox);
@@ -2034,29 +2108,37 @@ impl CharacterSession {
         let her_lang_rev = character.her_lang();
         let policy_revocation_task = host.rt_handle.spawn(async move {
             while !cancel_rev.load(Ordering::Acquire) {
-                if policy_rx.changed().await.is_err() {
-                    break;
-                }
+                let policy_changed = tokio::select! {
+                    res = policy_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        true
+                    }
+                    _ = dirty_rev.notified() => false,
+                };
                 if cancel_rev.load(Ordering::Acquire) {
                     break;
                 }
                 let eff = Arc::clone(&*policy_rx.borrow_and_update());
-                // Active hardware & capability revocation across EVERY component!
-                pc_rev.on_policy_update(&eff);
-                her_pc_rev.on_policy_update(&eff);
-                sandbox_rev.on_policy_update(&eff);
-                if let Some(ref hw) = her_world_rev {
-                    hw.on_policy_update(&eff);
+                if policy_changed {
+                    // Active hardware & capability revocation across EVERY component!
+                    pc_rev.on_policy_update(&eff);
+                    her_pc_rev.on_policy_update(&eff);
+                    sandbox_rev.on_policy_update(&eff);
+                    if let Some(ref hw) = her_world_rev {
+                        hw.on_policy_update(&eff);
+                    }
+                    desktop_os_rev.on_policy_update(&eff);
+                    screen_rev.on_policy_update(&eff);
+                    camera_rev.on_policy_update(&eff);
+                    voice_gate_rev.write().sync_policy(&eff.preferences);
+                    voice_out_rev.sync_policy(&eff.preferences);
+                    let live_caps = coord_rev.derive_live_capabilities(&eff.preferences, unix_now());
+                    world_rev.apply_capabilities(&live_caps);
+                    addon_rev.on_policy_update(&eff);
+                    mobile_rev.notify_policy_changed();
                 }
-                desktop_os_rev.on_policy_update(&eff);
-                screen_rev.on_policy_update(&eff);
-                camera_rev.on_policy_update(&eff);
-                voice_gate_rev.write().sync_policy(&eff.preferences);
-                voice_out_rev.sync_policy(&eff.preferences);
-                let live_caps = coord_rev.derive_live_capabilities(&eff.preferences, unix_now());
-                world_rev.apply_capabilities(&live_caps);
-                addon_rev.on_policy_update(&eff);
-                mobile_rev.notify_policy_changed();
 
                 // Broadcast updated immutable UiProjection to wife-ui.
                 let mut gates = BTreeMap::new();
@@ -2118,6 +2200,7 @@ impl CharacterSession {
         let session = Arc::new(Self {
             session_epoch,
             character,
+            db,
             world,
             policy: Arc::clone(&host.policy),
             affective,
@@ -2147,6 +2230,8 @@ impl CharacterSession {
             thinking,
             offline_memory,
             subconscious_pump,
+            pref_settings_notify,
+            pref_settings_task: Mutex::new(Some(pref_settings_task)),
             policy_revocation_task: Mutex::new(Some(policy_revocation_task)),
             addon: Arc::clone(&host.addon),
             mobile_relay_sink: Arc::clone(&host.mobile_relay_sink),
@@ -2226,7 +2311,14 @@ impl CharacterSession {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Detach DB requirement callback FIRST so a late write on old_db can NEVER mutate
+        // the newly active character's PolicyAuthority after switch_character or stop.
+        self.db.set_requirement_changed(None);
         self.cancelled.store(true, Ordering::Release);
+        self.pref_settings_notify.notify_one();
+        if let Some(h) = self.pref_settings_task.lock().take() {
+            h.abort();
+        }
         if let Some(h) = self.policy_revocation_task.lock().take() {
             h.abort();
         }
@@ -2440,13 +2532,25 @@ impl WifeRuntime {
         .context("AddonApiServer TCP bind failed")?;
         let actual_port = bound_addon_addr.port();
         let addon_roots = vec![home.root().join("addons"), home.data_dir().join("addons")];
+        let registered_addons: Vec<PathBuf> = wife_cfg
+            .get_string_list("registered_addons")
+            .into_iter()
+            .map(|s| {
+                let path = wife_core::config::resolve_project_path(s, home.root());
+                if path.is_dir() {
+                    path.join(ADDON_MANIFEST_NAME)
+                } else {
+                    path
+                }
+            })
+            .collect();
         let _ = addon.auth().load_tokens_from_dir(home.root(), actual_port);
-        for discovered in discover_addons(&addon_roots, &[]).addons {
+        for discovered in discover_addons(&addon_roots, &registered_addons).addons {
             let _ = addon
                 .auth()
                 .provision_to_disk(home.root(), actual_port, &discovered.addon_id);
         }
-        let _ = start_background_addons(&addon, &addon_roots, &[]);
+        let _ = start_background_addons(&addon, &addon_roots, &registered_addons);
 
         let asr_paths = NativeAsrPaths::from_env_or_base(home.root());
         let (speech_engines, speech_engine_health) = load_layer0_speech_engines(&asr_paths);
@@ -2753,6 +2857,13 @@ impl WifeRuntime {
                 bp.set_device((!next_dev.is_empty()).then(|| next_dev.clone()));
             }
         }
+        let next_in_dev = {
+            let raw = wife_cfg.get_str("audio_input_device");
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        session.mic_voice.set_input_device(next_in_dev);
+
         let bt_enabled = wife_cfg.get_bool("bluetooth_always_listen", false);
         let keeper_running = self.host.silence_keeper.lock().is_some();
         if bt_enabled != keeper_running || (bt_enabled && dev_changed) {

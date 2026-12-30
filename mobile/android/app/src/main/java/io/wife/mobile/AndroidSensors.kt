@@ -492,7 +492,7 @@ class AndroidSensors(
             .put("locked", screenOff)
             .put("face_down", faceDown)
             .put("face_up", faceUp)
-            .put("focus_active", dndActive)
+            .put("focus_mode", dndActive)
             .put("low_battery", batteryPct in 0..14)
         if (batteryPct >= 0) device.put("battery_pct", batteryPct)
         if ((faceDown || faceUp) && flatSinceMs > 0L) {

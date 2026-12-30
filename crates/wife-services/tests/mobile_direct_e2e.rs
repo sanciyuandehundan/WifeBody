@@ -433,12 +433,23 @@ fn mobile_relay_sink_tracks_live_character_id_and_emits_single_final_when_subtit
 async fn call_uplink_peer_id_matches_disconnect_and_telemetry_bumps_mobile_sense_once() {
     let world = Arc::new(LiveWorld::new());
     let mobile_sense = Arc::new(MobileSense::new(Arc::clone(&world), None));
+    let policy = Arc::new(PolicyAuthority::new(
+        HardwareMasterPolicy {
+            heart_rate: true,
+            health_sleep: true,
+            motion_activity: true,
+            device_state: true,
+            location_enabled: true,
+            ..Default::default()
+        },
+        CharacterPolicyOverrides::default(),
+    ));
     let inbound = Arc::new(RecordingInboundSink::new());
     let sink = Arc::new(DirectMobileHostSink::new());
     sink.bind_session(
         Some(Arc::clone(&inbound) as Arc<dyn InboundSenseSink>),
         Some(Arc::clone(&mobile_sense)),
-        None,
+        Some(Arc::clone(&policy)),
     );
 
     let session_hex = "a1b2c3d4e5f60708";

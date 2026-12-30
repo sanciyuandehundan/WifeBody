@@ -73,26 +73,42 @@ impl VramSpec {
     }
 }
 
-type WakePair = (StdMutex<()>, Condvar);
+type WakePair = (StdMutex<u64>, Condvar);
 
 fn new_wake_pair() -> Arc<WakePair> {
-    Arc::new((StdMutex::new(()), Condvar::new()))
+    Arc::new((StdMutex::new(0), Condvar::new()))
 }
 
-fn interruptible_sleep(stop: &AtomicBool, wake: &WakePair, interval: Duration) {
-    if stop.load(Ordering::Relaxed) || interval.is_zero() {
+fn current_wake_gen(wake: &WakePair) -> u64 {
+    wake.0.lock().map(|g| *g).unwrap_or(0)
+}
+
+fn signal_wake(wake: &WakePair) {
+    if let Ok(mut guard) = wake.0.lock() {
+        *guard = guard.wrapping_add(1);
+    }
+    wake.1.notify_all();
+}
+
+fn interruptible_sleep(
+    stop: &AtomicBool,
+    wake: &WakePair,
+    seen_gen: u64,
+    interval: Duration,
+) {
+    if stop.load(Ordering::Acquire) || interval.is_zero() {
         return;
     }
     if let Ok(guard) = wake.0.lock() {
-        let _ = wake
-            .1
-            .wait_timeout_while(guard, interval, |_| !stop.load(Ordering::Relaxed));
+        let _ = wake.1.wait_timeout_while(guard, interval, |gen| {
+            !stop.load(Ordering::Acquire) && *gen == seen_gen
+        });
     }
 }
 
 fn signal_stop(stop: &AtomicBool, wake: &WakePair) {
-    stop.store(true, Ordering::Relaxed);
-    wake.1.notify_all();
+    stop.store(true, Ordering::Release);
+    signal_wake(wake);
 }
 
 const MIB: usize = 1 << 20;
@@ -635,6 +651,7 @@ impl VramModeWatcher {
                 let start = Instant::now();
                 let poll_interval = Duration::from_secs_f64(VramSpec::global().poll_interval_secs);
                 while !stop_c.load(Ordering::Acquire) {
+                    let seen_gen = current_wake_gen(&wake_c);
                     let now = start.elapsed().as_secs_f64();
                     let sample = sampler_c();
                     let decision = evaluate_live(&sw_c, brain_c.as_ref(), sample, now);
@@ -655,7 +672,7 @@ impl VramModeWatcher {
                             }
                         }
                     }
-                    interruptible_sleep(&stop_c, &wake_c, poll_interval);
+                    interruptible_sleep(&stop_c, &wake_c, seen_gen, poll_interval);
                 }
             })
             .ok();
@@ -701,11 +718,11 @@ impl VramModeWatcher {
 
     pub fn set_setting(&self, setting: VramModeSetting) {
         self.switcher.lock().set_setting(setting);
-        self.wake.1.notify_all();
+        signal_wake(&self.wake);
     }
 
     pub fn wake(&self) {
-        self.wake.1.notify_all();
+        signal_wake(&self.wake);
     }
 
     pub fn stop(&self) {
@@ -911,6 +928,29 @@ mod tests {
         // Oversized staging that would dip below 8 GiB free is rejected cleanly.
         let too_big = sample.budget_with_offload(plan, 64 * MIB, true).unwrap();
         assert!(!too_big.fits());
+    }
+
+    #[test]
+    fn interruptible_sleep_wakes_immediately_on_wake_generation() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = new_wake_pair();
+        let stop_bg = Arc::clone(&stop);
+        let wake_bg = Arc::clone(&wake);
+        let seen_gen = current_wake_gen(&wake);
+
+        let started = Instant::now();
+        let sleeper = std::thread::spawn(move || {
+            interruptible_sleep(&stop_bg, &wake_bg, seen_gen, Duration::from_secs(10));
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        signal_wake(&wake);
+        sleeper.join().expect("sleeper thread must exit cleanly");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "wake() must unblock interruptible_sleep immediately, elapsed={elapsed:?}"
+        );
     }
 }
 
