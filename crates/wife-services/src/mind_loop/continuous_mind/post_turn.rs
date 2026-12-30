@@ -670,18 +670,6 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                 };
                 Some(pre.parsed)
             } else {
-                let prefs: Vec<String> = mind
-                    .db
-                    .active_preferences()
-                    .into_iter()
-                    .map(|p| format!("[P{}] {}", p.id, p.content))
-                    .collect();
-                let open_threads = mind.threads.view(Some(now));
-                let src = json!({
-                    "his_utterance": user_text,
-                    "preferences": prefs,
-                    "open_threads": open_threads,
-                });
                 let rendered = listening::render(&src, &her_reply);
                 let intimate_active = world
                     .get_sense_value(SenseSlotId::IntimatePhase, now)

@@ -135,19 +135,6 @@ impl SubconsciousAttention {
         now: f64,
     ) -> SubconsciousSnapshot {
         let spec = &ServicesSpec::global().subconscious;
-        let is_third_person_pulse = matches!(
-            pulse,
-            SensoryPulse::ThirdPersonVisual { .. }
-                | SensoryPulse::ThirdPersonAudio { .. }
-                | SensoryPulse::CameraFrame {
-                    third_person_detected: true,
-                    ..
-                }
-                | SensoryPulse::CameraGlance {
-                    third_person_detected: true,
-                    ..
-                }
-        );
 
         match pulse {
             SensoryPulse::CameraFrame {
@@ -164,7 +151,6 @@ impl SubconsciousAttention {
                         .mark_third_person_present(spec.third_person_privacy_hold_secs, *at);
                     {
                         let mut st = self.state.write();
-                        st.privacy_guarded = true;
                         st.third_person_reason = description.clone();
                         st.attention_tension = (st.attention_tension + 0.72).clamp(0.0, 1.0);
                     }
@@ -179,7 +165,6 @@ impl SubconsciousAttention {
                     .mark_third_person_present(spec.third_person_privacy_hold_secs, *at);
                 {
                     let mut st = self.state.write();
-                    st.privacy_guarded = true;
                     st.third_person_reason = description.clone();
                     st.attention_tension = (st.attention_tension + 0.75).clamp(0.0, 1.0);
                 }
@@ -193,7 +178,6 @@ impl SubconsciousAttention {
                     .mark_third_person_present(spec.third_person_privacy_hold_secs, *at);
                 {
                     let mut st = self.state.write();
-                    st.privacy_guarded = true;
                     st.third_person_reason = format!("third_person_voice:{speaker_cluster}");
                     st.attention_tension = (st.attention_tension + 0.65).clamp(0.0, 1.0);
                 }
@@ -236,7 +220,6 @@ impl SubconsciousAttention {
                         .mark_third_person_present(spec.third_person_privacy_hold_secs, *at);
                     {
                         let mut st = self.state.write();
-                        st.privacy_guarded = true;
                         st.third_person_reason = description.clone();
                         st.attention_tension = (st.attention_tension + 0.70).clamp(0.0, 1.0);
                     }
@@ -277,15 +260,6 @@ impl SubconsciousAttention {
                 self.evaluate_cue_text(observation, None, db, memory, *at);
             }
             _ => {}
-        }
-
-        if !is_third_person_pulse {
-            let third_person_now = self.world.third_person_present(now);
-            let mut st = self.state.write();
-            st.privacy_guarded = third_person_now;
-            if !third_person_now {
-                st.third_person_reason.clear();
-            }
         }
 
         self.snapshot()

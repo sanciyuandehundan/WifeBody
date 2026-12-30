@@ -329,17 +329,6 @@ impl ContinuousMind {
                 .get_sense_value(SenseSlotId::AddonEvents, now)
                 .is_some();
 
-        let is_seated = matches!(
-            self.world.get_sense_value(SenseSlotId::HeadPosture, now),
-            Some(SlotValue::HeadPosture {
-                posture: PostureKind::Sitting | PostureKind::HeadDown,
-                ..
-            })
-        );
-        let doll_height_restricted = doll_carrier_connected
-            && is_seated
-            && (self.user_height_cm() - self.doll_height_cm()) >= 8.0;
-
         let hw = RuntimeHardwareState {
             camera_connected,
             heart_rate_connected,
@@ -860,18 +849,6 @@ impl ContinuousMind {
     ) -> Option<PrecomputedListenResult> {
         let his_lang = self.his_lang();
         let locale_ctx = LocaleContext::new(his_lang);
-        let prefs: Vec<String> = mind
-            .db
-            .active_preferences()
-            .into_iter()
-            .map(|p| format!("[P{}] {}", p.id, p.content))
-            .collect();
-        let open_threads = mind.threads.view(Some(now));
-        let src = json!({
-            "his_utterance": turn.text,
-            "preferences": prefs,
-            "open_threads": open_threads,
-        });
         let rendered = listening::render(&src, "");
         let listen_msgs =
             listening::feedback_messages_with_locale(&locale_ctx, his_lang, rendered, true);
