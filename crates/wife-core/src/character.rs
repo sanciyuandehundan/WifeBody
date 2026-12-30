@@ -27,6 +27,26 @@ pub struct Character {
 }
 
 impl Character {
+    /// Blank-canvas sentinel character used strictly before the user creates their first companion.
+    pub fn blank_canvas() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            address: String::new(),
+            initial_address: String::new(),
+            intimate_address: String::new(),
+            profile: serde_json::json!({}),
+            profile_path: PathBuf::new(),
+            state_dir: PathBuf::new(),
+            voice_dir: PathBuf::new(),
+            primary_language: "ja".into(),
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        self.id.trim().is_empty()
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.state_dir.join("wife.db")
     }
@@ -177,10 +197,18 @@ mod tests {
     fn card_defaults_use_character_language() {
         let workspace = crate::TestWorkspace::new("character_language");
         let root = workspace.path();
-        let cfg = WifeConfig::load(&root, None).unwrap();
-        let path = root.join("data/characters/Wife/character_profile.json");
+        let mut cfg = WifeConfig::load(&root, None).unwrap();
+        // Default fresh config starts as a blank canvas with empty active_character_profile.
+        assert_eq!(cfg.get_str("active_character_profile"), "");
+        assert!(load_character(&cfg).is_err());
+
+        let path = root.join("data/characters/Hana/character_profile.json");
         let profile = json!({"schema_version": 6, "her_lang": "ja", "runtime_persona": {}});
         write_text_atomic(&path, &format!("{}{profile}", crate::text::BOM)).unwrap();
+        cfg.values.insert(
+            "active_character_profile".into(),
+            json!("data/characters/Hana/character_profile.json"),
+        );
         let ch = load_character(&cfg).unwrap();
         assert_eq!(ch.primary_language, "ja");
         assert_eq!(ch.address, default_address(Lang::Ja));

@@ -195,13 +195,20 @@ impl PreparedLifecycle {
 pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
     let wife_cfg = WifeConfig::load(cfg.home.root(), None)?;
     wife_i18n::global().set_his_lang(wife_cfg.ui_language());
-    let character = load_character(&wife_cfg)?;
-    let offline_db = Arc::new(open_character_db(&character)?);
+    let (character, offline_db) = if wife_cfg.get_str("active_character_profile").trim().is_empty() {
+        (Character::blank_canvas(), None)
+    } else {
+        let ch = load_character(&wife_cfg)?;
+        let db = Arc::new(open_character_db(&ch)?);
+        (ch, Some(db))
+    };
     let policy = Arc::new(PolicyAuthority::from_config(
         &wife_cfg,
         CharacterPolicyOverrides::default(),
     ));
-    policy.reload_overrides_from_store(offline_db.as_ref());
+    if let Some(ref db) = offline_db {
+        policy.reload_overrides_from_store(db.as_ref());
+    }
 
     // Start standby MobileService when sleeping so pairing/settings work even before Wake;
     // when Wake starts WifeRuntime, runtime owns its own DirectMobileHostSink cleanly.
@@ -209,22 +216,28 @@ pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
     let mobile_client = mobile_standby.as_ref().map(MobileService::client);
 
     let init_policy = policy.snapshot().preferences.clone();
-    let initial_desktop = Arc::new(build_desktop_projection(&ProjectionInput {
-        home: &cfg.home,
-        cfg: &wife_cfg,
-        character: &character,
-        db: &offline_db,
-        policy: &init_policy,
-        awake: false,
-        revision: 1,
-        avatar_revision: 0,
-        status_message: None,
-    }));
+    let initial_desktop = Arc::new(if let Some(ref db) = offline_db {
+        build_desktop_projection(&ProjectionInput {
+            home: &cfg.home,
+            cfg: &wife_cfg,
+            character: &character,
+            db,
+            policy: &init_policy,
+            awake: false,
+            revision: 1,
+            avatar_revision: 0,
+            status_message: None,
+        })
+    } else {
+        let mut minimal = DesktopProjection::minimal(wife_cfg.clone(), character.clone());
+        minimal.policy = init_policy;
+        minimal
+    });
     let initial_ui = Arc::new(build_sleeping_ui_projection(
         &wife_cfg,
         &character,
         &policy,
-        offline_db.as_ref(),
+        offline_db.as_deref(),
     ));
 
     let (cmd_tx, cmd_rx) = RuntimeCommandSender::channel();
@@ -238,7 +251,7 @@ pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
         cfg,
         wife_cfg,
         character,
-        offline_db: Some(offline_db),
+        offline_db,
         offline_policy: policy,
         runtime: None,
         mobile_standby,
@@ -1285,6 +1298,11 @@ impl LifecycleActor {
     }
 
     fn reopen_offline_db(&mut self) {
+        if self.character.is_blank() {
+            self.offline_db = None;
+            self.offline_policy.update_from_config(&self.wife_cfg);
+            return;
+        }
         if let Ok(db) = open_character_db(&self.character) {
             let db = Arc::new(db);
             self.offline_policy.update_from_config(&self.wife_cfg);
@@ -1327,7 +1345,7 @@ impl LifecycleActor {
                     &self.wife_cfg,
                     &self.character,
                     &self.offline_policy,
-                    db.as_ref(),
+                    Some(db.as_ref()),
                 ));
                 let _ = self.ui_tx.send(ui_proj);
                 Arc::new(build_desktop_projection(&ProjectionInput {
@@ -1342,6 +1360,13 @@ impl LifecycleActor {
                     status_message,
                 }))
             } else {
+                let ui_proj = Arc::new(build_sleeping_ui_projection(
+                    &self.wife_cfg,
+                    &self.character,
+                    &self.offline_policy,
+                    None,
+                ));
+                let _ = self.ui_tx.send(ui_proj);
                 let mut minimal =
                     DesktopProjection::minimal(self.wife_cfg.clone(), self.character.clone());
                 minimal.revision = self.projection_rev;
@@ -1420,7 +1445,7 @@ fn build_sleeping_ui_projection(
     cfg: &WifeConfig,
     character: &Character,
     policy: &PolicyAuthority,
-    db: &Database,
+    db: Option<&Database>,
 ) -> UiProjection {
     let eff = policy.snapshot();
     let mut gates = std::collections::BTreeMap::new();
@@ -1431,6 +1456,14 @@ fn build_sleeping_ui_projection(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
+    let (recent_memories_count, open_threads_count, pending_review_preferences) = match db {
+        Some(db) => (
+            db.list_active_memories(now, 100).len(),
+            db.open_threads(now, 32).len(),
+            count_pending_review_preferences(db),
+        ),
+        None => (0, 0, 0),
+    };
     UiProjection {
         revision: eff.version,
         host: HostStateSnapshot {
@@ -1447,9 +1480,9 @@ fn build_sleeping_ui_projection(
         hide_desktop_transcripts: false,
         active_turn_id: None,
         vram_mode: cfg.vram_mode().unwrap_or("auto").to_string(),
-        recent_memories_count: db.list_active_memories(now, 100).len(),
-        open_threads_count: db.open_threads(now, 32).len(),
-        pending_review_preferences: count_pending_review_preferences(db),
+        recent_memories_count,
+        open_threads_count,
+        pending_review_preferences,
         ..UiProjection::default()
     }
 }
@@ -1784,6 +1817,12 @@ mod tests {
         });
         let path = dir.join("character_profile.json");
         std::fs::write(&path, serde_json::to_string_pretty(&profile).unwrap()).unwrap();
+        let mut cfg = WifeConfig::load(home.root(), None).unwrap();
+        cfg.values.insert(
+            "active_character_profile".into(),
+            json!(format!("data/characters/{id}/character_profile.json")),
+        );
+        cfg.save().unwrap();
         path
     }
 
@@ -1888,7 +1927,7 @@ mod tests {
         let rows = db.active_preferences();
         assert_eq!(rows.len(), 2);
 
-        let proj_pending = build_sleeping_ui_projection(&cfg, &character, &policy, &db);
+        let proj_pending = build_sleeping_ui_projection(&cfg, &character, &policy, Some(&db));
         assert_eq!(proj_pending.pending_review_preferences, 0);
 
         let widen = wife_mind::policy::Settings::parse(json!({
@@ -1896,7 +1935,7 @@ mod tests {
         }))
         .unwrap();
         assert!(db.finish_settings(&rows[1], Some(&widen)));
-        let proj_review = build_sleeping_ui_projection(&cfg, &character, &policy, &db);
+        let proj_review = build_sleeping_ui_projection(&cfg, &character, &policy, Some(&db));
         assert_eq!(proj_review.pending_review_preferences, 1);
     }
 
@@ -2125,6 +2164,35 @@ mod tests {
         assert!(!ui_state.lock().her_pc_preview.polling);
 
         actor.teardown_all();
+        rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn prepare_lifecycle_boots_clean_blank_canvas_without_fake_wife_character() {
+        let ws = wife_core::TestWorkspace::new("lifecycle_blank_canvas");
+        let home = AppHome::from_root(&ws.path());
+        ensure_portable_home(&home).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let bus = OutputBus::new();
+
+        let mut prepared = prepare_lifecycle(LifecycleConfig {
+            home: home.clone(),
+            manifest: None,
+            enable_tts: false,
+            addon_port: 0,
+            bus,
+            rt_handle: rt.handle().clone(),
+        })
+        .expect("fresh blank canvas must boot cleanly");
+        let channels = prepared.channels().unwrap();
+        let desk = channels.desktop_projection_rx.borrow().clone();
+        assert!(desk.character.is_blank());
+        assert_eq!(desk.character.id, "");
+        assert_eq!(desk.character.name, "");
+        assert!(!home.characters_dir().join("Wife").exists());
+
+        let handle = prepared.spawn(None).unwrap();
+        assert!(handle.shutdown(Duration::from_secs(5)));
         rt.shutdown_timeout(Duration::from_secs(1));
     }
 }

@@ -370,6 +370,7 @@ fn ipc_settings_toggles_tray_toggles_and_reposition_emit_host_patches() {
         ("his_pc_control_allowed", false),
         ("her_sandbox_install_allowed", false),
         ("addons_acting_allowed", false),
+        ("system_audio_focus_only", false),
         ("window_title_redacted", true),
     ] {
         handle_ui_command(
@@ -399,6 +400,7 @@ fn ipc_settings_toggles_tray_toggles_and_reposition_emit_host_patches() {
             bt_keep_alive: None,
             voice_confirm: Some(true),
             backchannels: Some(false),
+            asr_language: None,
         },
         false,
     );
@@ -428,7 +430,8 @@ fn ipc_settings_toggles_tray_toggles_and_reposition_emit_host_patches() {
     assert_eq!(merged["her_pc"], json!(false));
     assert_eq!(merged["his_pc_control"], json!(false));
     assert_eq!(merged["addons_acting_allowed"], json!(false));
-    assert_eq!(merged["window_title_redacted"], json!(true));
+    assert_eq!(merged["system_audio_focus_only"], json!(false));
+    assert!(!merged.contains_key("window_title_redacted"));
     assert_eq!(merged["reply_subtitles"], json!(false));
     assert_eq!(merged["voice_confirm_before_send"], json!(true));
     assert_eq!(merged["backchannels_enabled"], json!(false));
@@ -678,6 +681,7 @@ fn settings_snapshot_projects_compiled_policy_and_edits_emit_minimal_delta_patch
             bt_keep_alive: None,
             voice_confirm: None,
             backchannels: None,
+            asr_language: None,
         },
         false,
     );
@@ -791,4 +795,210 @@ fn ipc_r9_projects_folded_her_sandbox_emits_open_addon_settings_and_close_her_pc
         .any(|c| matches!(c, RuntimeCommand::CloseHerPc)));
     assert!(!h.state.lock().her_pc_preview.open);
     assert!(!h.state.lock().her_pc_preview.polling);
+}
+
+#[test]
+fn ipc_slice_c_settings_inspector_versions_mail_priority_and_cleanups() {
+    let ws = wife_core::TestWorkspace::new("ipc_slice_c");
+    let root = ws.path();
+    let mut h = open_ipc_harness(&root);
+    let _ = drain_cmds(&mut h.cmd_rx);
+
+    // 1. Blank canvas starts with empty character id/name (no fake "Wife" fallback).
+    assert_eq!(h.state.lock().character.id, "");
+    assert_eq!(h.state.lock().character.name, "");
+
+    // 2. Expose asr_language, away_minutes, dnd_range, nudge_level, system_audio_focus_only.
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetAudioDevices {
+            input_device: None,
+            output_device: None,
+            volume_percent: Some(150),
+            bt_keep_alive: None,
+            voice_confirm: None,
+            backchannels: None,
+            asr_language: Some("ja".into()),
+        },
+        false,
+    );
+    assert_eq!(
+        h.state.lock().devices.tts_output_volume_percent,
+        100,
+        "volume must clamp strictly to 0..=100"
+    );
+
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetRhythmSettings {
+            away_minutes: Some(45),
+            nudge_level: Some("quiet".into()),
+            dnd_range: Some(Some((23, 7))),
+        },
+        false,
+    );
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetSenseToggle {
+            key: "system_audio_focus_only".into(),
+            value: false,
+        },
+        false,
+    );
+    let cmds = drain_cmds(&mut h.cmd_rx);
+    let merged: serde_json::Map<String, Value> = cmds
+        .into_iter()
+        .filter_map(|c| match c {
+            RuntimeCommand::UpdateConfigPatch { patch, .. } => Some(patch),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(merged.get("asr_language"), Some(&json!("ja")));
+    assert_eq!(merged.get("away_minutes"), Some(&json!(45)));
+    assert_eq!(merged.get("nudge_level"), Some(&json!("quiet")));
+    assert_eq!(merged.get("dnd_range"), Some(&json!([23, 7])));
+    assert_eq!(merged.get("system_audio_focus_only"), Some(&json!(false)));
+
+    // 3. SubmitText sets restore_previous_focus = true for Enter focus return.
+    let fx_submit = handle_ui_command(
+        &h.state,
+        UiCommand::SubmitText {
+            text: "hi".into(),
+        },
+        false,
+    );
+    assert!(fx_submit.restore_previous_focus);
+
+    // 4. Mind Inspector snapshot includes reply_summary and raw; modal excludes presets & cloud redaction clutter.
+    {
+        let mut st = h.state.lock();
+        st.recent_thoughts.push(crate::state::HumanThoughtEntry {
+            id: 7,
+            time_label: "12:00".into(),
+            trigger_label: "You spoke".into(),
+            spoke_label: "She spoke".into(),
+            inner_thought: "feeling warm".into(),
+            interpretation: "he is back".into(),
+            reply_summary: "welcome home".into(),
+            next_seed: "ask about dinner".into(),
+            raw: "{\"reply\":\"welcome home\"}".into(),
+        });
+    }
+    let snap = build_modal_snapshot(&h.state.lock(), true);
+    assert!(snap.get("requirement_presets").is_none());
+    assert!(snap["senses"].get("window_title_redacted").is_none());
+    assert!(snap["senses"].get("masked_words").is_none());
+    assert_eq!(snap["audio"]["asr_language"], json!("ja"));
+    assert_eq!(snap["rhythm"]["away_minutes"], json!(45));
+    assert_eq!(snap["rhythm"]["nudge_level"], json!("quiet"));
+    assert_eq!(snap["rhythm"]["dnd_enabled"], json!(true));
+    assert_eq!(snap["rhythm"]["dnd_start"], json!(23));
+    assert_eq!(snap["rhythm"]["dnd_end"], json!(7));
+    assert_eq!(snap["inspector"]["thoughts"][0]["reply_summary"], json!("welcome home"));
+    assert_eq!(
+        snap["inspector"]["thoughts"][0]["raw"],
+        json!("{\"reply\":\"welcome home\"}")
+    );
+    assert!(snap["models"]["hardware_recommendation"].is_object());
+
+    // 5. Explicit user-typed IMAP host takes priority over inferred gmail domain.
+    handle_ui_command(
+        &h.state,
+        UiCommand::MobileCmd {
+            action: "save_mail".into(),
+            payload: Some(json!({
+                "user": "alice@gmail.com",
+                "host": "imap.custom-proxy.local",
+                "port": 1993,
+                "password": "secret"
+            })),
+        },
+        false,
+    );
+    assert_eq!(h.state.lock().mobile.host, "imap.custom-proxy.local");
+    assert_eq!(h.state.lock().mobile.port, "1993");
+
+    // Empty host falls back to inferred domain.
+    handle_ui_command(
+        &h.state,
+        UiCommand::MobileCmd {
+            action: "save_mail".into(),
+            payload: Some(json!({
+                "user": "alice@gmail.com",
+                "host": "",
+                "password": "secret"
+            })),
+        },
+        false,
+    );
+    assert_eq!(h.state.lock().mobile.host, "imap.gmail.com");
+    assert_eq!(h.state.lock().mobile.port, "993");
+
+    // 6. VoiceVersionIndex list & restore UI roundtrip.
+    let vdir = root.join("data/characters/Hana/voice");
+    std::fs::create_dir_all(&vdir).unwrap();
+    {
+        let mut idx = crate::voice::UiVoiceVersionIndex::new("Hana");
+        idx.register_version(
+            crate::voice::UiVoiceVersionEntry {
+                version_id: "v1".into(),
+                label: "Take 1".into(),
+                engine: "zonos3".into(),
+                snapshot_rel_dir: ".".into(),
+                pace_scale: 1.0,
+                preview_text: "hello".into(),
+                preview_rel_wav: None,
+                created_at: "2026-10-01".into(),
+                pinned: false,
+                notes: String::new(),
+            },
+            true,
+        )
+        .unwrap();
+        idx.register_version(
+            crate::voice::UiVoiceVersionEntry {
+                version_id: "v2".into(),
+                label: "Take 2".into(),
+                engine: "zonos3".into(),
+                snapshot_rel_dir: ".".into(),
+                pace_scale: 1.0,
+                preview_text: "hello 2".into(),
+                preview_rel_wav: None,
+                created_at: "2026-10-02".into(),
+                pinned: false,
+                notes: String::new(),
+            },
+            true,
+        )
+        .unwrap();
+        idx.save(&vdir).unwrap();
+        let mut st = h.state.lock();
+        st.character.id = "Hana".into();
+        st.character.voice_dir = vdir.clone();
+    }
+    let snap_v1 = build_modal_snapshot(&h.state.lock(), true);
+    assert_eq!(snap_v1["audio"]["voice_versions"]["active_version_id"], json!("v2"));
+    assert_eq!(snap_v1["audio"]["voice_versions"]["versions"].as_array().unwrap().len(), 2);
+
+    let fx_restore = handle_ui_command(
+        &h.state,
+        UiCommand::RestoreVoiceVersion {
+            version_id: "v1".into(),
+        },
+        false,
+    );
+    assert!(fx_restore.toast.is_some());
+    let snap_v2 = build_modal_snapshot(&h.state.lock(), true);
+    assert_eq!(snap_v2["audio"]["voice_versions"]["active_version_id"], json!("v1"));
+
+    // 7. TerminateVramProcess rejects protected system executables cleanly.
+    let fx_kill = handle_ui_command(
+        &h.state,
+        UiCommand::TerminateVramProcess {
+            path: r"C:\Windows\System32\dwm.exe".into(),
+        },
+        false,
+    );
+    assert!(fx_kill.toast.is_some());
 }

@@ -4,6 +4,7 @@
 use crate::WifeUiState;
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -30,32 +31,29 @@ pub fn discover_imap_srv(domain: &str) -> Option<(String, u16)> {
 
 /// Infers the IMAP server and TLS port from an email address via standard providers or RFC 6186
 /// `_imaps._tcp.<domain>` DNS SRV discovery; returns `None` when manual override is required.
-pub fn infer_imap_from_email(email: &str) -> Option<(&'static str, u16)> {
+pub fn infer_imap_from_email(email: &str) -> Option<(Cow<'static, str>, u16)> {
     let trimmed = email.trim();
     let (local, domain) = trimmed.rsplit_once('@')?;
     if local.trim().is_empty() || domain.trim().is_empty() {
         return None;
     }
-    if let Some(known) = infer_imap_from_known_domain(domain) {
-        return Some(known);
+    if let Some((host, port)) = infer_imap_from_known_domain(domain) {
+        return Some((Cow::Borrowed(host), port));
     }
     let domain_key = domain.trim().to_ascii_lowercase();
     static SRV_CACHE: std::sync::OnceLock<
-        parking_lot::Mutex<std::collections::HashMap<String, Option<(&'static str, u16)>>>,
+        parking_lot::Mutex<std::collections::HashMap<String, Option<(String, u16)>>>,
     > = std::sync::OnceLock::new();
     let cache = SRV_CACHE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
-    if let Some(&hit) = cache.lock().get(&domain_key) {
-        return hit;
+    if let Some(hit) = cache.lock().get(&domain_key).cloned() {
+        return hit.map(|(h, p)| (Cow::Owned(h), p));
     }
-    let resolved = discover_imap_srv(&domain_key).map(|(host, port)| {
-        let leaked: &'static str = Box::leak(host.into_boxed_str());
-        (leaked, port)
-    });
+    let resolved = discover_imap_srv(&domain_key);
     let mut guard = cache.lock();
     if guard.len() < 128 {
-        guard.insert(domain_key, resolved);
+        guard.insert(domain_key, resolved.clone());
     }
-    resolved
+    resolved.map(|(h, p)| (Cow::Owned(h), p))
 }
 
 impl WifeUiState {
@@ -379,31 +377,31 @@ mod tests {
     fn test_infer_imap_from_email_known_and_custom_domains() {
         assert_eq!(
             infer_imap_from_email("alice@gmail.com"),
-            Some(("imap.gmail.com", 993))
+            Some((Cow::Borrowed("imap.gmail.com"), 993))
         );
         assert_eq!(
             infer_imap_from_email("  BOB@iCloud.com "),
-            Some(("imap.mail.me.com", 993))
+            Some((Cow::Borrowed("imap.mail.me.com"), 993))
         );
         assert_eq!(
             infer_imap_from_email("user@me.com"),
-            Some(("imap.mail.me.com", 993))
+            Some((Cow::Borrowed("imap.mail.me.com"), 993))
         );
         assert_eq!(
             infer_imap_from_email("user@outlook.com"),
-            Some(("outlook.office365.com", 993))
+            Some((Cow::Borrowed("outlook.office365.com"), 993))
         );
         assert_eq!(
             infer_imap_from_email("user@hotmail.com"),
-            Some(("outlook.office365.com", 993))
+            Some((Cow::Borrowed("outlook.office365.com"), 993))
         );
         assert_eq!(
             infer_imap_from_email("user@live.com"),
-            Some(("outlook.office365.com", 993))
+            Some((Cow::Borrowed("outlook.office365.com"), 993))
         );
         assert_eq!(
             infer_imap_from_email("user@fastmail.com"),
-            Some(("imap.fastmail.com", 993))
+            Some((Cow::Borrowed("imap.fastmail.com"), 993))
         );
 
         assert_eq!(infer_imap_from_email("admin@my-company.internal"), None);

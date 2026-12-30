@@ -311,11 +311,23 @@ impl PerceptionSnapshot {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MultiSurfacePresence {
     observed_at: f64,
+    away_seconds: f64,
     desktop: DesktopSpace,
     mobile: MobileSpace,
+}
+
+impl Default for MultiSurfacePresence {
+    fn default() -> Self {
+        Self {
+            observed_at: 0.0,
+            away_seconds: AWAY_SECONDS,
+            desktop: DesktopSpace::default(),
+            mobile: MobileSpace::default(),
+        }
+    }
 }
 
 fn sanitize_media(
@@ -334,6 +346,16 @@ fn sanitize_media(
 impl MultiSurfacePresence {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_away_seconds(&mut self, away_seconds: f64) {
+        if away_seconds.is_finite() && away_seconds > 0.0 {
+            self.away_seconds = away_seconds;
+        }
+    }
+
+    pub fn away_seconds(&self) -> f64 {
+        self.away_seconds
     }
 
     pub fn record_desktop(
@@ -378,15 +400,17 @@ impl MultiSurfacePresence {
         let classification = access.as_ref().ok().and_then(Option::as_ref);
         let safe_media = if blocked { None } else { sanitize_media(media, policy) };
         let playing_here = safe_media.as_ref().is_some_and(|m| m.belongs_to(&snap.process));
-        let idle_secs = if idle_secs.is_finite() && idle_secs >= 0. { idle_secs } else { AWAY_SECONDS };
+        let away_secs = policy.away_seconds();
+        self.away_seconds = away_secs;
+        let idle_secs = if idle_secs.is_finite() && idle_secs >= 0. { idle_secs } else { away_secs };
 
         // A player can keep an already-started viewing session alive, but its timer events must not steal desktop focus back.
         self.observed_at = now;
-        if idle_secs < AWAY_SECONDS {
+        if idle_secs < away_secs {
             self.desktop.last_active_at = self.desktop.last_active_at.max(now - idle_secs);
         }
         self.desktop.idle_secs = idle_secs;
-        self.desktop.present = idle_secs < AWAY_SECONDS
+        self.desktop.present = idle_secs < away_secs
             || (playing_here && self.desktop.last_active_at > self.mobile.last_interaction_at);
         self.desktop.screen_visible = policy.sees_screen && !blocked;
         self.desktop.blocked_by_privacy = blocked;
@@ -447,12 +471,13 @@ impl MultiSurfacePresence {
     }
 
     pub fn snapshot(&self, now: f64) -> PerceptionSnapshot {
+        let away_secs = self.away_seconds;
         let mobile_fresh = self.mobile.connected
             && self.mobile.last_interaction_at > 0.0
-            && (0.0..AWAY_SECONDS).contains(&(now - self.mobile.last_interaction_at));
+            && (0.0..away_secs).contains(&(now - self.mobile.last_interaction_at));
         let desktop_fresh = self.desktop.present
             && self.desktop.last_active_at > 0.0
-            && (0.0..AWAY_SECONDS).contains(&(now - self.observed_at))
+            && (0.0..away_secs).contains(&(now - self.observed_at))
             && self.desktop.last_active_at > self.mobile.last_interaction_at;
 
         let active_surface = if desktop_fresh {
@@ -1654,7 +1679,12 @@ pub struct PerceptionWatcher {
 
 impl PerceptionWatcher {
     pub fn with_policy_authority(output_bus: OutputBus, policy: Arc<PolicyAuthority>) -> Self {
-        let ver = policy.snapshot().version;
+        let snap = policy.snapshot();
+        let ver = snap.version;
+        let mut init_state = WatcherState::default();
+        init_state
+            .presence
+            .set_away_seconds(snap.preferences.away_seconds());
         Self {
             output_bus,
             stop: Arc::new(AtomicBool::new(false)),
@@ -1667,7 +1697,7 @@ impl PerceptionWatcher {
             media_reader: Arc::new(WinRtSmtcReader::new()),
             classifier: RwLock::new(None),
             on_snapshot: RwLock::new(None),
-            state: Mutex::new(WatcherState::default()),
+            state: Mutex::new(init_state),
             source_epoch: AtomicU64::new(0),
         }
     }
@@ -1730,6 +1760,10 @@ impl PerceptionWatcher {
     }
 
     pub fn on_policy_update(&self, effective: &EffectivePolicy) {
+        self.state
+            .lock()
+            .presence
+            .set_away_seconds(effective.preferences.away_seconds());
         let prev = self.last_policy_version.swap(effective.version, Ordering::AcqRel);
         if prev != effective.version {
             self.source_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1746,7 +1780,10 @@ impl PerceptionWatcher {
     }
 
     pub fn reset_for_character(&self) {
-        *self.state.lock() = WatcherState::default();
+        let away_secs = self.policy().away_seconds();
+        let mut fresh = WatcherState::default();
+        fresh.presence.set_away_seconds(away_secs);
+        *self.state.lock() = fresh;
         self.source_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -2791,5 +2828,28 @@ mod desktop_os_sense_tests {
             "ActiveSurface::Away must explicitly update active_user_state to away"
         );
         sense.stop();
+    }
+
+    #[test]
+    fn presence_respects_live_policy_away_minutes_instead_of_hardcoded_30m() {
+        let fg = ForegroundSnapshot::new("code.exe", "main.rs", false);
+        let mut presence = MultiSurfacePresence::new();
+
+        // Short away_minutes = 5 (300s): idle 360s must be classified Away.
+        let mut short_policy = PreferencePolicy::default();
+        short_policy.away_minutes = 5;
+        presence.record_desktop(&fg, 0.0, None, &short_policy, 1000.0);
+        presence.record_desktop(&fg, 360.0, None, &short_policy, 1360.0);
+        let snap_short = presence.snapshot(1360.0);
+        assert_eq!(snap_short.active_surface, ActiveSurface::Away);
+        assert!(!snap_short.user_present);
+
+        // Long away_minutes = 60 (3600s): idle 2400s (> old 1800s default) must stay Desktop.
+        let mut long_policy = PreferencePolicy::default();
+        long_policy.away_minutes = 60;
+        presence.record_desktop(&fg, 2400.0, None, &long_policy, 3400.0);
+        let snap_long = presence.snapshot(3400.0);
+        assert_eq!(snap_long.active_surface, ActiveSurface::Desktop);
+        assert!(snap_long.user_present);
     }
 }

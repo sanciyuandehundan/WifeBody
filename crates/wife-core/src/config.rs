@@ -207,9 +207,10 @@ pub const CLASS_B_KEYS: &[&str] = &[
     "doll_carrier",
     "user_height_cm",
     "doll_height_cm",
-    // TTS CPU threads & non-secret privacy toggles
+    // TTS CPU threads, presence rhythm & non-secret toggles
     "tts_cpu_threads",
     "sees_screen", "screen_text_enabled", "system_audio_focus_only", "asr_language",
+    "away_minutes", "dnd_range", "nudge_level",
     "her_life_enabled", "her_pc", "his_pc_control", "her_sandbox_install",
     "addons_acting_allowed", "phone_messages_enabled", "window_title_redacted",
     "reply_subtitles", "voice_subtitles", "voice_confirm_before_send", "backchannels_enabled",
@@ -227,7 +228,6 @@ pub const CLASS_C_KEYS: &[&str] = &[
     "mood_before_reply",
     "go_on_after_pause",
     "asr_unsure_below",
-    "away_minutes",
     "greet_after_hours",
     "his_works_grow",
     "her_own_feelings",
@@ -263,7 +263,7 @@ pub fn default_config_map() -> Map<String, Value> {
         ("hotkey_toggle_window", json!("rctrl")),
         ("hotkey_type_focus", json!("alt+space")),
         ("hotkey_toggle_recap", json!("alt+r")),
-        ("active_character_profile", json!("data/characters/Wife/character_profile.json")),
+        ("active_character_profile", json!("")),
         ("active_brain", json!("")),
         ("visual_semantic_model_manifest_path", json!("")),
         ("model_search_dirs", json!([])),
@@ -274,6 +274,11 @@ pub fn default_config_map() -> Map<String, Value> {
         ("vram_mode", json!("auto")),
         ("mobile_enabled", json!(true)),
         ("location_enabled", json!(true)),
+        ("system_audio_focus_only", json!(true)),
+        ("asr_language", json!("auto")),
+        ("away_minutes", json!(30)),
+        ("dnd_range", Value::Null),
+        ("nudge_level", json!("normal")),
         ("addon_api_port", json!(18765)),
         ("doll_carrier", json!(false)),
         ("user_height_cm", Value::Null),
@@ -289,7 +294,6 @@ pub fn default_config_map() -> Map<String, Value> {
         ("tts_cpu_threads", Value::Null),
         ("go_on_after_pause", json!(false)),
         ("asr_unsure_below", Value::Null),
-        ("away_minutes", json!(30)),
         ("greet_after_hours", json!(6)),
         ("her_life_enabled", json!(true)),
         ("his_works_grow", json!(true)),
@@ -783,7 +787,11 @@ mod tests {
         assert_eq!(obj.get("tts_output_volume_percent"), Some(&json!(75)));
         // Secrets and untouched non-B defaults must not be persisted.
         assert!(!obj.contains_key("custom_token_api_key"));
-        assert!(!obj.contains_key("away_minutes"));
+        assert!(!obj.contains_key("greet_after_hours"));
+        // Class B user-configurable presence/audio defaults persist cleanly.
+        assert_eq!(obj.get("away_minutes"), Some(&json!(30)));
+        assert_eq!(obj.get("system_audio_focus_only"), Some(&json!(true)));
+        assert_eq!(obj.get("active_character_profile"), Some(&json!("")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -312,7 +312,11 @@ fn setup_workspace(tag: &str) -> (wife_core::TestWorkspace, AppHome, String) {
         .and_then(|n| n.to_str())
         .unwrap_or("Wife")
         .to_string();
-    let cfg = WifeConfig::load(home.root(), None).expect("load config");
+    let mut cfg = WifeConfig::load(home.root(), None).expect("load config");
+    cfg.values.insert(
+        "active_character_profile".into(),
+        json!(format!("data/characters/{char_id}/character_profile.json")),
+    );
     cfg.save().expect("save config");
     (ws, home, char_id)
 }

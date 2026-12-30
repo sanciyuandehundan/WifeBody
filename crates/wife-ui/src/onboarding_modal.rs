@@ -10,7 +10,8 @@ use std::sync::Arc;
 use wife_core::home::AppHome;
 use wife_i18n::{his, UiKey};
 use wife_services::models::downloader::{
-    check_catalog_status, embedded_catalog, ModelCatalogEntry, SlotStatus,
+    check_catalog_status, detect_hardware_recommendation, embedded_catalog, HardwareRecommendation,
+    ModelCatalogEntry, RecommendedBrainTier, SlotStatus,
 };
 use wife_services::models::speaker_campplus::{VoiceprintCondition, VOICEPRINT_ENROLLMENT_PROMPTS};
 
@@ -177,6 +178,10 @@ impl ModelSlotUiItem {
     }
 
     pub fn to_json(&self) -> Value {
+        self.to_json_with_recommended(false)
+    }
+
+    pub fn to_json_with_recommended(&self, recommended: bool) -> Value {
         let (status, downloaded_bytes, total_bytes, speed_bps, error) = match &self.state {
             SlotDownloadState::Ready => ("ready", self.expected_bytes, self.expected_bytes, 0, None),
             SlotDownloadState::Missing => ("missing", 0, self.expected_bytes, 0, None),
@@ -217,6 +222,7 @@ impl ModelSlotUiItem {
             "status": status,
             "pct": pct,
             "error": error,
+            "recommended": recommended,
         })
     }
 }
@@ -234,11 +240,13 @@ pub enum DownloadOutcome {
 pub struct ModelCatalogUiState {
     pub slots: Vec<ModelSlotUiItem>,
     pub checked_once: bool,
+    pub hardware_recommendation: Option<HardwareRecommendation>,
 }
 
 impl ModelCatalogUiState {
     /// Refreshes model slot availability using `wife_services::model_downloader::check_catalog_status`.
     pub fn refresh(&mut self, home: &AppHome) {
+        self.hardware_recommendation = Some(detect_hardware_recommendation());
         let Ok(statuses) = check_catalog_status(home) else {
             return;
         };
@@ -393,14 +401,49 @@ impl ModelCatalogUiState {
             .find(|e| e.slot.0 == slot_id)
     }
 
+    pub fn hardware_recommendation_json(rec: &HardwareRecommendation) -> Value {
+        let vram_gb = format!("{:.1}", rec.dgpu_vram_mib as f64 / 1024.0);
+        let ram_gb = format!("{:.0}", (rec.system_ram_mib as f64 / 1024.0).round());
+        let summary = match rec.tier {
+            RecommendedBrainTier::FullDesktop => his()
+                .fmt_onboarding_hw_rec_full(&ram_gb, &vram_gb)
+                .into_string(),
+            RecommendedBrainTier::BalancedHybrid => his()
+                .fmt_onboarding_hw_rec_balanced(&ram_gb, &vram_gb)
+                .into_string(),
+            RecommendedBrainTier::CompactOffload => his()
+                .fmt_onboarding_hw_rec_compact(&ram_gb, &vram_gb)
+                .into_string(),
+            RecommendedBrainTier::Unsupported => his()
+                .fmt_onboarding_hw_rec_unsupported(&ram_gb, &vram_gb)
+                .into_string(),
+        };
+        json!({
+            "dgpu_vram_mib": rec.dgpu_vram_mib,
+            "system_ram_mib": rec.system_ram_mib,
+            "dgpu_vram_gb": vram_gb,
+            "system_ram_gb": ram_gb,
+            "tier": rec.tier.as_str(),
+            "recommended_slot_id": rec.recommended_slot_id,
+            "recommended_vram_mode": rec.recommended_vram_mode,
+            "meets_minimum": rec.meets_minimum,
+            "summary": summary,
+        })
+    }
+
     pub fn to_json(&self) -> Value {
+        let rec = self.hardware_recommendation.as_ref();
         json!({
             "checked_once": self.checked_once,
             "ready_count": self.ready_count(),
             "missing_count": self.missing_count(),
             "total": self.slots.len(),
             "has_missing": self.has_missing_models(),
-            "slots": self.slots.iter().map(ModelSlotUiItem::to_json).collect::<Vec<_>>(),
+            "hardware_recommendation": rec.map(Self::hardware_recommendation_json),
+            "slots": self.slots.iter().map(|s| {
+                let is_rec = rec.is_some_and(|r| r.meets_minimum && r.recommended_slot_id == s.slot_id);
+                s.to_json_with_recommended(is_rec)
+            }).collect::<Vec<_>>(),
         })
     }
 }

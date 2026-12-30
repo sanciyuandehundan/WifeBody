@@ -15,7 +15,8 @@ use wife_core::autostart::{AutoStartBackend, GPU_PREFERENCES};
 use wife_i18n::{his, ErrKey, UiKey};
 use wife_services::{
     models::gpu_mem::{
-        exe_file_name, is_excluded_igpu_candidate, normalize_exe_path, sample_live_gpu_processes,
+        exe_file_name, is_excluded_igpu_candidate, is_protected_terminate_target,
+        normalize_exe_path, sample_live_gpu_processes, terminate_external_vram_process,
         LiveGpuProcessSnapshot,
     },
     models::catalog as models_shelf,
@@ -110,6 +111,43 @@ pub fn build_igpu_candidates(
             dgpu_mib: p.dgpu_mib,
         })
         .collect()
+}
+
+/// Builds live user-selectable high-VRAM external processes eligible for explicit termination
+/// (strictly excluding Wife's own executable and all Windows system-protected processes).
+pub fn build_high_vram_processes(
+    snapshot: &LiveGpuProcessSnapshot,
+    self_exe: Option<&Path>,
+) -> Vec<IgpuCandidateItem> {
+    snapshot
+        .dgpu_processes
+        .iter()
+        .filter(|p| p.dgpu_mib > 0)
+        .filter(|p| !is_protected_terminate_target(&p.path, self_exe))
+        .take(24)
+        .map(|p| IgpuCandidateItem {
+            name: p.name.clone(),
+            path: p.path.clone(),
+            dgpu_mib: p.dgpu_mib,
+        })
+        .collect()
+}
+
+/// Explicitly terminates a user-chosen high-VRAM external process, refusing Wife's own PID tree
+/// and protected Windows executables, then refreshes the live GPU snapshot.
+pub fn terminate_high_vram_process(st: &mut WifeUiState, path: &str) -> Result<usize> {
+    let self_exe = std::env::current_exe().ok();
+    let count = terminate_external_vram_process(path, self_exe.as_deref())?;
+    refresh_igpu_processes(st);
+    let name = exe_file_name(path);
+    st.status_message = if count > 0 {
+        his()
+            .fmt_settings_vram_end_done(count as u32, &name)
+            .into_string()
+    } else {
+        his().fmt_settings_vram_end_none(&name).into_string()
+    };
+    Ok(count)
 }
 
 /// Annotates each configured iGPU offload app with its real live runtime status and dGPU VRAM usage.

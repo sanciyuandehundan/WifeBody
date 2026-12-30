@@ -596,6 +596,13 @@
   });
 
   /* Shared Model Readiness & Resumable Download Rows */
+  function renderHardwareRecHtml(models) {
+    const rec = models && models.hardware_recommendation;
+    if (!rec || !rec.summary) return "";
+    const cls = rec.meets_minimum ? "ok" : "warn";
+    return '<div class="row"><span class="badge ' + cls + '">' + escapeHtml(rec.summary) + '</span></div>';
+  }
+
   function renderModelSlotsHtml(models) {
     const slots = (models && models.slots) || [];
     return slots.map(function (m) {
@@ -614,12 +621,15 @@
         badge = '<span class="badge warn">' + escapeHtml(t("onboarding.models_error")) + '</span>';
         btn = '<button class="btn small soft" data-mdl="' + escapeHtml(m.slot_id) + '" type="button">' + escapeHtml(t("onboarding.models_retry")) + '</button>';
       }
+      const recBadge = m.recommended
+        ? '<span class="badge ok">' + escapeHtml(t("onboarding.hw_recommended_badge")) + '</span>'
+        : '';
       const prog = m.status !== "ready" && m.status !== "missing"
         ? '<div class="progress-track"><div class="progress-fill" style="width:' + m.pct + '%;"></div></div>'
         : '';
       return '<div class="slot-row"><div style="min-width:0;">' +
         '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-        '<strong style="font-size:12.5px;">' + escapeHtml(m.name) + '</strong>' + badge +
+        '<strong style="font-size:12.5px;">' + escapeHtml(m.name) + '</strong>' + recBadge + badge +
         (m.size_label ? '<span style="font-size:11px;color:var(--text-muted);">' + escapeHtml(m.size_label) + '</span>' : '') +
         '</div>' +
         '<div class="row-desc">' + escapeHtml(m.desc) + '</div>' + prog +
@@ -761,11 +771,6 @@
       '<div class="sec-title">' + escapeHtml(t("main.rules_title")) + '</div>' +
       '<div class="card">' +
         '<div class="row-desc">' + escapeHtml(DATA.policy_summary.headline) + '</div>' +
-        '<div class="chip-wrap">' +
-          DATA.requirement_presets.map(function (p, i) {
-            return '<button class="chip" data-preset="' + i + '" type="button">+ ' + escapeHtml(p.label) + '</button>';
-          }).join("") +
-        '</div>' +
         '<div style="display:flex;gap:8px;">' +
           '<input class="field-input" id="newReqInput" style="flex:1;" placeholder="' + escapeHtml(t("main.rules_hint")) + '">' +
           '<button class="btn primary small" id="btnAddReq" type="button">' + escapeHtml(t("main.remember_btn")) + '</button>' +
@@ -823,12 +828,6 @@
         address: editState.address,
         personality: editState.personality,
         scenario: editState.scenario
-      });
-    });
-    pane.querySelectorAll("[data-preset]").forEach(function (chip) {
-      chip.addEventListener("click", function () {
-        const p = DATA.requirement_presets[Number(chip.dataset.preset)];
-        if (p) post({ type: "add_requirement", text: p.text });
       });
     });
     pane.querySelector("#btnAddReq").addEventListener("click", function () {
@@ -989,6 +988,15 @@
     const outOptions = [{ value: "", label: t("settings.follow_system") }].concat(
       a.output_devices.map(function (d) { return { value: d.id, label: d.name }; })
     );
+    const asrLangOptions = [
+      { value: "auto", label: t("settings.asr_lang_auto") },
+      { value: "zh", label: t("language.zh") },
+      { value: "ja", label: t("language.ja") },
+      { value: "en", label: t("language.en") }
+    ];
+    const voiceVersions = (a.voice_versions && Array.isArray(a.voice_versions.versions))
+      ? a.voice_versions.versions
+      : [];
     pane.innerHTML =
       '<div class="sec-title">' + escapeHtml(t("settings.sound_devices_section")) + '</div>' +
       '<div class="card">' +
@@ -998,6 +1006,8 @@
           '<div class="row-col"><label class="row-label">' + escapeHtml(t("settings.headphones_speakers")) + '</label>' +
             renderGlassSelectHtml("selOut", outOptions, a.selected_output || "") + '</div>' +
         '</div>' +
+        '<div class="row-col"><label class="row-label">' + escapeHtml(t("policy_label.asr_language")) + '</label>' +
+          renderGlassSelectHtml("selAsrLang", asrLangOptions, a.asr_language || "auto") + '</div>' +
         '<div class="row-col"><div class="row"><span class="row-label">' + escapeHtml(t("settings.speech_volume")) + '</span><span class="slider-val" id="vVol">' + a.volume_percent + '%</span></div>' +
           '<div class="slider-row"><input type="range" id="sVol" min="0" max="100" value="' + a.volume_percent + '"></div></div>' +
         '<div class="row"><span class="row-label">' + escapeHtml(t("settings.bt_keep_connected")) + '</span><div class="toggle ' + (a.bt_keep_alive ? 'on' : '') + '" id="tgBtKeep"></div></div>' +
@@ -1029,6 +1039,23 @@
         (a.voice_draft_count > 0
           ? '<div class="row"><span class="badge accent">' + escapeHtml(t("voice_ui.draft_summary", { count: a.voice_draft_count })) + '</span><div style="display:flex;gap:8px;"><button class="btn small primary" id="btnCommitVoice" type="button">' + escapeHtml(t("voice_ui.commit_btn")) + '</button><button class="btn small" id="btnDiscardVoice" type="button">' + escapeHtml(t("voice_ui.discard")) + '</button></div></div>'
           : '') +
+        (voiceVersions.length > 0
+          ? '<div class="divider"></div>' +
+            '<div class="row-label">' + escapeHtml(t("voice_ui.versions_title")) + '</div>' +
+            voiceVersions.map(function (ver) {
+              return '<div class="row" style="padding:8px 10px;border-radius:10px;background:var(--input-bg);">' +
+                '<div style="min-width:0;"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                  '<strong style="font-size:12.5px;">' + escapeHtml(ver.label || ver.version_id) + '</strong>' +
+                  (ver.active ? '<span class="badge ok">' + escapeHtml(t("voice_ui.version_active")) + '</span>' : '') +
+                '</div>' +
+                (ver.created_at ? '<div class="row-desc">' + escapeHtml(ver.created_at) + '</div>' : '') +
+                '</div>' +
+                (!ver.active
+                  ? '<button class="btn small soft" data-vrestore="' + escapeHtml(ver.version_id) + '" type="button">' + escapeHtml(t("voice_ui.version_restore")) + '</button>'
+                  : '') +
+              '</div>';
+            }).join("")
+          : '') +
         '<div class="emo-grid">' +
           a.moods.map(function (m) {
             const stLbl = m.status === "ready_cached" ? t("voice_ui.asset_ready_cached")
@@ -1050,6 +1077,9 @@
     mountGlassSelect(pane, "selOut", outOptions, a.selected_output || "", function (val) {
       post({ type: "set_audio_devices", output_device: val });
     });
+    mountGlassSelect(pane, "selAsrLang", asrLangOptions, a.asr_language || "auto", function (val) {
+      post({ type: "set_audio_devices", asr_language: val });
+    });
     pane.querySelector("#sVol").addEventListener("change", function (e) { post({ type: "set_audio_devices", volume_percent: Number(e.target.value) }); });
     pane.querySelector("#sVol").addEventListener("input", function (e) { pane.querySelector("#vVol").textContent = e.target.value + "%"; });
     pane.querySelector("#tgBtKeep").addEventListener("click", function () { post({ type: "set_audio_devices", bt_keep_alive: !a.bt_keep_alive }); });
@@ -1065,6 +1095,9 @@
     if (cBtn) cBtn.addEventListener("click", function () { post({ type: "commit_voice_draft" }); });
     const dBtn = pane.querySelector("#btnDiscardVoice");
     if (dBtn) dBtn.addEventListener("click", function () { post({ type: "discard_voice_draft" }); });
+    pane.querySelectorAll("[data-vrestore]").forEach(function (b) {
+      b.addEventListener("click", function () { post({ type: "restore_voice_version", version_id: b.dataset.vrestore }); });
+    });
     pane.querySelectorAll("[data-synth]").forEach(function (b) {
       b.addEventListener("click", function () { post({ type: "preview_voice", emotion: b.dataset.synth }); });
     });
@@ -1105,10 +1138,23 @@
           '</div></div>' +
         '<div class="divider"></div>' +
         '<div class="row-desc">' + escapeHtml(t("settings.igpu_live_dgpu_label")) + '</div>' +
-        (b.igpu_candidates.length > 0
-          ? '<div class="chip-wrap">' + b.igpu_candidates.map(function (c) {
-              return '<button class="chip" data-addigpu="' + escapeHtml(c.path) + '" type="button">' + escapeHtml(t("settings.igpu_candidate_item", { name: c.name, mib: c.dgpu_mib })) + '</button>';
-            }).join("") + '</div>'
+        (b.vram_processes && b.vram_processes.length > 0
+          ? b.vram_processes.map(function (c) {
+              const isAssigned = b.igpu_assigned.some(function (a) {
+                return String(a.path || "").toLowerCase() === String(c.path || "").toLowerCase();
+              });
+              return '<div class="row" style="padding:8px 10px;border-radius:10px;background:var(--input-bg);">' +
+                '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">' +
+                  '<strong style="font-size:12.5px;">' + escapeHtml(c.name) + '</strong>' +
+                  '<span class="badge warn">' + escapeHtml(t("settings.igpu_candidate_item", { name: c.name, mib: c.dgpu_mib })) + '</span>' +
+                '</div>' +
+                '<div style="display:flex;gap:6px;flex-shrink:0;">' +
+                  (!isAssigned
+                    ? '<button class="btn small soft" data-addigpu="' + escapeHtml(c.path) + '" type="button">' + escapeHtml(t("settings.igpu_add_item", { name: c.name })) + '</button>'
+                    : '') +
+                  '<button class="btn small" data-killvram="' + escapeHtml(c.path) + '" type="button">' + escapeHtml(t("settings.vram_end_btn")) + '</button>' +
+                '</div></div>';
+            }).join("")
           : '<div class="row-desc" style="opacity:0.78;">' + escapeHtml(t("settings.igpu_no_dgpu_apps")) + '</div>') +
         (b.igpu_assigned.length > 0 ? '<div class="divider"></div>' : '') +
         b.igpu_assigned.map(function (a) {
@@ -1150,6 +1196,9 @@
     pane.querySelectorAll("[data-addigpu]").forEach(function (b2) {
       b2.addEventListener("click", function () { post({ type: "toggle_igpu_app", path: b2.dataset.addigpu, enable: true }); });
     });
+    pane.querySelectorAll("[data-killvram]").forEach(function (b2) {
+      b2.addEventListener("click", function () { post({ type: "terminate_vram_process", path: b2.dataset.killvram }); });
+    });
     pane.querySelectorAll("[data-reapplyigpu]").forEach(function (b2) {
       b2.addEventListener("click", function () { post({ type: "toggle_igpu_app", path: b2.dataset.reapplyigpu, enable: true }); });
     });
@@ -1160,6 +1209,7 @@
 
   function renderTabPerception(pane) {
     const s = DATA.senses;
+    const r = DATA.rhythm || { away_minutes: 30, nudge_level: "normal", dnd_enabled: false, dnd_start: 23, dnd_end: 7 };
     const m = DATA.mobile;
     const st = m.status || {};
     const pairActive = m.pair && m.pair_remaining_secs > 0;
@@ -1173,15 +1223,25 @@
       ["screen_text_enabled", "policy_sw.screen_text_enabled"],
       ["microphone_enabled", "settings.sense_mic"],
       ["system_audio_enabled", "settings.sense_system_audio"],
+      ["system_audio_focus_only", "policy_sw.system_audio_focus_only"],
       ["voiceprint_check", "settings.sense_voiceprint"],
       ["camera", "settings.sense_camera"],
       ["heart_rate", "settings.sense_heart_rate"],
       ["health_sleep", "settings.sense_health_sleep"],
       ["motion_activity", "settings.sense_motion"],
       ["device_state", "settings.sense_device_state"],
-      ["location_enabled", "settings.sense_location"],
-      ["window_title_redacted", "policy_sw.window_title_redacted"]
+      ["location_enabled", "settings.sense_location"]
     ];
+    const nudgeOptions = [
+      { value: "quiet", label: t("settings.nudge_quiet") },
+      { value: "normal", label: t("settings.nudge_normal") },
+      { value: "frequent", label: t("settings.nudge_frequent") }
+    ];
+    const hourOptions = [];
+    for (let h = 0; h < 24; h++) {
+      const hh = String(h).padStart(2, "0") + ":00";
+      hourOptions.push({ value: String(h), label: hh });
+    }
 
     pane.innerHTML =
       '<div class="sec-title">' + escapeHtml(t("settings.phone_senses_section")) + '</div>' +
@@ -1190,6 +1250,23 @@
           return '<div class="row"><span style="font-size:12.5px;">' + escapeHtml(t(it[1])) + '</span><div class="toggle ' + (s[it[0]] ? 'on' : '') + '" data-sense="' + it[0] + '"></div></div>';
         }).join("") +
       '</div></div>' +
+
+      '<div class="sec-title">' + escapeHtml(t("settings.rhythm_section")) + '</div>' +
+      '<div class="card">' +
+        '<div class="row-col"><label class="row-label">' + escapeHtml(t("policy_label.nudge_level")) + '</label>' +
+          renderGlassSelectHtml("selNudgeLevel", nudgeOptions, r.nudge_level || "normal") + '</div>' +
+        '<div class="divider"></div>' +
+        '<div class="row"><span class="row-label">' + escapeHtml(t("settings.dnd_enable")) + '</span><div class="toggle ' + (r.dnd_enabled ? 'on' : '') + '" id="tgDnd"></div></div>' +
+        '<div class="grid-2" style="' + (r.dnd_enabled ? '' : 'opacity:0.55;') + '">' +
+          '<div class="row-col"><label class="row-desc">' + escapeHtml(t("settings.dnd_from")) + '</label>' +
+            renderGlassSelectHtml("selDndStart", hourOptions, String(r.dnd_start != null ? r.dnd_start : 23)) + '</div>' +
+          '<div class="row-col"><label class="row-desc">' + escapeHtml(t("settings.dnd_to")) + '</label>' +
+            renderGlassSelectHtml("selDndEnd", hourOptions, String(r.dnd_end != null ? r.dnd_end : 7)) + '</div>' +
+        '</div>' +
+        '<div class="divider"></div>' +
+        '<div class="row-col"><div class="row"><span class="row-label">' + escapeHtml(t("settings.away_minutes")) + '</span><span class="slider-val" id="vAwayMin">' + escapeHtml(t("settings.away_minutes_val", { mins: r.away_minutes || 30 })) + '</span></div>' +
+          '<div class="slider-row"><input type="range" id="sAwayMin" min="5" max="180" step="5" value="' + (r.away_minutes || 30) + '"></div></div>' +
+      '</div>' +
 
       '<div class="sec-title">' + escapeHtml(t("mobile.section")) + '</div>' +
       '<div class="card">' +
@@ -1243,6 +1320,28 @@
         const k = tg.dataset.sense;
         post({ type: "set_sense_toggle", key: k, value: !s[k] });
       });
+    });
+    mountGlassSelect(pane, "selNudgeLevel", nudgeOptions, r.nudge_level || "normal", function (val) {
+      post({ type: "set_rhythm_settings", nudge_level: val });
+    });
+    mountGlassSelect(pane, "selDndStart", hourOptions, String(r.dnd_start != null ? r.dnd_start : 23), function (val) {
+      post({ type: "set_rhythm_settings", dnd_range: [Number(val), Number(r.dnd_end != null ? r.dnd_end : 7)] });
+    });
+    mountGlassSelect(pane, "selDndEnd", hourOptions, String(r.dnd_end != null ? r.dnd_end : 7), function (val) {
+      post({ type: "set_rhythm_settings", dnd_range: [Number(r.dnd_start != null ? r.dnd_start : 23), Number(val)] });
+    });
+    pane.querySelector("#tgDnd").addEventListener("click", function () {
+      if (r.dnd_enabled) {
+        post({ type: "set_rhythm_settings", dnd_range: null });
+      } else {
+        post({ type: "set_rhythm_settings", dnd_range: [Number(r.dnd_start != null ? r.dnd_start : 23), Number(r.dnd_end != null ? r.dnd_end : 7)] });
+      }
+    });
+    pane.querySelector("#sAwayMin").addEventListener("input", function (e) {
+      pane.querySelector("#vAwayMin").textContent = t("settings.away_minutes_val", { mins: Number(e.target.value) });
+    });
+    pane.querySelector("#sAwayMin").addEventListener("change", function (e) {
+      post({ type: "set_rhythm_settings", away_minutes: Number(e.target.value) });
     });
     pane.querySelector("#tgMobEn").addEventListener("click", function () {
       post({ type: "mobile_cmd", action: "set_enabled", payload: { enabled: !m.enabled } });
@@ -1342,6 +1441,7 @@
             '<button class="btn small soft" id="btnReopenGuide" type="button">' + escapeHtml(t("modal.reopen_guide")) + '</button>' +
           '</div>' +
         '</div>' +
+        renderHardwareRecHtml(models) +
       '</div>' +
       '<div class="card" style="gap:8px;">' + renderModelSlotsHtml(models) + '</div>';
 
@@ -1411,6 +1511,7 @@
               (models.has_missing ? '<button class="btn small primary" id="wDlAll" type="button">' + escapeHtml(t("onboarding.models_download_all")) + '</button>' : '') +
             '</div>' +
           '</div>' +
+          renderHardwareRecHtml(models) +
         '</div>' +
         '<div style="display:flex;flex-direction:column;gap:8px;">' + renderModelSlotsHtml(models) + '</div>' +
       '</div>';
@@ -1696,8 +1797,19 @@
         (ins.thoughts.length === 0
           ? '<div class="row-desc">' + escapeHtml(t("main.inspector_empty")) + '</div>'
           : ins.thoughts.map(function (th) {
-              return '<div class="row-col"><div class="row"><span class="badge accent">' + escapeHtml(th.trigger) + '</span><span class="row-desc">' + escapeHtml(th.spoke) + ' &middot; ' + escapeHtml(th.time) + '</span></div>' +
-                '<div style="font-size:13.5px;">' + escapeHtml(th.inner_thought) + '</div></div>';
+              const replyTxt = th.reply_summary || th.reply || "";
+              const rawTxt = th.raw || "";
+              return '<div class="row-col">' +
+                '<div class="row"><span class="badge accent">' + escapeHtml(th.trigger) + '</span><span class="row-desc">' + escapeHtml(th.spoke) + ' &middot; ' + escapeHtml(th.time) + '</span></div>' +
+                '<div style="font-size:13.5px;">' + escapeHtml(th.inner_thought) + '</div>' +
+                (th.interpretation ? '<div class="row-desc">' + escapeHtml(t("main.inspector_interp")) + ': ' + escapeHtml(th.interpretation) + '</div>' : '') +
+                (replyTxt ? '<div class="row-desc" style="color:var(--text-primary);">' + escapeHtml(t("main.inspector_reply")) + ': ' + escapeHtml(replyTxt) + '</div>' : '') +
+                (th.next_seed ? '<div class="row-desc">' + escapeHtml(t("main.inspector_next")) + ': ' + escapeHtml(th.next_seed) + '</div>' : '') +
+                (rawTxt
+                  ? '<details style="margin-top:4px;"><summary class="row-desc" style="cursor:pointer;">' + escapeHtml(t("main.inspector_raw_toggle")) + '</summary>' +
+                    '<pre style="margin-top:6px;padding:8px 10px;border-radius:10px;background:var(--input-bg);font-size:11.5px;white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto;">' + escapeHtml(rawTxt) + '</pre></details>'
+                  : '') +
+              '</div>';
             }).join('<div class="divider"></div>')) +
       '</div>';
   }

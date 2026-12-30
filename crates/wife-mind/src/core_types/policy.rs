@@ -111,6 +111,8 @@ pub struct PreferencePolicy {
     pub quiet_modes: QuietMask,
     pub dnd_range: Option<(u8, u8)>,
     pub wake_hour: Option<u8>,
+    #[serde(default = "default_away_minutes")]
+    pub away_minutes: u32,
 
     // -- Her life and tool permissions (enabled by default, tightened on user request) --
     pub her_life_enabled: bool,
@@ -177,6 +179,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_away_minutes() -> u32 {
+    30
+}
+
 impl Default for PreferencePolicy {
     fn default() -> Self {
         Self {
@@ -186,6 +192,7 @@ impl Default for PreferencePolicy {
             quiet_modes: QuietMask::default(),
             dnd_range: None,
             wake_hour: None,
+            away_minutes: default_away_minutes(),
             // Her life and tool permissions (enabled by default; Windows Sandbox opt-in disabled)
             her_life_enabled: true,
             her_pc_enabled: true,
@@ -203,7 +210,7 @@ impl Default for PreferencePolicy {
             voice_confirm_before_send: false,
             mic_enabled: true,
             asr_language: "auto".to_string(),
-            system_audio_focus_only: false,
+            system_audio_focus_only: true,
             voiceprint_check: true,
             // Screen and perception (enabled by default)
             sees_screen: true,
@@ -708,6 +715,10 @@ impl Settings {
 }
 
 impl PreferencePolicy {
+    pub fn away_seconds(&self) -> f64 {
+        (self.away_minutes.clamp(1, 240) as f64) * 60.0
+    }
+
     pub fn allows_reply_voice(&self, input_is_text: bool) -> bool {
         self.voice_reply_enabled && (!input_is_text || self.text_input_voice_reply)
     }
@@ -868,6 +879,12 @@ pub struct HardwareMasterPolicy {
     pub doll_carrier: bool,
     pub mobile_enabled: bool,
     pub asr_language: String,
+    #[serde(default = "default_away_minutes")]
+    pub away_minutes: u32,
+    #[serde(default)]
+    pub nudge_level: NudgeLevel,
+    #[serde(default)]
+    pub dnd_range: Option<(u8, u8)>,
     pub disabled_addons: Vec<String>,
     pub screen_private_names: Vec<String>,
     pub blocked_processes: Vec<String>,
@@ -880,7 +897,7 @@ impl Default for HardwareMasterPolicy {
             sees_screen: true,
             screen_text_enabled: true,
             system_audio_enabled: true,
-            system_audio_focus_only: false,
+            system_audio_focus_only: true,
             microphone_enabled: true,
             voiceprint_check: true,
             camera: true,
@@ -905,6 +922,9 @@ impl Default for HardwareMasterPolicy {
             doll_carrier: false,
             mobile_enabled: true,
             asr_language: "auto".to_string(),
+            away_minutes: default_away_minutes(),
+            nudge_level: NudgeLevel::Normal,
+            dnd_range: None,
             disabled_addons: Vec::new(),
             screen_private_names: Vec::new(),
             blocked_processes: Vec::new(),
@@ -921,11 +941,26 @@ impl HardwareMasterPolicy {
             "zh" | "ja" | "en" | "auto" => asr_raw,
             _ => "auto".to_string(),
         };
+        let away_minutes = cfg.get_u64("away_minutes", 30).clamp(1, 240) as u32;
+        let nudge_level = match cfg.get_str("nudge_level").trim().to_ascii_lowercase().as_str() {
+            "quiet" => NudgeLevel::Quiet,
+            "frequent" => NudgeLevel::Frequent,
+            _ => NudgeLevel::Normal,
+        };
+        let dnd_range = cfg.values.get("dnd_range").and_then(|v| {
+            let arr = v.as_array()?;
+            if arr.len() != 2 {
+                return None;
+            }
+            let s = arr[0].as_u64()?;
+            let e = arr[1].as_u64()?;
+            (s < 24 && e < 24).then_some((s as u8, e as u8))
+        });
         Self {
             sees_screen: cfg.get_bool("sees_screen", true),
             screen_text_enabled: cfg.get_bool("screen_text_enabled", true),
             system_audio_enabled: cfg.get_bool("system_audio_enabled", true),
-            system_audio_focus_only: cfg.get_bool("system_audio_focus_only", false),
+            system_audio_focus_only: cfg.get_bool("system_audio_focus_only", true),
             microphone_enabled: cfg.get_bool("microphone_enabled", true),
             voiceprint_check: cfg.get_bool("voiceprint_check", true),
             camera: cfg.get_bool("camera", true),
@@ -950,6 +985,9 @@ impl HardwareMasterPolicy {
             doll_carrier: cfg.get_bool("doll_carrier", false),
             mobile_enabled: cfg.get_bool("mobile_enabled", true),
             asr_language,
+            away_minutes,
+            nudge_level,
+            dnd_range,
             disabled_addons: cfg.get_string_list("disabled_addons"),
             screen_private_names: cfg.get_string_list("screen_private_names"),
             blocked_processes: cfg.get_string_list("blocked_processes"),
@@ -1002,7 +1040,12 @@ impl EffectivePolicy {
         hardware: HardwareMasterPolicy,
         overrides: &CharacterPolicyOverrides,
     ) -> Self {
-        let mut p = PreferencePolicy::from_requirements(&overrides.rows);
+        let mut p = PreferencePolicy::default();
+        p.away_minutes = hardware.away_minutes.clamp(1, 240);
+        p.nudge_level = hardware.nudge_level;
+        p.dnd_range = hardware.dnd_range;
+        p.system_audio_focus_only = hardware.system_audio_focus_only;
+        p.merge(&overrides.rows);
 
         // Hardware master ceilings cap permissive preferences (hardware OFF always wins).
         p.sees_screen = p.sees_screen && hardware.sees_screen;
@@ -1369,7 +1412,9 @@ mod tests {
         assert!(!p.voice_confirm_before_send);
         assert!(p.mic_enabled);
         assert_eq!(p.asr_language, "auto");
-        assert!(!p.system_audio_focus_only);
+        assert!(p.system_audio_focus_only);
+        assert_eq!(p.away_minutes, 30);
+        assert_eq!(p.away_seconds(), 1800.0);
         assert!(p.voiceprint_check);
         assert!(p.sees_screen);
         assert!(p.screen_text_enabled);
@@ -1584,5 +1629,37 @@ mod tests {
         hw_off.her_sandbox_enabled = false;
         let eff_off = EffectivePolicy::fold(4, hw_off, &CharacterPolicyOverrides::default());
         assert!(!eff_off.preferences.her_sandbox_enabled);
+    }
+
+    #[test]
+    fn away_minutes_nudge_dnd_and_system_audio_focus_only_fold_from_config() {
+        let ws = wife_core::TestWorkspace::new("policy_slice_c_defaults");
+        let mut cfg = WifeConfig::load(&ws.path(), None).unwrap();
+        let hw_default = HardwareMasterPolicy::from_config(&cfg);
+        assert!(hw_default.system_audio_focus_only);
+        assert_eq!(hw_default.away_minutes, 30);
+        assert_eq!(hw_default.nudge_level, NudgeLevel::Normal);
+        assert_eq!(hw_default.dnd_range, None);
+
+        // User turns system_audio_focus_only OFF and configures away_minutes/nudge_level/dnd_range.
+        cfg.values.insert("system_audio_focus_only".into(), json!(false));
+        cfg.values.insert("away_minutes".into(), json!(15));
+        cfg.values.insert("nudge_level".into(), json!("quiet"));
+        cfg.values.insert("dnd_range".into(), json!([22, 8]));
+        let hw = HardwareMasterPolicy::from_config(&cfg);
+        let eff = EffectivePolicy::fold(1, hw, &CharacterPolicyOverrides::default());
+        assert!(!eff.preferences.system_audio_focus_only);
+        assert_eq!(eff.preferences.away_minutes, 15);
+        assert_eq!(eff.preferences.away_seconds(), 900.0);
+        assert_eq!(eff.preferences.nudge_level, NudgeLevel::Quiet);
+        assert_eq!(eff.preferences.dnd_range, Some((22, 8)));
+
+        // Character preference explicitly tightening system_audio_focus_only to true still wins.
+        let tighten = CharacterPolicyOverrides::from_rows(vec![row(
+            1,
+            json!({ "system_audio_focus_only": true }),
+        )]);
+        let eff_tight = EffectivePolicy::fold(2, eff.hardware, &tighten);
+        assert!(eff_tight.preferences.system_audio_focus_only);
     }
 }

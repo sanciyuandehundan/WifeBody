@@ -16,6 +16,75 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wife_core::home::AppHome;
 use wife_core::output_bus::{OutputBus, OutputEvent};
 
+/// Maximum bounded retry attempts per mirror URL on transient I/O or network failure.
+pub const MAX_MIRROR_RETRY_ATTEMPTS: usize = 3;
+const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 500;
+
+/// Hardware-matched local brain tier recommendation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecommendedBrainTier {
+    /// 16 GiB+ dGPU VRAM (including real 16,376 MiB 16 GB cards) + 32 GiB+ system RAM.
+    FullDesktop,
+    /// 12 GiB+ dGPU VRAM (or 16 GiB VRAM with smaller RAM): balanced hybrid VRAM/RAM tier.
+    BalancedHybrid,
+    /// 8 GiB+ dGPU VRAM + 24 GiB+ system RAM: high pinned-RAM offload tier.
+    CompactOffload,
+    /// Below recommended minimum discrete GPU VRAM or system RAM.
+    Unsupported,
+}
+
+impl RecommendedBrainTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullDesktop => "full_desktop",
+            Self::BalancedHybrid => "balanced_hybrid",
+            Self::CompactOffload => "compact_offload",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+/// Deterministic hardware recommendation computed from live dGPU VRAM + system physical RAM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareRecommendation {
+    pub dgpu_vram_mib: u64,
+    pub system_ram_mib: u64,
+    pub tier: RecommendedBrainTier,
+    pub recommended_slot_id: String,
+    pub recommended_vram_mode: String,
+    pub meets_minimum: bool,
+}
+
+/// Deterministically recommends the matching local brain tier and VRAM mode from `(dgpu_vram_mib, system_ram_mib)`.
+/// Thresholds account for real hardware reporting (e.g. RTX 4070 Ti SUPER reports 16,376 MiB).
+pub fn recommend_hardware_tier(dgpu_vram_mib: u64, system_ram_mib: u64) -> HardwareRecommendation {
+    let (tier, vram_mode, meets_minimum) = if dgpu_vram_mib >= 15_360 && system_ram_mib >= 30_720 {
+        (RecommendedBrainTier::FullDesktop, "auto", true)
+    } else if dgpu_vram_mib >= 11_264 && system_ram_mib >= 24_576 {
+        (RecommendedBrainTier::BalancedHybrid, "auto", true)
+    } else if dgpu_vram_mib >= 7_680 && system_ram_mib >= 24_576 {
+        (RecommendedBrainTier::CompactOffload, "low", true)
+    } else {
+        (RecommendedBrainTier::Unsupported, "low", false)
+    };
+    HardwareRecommendation {
+        dgpu_vram_mib,
+        system_ram_mib,
+        tier,
+        recommended_slot_id: "brain_primary".to_string(),
+        recommended_vram_mode: vram_mode.to_string(),
+        meets_minimum,
+    }
+}
+
+/// Probes live discrete-GPU VRAM and system RAM and returns the deterministic hardware recommendation.
+pub fn detect_hardware_recommendation() -> HardwareRecommendation {
+    let vram_mib = crate::models::gpu_mem::detect_dgpu_vram_mib().unwrap_or(0);
+    let ram_mib = crate::models::gpu_mem::detect_system_ram_mib().unwrap_or(0);
+    recommend_hardware_tier(vram_mib, ram_mib)
+}
+
 /// Open-world model catalog slot identifier loaded from `resources/model_catalog.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -920,11 +989,46 @@ struct SpecDownloadRequest<'a> {
     bundle_total_bytes: u64,
 }
 
+enum DownloadAttemptError {
+    Cancelled(anyhow::Error),
+    Permanent(anyhow::Error),
+    Transient(anyhow::Error),
+}
+
+async fn sleep_cancel_aware(delay: std::time::Duration, cancel: &AtomicBool) -> bool {
+    let deadline = tokio::time::Instant::now() + delay;
+    while tokio::time::Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(rem.min(std::time::Duration::from_millis(50))).await;
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
 async fn ensure_single_spec_downloaded(
     client: &reqwest::Client,
     spec_req: &SpecDownloadRequest<'_>,
     bus: Option<&OutputBus>,
     cancel: &AtomicBool,
+) -> Result<u64> {
+    ensure_single_spec_downloaded_with_backoff(
+        client,
+        spec_req,
+        bus,
+        cancel,
+        std::time::Duration::from_millis(DEFAULT_RETRY_BASE_DELAY_MS),
+    )
+    .await
+}
+
+async fn ensure_single_spec_downloaded_with_backoff(
+    client: &reqwest::Client,
+    spec_req: &SpecDownloadRequest<'_>,
+    bus: Option<&OutputBus>,
+    cancel: &AtomicBool,
+    retry_base_delay: std::time::Duration,
 ) -> Result<u64> {
     let SpecDownloadRequest {
         target_dir,
@@ -961,25 +1065,39 @@ async fn ensure_single_spec_downloaded(
 
     let mut last_err = None;
     for url in &urls {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("download paused");
-        }
-        let req = FileDownloadRequest {
-            url,
-            part: &part,
-            dst: &dst,
-            slot: entry.slot.clone(),
-            spec: file,
-            completed_before,
-            bundle_total_bytes,
-        };
-        match download_one_file(client, &req, bus, cancel).await {
-            Ok(actual_len) => return Ok(actual_len),
-            Err(e) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(e);
+        for attempt in 1..=MAX_MIRROR_RETRY_ATTEMPTS {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("download paused");
+            }
+            let req = FileDownloadRequest {
+                url,
+                part: &part,
+                dst: &dst,
+                slot: entry.slot.clone(),
+                spec: file,
+                completed_before,
+                bundle_total_bytes,
+            };
+            match download_one_file(client, &req, bus, cancel).await {
+                Ok(actual_len) => return Ok(actual_len),
+                Err(DownloadAttemptError::Cancelled(e)) => return Err(e),
+                Err(DownloadAttemptError::Permanent(e)) => {
+                    last_err = Some(e);
+                    break;
                 }
-                last_err = Some(e);
+                Err(DownloadAttemptError::Transient(e)) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                    if attempt < MAX_MIRROR_RETRY_ATTEMPTS {
+                        let mult = 1u32 << (attempt - 1);
+                        let backoff = retry_base_delay.saturating_mul(mult);
+                        if !sleep_cancel_aware(backoff, cancel).await {
+                            bail!("download paused");
+                        }
+                    }
+                }
             }
         }
     }
@@ -1131,12 +1249,17 @@ struct FileDownloadRequest<'a> {
     bundle_total_bytes: u64,
 }
 
+fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
+    let code = status.as_u16();
+    code == 408 || code == 429 || (500..=599).contains(&code)
+}
+
 async fn download_one_file(
     client: &reqwest::Client,
     req_info: &FileDownloadRequest<'_>,
     bus: Option<&OutputBus>,
     cancel: &AtomicBool,
-) -> Result<u64> {
+) -> std::result::Result<u64, DownloadAttemptError> {
     let url = req_info.url;
     let part = req_info.part;
     let dst = req_info.dst;
@@ -1151,16 +1274,30 @@ async fn download_one_file(
     if existing > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
     }
-    let resp = req.send().await?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| DownloadAttemptError::Transient(e.into()))?;
     let status = resp.status();
     if !status.is_success() {
-        bail!("HTTP {status} for {url}");
+        let err = anyhow::anyhow!("HTTP {status} for {url}");
+        return Err(if is_transient_http_status(status) {
+            DownloadAttemptError::Transient(err)
+        } else {
+            DownloadAttemptError::Permanent(err)
+        });
     }
     let resuming = status == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
     let mut out = if resuming {
-        tokio::fs::OpenOptions::new().append(true).open(part).await?
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(part)
+            .await
+            .map_err(|e| DownloadAttemptError::Transient(e.into()))?
     } else {
-        tokio::fs::File::create(part).await?
+        tokio::fs::File::create(part)
+            .await
+            .map_err(|e| DownloadAttemptError::Transient(e.into()))?
     };
     let mut downloaded = if resuming { existing } else { 0 };
     let mut session_bytes: u64 = 0;
@@ -1169,11 +1306,15 @@ async fn download_one_file(
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         if cancel.load(Ordering::Relaxed) {
-            out.flush().await?;
-            bail!("download paused");
+            let _ = out.flush().await;
+            return Err(DownloadAttemptError::Cancelled(anyhow::anyhow!(
+                "download paused"
+            )));
         }
-        let bytes = chunk?;
-        out.write_all(&bytes).await?;
+        let bytes = chunk.map_err(|e| DownloadAttemptError::Transient(e.into()))?;
+        out.write_all(&bytes)
+            .await
+            .map_err(|e| DownloadAttemptError::Transient(e.into()))?;
         let chunk_len = bytes.len() as u64;
         downloaded = downloaded.saturating_add(chunk_len);
         session_bytes = session_bytes.saturating_add(chunk_len);
@@ -1201,30 +1342,36 @@ async fn download_one_file(
             }
         }
     }
-    out.flush().await?;
+    out.flush()
+        .await
+        .map_err(|e| DownloadAttemptError::Transient(e.into()))?;
     drop(out);
 
     if spec.expected_bytes > 0 && downloaded != spec.expected_bytes {
-        bail!(
+        return Err(DownloadAttemptError::Transient(anyhow::anyhow!(
             "byte length mismatch for {}: expected {}, got {}",
             spec.rel_path,
             spec.expected_bytes,
             downloaded
-        );
+        )));
     }
     if !spec.sha256.trim().is_empty() {
-        let actual_sha = sha256_file_hex(part).await?;
+        let actual_sha = sha256_file_hex(part)
+            .await
+            .map_err(DownloadAttemptError::Transient)?;
         if !actual_sha.eq_ignore_ascii_case(spec.sha256.trim()) {
             let _ = tokio::fs::remove_file(part).await;
-            bail!(
+            return Err(DownloadAttemptError::Permanent(anyhow::anyhow!(
                 "sha256 mismatch for {}: expected {}, got {}",
                 spec.rel_path,
                 spec.sha256,
                 actual_sha
-            );
+            )));
         }
     }
-    tokio::fs::rename(part, dst).await?;
+    tokio::fs::rename(part, dst)
+        .await
+        .map_err(|e| DownloadAttemptError::Transient(e.into()))?;
     Ok(downloaded)
 }
 
@@ -2475,5 +2622,212 @@ mod tests {
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn downloader_retries_transient_errors_up_to_3_attempts_and_falls_back_cleanly() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = b"wife-retry-ok-payload".to_vec();
+        let mut s = Sha256::new();
+        s.update(&payload);
+        let payload_sha = s.finish_hex();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let flaky_hits = Arc::new(AtomicUsize::new(0));
+        let perm_hits = Arc::new(AtomicUsize::new(0));
+        let fail3_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+
+        let f_hits = Arc::clone(&flaky_hits);
+        let p_hits = Arc::clone(&perm_hits);
+        let f3_hits = Arc::clone(&fail3_hits);
+        let fb_hits = Arc::clone(&fallback_hits);
+        let body = payload.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut req_buf).await else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/flaky.bin" => {
+                        let hit = f_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        if hit < 3 {
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        } else {
+                            let mut h = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                            .into_bytes();
+                            h.extend_from_slice(&body);
+                            h
+                        }
+                    }
+                    "/fail3.bin" => {
+                        f3_hits.fetch_add(1, Ordering::SeqCst);
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    }
+                    "/notfound.bin" => {
+                        p_hits.fetch_add(1, Ordering::SeqCst);
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                    }
+                    "/fallback.bin" => {
+                        fb_hits.fetch_add(1, Ordering::SeqCst);
+                        let mut h = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        h.extend_from_slice(&body);
+                        h
+                    }
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                };
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let ws = wife_core::TestWorkspace::new("downloader_retry");
+        let target_dir = ws.path().join("models");
+        tokio::fs::create_dir_all(&target_dir).await?;
+        let client = reqwest::Client::new();
+        let cancel = AtomicBool::new(false);
+
+        // Case 1: Succeeds on 3rd attempt of first mirror after two 503 transient errors.
+        let file1 = ModelFileSpec {
+            rel_path: "a.bin".into(),
+            expected_bytes: payload.len() as u64,
+            sha256: payload_sha.clone(),
+            mirrors: vec![format!("http://{addr}/flaky.bin")],
+        };
+        let entry1 = ModelCatalogEntry {
+            slot: ModelSlotId("test_retry".into()),
+            on_demand: false,
+            id: "test_retry".into(),
+            rel_dir: ".".into(),
+            managed_manifest: None,
+            files: vec![file1.clone()],
+        };
+        let n1 = ensure_single_spec_downloaded_with_backoff(
+            &client,
+            &SpecDownloadRequest {
+                target_dir: &target_dir,
+                entry: &entry1,
+                file: &file1,
+                mirror_override: None,
+                completed_before: 0,
+                bundle_total_bytes: payload.len() as u64,
+            },
+            None,
+            &cancel,
+            std::time::Duration::from_millis(1),
+        )
+        .await?;
+        assert_eq!(n1, payload.len() as u64);
+        assert_eq!(flaky_hits.load(Ordering::SeqCst), 3);
+
+        // Case 2: Mirror 1 exhausts 3 transient 503 attempts, then Mirror 2 succeeds.
+        let file2 = ModelFileSpec {
+            rel_path: "b.bin".into(),
+            expected_bytes: payload.len() as u64,
+            sha256: payload_sha.clone(),
+            mirrors: vec![
+                format!("http://{addr}/fail3.bin"),
+                format!("http://{addr}/fallback.bin"),
+            ],
+        };
+        let n2 = ensure_single_spec_downloaded_with_backoff(
+            &client,
+            &SpecDownloadRequest {
+                target_dir: &target_dir,
+                entry: &entry1,
+                file: &file2,
+                mirror_override: None,
+                completed_before: 0,
+                bundle_total_bytes: payload.len() as u64,
+            },
+            None,
+            &cancel,
+            std::time::Duration::from_millis(1),
+        )
+        .await?;
+        assert_eq!(n2, payload.len() as u64);
+        assert_eq!(fail3_hits.load(Ordering::SeqCst), MAX_MIRROR_RETRY_ATTEMPTS);
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+
+        // Case 3: Permanent 404 skips retries on mirror 1 immediately (1 hit) and moves to mirror 2.
+        let file3 = ModelFileSpec {
+            rel_path: "c.bin".into(),
+            expected_bytes: payload.len() as u64,
+            sha256: payload_sha,
+            mirrors: vec![
+                format!("http://{addr}/notfound.bin"),
+                format!("http://{addr}/fallback.bin"),
+            ],
+        };
+        let n3 = ensure_single_spec_downloaded_with_backoff(
+            &client,
+            &SpecDownloadRequest {
+                target_dir: &target_dir,
+                entry: &entry1,
+                file: &file3,
+                mirror_override: None,
+                completed_before: 0,
+                bundle_total_bytes: payload.len() as u64,
+            },
+            None,
+            &cancel,
+            std::time::Duration::from_millis(1),
+        )
+        .await?;
+        assert_eq!(n3, payload.len() as u64);
+        assert_eq!(perm_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn recommend_hardware_tier_is_deterministic_across_real_vram_and_ram_tiers() {
+        // Real RTX 4070 Ti SUPER reports 16,376 MiB VRAM + 128 GiB RAM -> FullDesktop.
+        let rtx = recommend_hardware_tier(16_376, 128 * 1024);
+        assert_eq!(rtx.tier, RecommendedBrainTier::FullDesktop);
+        assert_eq!(rtx.recommended_slot_id, "brain_primary");
+        assert_eq!(rtx.recommended_vram_mode, "auto");
+        assert!(rtx.meets_minimum);
+
+        let mid = recommend_hardware_tier(12_288, 32 * 1024);
+        assert_eq!(mid.tier, RecommendedBrainTier::BalancedHybrid);
+        assert!(mid.meets_minimum);
+
+        let compact = recommend_hardware_tier(8_192, 32 * 1024);
+        assert_eq!(compact.tier, RecommendedBrainTier::CompactOffload);
+        assert_eq!(compact.recommended_vram_mode, "low");
+        assert!(compact.meets_minimum);
+
+        let low = recommend_hardware_tier(4_096, 16 * 1024);
+        assert_eq!(low.tier, RecommendedBrainTier::Unsupported);
+        assert!(!low.meets_minimum);
     }
 }

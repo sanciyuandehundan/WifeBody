@@ -564,49 +564,9 @@ pub fn redact(text: &str, level: &str) -> String {
     out
 }
 
-/// Applies deterministic secret redaction only to non-`system` messages so system prompts,
-/// character cards, and KV-cache prefixes stay byte-identical.
-pub fn redact_messages(messages: &[Value], level: &str) -> Vec<Value> {
-    messages
-        .iter()
-        .map(|msg| {
-            let mut obj = match msg.as_object() {
-                Some(m) => m.clone(),
-                None => return msg.clone(),
-            };
-            if obj.get("role").and_then(Value::as_str) == Some("system") {
-                return Value::Object(obj);
-            }
-            if let Some(content) = obj.get("content").cloned() {
-                let cleaned = match content {
-                    Value::String(s) => Value::String(redact(&s, level)),
-                    Value::Array(arr) => Value::Array(
-                        arr.into_iter()
-                            .map(|part| {
-                                if let Some(mut p) = part.as_object().cloned() {
-                                    if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                                        p.insert("text".to_string(), Value::String(redact(t, level)));
-                                    }
-                                    Value::Object(p)
-                                } else {
-                                    part
-                                }
-                            })
-                            .collect(),
-                    ),
-                    other => other,
-                };
-                obj.insert("content".to_string(), cleaned);
-            }
-            Value::Object(obj)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn authorization_and_private_key_are_redacted() {
@@ -624,20 +584,12 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_secrets_only_and_system_messages_untouched() {
+    fn deterministic_secrets_only_and_dates_preserved() {
         let sample = "date 2026-12-10\nemail: a@b.com\ncard: 6222021234567890123\nurl: https://example.com/a";
         let redacted = redact(sample, "maximum");
         assert!(redacted.contains("2026-12-10"));
         assert!(!redacted.contains("a@b.com"));
         assert!(!redacted.contains("6222021234567890123"));
         assert!(!redacted.contains("https://example.com"));
-
-        let msgs = vec![
-            json!({"role": "system", "content": "api_key=should_not_touch a@b.com"}),
-            json!({"role": "user", "content": "api_key=sk-secret1234567890 a@b.com"}),
-        ];
-        let out = redact_messages(&msgs, "basic");
-        assert_eq!(out[0]["content"], "api_key=should_not_touch a@b.com");
-        assert_eq!(out[1]["content"], "api_key=[REDACTED] [REDACTED]");
     }
 }

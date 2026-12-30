@@ -39,7 +39,7 @@ pub use state::{
     humanize_unsaid_reason, CharacterEditorState, ColdStartOnboardingState, DeviceSettings,
     DialogueItem, HerPcPreviewState, HumanThoughtEntry, MainTab, MemoryItem, MemorySubTab,
     ModalMode, PolicySummary, PolicySummaryItem, UnsaidEntry, VoiceprintStatus, WhoIsSheSubTab,
-    WifeUiState, AUTO_VOICEPRINT_TARGET_UTTERANCES, REQUIREMENT_PRESETS,
+    WifeUiState, AUTO_VOICEPRINT_TARGET_UTTERANCES,
 };
 pub use theme::{
     detect_system_dark_mode, load_app_icon_rgba, load_app_icon_rgba_for_theme,

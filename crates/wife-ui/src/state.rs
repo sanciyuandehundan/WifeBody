@@ -49,16 +49,6 @@ use wife_services::outputs::tools::her_pc::{HerPcActionRecord, HerPcStatus};
 /// Target number of natural utterances for automatic voiceprint enrollment during cold start.
 pub const AUTO_VOICEPRINT_TARGET_UTTERANCES: usize = 3;
 
-/// One-click natural-language preset chips for user requirements.
-pub const REQUIREMENT_PRESETS: &[(UiKey, UiKey)] = &[
-    (UiKey::PolicyPresetDndLabel, UiKey::PolicyPresetDndText),
-    (UiKey::PolicyPresetMuteTypingLabel, UiKey::PolicyPresetMuteTypingText),
-    (UiKey::PolicyPresetHidePrivateLabel, UiKey::PolicyPresetHidePrivateText),
-    (UiKey::PolicyPresetGamingLabel, UiKey::PolicyPresetGamingText),
-    (UiKey::PolicyPresetVoiceConfirmLabel, UiKey::PolicyPresetVoiceConfirmText),
-    (UiKey::PolicyPresetPcCtrlLabel, UiKey::PolicyPresetPcCtrlText),
-];
-
 /// Active view shown in the on-demand borderless transparent calm modal window.
 /// `Closed` means true Zero-UI: ONLY the floating circular avatar capsule exists on desktop.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -744,7 +734,7 @@ impl WifeUiState {
     )> {
         let config = WifeConfig::load(&project_root, config_override)?;
         wife_i18n::global().set_his_lang(config.ui_language());
-        let character = load_or_default_character(&config);
+        let character = load_character(&config).unwrap_or_else(|_| Character::blank_canvas());
         let mut initial = DesktopProjection::minimal(config.clone(), character);
         let chars_dir = config.data_dir.join("characters");
         initial.characters = scan_characters(&chars_dir, &project_root).unwrap_or_default();
@@ -1572,7 +1562,7 @@ impl WifeUiState {
         let dp = &mut self.devices;
         dp.selected_output_device = cfg.get_str("audio_output_device").to_string();
         dp.selected_input_device = cfg.get_str("audio_input_device").to_string();
-        dp.tts_output_volume_percent = cfg.get_u64("tts_output_volume_percent", 100).clamp(0, 150) as u8;
+        dp.tts_output_volume_percent = cfg.get_u64("tts_output_volume_percent", 100).clamp(0, 100) as u8;
         dp.bluetooth_always_listen = cfg.get_bool("bluetooth_always_listen", false);
         dp.auto_wake = cfg.get_bool("auto_wake", false);
         dp.hotkey_toggle_window=cfg.get_str("hotkey_toggle_window").trim().to_string();
@@ -2122,25 +2112,6 @@ pub fn humanize_unsaid_reason(reason: &str) -> String {
         }
         _ if r.chars().any(|c| !c.is_ascii()) => r.to_string(),
         _ => his.text(UiKey::InspectorLabelsUnsaidLater).into_string(),
-    }
-}
-
-fn load_or_default_character(config: &WifeConfig) -> Character {
-    if let Ok(ch) = load_character(config) {
-        return ch;
-    }
-    let dir = config.data_dir.join("characters").join("Wife");
-    Character {
-        id: "Wife".into(),
-        name: "Wife".into(),
-        address: his().text(UiKey::ProfileDefaultAddress).into_string(),
-        initial_address: his().text(UiKey::ProfileDefaultAddress).into_string(),
-        intimate_address: his().text(UiKey::ProfileDefaultAddress).into_string(),
-        profile: json!({}),
-        profile_path: dir.join("character_profile.json"),
-        state_dir: dir.join("state"),
-        voice_dir: dir.join("voice"),
-        primary_language: "ja".into(),
     }
 }
 

@@ -6,7 +6,7 @@
 use crate::mobile_panel::MobileAction;
 use crate::onboarding_modal::{FirstLaunchStep, VOICEPRINT_PROMPT_SPECS};
 use crate::spotlight::{SpotlightAction, CAPSULE_SHADOW_PAD, CTX_MENU_SHADOW_PAD};
-use crate::state::{ModalMode, WifeUiState, REQUIREMENT_PRESETS};
+use crate::state::{ModalMode, WifeUiState};
 use crate::theme::{
     load_avatar_data_url, resolve_character_avatar_path, resolve_theme_dark, ThemePreference,
 };
@@ -26,6 +26,7 @@ pub struct CommandSideEffects {
     pub drag_capsule: bool,
     pub drag_modal: bool,
     pub focus_capsule: bool,
+    pub restore_previous_focus: bool,
     pub resize_capsule: Option<(f32, f32)>,
     pub toggle_ctx_menu: bool,
     pub close_ctx_menu: bool,
@@ -177,6 +178,18 @@ pub enum UiCommand {
         bt_keep_alive: Option<bool>,
         voice_confirm: Option<bool>,
         backchannels: Option<bool>,
+        asr_language: Option<String>,
+    },
+    SetRhythmSettings {
+        away_minutes: Option<u32>,
+        nudge_level: Option<String>,
+        dnd_range: Option<Option<(u8, u8)>>,
+    },
+    RestoreVoiceVersion {
+        version_id: String,
+    },
+    TerminateVramProcess {
+        path: String,
     },
     PreviewVoice {
         emotion: String,
@@ -415,16 +428,6 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
         })
         .collect();
 
-    let presets: Vec<Value> = REQUIREMENT_PRESETS
-        .iter()
-        .map(|(lbl, txt)| {
-            json!({
-                "label": his_loc.text(*lbl).as_str(),
-                "text": his_loc.text(*txt).as_str(),
-            })
-        })
-        .collect();
-
     let requirements: Vec<Value> = st
         .requirements
         .iter()
@@ -501,6 +504,36 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
         })
         .collect();
 
+    let voice_versions = if !st.character.is_blank() {
+        crate::voice::list_voice_versions(&st.character.voice_dir, &st.character.id)
+            .ok()
+            .map(|idx| {
+                let active_id = idx.active_version_id.clone();
+                let versions: Vec<Value> = idx
+                    .versions
+                    .into_iter()
+                    .map(|v| {
+                        let is_active = v.version_id == active_id;
+                        json!({
+                            "version_id": v.version_id,
+                            "label": if v.label.trim().is_empty() { v.version_id.clone() } else { v.label },
+                            "created_at": v.created_at,
+                            "pinned": v.pinned,
+                            "notes": v.notes,
+                            "active": is_active,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "active_version_id": active_id,
+                    "versions": versions,
+                })
+            })
+            .unwrap_or_else(|| json!({ "active_version_id": "", "versions": [] }))
+    } else {
+        json!({ "active_version_id": "", "versions": [] })
+    };
+
     let input_devices: Vec<Value> = st
         .devices
         .input_devices
@@ -565,6 +598,20 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
     })
     .collect();
 
+    let vram_processes: Vec<Value> = crate::settings::build_high_vram_processes(
+        &st.devices.igpu_snapshot,
+        self_exe.as_deref(),
+    )
+    .into_iter()
+    .map(|p| {
+        json!({
+            "name": p.name,
+            "path": p.path,
+            "dgpu_mib": p.dgpu_mib,
+        })
+    })
+    .collect();
+
     let disabled_addons = st.config.get_string_list("disabled_addons");
     let addons: Vec<Value> = st
         .devices
@@ -596,7 +643,9 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
                 "inner_thought": t.inner_thought,
                 "interpretation": t.interpretation,
                 "reply": t.reply_summary,
+                "reply_summary": t.reply_summary,
                 "next_seed": t.next_seed,
+                "raw": t.raw,
             })
         })
         .collect();
@@ -673,7 +722,6 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
         "open_threads": threads,
         "moods": moods,
         "requirements": requirements,
-        "requirement_presets": presets,
         "policy_summary": {
             "headline": st.policy_summary.headline,
             "items": policy_items,
@@ -711,6 +759,7 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
             "bt_hfp_warning": st.devices.bluetooth_hfp_warning,
             "voice_confirm": st.policy.voice_confirm_before_send,
             "backchannels": st.policy.backchannels_enabled,
+            "asr_language": st.policy.asr_language,
             "voiceprint_count": st.voiceprint.sample_count,
             "voiceprint_recording": st.voiceprint.recording,
             "preview_text": st.voice_work.preview_text,
@@ -719,6 +768,7 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
             "voice_progress": st.voice_work.progress,
             "voice_draft_count": st.voice_work.candidates.len(),
             "moods": voice_moods,
+            "voice_versions": voice_versions,
         },
         "brain": {
             "active_brain": st.config.get_str("active_brain"),
@@ -726,12 +776,14 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
             "brains": brains,
             "igpu_assigned": igpu_assigned,
             "igpu_candidates": igpu_candidates,
+            "vram_processes": vram_processes,
         },
         "senses": {
             "sees_screen": st.policy.sees_screen,
             "screen_text_enabled": st.policy.screen_text_enabled,
             "microphone_enabled": st.policy.mic_enabled,
             "system_audio_enabled": st.policy.ambient_audio_enabled,
+            "system_audio_focus_only": st.policy.system_audio_focus_only,
             "voiceprint_check": st.policy.voiceprint_check,
             "camera": st.policy.camera_enabled,
             "heart_rate": st.policy.heart_rate_enabled,
@@ -739,9 +791,18 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
             "motion_activity": st.policy.motion_activity_enabled,
             "device_state": st.policy.device_state_enabled,
             "location_enabled": st.policy.location_enabled,
-            "window_title_redacted": st.policy.window_title_redacted,
-            "masked_words": st.policy.screen_private_names,
             "blocked_processes": st.policy.blocked_processes,
+        },
+        "rhythm": {
+            "away_minutes": st.policy.away_minutes,
+            "nudge_level": match st.policy.nudge_level {
+                wife_mind::policy::NudgeLevel::Quiet => "quiet",
+                wife_mind::policy::NudgeLevel::Normal => "normal",
+                wife_mind::policy::NudgeLevel::Frequent => "frequent",
+            },
+            "dnd_enabled": st.policy.dnd_range.is_some(),
+            "dnd_start": st.policy.dnd_range.map(|(s, _)| s).unwrap_or(23),
+            "dnd_end": st.policy.dnd_range.map(|(_, e)| e).unwrap_or(7),
         },
         "mobile": st.mobile.to_json(&st.config),
         "space": {
@@ -866,6 +927,7 @@ pub fn handle_ui_command(
                     fx.focus_capsule = true;
                 } else {
                     st.spotlight.close_typing();
+                    fx.restore_previous_focus = true;
                 }
                 fx.close_ctx_menu = true;
                 fx.click_through_changed = true;
@@ -912,6 +974,7 @@ pub fn handle_ui_command(
                 if let Some(action) = st.spotlight.submit_current_input() {
                     st.handle_spotlight_action(action);
                 }
+                fx.restore_previous_focus = true;
                 fx.click_through_changed = true;
                 fx.sync_capsule = true;
                 fx.sync_ctx_menu = true;
@@ -1269,6 +1332,7 @@ pub fn handle_ui_command(
                 bt_keep_alive,
                 voice_confirm,
                 backchannels,
+                asr_language,
             } => {
                 let mut device_dirty = false;
                 if let Some(v) = input_device {
@@ -1294,10 +1358,100 @@ pub fn handle_ui_command(
                 if let Some(v) = backchannels {
                     policy_patch.insert("backchannels_enabled".into(), json!(v));
                 }
+                if let Some(raw_lang) = asr_language {
+                    let norm = raw_lang.trim().to_ascii_lowercase();
+                    if matches!(norm.as_str(), "auto" | "zh" | "ja" | "en") {
+                        st.policy.asr_language = norm.clone();
+                        policy_patch.insert("asr_language".into(), json!(norm));
+                    }
+                }
                 if device_dirty {
                     let _ = st.save_device_settings(autostart);
                 }
                 st.emit_config_patch(policy_patch, true);
+                fx.sync_modal = true;
+            }
+            UiCommand::SetRhythmSettings {
+                away_minutes,
+                nudge_level,
+                dnd_range,
+            } => {
+                let mut patch = serde_json::Map::new();
+                if let Some(mins) = away_minutes {
+                    let clamped = mins.clamp(1, 240);
+                    st.policy.away_minutes = clamped;
+                    patch.insert("away_minutes".into(), json!(clamped));
+                }
+                if let Some(raw_level) = nudge_level {
+                    let norm = raw_level.trim().to_ascii_lowercase();
+                    let parsed = match norm.as_str() {
+                        "quiet" => Some(wife_mind::policy::NudgeLevel::Quiet),
+                        "normal" => Some(wife_mind::policy::NudgeLevel::Normal),
+                        "frequent" => Some(wife_mind::policy::NudgeLevel::Frequent),
+                        _ => None,
+                    };
+                    if let Some(level) = parsed {
+                        st.policy.nudge_level = level;
+                        patch.insert("nudge_level".into(), json!(norm));
+                    }
+                }
+                if let Some(dnd) = dnd_range {
+                    let normalized = dnd.filter(|(s, e)| *s < 24 && *e < 24);
+                    st.policy.dnd_range = normalized;
+                    match normalized {
+                        Some((s, e)) => {
+                            patch.insert("dnd_range".into(), json!([s, e]));
+                        }
+                        None => {
+                            patch.insert("dnd_range".into(), Value::Null);
+                        }
+                    }
+                }
+                st.emit_config_patch(patch, true);
+                fx.sync_modal = true;
+            }
+            UiCommand::RestoreVoiceVersion { version_id } => {
+                st.voice_work.stop();
+                match crate::voice::restore_voice_version(
+                    &st.character.voice_dir,
+                    &st.character.id,
+                    &version_id,
+                ) {
+                    Ok((entry, _active_dir)) => {
+                        st.refresh_voice_assets();
+                        st.request_projection_refresh();
+                        let label = if entry.label.trim().is_empty() {
+                            entry.version_id.as_str()
+                        } else {
+                            entry.label.as_str()
+                        };
+                        let msg = his().fmt_voice_ui_version_restored(label).into_string();
+                        st.status_message = msg.clone();
+                        fx.toast = Some(msg);
+                    }
+                    Err(e) => {
+                        let msg = his()
+                            .fmt_voice_ui_version_restore_fail(&e.to_string())
+                            .into_string();
+                        st.status_message = msg.clone();
+                        fx.toast = Some(msg);
+                    }
+                }
+                fx.sync_modal = true;
+            }
+            UiCommand::TerminateVramProcess { path } => {
+                match crate::settings::terminate_high_vram_process(&mut st, &path) {
+                    Ok(_) => {
+                        fx.toast = Some(st.status_message.clone());
+                    }
+                    Err(e) => {
+                        let msg = his()
+                            .fmt_settings_vram_end_fail(&e.to_string())
+                            .into_string();
+                        st.status_message = msg.clone();
+                        fx.toast = Some(msg);
+                    }
+                }
                 fx.sync_modal = true;
             }
             UiCommand::PreviewVoice { emotion } => {
@@ -1426,6 +1580,7 @@ pub fn handle_ui_command(
                     "screen_text_enabled" => Some("screen_text_enabled"),
                     "microphone_enabled" => Some("microphone_enabled"),
                     "system_audio_enabled" => Some("system_audio_enabled"),
+                    "system_audio_focus_only" => Some("system_audio_focus_only"),
                     "voiceprint_check" => Some("voiceprint_check"),
                     "camera" => Some("camera"),
                     "heart_rate" => Some("heart_rate"),
@@ -1433,7 +1588,6 @@ pub fn handle_ui_command(
                     "motion_activity" => Some("motion_activity"),
                     "device_state" => Some("device_state"),
                     "location_enabled" => Some("location_enabled"),
-                    "window_title_redacted" => Some("window_title_redacted"),
                     "her_life_enabled" => Some("her_life_enabled"),
                     "her_pc_enabled" => Some("her_pc"),
                     "her_sandbox_install_allowed" => Some("her_sandbox_install"),
@@ -1448,7 +1602,6 @@ pub fn handle_ui_command(
             }
             UiCommand::SetPrivacyList { kind, items } => {
                 let cfg_key = match kind.as_str() {
-                    "masked_words" => Some("screen_private_names"),
                     "blocked_processes" => Some("blocked_processes"),
                     _ => None,
                 };
@@ -1498,13 +1651,26 @@ pub fn handle_ui_command(
                     }
                     "save_mail" => {
                         let user = p["user"].as_str().unwrap_or("").trim().to_string();
-                        let inferred = crate::mobile_panel::infer_imap_from_email(&user);
-                        let host = inferred
-                            .map(|(h, _)| h.to_string())
-                            .unwrap_or_else(|| p["host"].as_str().unwrap_or("").trim().to_string());
-                        let port = inferred
-                            .map(|(_, pt)| pt)
-                            .or_else(|| p["port"].as_u64().map(|n| n as u16))
+                        let explicit_host = p["host"].as_str().unwrap_or("").trim().to_string();
+                        let explicit_port = p["port"]
+                            .as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
+                            .filter(|&n| n > 0);
+                        let inferred = if explicit_host.is_empty() {
+                            crate::mobile_panel::infer_imap_from_email(&user)
+                        } else {
+                            None
+                        };
+                        let host = if !explicit_host.is_empty() {
+                            explicit_host
+                        } else {
+                            inferred
+                                .as_ref()
+                                .map(|(h, _)| h.to_string())
+                                .unwrap_or_default()
+                        };
+                        let port = explicit_port
+                            .or_else(|| inferred.as_ref().map(|(_, pt)| *pt))
                             .unwrap_or(993);
                         st.mobile.user = user.clone();
                         st.mobile.host = host.clone();

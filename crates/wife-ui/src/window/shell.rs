@@ -5,17 +5,17 @@ use super::bus_bridge::{attach_bus_listeners_with_notifier, spawn_hotkey_manager
 use crate::commands::RuntimeCommand;
 use super::controller::{
     capsule_layout_to_json, parse_capsule_resize_meta, CapsuleHitState, CapsuleWindowController,
-    CtxMenuState, PendingDpiReapply,
+    CtxMenuState, PendingDpiReapply, PreviousForegroundTracker,
 };
 #[cfg(windows)]
 use super::controller::CTX_FOCUS_GRACE;
 use super::dxgi_igpu::{build_webview2_browser_args, detect_hardware_igpu_luid};
 use super::win32_host::{
     apply_capsule_click_through_mode, available_monitor_work_areas_at_scale,
-    available_monitor_work_areas_phys, center_modal_on_monitor, copy_text_to_clipboard,
-    focus_native_window, is_window_or_child_focused, monitor_logical_bounds_at_scale,
-    resolve_click_through_mode, resolve_monitor_logical_for_rect, set_native_window_bounds,
-    CapsuleClickThroughMode, ClickThroughInputs,
+    available_monitor_work_areas_phys, capture_external_foreground_hwnd, center_modal_on_monitor,
+    copy_text_to_clipboard, focus_native_window, is_window_or_child_focused,
+    monitor_logical_bounds_at_scale, resolve_click_through_mode, resolve_monitor_logical_for_rect,
+    restore_foreground_hwnd, set_native_window_bounds, CapsuleClickThroughMode, ClickThroughInputs,
 };
 use super::{assemble_capsule_html, assemble_ctx_menu_html, assemble_modal_html, UiEvent};
 use crate::hotkeys::HotkeyManager;
@@ -239,6 +239,7 @@ struct DesktopShell {
     cap_ctrl: CapsuleWindowController,
     ctx_state: CtxMenuState,
     pending_dpi: PendingDpiReapply,
+    prev_foreground: PreviousForegroundTracker,
     applied_hk_ver: u64,
     applied_dark: bool,
     applied_ct_mode: CapsuleClickThroughMode,
@@ -406,6 +407,7 @@ impl DesktopShell {
                             // Spurious WM_KILLFOCUS while transferring focus into capsule's child WebView2.
                         } else {
                             self.capsule_was_focused = false;
+                            self.prev_foreground.clear();
                             // Keep typing/recap intact while focus transfers to the dedicated context menu popup.
                             if !self.ctx_state.open {
                                 let closed_overlay = {
@@ -562,11 +564,17 @@ impl DesktopShell {
                 self.sync_tray();
                 if typing_open {
                     if let Some(ref cw) = self.capsule_window {
+                        let prev = capture_external_foreground_hwnd(cw);
+                        self.prev_foreground.capture(prev);
                         cw.set_visible(true);
                         focus_native_window(cw);
                     }
                     if let Some(ref cwv) = self.capsule_webview {
                         let _ = cwv.focus();
+                    }
+                } else if let Some(prev) = self.prev_foreground.take() {
+                    if let Some(ref cw) = self.capsule_window {
+                        let _ = restore_foreground_hwnd(prev, cw);
                     }
                 }
                 let dark = current_dark_mode(&self.state.lock());
@@ -801,11 +809,22 @@ impl DesktopShell {
                 }
                 if fx.focus_capsule {
                     if let Some(ref cw) = self.capsule_window {
+                        if self.state.lock().spotlight.typing_open {
+                            let prev = capture_external_foreground_hwnd(cw);
+                            self.prev_foreground.capture(prev);
+                        }
                         cw.set_visible(true);
                         focus_native_window(cw);
                     }
                     if let Some(ref cwv) = self.capsule_webview {
                         let _ = cwv.focus();
+                    }
+                }
+                if fx.restore_previous_focus {
+                    if let Some(prev) = self.prev_foreground.take() {
+                        if let Some(ref cw) = self.capsule_window {
+                            let _ = restore_foreground_hwnd(prev, cw);
+                        }
                     }
                 }
                 if fx.open_modal {
@@ -1311,6 +1330,7 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
         cap_ctrl,
         ctx_state: CtxMenuState::new(),
         pending_dpi: PendingDpiReapply::default(),
+        prev_foreground: PreviousForegroundTracker::default(),
         applied_hk_ver: initial_hk_ver,
         applied_dark: initial_dark,
         applied_ct_mode: initial_ct_mode,

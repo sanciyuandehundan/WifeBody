@@ -810,7 +810,15 @@ fn test_zero_native_select_elements_and_glass_dropdowns_mounted() {
             "{name} must contain zero native <select> elements"
         );
     }
-    let expected_ids = ["selMic", "selOut", "selBrain"];
+    let expected_ids = [
+        "selMic",
+        "selOut",
+        "selAsrLang",
+        "selBrain",
+        "selNudgeLevel",
+        "selDndStart",
+        "selDndEnd",
+    ];
     for id in expected_ids {
         assert!(
             MODAL_JS.contains("mountGlassSelect(") && MODAL_JS.contains(&format!("\"{id}\"")),
@@ -829,6 +837,8 @@ fn test_zero_native_select_elements_and_glass_dropdowns_mounted() {
     assert!(!MODAL_JS.contains("manifest_path:"));
     assert!(!MODAL_JS.contains("edHerLang"));
     assert!(!MODAL_JS.contains("wLang"));
+    assert!(!MODAL_JS.contains("requirement_presets"));
+    assert!(!MODAL_JS.contains("window_title_redacted"));
     assert!(THEME_CSS.contains(".wife-select-menu"));
     assert!(!THEME_CSS.contains(".field-select"));
 }
@@ -1451,4 +1461,51 @@ fn voice_final_and_pending_confirm_preserve_unsure_and_character_guard() {
         view.lock().spotlight.voice_partial,
         "hello via typed final"
     );
+}
+
+#[test]
+fn foreground_restore_guard_and_tracker_protect_self_and_invalid_hwnds() {
+    use super::controller::PreviousForegroundTracker;
+    use super::win32_host::{should_restore_foreground_hwnd, ForegroundRestoreGuard};
+
+    assert!(!should_restore_foreground_hwnd(ForegroundRestoreGuard {
+        prev_hwnd: 0,
+        self_hwnd: 100,
+        is_valid_window: true,
+        is_child_of_self: false,
+    }));
+    assert!(!should_restore_foreground_hwnd(ForegroundRestoreGuard {
+        prev_hwnd: 100,
+        self_hwnd: 100,
+        is_valid_window: true,
+        is_child_of_self: false,
+    }));
+    assert!(!should_restore_foreground_hwnd(ForegroundRestoreGuard {
+        prev_hwnd: 200,
+        self_hwnd: 100,
+        is_valid_window: false,
+        is_child_of_self: false,
+    }));
+    assert!(!should_restore_foreground_hwnd(ForegroundRestoreGuard {
+        prev_hwnd: 200,
+        self_hwnd: 100,
+        is_valid_window: true,
+        is_child_of_self: true,
+    }));
+    assert!(should_restore_foreground_hwnd(ForegroundRestoreGuard {
+        prev_hwnd: 200,
+        self_hwnd: 100,
+        is_valid_window: true,
+        is_child_of_self: false,
+    }));
+
+    let mut tracker = PreviousForegroundTracker::default();
+    tracker.capture(Some(0));
+    assert_eq!(tracker.take(), None);
+    tracker.capture(Some(999));
+    assert_eq!(tracker.take(), Some(999));
+    assert_eq!(tracker.take(), None);
+    tracker.capture(Some(777));
+    tracker.clear();
+    assert_eq!(tracker.take(), None);
 }

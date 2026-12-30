@@ -31,6 +31,73 @@ pub(super) fn focus_native_window(window: &Window) {
     window.set_focus();
 }
 
+/// Typed guard inputs deciding whether a previously captured foreground HWND may be restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ForegroundRestoreGuard {
+    pub(super) prev_hwnd: isize,
+    pub(super) self_hwnd: isize,
+    pub(super) is_valid_window: bool,
+    pub(super) is_child_of_self: bool,
+}
+
+/// Returns `true` only when `prev_hwnd` is a valid, non-null, external window distinct from `self_hwnd`.
+pub(super) const fn should_restore_foreground_hwnd(guard: ForegroundRestoreGuard) -> bool {
+    guard.prev_hwnd != 0
+        && guard.prev_hwnd != guard.self_hwnd
+        && guard.is_valid_window
+        && !guard.is_child_of_self
+}
+
+/// Captures the current OS foreground HWND before focusing `self_window`, returning `None`
+/// if foreground focus is already on `self_window` or one of its child HWNDs.
+#[cfg(windows)]
+pub(super) fn capture_external_foreground_hwnd(self_window: &Window) -> Option<isize> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsChild, IsWindow};
+
+    let self_hwnd = self_window.hwnd() as HWND;
+    let fg = unsafe { GetForegroundWindow() };
+    let guard = ForegroundRestoreGuard {
+        prev_hwnd: fg as isize,
+        self_hwnd: self_hwnd as isize,
+        is_valid_window: !fg.is_null() && unsafe { IsWindow(fg) } != 0,
+        is_child_of_self: !self_hwnd.is_null() && !fg.is_null() && unsafe { IsChild(self_hwnd, fg) } != 0,
+    };
+    should_restore_foreground_hwnd(guard).then_some(fg as isize)
+}
+
+#[cfg(not(windows))]
+pub(super) fn capture_external_foreground_hwnd(_self_window: &Window) -> Option<isize> {
+    None
+}
+
+/// Restores OS foreground focus to `prev_hwnd` if it is still a valid external window.
+#[cfg(windows)]
+pub(super) fn restore_foreground_hwnd(prev_hwnd: isize, self_window: &Window) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsChild, IsWindow, SetForegroundWindow};
+
+    let self_hwnd = self_window.hwnd() as HWND;
+    let target = prev_hwnd as HWND;
+    let guard = ForegroundRestoreGuard {
+        prev_hwnd,
+        self_hwnd: self_hwnd as isize,
+        is_valid_window: !target.is_null() && unsafe { IsWindow(target) } != 0,
+        is_child_of_self: !self_hwnd.is_null()
+            && !target.is_null()
+            && unsafe { IsChild(self_hwnd, target) } != 0,
+    };
+    if !should_restore_foreground_hwnd(guard) {
+        return false;
+    }
+    unsafe { SetForegroundWindow(target) != 0 }
+}
+
+#[cfg(not(windows))]
+pub(super) fn restore_foreground_hwnd(_prev_hwnd: isize, _self_window: &Window) -> bool {
+    false
+}
+
 /// Snapshot of OS foreground/focus ownership relative to a top-level host window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WindowFocusSnapshot {

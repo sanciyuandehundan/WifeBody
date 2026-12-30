@@ -20,6 +20,26 @@ pub const EXCLUDED_SYSTEM_EXES: &[&str] = &[
     "lockapp.exe",
 ];
 
+/// Additional core Windows system/service executables that MUST NEVER be terminated by user action.
+pub const PROTECTED_TERMINATE_EXES: &[&str] = &[
+    "smss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "svchost.exe",
+    "sihost.exe",
+    "fontdrvhost.exe",
+    "taskhostw.exe",
+    "ctfmon.exe",
+    "conhost.exe",
+    "runtimebroker.exe",
+    "audiodg.exe",
+    "system",
+    "registry",
+    "memory compression",
+];
+
 /// One row of per-process dedicated VRAM usage (bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcMem {
@@ -106,6 +126,150 @@ pub fn is_excluded_igpu_candidate(path: &str, self_exe: Option<&Path>) -> bool {
     EXCLUDED_SYSTEM_EXES
         .iter()
         .any(|excluded| name.eq_ignore_ascii_case(excluded))
+}
+
+/// Returns `true` when `path` is Wife's own executable, non-`.exe`, or a Windows system-protected
+/// process that must never be terminated from the UI resource manager.
+pub fn is_protected_terminate_target(path: &str, self_exe: Option<&Path>) -> bool {
+    if is_excluded_igpu_candidate(path, self_exe) {
+        return true;
+    }
+    let norm = normalize_exe_path(path);
+    let name = exe_file_name(&norm);
+    if PROTECTED_TERMINATE_EXES
+        .iter()
+        .any(|protected| name.eq_ignore_ascii_case(protected))
+    {
+        return true;
+    }
+    norm.contains(r"\windows\system32\") || norm.contains(r"\windows\syswow64\")
+}
+
+/// Pure guard validating whether a specific `(pid, path)` is safe to terminate on explicit user request.
+pub fn validate_terminable_pid(
+    pid: u32,
+    path: &str,
+    own_pids: &[u32],
+    self_exe: Option<&Path>,
+) -> anyhow::Result<()> {
+    if pid <= 4 {
+        anyhow::bail!("refusing to terminate protected system PID {pid}");
+    }
+    if own_pids.contains(&pid) {
+        anyhow::bail!("refusing to terminate Wife's own process tree PID {pid}");
+    }
+    if is_protected_terminate_target(path, self_exe) {
+        anyhow::bail!("refusing to terminate protected or own executable: {path}");
+    }
+    Ok(())
+}
+
+/// Detects the largest discrete GPU's dedicated VRAM in MiB via native DXGI + CUDA APIs.
+#[cfg(windows)]
+pub fn detect_dgpu_vram_mib() -> Option<u64> {
+    let cuda_luids = all_cuda_adapter_luids();
+    let adapters = imp::enumerate_dxgi_adapters();
+    let dgpu_luids = select_dgpu_luids(&adapters, &cuda_luids);
+    let max_bytes = adapters
+        .iter()
+        .filter(|a| dgpu_luids.iter().any(|l| l.eq_ignore_ascii_case(&a.luid)))
+        .map(|a| a.dedicated_video_memory)
+        .max()
+        .or_else(|| {
+            adapters
+                .iter()
+                .filter(|a| !a.is_software && a.vendor_id != 0x1414)
+                .map(|a| a.dedicated_video_memory)
+                .max()
+        })?;
+    (max_bytes > 0).then_some(max_bytes >> 20)
+}
+
+#[cfg(not(windows))]
+pub fn detect_dgpu_vram_mib() -> Option<u64> {
+    None
+}
+
+/// Detects host total physical RAM in MiB via Win32 `GlobalMemoryStatusEx`.
+#[cfg(windows)]
+pub fn detect_system_ram_mib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
+        Some(status.ullTotalPhys >> 20)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_system_ram_mib() -> Option<u64> {
+    None
+}
+
+/// Explicitly terminates all running processes matching `target_path` on user request,
+/// strictly refusing Wife's own PID tree and all Windows system-protected executables.
+#[cfg(windows)]
+pub fn terminate_external_vram_process(
+    target_path: &str,
+    self_exe: Option<&Path>,
+) -> anyhow::Result<usize> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    if is_protected_terminate_target(target_path, self_exe) {
+        anyhow::bail!("refusing to terminate protected or own executable: {target_path}");
+    }
+    let want_norm = normalize_exe_path(target_path);
+    let table = imp::process_table().unwrap_or_default();
+    let own_pids = descendants(std::process::id(), &table);
+    let running = imp::running_process_paths();
+
+    let mut matched_pids: Vec<u32> = running
+        .into_iter()
+        .filter_map(|(pid, img_path)| {
+            if normalize_exe_path(&img_path) == want_norm {
+                Some((pid, img_path))
+            } else {
+                None
+            }
+        })
+        .filter_map(|(pid, img_path)| {
+            validate_terminable_pid(pid, &img_path, &own_pids, self_exe)
+                .ok()
+                .map(|()| pid)
+        })
+        .collect();
+    matched_pids.sort_unstable();
+    matched_pids.dedup();
+
+    let mut terminated = 0usize;
+    for pid in matched_pids {
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let ok = TerminateProcess(handle, 1) != 0;
+            CloseHandle(handle);
+            if ok {
+                terminated += 1;
+            }
+        }
+    }
+    Ok(terminated)
+}
+
+#[cfg(not(windows))]
+pub fn terminate_external_vram_process(
+    target_path: &str,
+    self_exe: Option<&Path>,
+) -> anyhow::Result<usize> {
+    if is_protected_terminate_target(target_path, self_exe) {
+        anyhow::bail!("refusing to terminate protected or own executable: {target_path}");
+    }
+    Ok(0)
 }
 
 /// Selects discrete-GPU adapter LUIDs from DXGI adapter info and optional CUDA device LUIDs.
@@ -791,5 +955,40 @@ mod tests {
         for pair in snap.dgpu_processes.windows(2) {
             assert!(pair[0].dgpu_bytes >= pair[1].dgpu_bytes);
         }
+    }
+
+    #[test]
+    fn terminate_guard_blocks_own_pid_tree_self_exe_and_protected_system_processes() {
+        let self_exe = Path::new(r"D:\Wife\Wife.exe");
+        let own_pids = [1000u32, 1001, 1002];
+
+        // Rejects system PIDs <= 4
+        assert!(validate_terminable_pid(0, r"C:\Apps\app.exe", &own_pids, Some(self_exe)).is_err());
+        assert!(validate_terminable_pid(4, r"C:\Apps\app.exe", &own_pids, Some(self_exe)).is_err());
+
+        // Rejects own PID tree and own exe path
+        assert!(validate_terminable_pid(1000, r"C:\Apps\app.exe", &own_pids, Some(self_exe)).is_err());
+        assert!(validate_terminable_pid(1002, r"C:\Apps\app.exe", &own_pids, Some(self_exe)).is_err());
+        assert!(validate_terminable_pid(5555, r"d:\wife\wife.exe", &own_pids, Some(self_exe)).is_err());
+
+        // Rejects core Windows processes and System32 binaries
+        for sys in ["dwm.exe", "explorer.exe", "lsass.exe", "svchost.exe", "csrss.exe"] {
+            assert!(is_protected_terminate_target(&format!(r"C:\Windows\System32\{sys}"), Some(self_exe)));
+            assert!(is_protected_terminate_target(&format!(r"C:\Apps\{sys}"), Some(self_exe)));
+        }
+        assert!(is_protected_terminate_target(r"C:\Windows\System32\notepad.exe", Some(self_exe)));
+
+        // Allows explicit user-chosen external app
+        assert!(!is_protected_terminate_target(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            Some(self_exe)
+        ));
+        assert!(validate_terminable_pid(
+            4242,
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            &own_pids,
+            Some(self_exe)
+        )
+        .is_ok());
     }
 }

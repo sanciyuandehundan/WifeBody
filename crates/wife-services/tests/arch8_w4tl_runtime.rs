@@ -125,6 +125,12 @@ fn seed_test_character(home: &AppHome, id: &str, name: &str) -> PathBuf {
     });
     let path = dir.join("character_profile.json");
     std::fs::write(&path, serde_json::to_string_pretty(&profile).unwrap()).unwrap();
+    let mut cfg = WifeConfig::load(home.root(), None).unwrap();
+    cfg.values.insert(
+        "active_character_profile".into(),
+        json!(format!("data/characters/{id}/character_profile.json")),
+    );
+    cfg.save().unwrap();
     path
 }
 

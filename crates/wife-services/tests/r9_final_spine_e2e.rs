@@ -325,6 +325,10 @@ fn r9_bootstrap_mic_policy_photo_provenance_and_shared_speech_models() {
     };
     write_test_char("Wife", "Wife");
     let mut cfg = WifeConfig::load(&root, None).unwrap();
+    cfg.values.insert(
+        "active_character_profile".into(),
+        json!("data/characters/Wife/character_profile.json"),
+    );
     cfg.values.insert("mobile_enabled".into(), json!(false));
     cfg.save().unwrap();
 

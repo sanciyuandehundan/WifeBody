@@ -21,6 +21,29 @@ use tao::window::Window;
 pub(super) const CTX_BLUR_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(200);
 pub(super) const CTX_FOCUS_GRACE: Duration = Duration::from_millis(120);
 
+/// Tracks the external foreground window active right before the typing input box was summoned,
+/// so pressing Enter returns OS focus seamlessly to the user's previous app.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PreviousForegroundTracker {
+    prev_hwnd: Option<isize>,
+}
+
+impl PreviousForegroundTracker {
+    pub(super) fn capture(&mut self, hwnd: Option<isize>) {
+        if let Some(h) = hwnd.filter(|&v| v != 0) {
+            self.prev_hwnd = Some(h);
+        }
+    }
+
+    pub(super) fn take(&mut self) -> Option<isize> {
+        self.prev_hwnd.take()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.prev_hwnd = None;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CapsuleResizeMeta {
     pub(super) expanded: Option<bool>,
