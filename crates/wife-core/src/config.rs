@@ -153,9 +153,7 @@ pub fn detect_os_ui_language() -> wife_i18n::Lang {
 }
 
 /// API secret keys that MUST live only in `.env`, never in `wife_config.json`.
-pub const SECRET_CONFIG_KEYS: &[&str] = &[
-    "local_cognition_api_key",
-];
+pub const SECRET_CONFIG_KEYS: &[&str] = &[];
 
 /// Class B (hardware / OS / external path) configuration keys persisted in `wife_config.json`.
 /// Note: Windows auto-start itself is stored directly in `HKCU\...\Run` via `crate::autostart`.
@@ -732,7 +730,7 @@ mod tests {
         assert_eq!(cfg.logs_dir, dir.join("logs"));
         assert!(cfg.logs_dir.is_dir());
         assert!(dir.join("config").is_dir());
-        cfg.values.insert("xai_api_key".into(), json!("secret-should-not-persist"));
+        cfg.values.insert("custom_token_api_key".into(), json!("secret-should-not-persist"));
         cfg.values.insert("custom_api_key".into(), json!("secret-2"));
         cfg.values.insert("tts_output_volume_percent".into(), json!(80));
         cfg.save().unwrap();
@@ -762,7 +760,7 @@ mod tests {
         std::fs::write(
             &cfg_path,
             serde_json::to_string_pretty(&json!({
-                "xai_api_key": "sk-must-be-stripped",
+                "custom_token_api_key": "sk-must-be-stripped",
                 "auto_wake": true,
                 "spotlight_pinned": true,
                 "bilibili_room_id": "22637261"
@@ -789,7 +787,7 @@ mod tests {
         assert_eq!(obj.get("hotkey_toggle_window"), Some(&json!("rctrl")));
         assert_eq!(obj.get("tts_output_volume_percent"), Some(&json!(75)));
         // Secrets and untouched non-B defaults must not be persisted.
-        assert!(!obj.contains_key("xai_api_key"));
+        assert!(!obj.contains_key("custom_token_api_key"));
         assert!(!obj.contains_key("away_minutes"));
 
         let _ = std::fs::remove_dir_all(&dir);

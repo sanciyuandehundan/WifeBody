@@ -654,17 +654,69 @@ pub fn kept_in(db: &Database, thought: &str) {
 mod plan_tests {
     use super::*;
 
+    fn test_calculate_descriptor() -> ToolDescriptor {
+        ToolDescriptor {
+            name: "calculate".into(),
+            description: ToolDescription::Localized(PromptKey::ToolCalculate),
+            parameters: json!({
+                "type": "object",
+                "required": ["expression"],
+                "properties": {
+                    "expression": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": crate::core_types::protocol::RUNAWAY_MAX_CHARS,
+                        "x-wire-format": "arithmetic"
+                    }
+                },
+                "additionalProperties": false
+            }),
+            mode: ToolMode::SyncQuery,
+            mutates: false,
+        }
+    }
+
+    fn test_acting_descriptors() -> Vec<ToolDescriptor> {
+        vec![
+            test_calculate_descriptor(),
+            ToolDescriptor {
+                name: "pc_volume".into(),
+                description: ToolDescription::Localized(PromptKey::ToolHisPc),
+                parameters: json!({
+                    "type": "object",
+                    "required": ["volume_action"],
+                    "properties": {
+                        "volume_action": { "type": "string", "enum": ["up", "down", "mute"] },
+                        "steps": { "type": "integer", "minimum": 1, "maximum": 10 }
+                    },
+                    "additionalProperties": false
+                }),
+                mode: ToolMode::AsyncErrand,
+                mutates: true,
+            },
+            ToolDescriptor {
+                name: "pc_media".into(),
+                description: ToolDescription::Localized(PromptKey::ToolHisPc),
+                parameters: json!({
+                    "type": "object",
+                    "required": ["media_action"],
+                    "properties": {
+                        "media_action": {
+                            "type": "string",
+                            "enum": ["play_pause", "play", "pause", "next", "previous", "stop"]
+                        }
+                    },
+                    "additionalProperties": false
+                }),
+                mode: ToolMode::AsyncErrand,
+                mutates: true,
+            },
+        ]
+    }
+
     #[test]
     fn each_step_has_one_declared_tool_or_no_action() {
-        let descriptors: Vec<ToolDescriptor> = crate::domain::sandbox::tools_for(
-            crate::domain::sandbox::SandboxToolCapabilities {
-                his_pc: true,
-                ..Default::default()
-            },
-        )
-        .iter()
-        .filter_map(ToolDescriptor::from_declared_json)
-        .collect();
+        let descriptors = test_acting_descriptors();
         for bad in [
             json!({"calls": []}),
             json!({"tool": "calculate", "args": {"expression": "1+2"}}),
@@ -673,9 +725,9 @@ mod plan_tests {
             json!({"action": "calculate", "args": {"expression": 1}}),
             json!({"action": "calculate"}),
             json!({"action": null, "args": {}}),
-            json!({"action": "pc_volume", "args": {"action": "down", "steps": 500}}),
-            json!({"action": "pc_media", "args": {"action": "next", "extra": false}}),
-            json!({"action": "pc_media", "args": {"action": "anything"}}),
+            json!({"action": "pc_volume", "args": {"volume_action": "down", "steps": 500}}),
+            json!({"action": "pc_media", "args": {"media_action": "next", "extra": false}}),
+            json!({"action": "pc_media", "args": {"media_action": "anything"}}),
         ] {
             assert!(parse_plan_typed(&bad.to_string(), &descriptors).is_none(), "{bad}");
         }
@@ -696,13 +748,7 @@ mod plan_tests {
         let ctx = LocaleContext::new(Lang::Zh);
         let ja_view = ctx.her();
         let zh_view = ctx.for_lang(Lang::Zh);
-        let calc_desc = vec![ToolDescriptor {
-            name: "calculate".into(),
-            description: ToolDescription::Localized(PromptKey::ToolCalculate),
-            parameters: crate::sandbox::calculate_tool()["parameters"].clone(),
-            mode: ToolMode::SyncQuery,
-            mutates: false,
-        }];
+        let calc_desc = vec![test_calculate_descriptor()];
         let tools = tool_specs_from_descriptors(&ja_view, &calc_desc);
         let catalog = format_tool_catalog_typed(&ja_view, &tools);
         let sys = system_prompt(&ja_view, &catalog);
@@ -726,7 +772,7 @@ mod plan_tests {
     #[test]
     fn calculator_few_shots_are_spoken_phrases_with_valid_expressions() {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-25T10:00:00+08:00").unwrap();
-        let schema = schema(&[crate::sandbox::calculate_tool()]);
+        let schema = schema_for_descriptors(&[test_calculate_descriptor()]);
         for lang in [Lang::Zh, Lang::Ja, Lang::En] {
             for second in [false, true] {
                 let msgs = calculator_messages_for_lang(lang, "trigger", second);
@@ -769,7 +815,7 @@ mod plan_tests {
 
     #[test]
     fn schema_lists_declared_tools_before_the_null_branch() {
-        let s = schema(&[crate::sandbox::calculate_tool()]);
+        let s = schema_for_descriptors(&[test_calculate_descriptor()]);
         let variants = s["anyOf"].as_array().unwrap();
         assert_eq!(variants.len(), 2);
         assert_eq!(variants[0]["properties"]["action"]["const"], "calculate");

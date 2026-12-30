@@ -662,9 +662,20 @@ impl HerSandbox {
                 let got: Value = serde_json::from_str(&raw)?;
                 if !got.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                     let msg = got
-                        .get("result")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned).unwrap_or_else(|| wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcSandboxExecFailed).into_string());
+                        .get("error_code")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            got.get("result")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            wife_i18n::his()
+                                .error(wife_i18n::ErrKey::ErrorSvcSandboxExecFailed)
+                                .into_string()
+                        });
                     bail!("{msg}");
                 }
                 return Ok(got.get("result").cloned().unwrap_or(Value::Null));

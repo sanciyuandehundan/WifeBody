@@ -272,6 +272,13 @@ impl InboundSenseSink for SpyAddonInboundSink {
     fn on_user_message(&self, _addon_id: &str, _body: &Value) -> std::result::Result<Value, (u16, String)> {
         Ok(json!({ "ok": true }))
     }
+    fn on_addon_turn(
+        &self,
+        _addon_id: &str,
+        _body: &Value,
+    ) -> std::result::Result<Value, (u16, String)> {
+        Err((503, "capability_unavailable: addon_turn".into()))
+    }
     fn on_mobile_photo(&self, _addon_id: &str, _bytes: Vec<u8>, _body: &Value) -> std::result::Result<Value, (u16, String)> {
         Ok(json!({ "ok": true }))
     }

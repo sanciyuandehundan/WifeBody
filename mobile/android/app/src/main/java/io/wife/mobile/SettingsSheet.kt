@@ -514,11 +514,13 @@ private fun ShortcutsSubBody(
 
 @Composable
 private fun VitalsSubBody(screen: Screen, palette: WifePalette) {
+    val hostAllows = { gate: String -> !screen.connected || screen.hostAllows(gate) }
     M3CardGroup(palette) {
         M3SwitchRow(
             label = stringResource(R.string.settings_vitals_sleep),
             checked = screen.sleepSenseEnabled,
             palette = palette,
+            enabled = hostAllows("health_sleep"),
             onCheckedChange = { Wife.setSensorPreference("sleep", it) },
         )
         M3Divider(palette)
@@ -526,6 +528,7 @@ private fun VitalsSubBody(screen: Screen, palette: WifePalette) {
             label = stringResource(R.string.settings_vitals_heart_rate),
             checked = screen.heartRateSenseEnabled,
             palette = palette,
+            enabled = hostAllows("heart_rate"),
             onCheckedChange = { Wife.setSensorPreference("heart_rate", it) },
         )
         M3Divider(palette)
@@ -533,6 +536,7 @@ private fun VitalsSubBody(screen: Screen, palette: WifePalette) {
             label = stringResource(R.string.settings_vitals_steps),
             checked = screen.stepsSenseEnabled,
             palette = palette,
+            enabled = hostAllows("motion_activity"),
             onCheckedChange = { Wife.setSensorPreference("steps", it) },
         )
         M3Divider(palette)
@@ -540,6 +544,7 @@ private fun VitalsSubBody(screen: Screen, palette: WifePalette) {
             label = stringResource(R.string.settings_vitals_battery_screen),
             checked = screen.batteryScreenSenseEnabled,
             palette = palette,
+            enabled = hostAllows("device_state"),
             onCheckedChange = { Wife.setSensorPreference("battery_screen", it) },
         )
         M3Divider(palette)
@@ -547,6 +552,7 @@ private fun VitalsSubBody(screen: Screen, palette: WifePalette) {
             label = stringResource(R.string.settings_vitals_location),
             checked = screen.locationSenseEnabled,
             palette = palette,
+            enabled = hostAllows("location"),
             onCheckedChange = { Wife.setSensorPreference("location", it) },
         )
     }
@@ -742,6 +748,7 @@ private fun M3SwitchRow(
     label: String,
     checked: Boolean,
     palette: WifePalette,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
@@ -751,16 +758,27 @@ private fun M3SwitchRow(
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text = label, color = palette.textPrimary, fontSize = 16.sp, modifier = Modifier.weight(1f))
+        Text(
+            text = label,
+            color = if (enabled) palette.textPrimary else palette.textTertiary,
+            fontSize = 16.sp,
+            modifier = Modifier.weight(1f),
+        )
         Switch(
-            checked = checked,
+            checked = checked && enabled,
             onCheckedChange = onCheckedChange,
+            enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = palette.onAccent,
                 checkedTrackColor = palette.accent,
                 uncheckedThumbColor = palette.textSecondary,
                 uncheckedTrackColor = palette.surfaceHigh,
                 uncheckedBorderColor = palette.outline,
+                disabledCheckedThumbColor = palette.textTertiary,
+                disabledCheckedTrackColor = palette.surfaceHigh,
+                disabledUncheckedThumbColor = palette.textTertiary,
+                disabledUncheckedTrackColor = palette.surfaceHigh,
+                disabledUncheckedBorderColor = palette.divider,
             ),
         )
     }

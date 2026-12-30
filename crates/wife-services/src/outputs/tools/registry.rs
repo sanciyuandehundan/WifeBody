@@ -106,6 +106,12 @@ fn empty_params() -> Value {
     })
 }
 
+/// Shared canonical key enum list for `her_box_key` (1:1 with `her_sandbox_agent.ps1`).
+pub const SANDBOX_KEY_ENUM: &[&str] = &[
+    "up", "down", "left", "right", "space", "enter", "esc", "tab", "pageup", "pagedown",
+    "w", "a", "s", "d", "z", "x",
+];
+
 /// Builds the complete canonical table of built-in tools.
 pub fn builtin_tools() -> Vec<RegisteredTool> {
     vec![
@@ -116,7 +122,14 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             parameters: json!({
                 "type": "object",
                 "required": ["expression"],
-                "properties": { "expression": { "type": "string", "minLength": 1 } },
+                "properties": {
+                    "expression": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": wife_mind::protocol::RUNAWAY_MAX_CHARS,
+                        "x-wire-format": "arithmetic"
+                    }
+                },
                 "additionalProperties": false
             }),
             policy_gate: gate_always,
@@ -431,7 +444,8 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
             parameters: json!({
                 "type": "object",
-                "properties": { "app": { "type": "string" } },
+                "required": ["what"],
+                "properties": { "what": { "type": "string", "minLength": 1 } },
                 "additionalProperties": false
             }),
             policy_gate: gate_her_sandbox,
@@ -445,7 +459,8 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
             parameters: json!({
                 "type": "object",
-                "properties": { "package": { "type": "string" } },
+                "required": ["url"],
+                "properties": { "url": { "type": "string", "minLength": 1 } },
                 "additionalProperties": false
             }),
             policy_gate: gate_her_sandbox_install,
@@ -460,7 +475,10 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             parameters: json!({
                 "type": "object",
                 "required": ["key"],
-                "properties": { "key": { "type": "string", "minLength": 1 } },
+                "properties": {
+                    "key": { "type": "string", "enum": SANDBOX_KEY_ENUM },
+                    "times": { "type": "integer", "minimum": 1, "maximum": 10 }
+                },
                 "additionalProperties": false
             }),
             policy_gate: gate_her_sandbox,
@@ -697,6 +715,14 @@ pub struct ToolRegistry {
 impl ToolRegistry {
     pub fn new(dispatcher: Arc<ToolDispatcher>, policy: Arc<PolicyAuthority>) -> Self {
         Self::from_backend(ToolBackend::Dispatcher(dispatcher), policy)
+    }
+
+    /// Look up one built-in tool's canonical `ToolDescriptor` by exact name.
+    pub fn builtin_descriptor(name: &str) -> Option<ToolDescriptor> {
+        builtin_tools()
+            .into_iter()
+            .find(|t| t.name == name)
+            .map(|t| t.descriptor())
     }
 
     /// Construct a `ToolRegistry` backed by any pluggable `ToolExecutorBackend` (e.g. sandboxed

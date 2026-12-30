@@ -159,6 +159,10 @@ function Invoke-SandboxAction($req) {
         "open" {
             $install = May-Install
             $what = [string]$req.what
+            if ([string]::IsNullOrWhiteSpace($what)) {
+                return @{ ok = $false; error_code = "invalid_arg" }
+            }
+            $what = $what.Trim()
             $lower = $what.ToLowerInvariant()
             if ($lower.StartsWith("http://") -or $lower.StartsWith("https://")) {
                 $uri = [Uri]$what

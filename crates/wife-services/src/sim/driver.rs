@@ -40,7 +40,6 @@ use wife_mind::protocol::{
     self, BodyLimits, Control, DecoderEvent, SpeechContract, SpeechContractOptions,
 };
 use wife_mind::reflection;
-use wife_mind::sandbox;
 use wife_mind::sanitize::approx_token_count;
 use wife_mind::slots::{
     AmbientSoundKind, AudioKind, ExpressionKind, FrameChangeKind, HrLevel,
@@ -53,6 +52,7 @@ use crate::mind_loop::continuous_mind::{ContinuousMind, SubtitleRequestInput};
 use crate::models::catalog;
 use crate::models::native::{self, NativeKernel};
 use crate::models::rgb_frame::RgbFrame;
+use crate::outputs::tools::registry::ToolRegistry;
 use crate::senses::cerebellum::{
     CerebellumRuntime, DeterministicStepInput, MindPhase, VocalBurstEvalInput,
 };
@@ -1712,25 +1712,25 @@ impl SenseSimDriver {
                 )
             }
             "act" => {
-                let declared: Vec<Value> = payload
+                let descriptors: Vec<ToolDescriptor> = payload
                     .get("tools")
                     .and_then(Value::as_array)
                     .map(|tools| {
                         tools
                             .iter()
-                            .map(|t| {
+                            .filter_map(|t| {
                                 t.get("name")
                                     .and_then(Value::as_str)
-                                    .and_then(|n| sandbox::host_tool_for_locale(&her, n))
-                                    .unwrap_or_else(|| t.clone())
+                                    .and_then(ToolRegistry::builtin_descriptor)
+                                    .or_else(|| ToolDescriptor::from_declared_json(t))
                             })
                             .collect()
                     })
-                    .unwrap_or_else(|| vec![sandbox::calculate_tool_for_locale(&her)]);
-                let descriptors: Vec<ToolDescriptor> = declared
-                    .iter()
-                    .filter_map(ToolDescriptor::from_declared_json)
-                    .collect();
+                    .unwrap_or_else(|| {
+                        ToolRegistry::builtin_descriptor("calculate")
+                            .into_iter()
+                            .collect()
+                    });
                 let tools = acting::tool_specs_from_descriptors(&her, &descriptors);
                 let catalog = acting::format_tool_catalog_typed(&her, &tools);
                 let sys = acting::who_she_is_for_profile(
@@ -1804,7 +1804,10 @@ impl SenseSimDriver {
                     .get("second")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let calc_tools = vec![sandbox::calculate_tool_for_locale(&her)];
+                let calc_descriptors: Vec<ToolDescriptor> =
+                    ToolRegistry::builtin_descriptor("calculate")
+                        .into_iter()
+                        .collect();
                 make_aux_req(
                     "calculator",
                     acting::calculator_messages_with_locale(
@@ -1813,7 +1816,7 @@ impl SenseSimDriver {
                         trigger,
                         second,
                     ),
-                    acting::schema(&calc_tools),
+                    acting::schema_for_descriptors(&calc_descriptors),
                 )
             }
             "profile" | "profile_single_pass" => {

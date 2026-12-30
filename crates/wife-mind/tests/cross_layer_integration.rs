@@ -249,12 +249,30 @@ fn fsm_accepts_args(schema: &serde_json::Value, expression: &str) -> bool {
 
 #[test]
 fn calculate_schema_uses_typed_arithmetic_alphabet() {
-    let tool = wife_mind::sandbox::calculate_tool();
+    let calc_descriptor = acting::ToolDescriptor {
+        name: "calculate".into(),
+        description: acting::ToolDescription::Localized(wife_i18n::PromptKey::ToolCalculate),
+        parameters: json!({
+            "type": "object",
+            "required": ["expression"],
+            "properties": {
+                "expression": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": wife_mind::protocol::RUNAWAY_MAX_CHARS,
+                    "x-wire-format": "arithmetic"
+                }
+            },
+            "additionalProperties": false
+        }),
+        mode: acting::ToolMode::SyncQuery,
+        mutates: false,
+    };
     assert_eq!(
-        tool["parameters"]["properties"]["expression"]["x-wire-format"],
+        calc_descriptor.parameters["properties"]["expression"]["x-wire-format"],
         "arithmetic"
     );
-    let schema = acting::schema(&[tool]);
+    let schema = acting::schema_for_descriptors(&[calc_descriptor.clone()]);
     let time = DateTime::parse_from_rfc3339("2026-12-20T23:30:00+08:00").unwrap();
     for ok in [
         "1+2",
@@ -285,7 +303,7 @@ fn calculate_schema_uses_typed_arithmetic_alphabet() {
     for bad in bad_fsm {
         assert!(!fsm_accepts_args(&schema, bad), "{bad}");
     }
-    let params = &wife_mind::sandbox::calculate_tool()["parameters"];
+    let params = &calc_descriptor.parameters;
     assert!(wife_infer::grammar::validate_against_schema(
         &json!({"expression": "27*2.54"}),
         params

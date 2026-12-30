@@ -304,6 +304,7 @@ final class Wife: ObservableObject {
     @Published var hostSessionEpoch: UInt64 = 0
     @Published var hostPolicyVersion: UInt64 = 0
     @Published var hostHerLang: String = ""
+    private var hasHostStateWatermark: Bool = false
     lazy var link: WifeLink.Link = {
         let link = WifeLink.Link(keep: keep)
         link.onHere = { [weak self] _ in DispatchQueue.main.async { self?.refresh() } }
@@ -740,10 +741,11 @@ final class Wife: ObservableObject {
             if !inCall {
                 flushAllBufferedText()
             }
-            if !hostGates.isEmpty || hostSessionEpoch != 0 || hostPolicyVersion != 0 {
+            if !hostGates.isEmpty || hostSessionEpoch != 0 || hostPolicyVersion != 0 || hasHostStateWatermark {
                 hostGates.removeAll()
                 hostSessionEpoch = 0
                 hostPolicyVersion = 0
+                hasHostStateWatermark = false
             }
             updateSensors()
         }
@@ -876,6 +878,21 @@ final class Wife: ObservableObject {
         case "relay-record", "relay-status":
             computerAudio.wireless(message)
         case "state":
+            let incomingEpoch = (message["session_epoch"] as? NSNumber)?.uint64Value
+            let incomingPolVer = (message["policy_version"] as? NSNumber)?.uint64Value
+            let nextEpoch = incomingEpoch ?? hostSessionEpoch
+            let nextPolVer = incomingPolVer ?? hostPolicyVersion
+            if hasHostStateWatermark && (
+                nextEpoch < hostSessionEpoch
+                    || (nextEpoch == hostSessionEpoch && nextPolVer < hostPolicyVersion)
+            ) {
+                return
+            }
+            if incomingEpoch != nil || incomingPolVer != nil {
+                hasHostStateWatermark = true
+                hostSessionEpoch = nextEpoch
+                hostPolicyVersion = nextPolVer
+            }
             let wasAway = away
             let wasAwake = awake
             if let rawUiLang = message["ui_lang"] as? String {
@@ -890,12 +907,6 @@ final class Wife: ObservableObject {
             pcBtPanProtected = message["bt_pan_protected"] as? Bool
             if let rawHerLang = message["her_lang"] as? String, !rawHerLang.isEmpty {
                 hostHerLang = rawHerLang
-            }
-            if let epoch = (message["session_epoch"] as? NSNumber)?.uint64Value {
-                hostSessionEpoch = epoch
-            }
-            if let pver = (message["policy_version"] as? NSNumber)?.uint64Value {
-                hostPolicyVersion = pver
             }
             if let sleepSched = message["sleep_schedule"] as? [String: Any] {
                 SleepSchedule.shared.updateFromHost(sleepSched)

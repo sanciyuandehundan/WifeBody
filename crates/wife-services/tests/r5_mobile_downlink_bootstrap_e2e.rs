@@ -143,6 +143,14 @@ impl InboundSenseSink for RecordingInbound {
         }))
     }
 
+    fn on_addon_turn(
+        &self,
+        _addon_id: &str,
+        _body: &Value,
+    ) -> Result<Value, (u16, String)> {
+        Err((503, "capability_unavailable: addon_turn".into()))
+    }
+
     fn on_mobile_photo(
         &self,
         _addon_id: &str,

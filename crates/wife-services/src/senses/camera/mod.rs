@@ -363,13 +363,12 @@ impl CameraCore {
             );
         }
         if let Some(ref o) = obs {
-            let mut cam_policy = PreferencePolicy::default();
-            cam_policy.camera_enabled = true;
-            if let Some(cue) =
-                self.gate
-                    .lock()
-                    .observe(&cam_policy, o.cue.clone(), Instant::now())
-            {
+            let cam_policy = self.policy.snapshot();
+            if let Some(cue) = self.gate.lock().observe(
+                &cam_policy.preferences,
+                o.cue.clone(),
+                Instant::now(),
+            ) {
                 let kind = match cue.kind {
                     MicroExpressionKind::SilentSmile => ExpressionKind::SilentSmile,
                     MicroExpressionKind::Frown => ExpressionKind::Frown,

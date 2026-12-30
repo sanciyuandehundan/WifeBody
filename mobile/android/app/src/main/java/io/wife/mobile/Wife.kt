@@ -139,6 +139,7 @@ object Wife {
     private var character = ""
     private var rawHerName = ""
     private var replyOrder = ReplyOrder()
+    private var hasHostStateWatermark = false
     private lateinit var app: Context
     @Volatile private lateinit var localizedApp: Context
     val screen = MutableStateFlow(Screen())
@@ -474,12 +475,18 @@ object Wife {
         )
     }
 
+    @Synchronized
+    private fun resetHostStateWatermark() {
+        hasHostStateWatermark = false
+    }
+
     fun unpair() {
         if (screen.value.call) stopCall(tell = true)
         stopBedtime()
         session?.hangUp()
         session = null
         link.session = null
+        resetHostStateWatermark()
         keep.update { saved ->
             for (k in saved.keys().asSequence().toList()) saved.remove(k)
         }
@@ -533,8 +540,17 @@ object Wife {
                 continue
             }
             wait = 2000
+            resetHostStateWatermark()
             session = made
-            screen.update { it.copy(connecting = false, connected = true, note = "") }
+            screen.update {
+                it.copy(
+                    connecting = false,
+                    connected = true,
+                    hostSessionEpoch = 0L,
+                    hostPolicyVersion = 0L,
+                    note = "",
+                )
+            }
             made.message(hello(front))
             syncSensors()
             while (!made.closed) {
@@ -543,6 +559,7 @@ object Wife {
             }
             session = null
             link.session = null
+            resetHostStateWatermark()
             if (screen.value.call) stopCall(tell = false)
             stopBedtime()
             screen.update {
@@ -597,6 +614,29 @@ object Wife {
     private fun heard(message: JSONObject) {
         when (message.optString("type")) {
             "state" -> {
+                val hasEpoch = message.has("session_epoch")
+                val hasPolVer = message.has("policy_version")
+                val cur = screen.value
+                val sessionEpoch = if (hasEpoch) {
+                    message.optLong("session_epoch", cur.hostSessionEpoch)
+                } else {
+                    cur.hostSessionEpoch
+                }
+                val policyVersion = if (hasPolVer) {
+                    message.optLong("policy_version", cur.hostPolicyVersion)
+                } else {
+                    cur.hostPolicyVersion
+                }
+                if (hasHostStateWatermark && (
+                        sessionEpoch < cur.hostSessionEpoch ||
+                            (sessionEpoch == cur.hostSessionEpoch && policyVersion < cur.hostPolicyVersion)
+                        )
+                ) {
+                    return
+                }
+                if (hasEpoch || hasPolVer) {
+                    hasHostStateWatermark = true
+                }
                 val syncedLang = HostLocale.normalizeHostUiLang(message.optString("ui_lang"))
                 if (syncedLang.isNotEmpty()) {
                     applyHostUiLang(syncedLang)
@@ -610,9 +650,7 @@ object Wife {
                         parsedGates[k] = gatesObj.optBoolean(k, false)
                     }
                 }
-                val sessionEpoch = message.optLong("session_epoch", screen.value.hostSessionEpoch)
-                val policyVersion = message.optLong("policy_version", screen.value.hostPolicyVersion)
-                val herLang = message.optString("her_lang", screen.value.hostHerLang)
+                val herLang = message.optString("her_lang", cur.hostHerLang)
                 rememberRole(message)
                 val isAwake = message.optBoolean("awake")
                 if (screen.value.awake != true || !isAwake) replyOrder = ReplyOrder()

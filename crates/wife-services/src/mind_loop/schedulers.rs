@@ -741,6 +741,88 @@ impl Drop for WakeWorker {
     }
 }
 
+/// Persisted `wife.db` kv timestamp of the most recent autonomous `her_life` errand trigger.
+pub const HER_LIFE_LAST_ERRAND_KV: &str = "her_life_last_errand_at";
+/// Minimum idle silence window (seconds) before triggering an organic `her_life` errand at PC.
+pub const HER_LIFE_IDLE_MIN_SECS: f64 = 180.0;
+/// Minimum idle silence window (seconds) when user is explicitly away/busy or inactive.
+pub const HER_LIFE_AWAY_MIN_SECS: f64 = 60.0;
+/// Persisted cooldown (seconds) between autonomous `her_life` errand ticks.
+pub const HER_LIFE_COOLDOWN_SECS: f64 = 900.0;
+
+/// Evaluates organic idle/away/busy `her_life` autonomy and runs
+/// `ContinuousMind::run_autonomous_errand_tick` when all live policy, privacy,
+/// sleep-companion, quiet-gap, and persisted DB cooldown gates pass.
+///
+/// Returns `Some(prompt_desc)` when triggered, or `None` when suppressed.
+pub fn try_trigger_organic_her_life_errand(
+    mind_w: &ContinuousMind,
+    now: f64,
+) -> Option<String> {
+    if mind_w.is_busy() {
+        return None;
+    }
+    let (owner, active) = mind_w.active_snapshot();
+    if !owner.is_current() {
+        return None;
+    }
+    let eff = mind_w.policy_authority().snapshot();
+    let policy = &eff.preferences;
+    if !policy.her_life_enabled {
+        return None;
+    }
+    let local_hour = mind_w.local_hour_at(now);
+    if policy.is_dnd_at(local_hour) {
+        return None;
+    }
+    let world = mind_w.world();
+    if world.third_person_present(now) {
+        return None;
+    }
+    if world
+        .get_sense_value(wife_mind::slots::SenseSlotId::SleepCompanion, now)
+        .is_some()
+    {
+        return None;
+    }
+    let user_state = world.active_user_state();
+    let is_away_or_busy =
+        matches!(user_state.as_str(), "away" | "busy") || !world.is_user_active(now);
+    let quiet_secs = now - mind_w.last_turn_at();
+    let idle_ready = if is_away_or_busy {
+        quiet_secs >= HER_LIFE_AWAY_MIN_SECS
+    } else {
+        quiet_secs >= HER_LIFE_IDLE_MIN_SECS
+    };
+    if !idle_ready {
+        return None;
+    }
+    let last_errand_at = active
+        .db
+        .get_kv(HER_LIFE_LAST_ERRAND_KV)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(f64::NEG_INFINITY);
+    if (now - last_errand_at) < HER_LIFE_COOLDOWN_SECS {
+        return None;
+    }
+    if owner.commit().is_err() {
+        return None;
+    }
+    active.db.set_kv(HER_LIFE_LAST_ERRAND_KV, &json!(now));
+    let reason_tag = match user_state.as_str() {
+        "away" => life::OWN_TIME_AWAY,
+        "busy" => life::OWN_TIME_BUSY,
+        _ => life::OWN_TIME,
+    };
+    let prompt_desc = format!(
+        "[{reason_tag}] user_state={} quiet_secs={}",
+        life::his_state(&user_state),
+        quiet_secs.max(0.0) as u64
+    );
+    mind_w.run_autonomous_errand_tick(&prompt_desc, now);
+    Some(prompt_desc)
+}
+
 /// Real bounded proactive/thinking scheduler responding to `wake(kind, reason, urgent)`,
 /// bedtime checks, and periodic inner life.
 pub struct ThinkingScheduler {
@@ -786,11 +868,9 @@ impl ThinkingScheduler {
                             .try_dispatch(&mind_w, candidate, local_hour, now);
                     }
                 } else {
-                    // Check due threads / pinned care / own-life offers organically when idle.
-                    // ALL candidates flow strictly through `ProactiveArbiter` (enforcing DND even on DueThread!).
+                    // Check due threads / pinned care / organic her_life errands when idle.
+                    // ALL proactive speaks flow strictly through `ProactiveArbiter` (enforcing DND even on DueThread!).
                     let (owner, active) = mind_w.active_snapshot();
-                    let eff = mind_w.policy_authority().snapshot();
-                    let policy = &eff.preferences;
                     let local_hour = mind_w.local_hour_at(now);
                     if !mind_w.is_busy()
                         && mind_w
@@ -837,35 +917,9 @@ impl ThinkingScheduler {
                                     local_hour,
                                     now,
                                 );
-                            } else if let Some(offer) = life::PersonalActivity::pending(
-                                &active.db,
-                                now,
-                                policy.her_life_enabled,
-                            ) {
-                                if offer.available(now) {
-                                    if let Ok(_commit) = owner.commit() {
-                                        offer.considered(&active.db, now);
-                                    }
-                                    let desc = offer.describe();
-                                    // Autonomous `her_life` idle ticks can invoke `AsyncErrand` tools
-                                    // (her_pc / bilibili / her_sandbox / her_world / addons) and share
-                                    // notable results cleanly via ProactiveArbiter.
-                                    if mind_w.run_autonomous_errand_tick(&desc, now).is_none() {
-                                        let mut candidate = WakeCandidate::new(
-                                            WakeSource::ThinkingScheduler,
-                                            desc,
-                                            0.65,
-                                        );
-                                        candidate.reason = "her_life".into();
-                                        candidate.expected_owner = Some(Arc::clone(&owner));
-                                        let _ = mind_w.proactive_arbiter().try_dispatch(
-                                            &mind_w,
-                                            candidate,
-                                            local_hour,
-                                            now,
-                                        );
-                                    }
-                                }
+                            } else if try_trigger_organic_her_life_errand(&mind_w, now).is_some() {
+                                // Autonomous `her_life` idle/away/busy errand tick executed
+                                // (and forwarded any `share == true` result via ProactiveArbiter).
                             } else {
                                 let selection = mind_w.evaluate_proactive_attention(now);
                                 if selection.proactive_wake.should_wake {

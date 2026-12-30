@@ -266,6 +266,13 @@ impl InboundSenseSink for RecordingAddonSink {
     fn on_user_message(&self, _addon_id: &str, _body: &Value) -> Result<Value, (u16, String)> {
         Ok(json!({ "accepted": true }))
     }
+    fn on_addon_turn(
+        &self,
+        _addon_id: &str,
+        _body: &Value,
+    ) -> Result<Value, (u16, String)> {
+        Err((503, "capability_unavailable: addon_turn".into()))
+    }
     fn on_mobile_photo(
         &self,
         _addon_id: &str,
