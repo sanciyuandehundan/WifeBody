@@ -1322,7 +1322,7 @@ fn start_mobile_standby(
     wife_cfg: &WifeConfig,
     rt_handle: &tokio::runtime::Handle,
 ) -> Option<MobileService> {
-    if !wife_cfg.get_bool("mobile_enabled", false) {
+    if ! {
         return None;
     }
     MobileService::start_direct(

@@ -82,7 +82,6 @@ impl WifeBrainKernel {
                 .as_ref()
                 .is_some_and(Qwen4GpuRunner::has_cvec_v2);
             self.reset_cvec_v2_epoch_and_clear_pending(has_v2);
-            self.qsa_pin_override.store(0, Ordering::Release);
             *self.anchors.lock() = Anchors::default();
             *self.prompt_cache.lock() = PromptCache::default();
             *self.aux_prompt_cache.lock() = AuxPromptCache::default();
@@ -128,7 +127,6 @@ impl WifeBrainKernel {
             .as_ref()
             .is_some_and(Qwen4GpuRunner::has_cvec_v2);
         self.reset_cvec_v2_epoch_and_clear_pending(has_v2);
-        self.qsa_pin_override.store(0, Ordering::Release);
         *self.anchors.lock() = Anchors::default();
         *self.prompt_cache.lock() = PromptCache::default();
         *self.aux_prompt_cache.lock() = AuxPromptCache::default();

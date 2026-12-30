@@ -1,4 +1,4 @@
-//! AddonSDKWife v1 WebSocket gateway, AddonAuth, AddonActions, ListenLease,
+//! AddonSDKWife WebSocket gateway, AddonAuth, AddonActions, ListenLease,
 //! WifeLink remote linkage (spatial separation, audio relay, sleep ambience),
 //! and `wife-addon.json` manifest discovery / subprocess lifecycle management.
 
@@ -266,7 +266,7 @@ pub fn encode_addon_response(request_id: &str, ok: bool, body: Value) -> String 
     json!({"type": "response", "id": request_id, "ok": ok, "body": body}).to_string()
 }
 
-/// Wire v1 binary frame: 8-byte big-endian `u64` stream_id followed by raw bytes.
+/// Wire binary frame: 8-byte big-endian `u64` stream_id followed by raw bytes.
 pub fn encode_binary_frame(stream_id: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(&stream_id.to_be_bytes());

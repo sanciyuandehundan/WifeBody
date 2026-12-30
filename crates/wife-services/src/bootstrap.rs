@@ -2550,7 +2550,6 @@ impl WifeRuntime {
 
         // Direct in-process MobileService + DirectMobileHostSink (ZERO localhost WS hop!).
         let mobile_direct_sink = Arc::new(DirectMobileHostSink::new());
-        let mobile_enabled = wife_cfg.get_bool("mobile_enabled", false);
         let mobile_link_port = if is_test_injected_brain { Some(0) } else { None };
         let mobile_data_dir = home.data_dir().join("mobile");
         let mobile_service = if mobile_enabled {
@@ -2972,7 +2971,7 @@ impl WifeRuntime {
             }
         }
 
-        self.sync_mobile_enabled(wife_cfg.get_bool("mobile_enabled", false));
+        self.sync_mobile_enabled();
         session
             .her_sandbox
             .set_memory_mb(configured_sandbox_memory_mb(&wife_cfg));

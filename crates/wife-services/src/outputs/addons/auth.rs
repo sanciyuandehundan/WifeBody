@@ -316,7 +316,7 @@ impl AddonAuth {
     /// Authenticates an HTTP WebSocket upgrade request using `Authorization: Bearer <token>`
     /// or `?token=<token>` (accepting loopback token, provisioned per-addon tokens, and paired phones).
     /// Returns `Ok(Some(addon_id))` when authenticated at upgrade, `Ok(None)` when no HTTP credentials
-    /// were supplied (deferring to v1 `hello`), or `Err(())` when supplied credentials are invalid.
+    /// were supplied (deferring to `hello`), or `Err(())` when supplied credentials are invalid.
     pub fn authenticate_http_request(
         &self,
         auth_header: Option<&str>,
@@ -327,7 +327,7 @@ impl AddonAuth {
 
     /// Validates an HTTP upgrade `Authorization: Bearer <token>` header or `?token=` query param.
     /// Returns `Ok(Some(addon_id))` if authenticated via HTTP, `Ok(None)` if no HTTP credential
-    /// was supplied (so WS should proceed to v1 `hello` handshake), or `Err(())` if invalid.
+    /// was supplied (so WS should proceed to `hello` handshake), or `Err(())` if invalid.
     pub fn check_http_credentials(
         &self,
         auth_header: Option<&str>,

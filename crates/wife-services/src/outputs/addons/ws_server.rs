@@ -1014,8 +1014,6 @@ impl AddonApiServer {
         let mut initial_hello_payload: Option<Value> = None;
 
         let initial_addon_id = if let Some(id) = pre_id {
-            let ready = self.ready_frame_payload();
-            ws_tx.send(Message::Text(ready.to_string())).await?;
             id
         } else {
             let first =
@@ -1085,21 +1083,10 @@ impl AddonApiServer {
                         .await;
                     return Ok(());
                 }
-                let ready = self.ready_frame_payload();
-                ws_tx.send(Message::Text(ready.to_string())).await?;
-                if let Some(req_id) = parsed.get("id").and_then(Value::as_str) {
-                    if !req_id.is_empty() {
-                        ws_tx
-                            .send(Message::Text(encode_addon_response(req_id, true, ready)))
-                            .await?;
-                    }
-                }
                 initial_hello_payload = Some(body.clone());
                 aid.to_string()
             } else if !self.auth.is_auth_required() {
                 first_pending = Some(txt);
-                let ready = self.ready_frame_payload();
-                ws_tx.send(Message::Text(ready.to_string())).await?;
                 "local-client".to_string()
             } else {
                 let _ = ws_tx
