@@ -753,14 +753,33 @@ pub fn runtime_manifest(home: &AppHome, slot: &str) -> Result<Option<PathBuf>> {
         let value: serde_json::Value =
             serde_json::from_str(bytes.trim_start_matches(wife_core::text::BOM))?;
         let complete = value["model_files"].as_array().is_some_and(|list| {
-            list.len() == paths.len()
-                && list.iter().zip(&paths).all(|(found, expected)| {
-                    found["path"]
+            let resolved_existing: Vec<PathBuf> = list
+                .iter()
+                .filter_map(|found| found["path"].as_str())
+                .filter_map(|s| std::fs::canonicalize(manifest_dir.join(s)).ok())
+                .collect();
+            let all_entries_valid = list.iter().all(|found| {
+                let Some(rel) = found["path"].as_str() else {
+                    return false;
+                };
+                if std::fs::canonicalize(manifest_dir.join(rel)).is_ok() {
+                    return true;
+                }
+                // Optional companion projector (`mmproj`) may be absent when `embedding_projector` is not installed.
+                slot == "embedding"
+                    && Path::new(rel).file_name().is_some_and(|name| {
+                        name.to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains("mmproj")
+                    })
+            });
+            all_entries_valid
+                && resolved_existing.len() == paths.len()
+                && paths.iter().all(|expected| {
+                    expected["path"]
                         .as_str()
-                        .and_then(|s| std::fs::canonicalize(manifest_dir.join(s)).ok())
-                        .is_some_and(|abs| {
-                            Some(abs.as_path()) == expected["path"].as_str().map(Path::new)
-                        })
+                        .map(Path::new)
+                        .is_some_and(|exp| resolved_existing.iter().any(|got| got.as_path() == exp))
                 })
         });
         let lora = value["lora_file"]
@@ -1641,6 +1660,60 @@ mod tests {
             .expect("embedding runtime_manifest should resolve");
         assert_eq!(resolved_emb, emb_manifest);
         assert!(!resolved_emb.to_string_lossy().contains("model-metadata"));
+
+        // Verify embedding WITHOUT optional embedding_projector STILL returns in-folder manifest directly
+        let ws_no_proj = wife_core::TestWorkspace::new("folder_manifest_emb_no_proj");
+        let home_no_proj = AppHome::from_root(ws_no_proj.path());
+        let emb_entry = catalog_entry("embedding").expect("embedding slot exists");
+        let emb_only_dir = home_no_proj.models_dir().join(&emb_entry.rel_dir);
+        std::fs::create_dir_all(&emb_only_dir).unwrap();
+        for f in &emb_entry.files {
+            let p = emb_only_dir.join(&f.rel_path);
+            let file = std::fs::File::create(&p).unwrap();
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn DeviceIoControl(
+                        handle: *mut core::ffi::c_void,
+                        io_control_code: u32,
+                        in_buf: *const core::ffi::c_void,
+                        in_size: u32,
+                        out_buf: *mut core::ffi::c_void,
+                        out_size: u32,
+                        bytes_returned: *mut u32,
+                        overlapped: *mut core::ffi::c_void,
+                    ) -> i32;
+                }
+                let mut returned = 0u32;
+                unsafe {
+                    let _ = DeviceIoControl(
+                        file.as_raw_handle(),
+                        FSCTL_SET_SPARSE,
+                        core::ptr::null(),
+                        0,
+                        core::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        core::ptr::null_mut(),
+                    );
+                }
+            }
+            file.set_len(f.expected_bytes.max(4)).unwrap();
+        }
+        let emb_only_manifest = emb_only_dir.join("manifest.json");
+        std::fs::copy(
+            repo_root.join("models/embedding/embeddinggemma-2-gguf/manifest.json"),
+            &emb_only_manifest,
+        )
+        .unwrap();
+        let resolved_no_proj = runtime_manifest(&home_no_proj, "embedding")
+            .unwrap()
+            .expect("embedding without projector should still resolve");
+        assert_eq!(resolved_no_proj, emb_only_manifest);
+        assert!(!resolved_no_proj.to_string_lossy().contains("model-metadata"));
     }
 
     fn stub_w4m_bytes() -> Vec<u8> {

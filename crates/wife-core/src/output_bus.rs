@@ -398,14 +398,13 @@ impl OutputBus {
         }
     }
 
-    /// Unregisters a sink and records its explicit `Unavailable(reason)` status.
+    /// Unregisters a sink and records its explicit `Unavailable(reason)` status atomically
+    /// under `sinks.write()` -> `recorded_health.write()` lock ordering.
     pub fn unregister_sink(&self, id: OutputId, reason: impl Into<String>) -> bool {
-        let removed = {
-            let mut sinks = self.inner.sinks.write();
-            let before = sinks.len();
-            sinks.retain(|entry| entry.id != id);
-            sinks.len() < before
-        };
+        let mut sinks = self.inner.sinks.write();
+        let before = sinks.len();
+        sinks.retain(|entry| entry.id != id);
+        let removed = sinks.len() < before;
         self.inner
             .recorded_health
             .write()
@@ -653,7 +652,9 @@ impl OutputBus {
     pub fn stop(&self) {
         *self.inner.tx.lock() = None;
         if let Some(handle) = self.inner.worker.lock().take() {
-            let _ = handle.join();
+            if let Err(err) = handle.join() {
+                tracing::error!(?err, "output_bus worker thread panicked during stop join");
+            }
         }
     }
 }

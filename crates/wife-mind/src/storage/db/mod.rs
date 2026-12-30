@@ -21,7 +21,7 @@ pub use memory_repo::{
     MemoryAssociationRow, MemoryBackfillRow, MemoryEditSnapshot, MemoryEditUpdate,
     MemoryHabituatedUpdate, MemoryInsertRow, MemoryLinkCandidateRow, MemoryLinkWrite,
     MemoryMergeUpdate, MemoryReviseTx, MemorySupersedeSnapshot, ProfileMemoryCursor, RecallDbRow,
-    ReconsolidationDbStats, ReconsolidationDbUpdate,
+    ReconsolidationDbStats, ReconsolidationDbUpdate, SurpriseRetentionUpdate,
 };
 pub use profile_repo::{
     ActivePreferenceSummary, NarrativeWindowQuery, NewUserUnderstanding, ProfileOp,
@@ -37,7 +37,7 @@ use parking_lot::{Mutex, ReentrantMutex};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use crate::core_types::clock::now_secs;
@@ -328,6 +328,7 @@ pub struct Database {
     requirement_changed: Mutex<Option<ChangedCallback>>,
     pub(crate) memory_write: Mutex<()>,
     pub(super) hot_index_gen: AtomicU64,
+    tx_savepoint_seq: AtomicU64,
     pub desktop: parking_lot::RwLock<DesktopPolicy>,
 }
 
@@ -443,6 +444,7 @@ impl Database {
             requirement_changed: Mutex::new(None),
             memory_write: Mutex::new(()),
             hot_index_gen: AtomicU64::new(1),
+            tx_savepoint_seq: AtomicU64::new(1),
         })
     }
 
@@ -486,6 +488,7 @@ impl Database {
             requirement_changed: Mutex::new(None),
             memory_write: Mutex::new(()),
             hot_index_gen: AtomicU64::new(1),
+            tx_savepoint_seq: AtomicU64::new(1),
         })
     }
 
@@ -499,14 +502,56 @@ impl Database {
         f(&guard)
     }
 
+    /// Executes `f` inside an atomic SQLite transaction without exposing `rusqlite` types.
+    /// Re-entrant and nesting-safe: top-level calls open `BEGIN IMMEDIATE`; nested calls use
+    /// unique `SAVEPOINT`s so inner errors roll back cleanly without poisoning outer transactions.
     pub fn in_transaction<F, R>(&self, f: F) -> anyhow::Result<R>
     where
-        F: FnOnce(&rusqlite::Transaction<'_>) -> anyhow::Result<R>,
+        F: FnOnce(&Database) -> anyhow::Result<R>,
     {
+        struct TxGuard<'a> {
+            conn: parking_lot::ReentrantMutexGuard<'a, Connection>,
+            savepoint: Option<String>,
+            committed: bool,
+        }
+
+        impl Drop for TxGuard<'_> {
+            fn drop(&mut self) {
+                if self.committed {
+                    return;
+                }
+                if let Some(ref sp) = self.savepoint {
+                    let _ = self
+                        .conn
+                        .execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"));
+                } else {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                }
+            }
+        }
+
         let conn = self.conn.lock();
-        let tx = conn.unchecked_transaction()?;
-        let out = f(&tx)?;
-        tx.commit()?;
+        let savepoint = if conn.is_autocommit() {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            None
+        } else {
+            let seq = self.tx_savepoint_seq.fetch_add(1, Ordering::Relaxed);
+            let sp = format!("wife_sp_{seq}");
+            conn.execute_batch(&format!("SAVEPOINT {sp};"))?;
+            Some(sp)
+        };
+        let mut guard = TxGuard {
+            conn,
+            savepoint,
+            committed: false,
+        };
+        let out = f(self)?;
+        if let Some(ref sp) = guard.savepoint {
+            guard.conn.execute_batch(&format!("RELEASE SAVEPOINT {sp};"))?;
+        } else {
+            guard.conn.execute_batch("COMMIT;")?;
+        }
+        guard.committed = true;
         Ok(out)
     }
 
@@ -738,5 +783,38 @@ mod tests {
         assert!(db.delete_kv("life:test"));
         assert!(!db.delete_kv("life:test"));
         assert!(db.get_kv("life:test").is_none());
+    }
+
+    #[test]
+    fn in_transaction_commits_rolls_back_and_supports_nested_savepoints() {
+        let db = Database::open(":memory:").unwrap();
+
+        // Rollback on top-level Err
+        let err_res: anyhow::Result<()> = db.in_transaction(|tx_db| {
+            tx_db.set_kv("tx_outer_fail", &json!(1));
+            anyhow::bail!("abort outer");
+        });
+        assert!(err_res.is_err());
+        assert!(db.get_kv("tx_outer_fail").is_none());
+
+        // Nested savepoint rollback preserves outer writes without deadlock
+        db.in_transaction(|outer_db| {
+            outer_db.set_kv("tx_outer_ok", &json!("kept"));
+            let inner: anyhow::Result<()> = outer_db.in_transaction(|inner_db| {
+                inner_db.set_kv("tx_inner_fail", &json!("reverted"));
+                anyhow::bail!("abort inner");
+            });
+            assert!(inner.is_err());
+            assert!(outer_db.get_kv("tx_inner_fail").is_none());
+            outer_db.in_transaction(|inner_ok| {
+                inner_ok.set_kv("tx_inner_ok", &json!("committed"));
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.get_kv("tx_outer_ok"), Some(json!("kept")));
+        assert!(db.get_kv("tx_inner_fail").is_none());
+        assert_eq!(db.get_kv("tx_inner_ok"), Some(json!("committed")));
     }
 }

@@ -115,6 +115,17 @@ pub struct ProfileMemoryCursor {
     pub now: f64,
 }
 
+/// Typed parameters for Titans/MIRAS surprise-momentum & retention-factor update on a memory row.
+#[derive(Debug, Clone, Copy)]
+pub struct SurpriseRetentionUpdate {
+    pub memory_id: i64,
+    pub surprise_score: f64,
+    pub salience_boost: f64,
+    pub retention_factor: f64,
+    pub high_surprise_threshold: f64,
+    pub inflection_emotion_floor: f64,
+}
+
 /// Typed parameters for inserting a new row into `memories`.
 #[derive(Debug, Clone)]
 pub struct MemoryInsertRow<'a> {
@@ -858,21 +869,34 @@ impl Database {
         ok
     }
 
-    pub fn update_memory_surprise_retention(
-        &self,
-        memory_id: i64,
-        surprise: f64,
-        retention: f64,
-        salience_boost: f64,
-    ) -> bool {
+    /// Applies Titans/MIRAS surprise-momentum & retention-factor update matching `store_ops.rs:1001-1019`:
+    /// - Protects already-elevated (`retention_factor > 1.0`), high-surprise, or high-emotion rows
+    ///   from ever shrinking when a lower `retention_factor` arrives.
+    /// - Allows routine low-surprise rows to shrink toward habituated retention (`< 1.0`).
+    pub fn update_memory_surprise_retention(&self, upd: &SurpriseRetentionUpdate) -> bool {
         let ok = self
             .conn
             .lock()
             .execute(
-                "UPDATE memories SET surprise_score=max(surprise_score, ?1), \
-                 retention_factor=max(retention_factor, ?2), \
-                 salience_boost=max(salience_boost, ?3) WHERE id=?4",
-                params![surprise, retention, salience_boost, memory_id],
+                "UPDATE memories \
+                 SET surprise_score = MAX(surprise_score, ?1), \
+                     salience_boost = MAX(salience_boost, ?2), \
+                     retention_factor = CASE \
+                         WHEN retention_factor > 1.0 OR surprise_score >= ?5 OR emotion_peak >= ?6 \
+                             THEN MAX(retention_factor, ?3) \
+                         WHEN ?3 > 1.0 \
+                             THEN MAX(retention_factor, ?3) \
+                         ELSE MIN(retention_factor, ?3) \
+                     END \
+                 WHERE id = ?4",
+                params![
+                    upd.surprise_score,
+                    upd.salience_boost,
+                    upd.retention_factor,
+                    upd.memory_id,
+                    upd.high_surprise_threshold,
+                    upd.inflection_emotion_floor,
+                ],
             )
             .is_ok_and(|n| n > 0);
         if ok {
@@ -2222,5 +2246,94 @@ mod tests {
 
         let deleted = db.delete_memory_and_check_media(revised);
         assert_eq!(deleted, Some((String::new(), false)));
+    }
+
+    #[test]
+    fn surprise_retention_shrinks_routine_rows_and_never_shrinks_protected_rows() {
+        let db = Database::open(":memory:").unwrap();
+        let now = 1_770_000_000.0;
+        let make_row = |content: &str, peak: f64| {
+            db.insert_memory(&MemoryInsertRow {
+                kind: "user_statement",
+                content,
+                created_at: now,
+                updated_at: now,
+                source_event_id: None,
+                source_event_ids_json: "[]",
+                embedding: None,
+                source_channel: "voice",
+                scene_context: "",
+                media_type: "",
+                media_path: "",
+                media_meta_json: "{}",
+                media_embedding: None,
+                emotion_peak: peak,
+                emotion_name: "",
+                felt_note: "",
+                valid_from: now,
+                entities_json: "[]",
+                trigger_cues: "",
+            })
+            .unwrap()
+        };
+        let retention_of = |id: i64| -> f64 {
+            db.select_eligible_recall_rows(&EligibleRecallQuery {
+                felt_kind: "felt",
+                include_felt: false,
+                felt_cutoff_at: now,
+                when: now + 1.0,
+            })
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .retention_factor
+        };
+
+        // (a) Low-surprise routine row drops retention_factor from 1.0 to 0.75
+        let routine_id = make_row("had water", 0.10);
+        assert!((retention_of(routine_id) - 1.0).abs() < 1e-6);
+        assert!(db.update_memory_surprise_retention(&SurpriseRetentionUpdate {
+            memory_id: routine_id,
+            surprise_score: 0.15,
+            salience_boost: 0.05,
+            retention_factor: 0.75,
+            high_surprise_threshold: 0.65,
+            inflection_emotion_floor: 0.70,
+        }));
+        assert!((retention_of(routine_id) - 0.75).abs() < 1e-6);
+
+        // (b1) Protected (>1.0) row never shrinks when a lower retention_factor arrives
+        let protected_id = make_row("big life milestone", 0.20);
+        assert!(db.update_memory_surprise_retention(&SurpriseRetentionUpdate {
+            memory_id: protected_id,
+            surprise_score: 0.80,
+            salience_boost: 0.30,
+            retention_factor: 1.80,
+            high_surprise_threshold: 0.65,
+            inflection_emotion_floor: 0.70,
+        }));
+        assert!((retention_of(protected_id) - 1.80).abs() < 1e-6);
+        assert!(db.update_memory_surprise_retention(&SurpriseRetentionUpdate {
+            memory_id: protected_id,
+            surprise_score: 0.10,
+            salience_boost: 0.02,
+            retention_factor: 0.60,
+            high_surprise_threshold: 0.65,
+            inflection_emotion_floor: 0.70,
+        }));
+        assert!((retention_of(protected_id) - 1.80).abs() < 1e-6);
+
+        // (b2) High-emotion row (>= inflection_emotion_floor) never shrinks below 1.0
+        let emo_id = make_row("heartfelt confession", 0.85);
+        assert!(db.update_memory_surprise_retention(&SurpriseRetentionUpdate {
+            memory_id: emo_id,
+            surprise_score: 0.10,
+            salience_boost: 0.05,
+            retention_factor: 0.65,
+            high_surprise_threshold: 0.65,
+            inflection_emotion_floor: 0.70,
+        }));
+        assert!((retention_of(emo_id) - 1.0).abs() < 1e-6);
     }
 }

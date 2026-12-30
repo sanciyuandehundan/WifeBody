@@ -84,8 +84,10 @@ fn resolve_gguf_and_mmproj_from_manifest(
     let main = main_gguf
         .ok_or_else(|| anyhow::anyhow!("no main .gguf weight found in {}", manifest_path.display()))?;
     if mmproj_gguf.is_none() {
-        if let Some(rel) = default_gemma_embedding_mmproj_rel() {
-            let cand = base.join(&rel);
+        if let Some(filename) = default_gemma_embedding_mmproj_rel()
+            .and_then(|rel| rel.file_name().map(PathBuf::from))
+        {
+            let cand = base.join(&filename);
             if cand.is_file() {
                 mmproj_gguf = Some(std::fs::canonicalize(&cand).unwrap_or(cand));
             }
@@ -254,7 +256,7 @@ impl EmbeddingCache {
         Ok(Self::from_native(emb, capacity))
     }
 
-    /// Resolve the main `.gguf` and companion `mmproj*.gguf` paths from `models/embedding/gemma/manifest.json`
+    /// Resolve the main `.gguf` and companion `mmproj*.gguf` paths from `models/embedding/embeddinggemma-2-gguf/manifest.json`
     /// and load both in-process (0 VRAM, 0 external subprocesses, dynamic context length from GGUF/manifest).
     pub fn from_gemma_manifest(
         manifest_path: impl AsRef<Path>,
@@ -1055,6 +1057,19 @@ mod tests {
         assert_eq!(got_main, std::fs::canonicalize(&main).unwrap());
         assert_eq!(got_mmproj, Some(std::fs::canonicalize(&mmproj).unwrap()));
         assert_eq!(got_ctx, Some(2048));
+
+        // Also verify companion mmproj fallback inside manifest_dir when manifest omits mmproj entry
+        let main_only_manifest = dir.join("main_only.json");
+        std::fs::write(
+            &main_only_manifest,
+            r#"{"model":"embeddinggemma-2:BF16","model_files":[{"path":"embeddinggemma-2-BF16.gguf"}],"ctx_size":2048}"#,
+        )
+        .unwrap();
+        let (got_main2, got_mmproj2, got_ctx2) =
+            resolve_gguf_and_mmproj_from_manifest(&main_only_manifest).unwrap();
+        assert_eq!(got_main2, std::fs::canonicalize(&main).unwrap());
+        assert_eq!(got_mmproj2, Some(std::fs::canonicalize(&mmproj).unwrap()));
+        assert_eq!(got_ctx2, Some(2048));
     }
 
     /// Manually triggered local CPU acceptance test. Connects only to the in-process embedding service.
