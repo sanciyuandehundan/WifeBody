@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use parking_lot::Mutex;
 
 use chrono::{FixedOffset, NaiveTime, TimeZone, Timelike};
-use rusqlite::OptionalExtension;
 
 use crate::cognition::snapshot::running_game;
 use crate::core_types::clock::{now_secs, run_started};
@@ -11,7 +10,7 @@ use crate::core_types::policy::PreferencePolicy;
 use crate::core_types::protocol::TurnSignals;
 use crate::domain::presence::HERE_SECONDS;
 use crate::domain::threads::Threads;
-use crate::storage::db::Database;
+use crate::storage::db::{Database, DesktopPerceptionMatch};
 
 pub struct QuietReasonRequest<'a> {
     pub db: &'a Database,
@@ -129,35 +128,18 @@ pub fn new_to_her(db: &Database, event_id: i64) -> bool {
     };
     let title = m["title"].as_str().unwrap_or("");
     let since = run_started(db).max(row.at - SEEN_FOR);
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT 1 FROM events WHERE kind='perception' AND at BETWEEN ? AND ? AND id<?
-            AND json_extract(meta,'$.modality')=? AND json_extract(meta,'$.surface')='desktop'
-            AND coalesce(json_extract(meta,'$.app'),json_extract(meta,'$.process'))=?
-            AND json_extract(meta,'$.title')=? AND coalesce(json_extract(meta,'$.attended'),1)=1
-            LIMIT 1",
-            rusqlite::params![since, row.at, event_id, modality, app, title],
-            |_| Ok(()),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .is_none()
+    !db.has_matching_desktop_perception(&DesktopPerceptionMatch {
+        since,
+        until: row.at,
+        before_id: event_id,
+        modality,
+        app,
+        title,
     })
 }
 
 fn said_since(db: &Database, at: f64, kinds: &[&str]) -> bool {
-    let marks = vec!["?"; kinds.len()].join(",");
-    let sql = format!("SELECT 1 FROM events WHERE kind IN ({marks}) AND at>? LIMIT 1");
-    let mut params: Vec<&dyn rusqlite::ToSql> =
-        kinds.iter().map(|k| k as &dyn rusqlite::ToSql).collect();
-    params.push(&at);
-    db.with_conn(|conn| {
-        conn.prepare(&sql)
-            .ok()
-            .and_then(|mut s| s.query_row(params.as_slice(), |r| r.get::<_, i64>(0)).optional().ok().flatten())
-            .is_some()
-    })
+    db.has_event_since(kinds, at)
 }
 
 pub fn quiet_reason(req: &QuietReasonRequest<'_>) -> (String, bool) {
@@ -181,16 +163,7 @@ pub fn quiet_reason(req: &QuietReasonRequest<'_>) -> (String, bool) {
     if let Some(first) = soon.first() {
         return (first.summary.clone(), false);
     }
-    let own: Option<(f64, String)> = db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT at, text FROM events WHERE kind='perception' AND json_extract(meta, '$.modality')='own' ORDER BY id DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .ok()
-        .flatten()
-    });
+    let own = db.latest_own_perception();
     if let Some((at, txt)) = own {
         if now - at < TOLD_WITHIN && !said_since(db, at, &["self", "user"]) {
             return (txt, false);
@@ -228,22 +201,10 @@ pub fn quiet_reason(req: &QuietReasonRequest<'_>) -> (String, bool) {
     {
         return (format!("late_night: {:02}:00", dt.hour()), true);
     }
-    let last_said_at: f64 = db.with_conn(|conn| {
-        conn.query_row("SELECT COALESCE(max(at), 0.0) FROM events WHERE kind='self'", [], |r| r.get(0))
-            .unwrap_or(0.0)
-    });
+    let last_said_at = db.latest_self_event_at();
     if !mobile {
         let cutoff = (now - SCREEN_FRESH).max(last_said_at);
-        let screen: Option<String> = db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT text FROM events WHERE kind='perception' AND json_extract(meta,'$.modality')='vision' AND at>? ORDER BY id DESC LIMIT 1",
-                [cutoff],
-                |r| r.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-        });
+        let screen = db.latest_vision_text_after(cutoff);
         if let Some(s) = screen {
             return (s, false);
         }

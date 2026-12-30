@@ -1,19 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::core_types::clock::now_secs;
 use crate::core_types::emotion_constants::FeelingId;
 use crate::core_types::spec::MindSpec;
-use crate::storage::db::{Database, ReconsolidationDbUpdate, VerbatimWindow};
+use crate::storage::db::{
+    ConsistentRecallRead, Database, EligibleRecallQuery, MemoryLinkCandidateRow, RecallDbRow,
+    ReconsolidationDbUpdate, VerbatimWindow,
+};
 
 use super::types::{
     blob_to_f32, bm25_tokens, dominant_emotion, dot_f32, is_own_kind, media_unit, merge_event_ids,
     parse_entities_json, parse_event_ids_json, terms, MemoryQueryChannels, MemoryRow,
-    RecallRequest, ReconsolidationRequest, ReconsolidationResult, FELT, REFLECTED, VALID_AT,
-    WEB_SEARCH,
+    RecallRequest, ReconsolidationRequest, ReconsolidationResult, FELT, REFLECTED, WEB_SEARCH,
 };
 use super::Memory;
 
@@ -136,45 +137,51 @@ pub(super) struct RecallRows {
     rows: Arc<Vec<MemoryRow>>,
 }
 
-fn decode_recall_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
-    let raw_blob = |col: usize| -> Option<Arc<[u8]>> {
-        let bytes = r.get_ref(col).ok()?.as_blob().ok()?;
-        if bytes.is_empty() || bytes.len() % 4 != 0 {
-            return None;
-        }
-        Some(Arc::from(bytes))
-    };
-    let source_event_id: Option<i64> = r.get(5)?;
-    let source_ids_raw: String = r.get(19)?;
-    let source_event_ids = merge_event_ids(&parse_event_ids_json(&source_ids_raw), source_event_id, &[]);
-    let entities: String = r.get(17)?;
-    Ok(MemoryRow {
-        id: r.get(0)?,
-        kind: r.get(1)?,
-        content: r.get(2)?,
-        created_at: r.get(3)?,
-        updated_at: r.get(4)?,
-        source_event_id,
+fn recall_row_from_db(r: RecallDbRow) -> MemoryRow {
+    let source_event_ids =
+        merge_event_ids(&parse_event_ids_json(&r.source_event_ids_json), r.source_event_id, &[]);
+    MemoryRow {
+        id: r.id,
+        kind: r.kind,
+        content: r.content,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        source_event_id: r.source_event_id,
         source_event_ids,
-        embedding_blob: raw_blob(6),
-        source_channel: r.get(7)?,
-        scene_context: r.get(8)?,
-        media_type: r.get(9)?,
-        media_path: r.get(10)?,
-        media_embedding_blob: raw_blob(11),
-        emotion_peak: r.get(12)?,
-        emotion_name: r.get(13)?,
-        felt_note: r.get(14)?,
-        valid_from: r.get(15)?,
-        valid_until: r.get(16)?,
-        entities: parse_entities_json(&entities),
-        trigger_cues: r.get(18)?,
-        salience_boost: r.get(20)?,
-        recall_count: r.get(21)?,
-        last_recalled_at: r.get(22)?,
-        surprise_score: r.get(23)?,
-        retention_factor: r.get(24)?,
-    })
+        embedding_blob: r.embedding_blob,
+        source_channel: r.source_channel,
+        scene_context: r.scene_context,
+        media_type: r.media_type,
+        media_path: r.media_path,
+        media_embedding_blob: r.media_embedding_blob,
+        emotion_peak: r.emotion_peak,
+        emotion_name: r.emotion_name,
+        felt_note: r.felt_note,
+        valid_from: r.valid_from,
+        valid_until: r.valid_until,
+        entities: parse_entities_json(&r.entities_json),
+        trigger_cues: r.trigger_cues,
+        salience_boost: r.salience_boost,
+        recall_count: r.recall_count,
+        last_recalled_at: r.last_recalled_at,
+        surprise_score: r.surprise_score,
+        retention_factor: r.retention_factor,
+    }
+}
+
+fn decode_link_candidate(
+    r: MemoryLinkCandidateRow,
+) -> (i64, String, f64, Vec<String>, String, Option<Vec<f32>>, String, Option<Vec<f32>>) {
+    (
+        r.id,
+        r.content,
+        r.created_at,
+        parse_entities_json(&r.entities_json),
+        r.trigger_cues,
+        r.embedding.as_deref().and_then(blob_to_f32),
+        r.media_type,
+        r.media_embedding.as_deref().and_then(blob_to_f32),
+    )
 }
 
 impl Memory {
@@ -209,66 +216,18 @@ impl Memory {
     /// Scans valid memories for the target entry and writes typed bidirectional links by shared entities,
     /// prospective cues, temporal proximity, or cosine similarity.
     pub fn link_memory_in_graph(&self, target_id: i64, now: f64) {
-        type LinkRow = (i64, String, f64, Vec<String>, String, Option<Vec<f32>>, String, Option<Vec<f32>>);
-
         let spec = &MindSpec::global().recall;
-        let target: Option<LinkRow> = self.db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT id, content, created_at, entities, trigger_cues, embedding, media_type, media_embedding FROM memories WHERE id=?",
-                [target_id],
-                |r| {
-                    let ent_raw: String = r.get(3)?;
-                    let blob: Option<Vec<u8>> = r.get(5)?;
-                    let mblob: Option<Vec<u8>> = r.get(7)?;
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        parse_entities_json(&ent_raw),
-                        r.get(4)?,
-                        blob.as_deref().and_then(blob_to_f32),
-                        r.get(6)?,
-                        mblob.as_deref().and_then(blob_to_f32),
-                    ))
-                },
-            )
-            .optional()
-            .ok()
-            .flatten()
-        });
-        let Some((_, _t_content, t_created, t_entities, t_cues, t_emb, t_mtype, t_memb)) = target else {
+        let Some((_, _t_content, t_created, t_entities, t_cues, t_emb, t_mtype, t_memb)) =
+            self.db.get_memory_link_target(target_id).map(decode_link_candidate)
+        else {
             return;
         };
-
-        let others: Vec<LinkRow> = self.db.with_conn(|conn| {
-            let sql = format!(
-                "SELECT id, content, created_at, entities, trigger_cues, embedding, media_type, media_embedding \
-                 FROM memories WHERE id<>? AND kind<>? AND {VALID_AT}"
-            );
-            let Ok(mut stmt) = conn.prepare(&sql) else {
-                return Vec::new();
-            };
-            stmt.query_map(params![target_id, FELT, now, now], |r| {
-                let ent_raw: String = r.get(3)?;
-                let blob: Option<Vec<u8>> = r.get(5)?;
-                let mblob: Option<Vec<u8>> = r.get(7)?;
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    parse_entities_json(&ent_raw),
-                    r.get(4)?,
-                    blob.as_deref().and_then(blob_to_f32),
-                    r.get(6)?,
-                    mblob.as_deref().and_then(blob_to_f32),
-                ))
-            })
-            .ok()
+        let others: Vec<_> = self
+            .db
+            .select_link_candidates(target_id, FELT, now)
             .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .collect()
-        });
+            .map(decode_link_candidate)
+            .collect();
 
         let t_ent_set: HashSet<String> = t_entities
             .iter()
@@ -415,21 +374,13 @@ impl Memory {
             return Vec::new();
         }
         let mut anchor_ids = Vec::new();
-        self.db.with_conn(|conn| {
-            for &mid in memory_ids {
-                if let Ok((src_id, src_ids_raw)) = conn.query_row(
-                    "SELECT source_event_id, source_event_ids FROM memories WHERE id=?",
-                    [mid],
-                    |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, String>(1)?)),
-                ) {
-                    for id in merge_event_ids(&parse_event_ids_json(&src_ids_raw), src_id, &[]) {
-                        if !anchor_ids.contains(&id) {
-                            anchor_ids.push(id);
-                        }
-                    }
+        for (src_id, src_ids_raw) in self.db.list_memory_source_event_pairs(memory_ids) {
+            for id in merge_event_ids(&parse_event_ids_json(&src_ids_raw), src_id, &[]) {
+                if !anchor_ids.contains(&id) {
+                    anchor_ids.push(id);
                 }
             }
-        });
+        }
         let eff_radius = if radius == 0 {
             MindSpec::global().recall.event_drilldown_default_radius
         } else {
@@ -571,51 +522,48 @@ impl Memory {
     // Re-evaluate membership on every request. Time windows and source
     // event reliability can change without touching a memory row. A hot
     // query scans only IDs and retains the exact order used by the ranker.
-    pub(super) fn eligible_rows(&self, when: f64, felt: bool) -> rusqlite::Result<Arc<Vec<MemoryRow>>> {
-        let filter = format!(" FROM memories WHERE (kind<>? OR (? AND created_at<?)) AND {VALID_AT} ORDER BY id");
+    pub(super) fn eligible_rows(&self, when: f64, felt: bool) -> anyhow::Result<Arc<Vec<MemoryRow>>> {
         let felt_after = MindSpec::global().memory_decay.felt_after_secs;
-        let bind = params![FELT, felt, when - felt_after, when, when];
-        let read = |conn: &rusqlite::Connection| -> rusqlite::Result<Arc<Vec<MemoryRow>>> {
-            let sql = format!("SELECT id, kind, content, created_at, updated_at, source_event_id, embedding, source_channel, scene_context, media_type, media_path, media_embedding, emotion_peak, emotion_name, felt_note, valid_from, valid_until, entities, trigger_cues, source_event_ids, salience_boost, recall_count, last_recalled_at, surprise_score, retention_factor{filter}");
-            let mut stmt = conn.prepare_cached(&sql)?;
-            let rows = stmt.query_map(bind, decode_recall_row)?.filter_map(Result::ok).collect();
-            Ok(Arc::new(rows))
+        let query = EligibleRecallQuery {
+            felt_kind: FELT,
+            include_felt: felt,
+            felt_cutoff_at: when - felt_after,
+            when,
         };
-        self.db.with_conn(|conn| {
-            if !conn.is_autocommit() { return read(conn); }
-            let tx = conn.unchecked_transaction()?;
-            let external: i64 = tx.query_row("PRAGMA main.data_version", [], |r| r.get(0))?;
-            let local: i64 = tx.query_row("SELECT value FROM temp.recall_revision", [], |r| r.get(0))?;
-            let revision = (external, local);
-            let mut snapshot = self.recall_rows.lock();
-            if let Some(cached) = snapshot.as_ref().filter(|s| {
-                s.revision == revision && s.owner.ptr_eq(&Arc::downgrade(&self.db))
-            }) {
-                let matches = {
-                    let mut stmt = tx.prepare_cached(&format!("SELECT id{filter}"))?;
-                    let mut ids = stmt.query(bind)?;
-                    let mut order = cached.rows.iter();
-                    let mut matching = true;
-                    while let Some(row) = ids.next()? {
-                        if Some(row.get::<_, i64>(0)?) != order.next().map(|r| r.id) {
-                            matching = false;
-                            break;
-                        }
-                    }
-                    matching && order.next().is_none()
-                };
-                if matches {
-                    tx.commit()?;
-                    return Ok(cached.rows.clone());
-                }
+        let cached_info = {
+            let snapshot = self.recall_rows.lock();
+            snapshot
+                .as_ref()
+                .filter(|s| s.owner.ptr_eq(&Arc::downgrade(&self.db)))
+                .map(|s| {
+                    let ids: Vec<i64> = s.rows.iter().map(|r| r.id).collect();
+                    (s.revision, ids, s.rows.clone())
+                })
+        };
+        let cached_param = cached_info
+            .as_ref()
+            .map(|(rev, ids, _)| (*rev, ids.as_slice()));
+        match self.db.read_consistent_recall_rows(&query, cached_param)? {
+            ConsistentRecallRead::CacheHit => {
+                // Safe: `CacheHit` is only returned when `cached_param` was `Some`.
+                Ok(cached_info.expect("cache hit requires cached snapshot").2)
             }
-            let rows = read(&tx)?;
-            tx.commit()?;
-            *snapshot = Some(RecallRows {
-                owner: Arc::downgrade(&self.db), revision, rows: rows.clone(),
-            });
-            Ok(rows)
-        })
+            ConsistentRecallRead::Uncommitted(db_rows) => {
+                Ok(Arc::new(db_rows.into_iter().map(recall_row_from_db).collect()))
+            }
+            ConsistentRecallRead::Committed { revision, rows: db_rows } => {
+                let rows: Arc<Vec<MemoryRow>> = Arc::new(
+                    db_rows.into_iter().map(recall_row_from_db).collect(),
+                );
+                let mut snapshot = self.recall_rows.lock();
+                *snapshot = Some(RecallRows {
+                    owner: Arc::downgrade(&self.db),
+                    revision,
+                    rows: rows.clone(),
+                });
+                Ok(rows)
+            }
+        }
     }
 
     pub(crate) fn recall_candidates(&self, req: &RecallRequest<'_>) -> Vec<Value> {

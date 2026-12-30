@@ -133,13 +133,7 @@ impl PersonalActivity {
         // Cancel only the current invitation; do not erase what she has done or later ideas.
         let mut revised = self.clone();
         revised.considered_at = Some(now);
-        db.with_conn(|c| {
-            c.execute(
-                "UPDATE kv SET value=? WHERE key=? AND value=?",
-                rusqlite::params![json!(revised).to_string(), self.key(), json!(self).to_string()],
-            )
-        })
-        .ok();
+        let _ = db.compare_and_swap_kv(self.key(), &json!(self), &json!(revised));
     }
 
     pub fn describe(&self) -> String {

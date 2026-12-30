@@ -1,6 +1,8 @@
-use crate::storage::db::{now_secs, Database};
+use crate::storage::db::{
+    now_secs, Database, OpenThreadsQuery, ReflectPlanDb, RescheduleThreadDb, ThreadDbRow,
+    UpsertThreadRow,
+};
 use chrono::{DateTime, FixedOffset, Local, TimeZone};
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -109,58 +111,17 @@ impl Threads {
     }
 
     fn select_open(&self, limit: usize, now: f64, due_for: Option<bool>) -> Vec<ThreadRecord> {
-        self.db.with_conn(|conn| {
-            // Daily wake-ups reuse the same thread ID. If offline past an entire validity window, advance to the latest still-valid day.
-            let _ = conn.execute(
-                "UPDATE threads SET
-                    follow_up_at=follow_up_at+86400*(1+cast((?1-follow_up_until)/86400 AS INTEGER)),
-                    due_at=follow_up_at+86400*(1+cast((?1-follow_up_until)/86400 AS INTEGER)),
-                    follow_up_until=follow_up_until+86400*(1+cast((?1-follow_up_until)/86400 AS INTEGER))
-                 WHERE status='open' AND wake='daily' AND follow_up_until<=?1",
-                [now],
-            );
-            let _ = conn.execute(
-                "UPDATE threads SET status='closed', updated_at=? WHERE status='open' AND wake<>'daily'
-                 AND ((follow_up_until IS NOT NULL AND follow_up_until < ?) OR (follow_up_at IS NULL AND created_at < ?))",
-                rusqlite::params![now, now - OVER_AFTER, now - UNTIMED_FOR],
-            );
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, subject, summary, status, weight, follow_up_at, follow_up_until, due_at, created_at, updated_at, asked_at, source_event_id, owner, wake FROM threads WHERE status='open'
-                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id=threads.source_event_id AND e.kind='user'
-                    AND (coalesce(json_extract(e.meta,'$.misheard'),0)<>0
-                        OR coalesce(json_extract(e.meta,'$.unsure'),0)<>0
-                        OR coalesce(json_extract(e.meta,'$.disputed'),0)<>0))
-                 AND (?2 IS NULL OR ((owner='her')=?2 AND follow_up_at<=?3
-                     AND (follow_up_until IS NULL OR follow_up_until>?3)
-                     AND (asked_at IS NULL OR asked_at<follow_up_at)))
-                 ORDER BY (wake<>'') DESC, weight DESC, updated_at DESC LIMIT ?1",
-            ) else {
-                return Vec::new();
-            };
-            stmt.query_map(rusqlite::params![limit as i64, due_for, now], |r| {
-                Ok(ThreadRecord {
-                    id: r.get(0)?,
-                    subject: r.get(1)?,
-                    summary: r.get(2)?,
-                    status: r.get(3)?,
-                    weight: r.get(4)?,
-                    follow_up_at: r.get(5)?,
-                    follow_up_until: r.get(6)?,
-                    due_at: r.get(7)?,
-                    created_at: r.get(8)?,
-                    updated_at: r.get(9)?,
-                    asked_at: r.get(10)?,
-                    source_event_id: r.get(11)?,
-                    owner:r.get(12)?,
-                    wake: r.get(13)?,
-                })
+        self.db
+            .refresh_and_list_open_threads(&OpenThreadsQuery {
+                now,
+                limit,
+                due_for_hers: due_for,
+                over_after_secs: OVER_AFTER,
+                untimed_for_secs: UNTIMED_FOR,
             })
-            .ok()
             .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
+            .map(thread_from_db_row)
             .collect()
-        })
     }
 
     pub fn due(&self, now: Option<f64>, hers: bool) -> Vec<ThreadRecord> {
@@ -181,14 +142,7 @@ impl Threads {
             .single()
             .map(|d| d.timestamp() as f64)
             .unwrap_or(now);
-        self.db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT count(*) FROM threads WHERE asked_at >= ? AND owner<>'her' AND wake=''",
-                [start],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0) as usize
-        })
+        self.db.count_asked_threads_since(start)
     }
 
     pub fn view(&self, now: Option<f64>) -> Vec<Value> {
@@ -228,104 +182,47 @@ impl Threads {
 
     pub fn mark_asked(&self, thread_ids: &[i64], now: Option<f64>) {
         let stamp = now.unwrap_or_else(now_secs);
-        for tid in thread_ids {
-            // Settle only after actual delivery; duplicate receipts, cancelled items, or rescheduled items do not consume the next occurrence.
-            let _ = self.db.execute(
-                "UPDATE threads SET asked_at=?1,
-                    status=CASE WHEN wake='once' THEN 'resolved' ELSE status END,
-                    follow_up_at=CASE WHEN wake='daily' THEN follow_up_at+86400 ELSE follow_up_at END,
-                    follow_up_until=CASE WHEN wake='daily' THEN follow_up_until+86400 ELSE follow_up_until END,
-                    due_at=CASE WHEN wake='daily' THEN follow_up_at+86400 ELSE due_at END
-                 WHERE id=?2 AND status='open' AND follow_up_at<=?1
-                   AND (asked_at IS NULL OR asked_at<follow_up_at)",
-                &[&stamp, tid],
-            );
-        }
+        let _ = self.db.mark_threads_asked(thread_ids, stamp);
     }
 
     /// Reflection may extract multiple items from one utterance. Deduplicate only matching items; resolved plans must not be reopened by replay.
     pub(crate) fn reflect_plan(
-        &self, source: i64, owner: &str, summary: &str, when: Option<f64>, now: f64,
+        &self,
+        source: i64,
+        owner: &str,
+        summary: &str,
+        when: Option<f64>,
+        now: f64,
     ) -> bool {
-        let summary: String = summary.trim().chars().take(500).collect();
-        if summary.is_empty() || !matches!(owner, "shared" | "user") { return false; }
-        let changed = self.db.with_conn(|conn| {
-            if self.db.verified_owner_event(source).is_none() { return false; }
-            let base = format!("E{source}");
-            // Listen may already have recorded the whole utterance once. Refine it first with the matching-time item,
-            // keeping its ID and reminded status; other items even at the same timestamp can still register independently.
-            let claimed = conn.execute(
-                "UPDATE threads SET subject=?1||':listen',summary=?3
-                 WHERE source_event_id=?2 AND owner=?5 AND subject=?1 AND follow_up_at IS ?4
-                   AND status='open' AND wake=''",
-                rusqlite::params![base,source,summary,when,owner],
-            );
-            match claimed {
-                Ok(0) => {}
-                Ok(_) => return true,
-                Err(_) => return false,
-            }
-            conn.execute(
-                "INSERT INTO threads(subject,summary,status,weight,follow_up_at,follow_up_until,due_at,
-                                     created_at,updated_at,source_event_id,owner)
-                 SELECT ?1||':plan:'||(SELECT count(*)+1 FROM threads WHERE source_event_id=?2),
-                        ?3,'open',0.5,?4,?5,?4,?6,?6,?2,?7
-                 WHERE NOT EXISTS (
-                    SELECT 1 FROM threads WHERE source_event_id=?2 AND owner=?7
-                    AND ((wake='daily' AND cast(follow_up_at-?4 AS INTEGER)%86400=0)
-                         OR (follow_up_at IS ?4 AND (summary=?3 OR subject=?1))))",
-                rusqlite::params![base,source,summary,when,when.map(|t| t+OVER_AFTER),now,owner],
-            ).is_ok_and(|rows| rows == 1)
-        });
-        if changed {
-            self.db.notify_changed();
-        }
-        changed
+        self.db.reflect_plan_tx(&ReflectPlanDb {
+            source_event_id: source,
+            owner,
+            summary,
+            follow_up_at: when,
+            over_after_secs: OVER_AFTER,
+            now,
+        })
     }
 
     /// Rescheduling keeps the original record. Closing the old ID and inserting the new plan must succeed atomically.
     /// Returns whether a wake-up or promise from her already exists so no duplicate reminder is created.
     pub(crate) fn reschedule(&self, tid: i64, op: &Value, source: i64, now: f64) -> Option<bool> {
-        let when = parse_time_val(&op["follow_up_at"], now, self.tz_offset_secs).filter(|t| *t >= now)?;
+        let when = parse_time_val(&op["follow_up_at"], now, self.tz_offset_secs)
+            .filter(|t| *t >= now)?;
         let summary: String = op["summary"].as_str()?.trim().chars().take(500).collect();
-        if summary.is_empty() { return None; }
-        let saved = self.db.with_conn(|conn| {
-            let tx = conn.unchecked_transaction().ok()?;
-            self.db.verified_owner_event(source)?;
-            let (prior_owner, prior_wake, weight, prior_source) = tx.query_row(
-                "SELECT owner,wake,weight,source_event_id FROM threads
-                 WHERE id=?1 AND status='open' AND created_at<=?2
-                   AND (source_event_id IS NULL OR source_event_id<?3)",
-                rusqlite::params![tid,now,source],
-                |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,f64>(2)?, r.get::<_,Option<i64>>(3)?)),
-            ).ok()?;
-            if prior_source.and_then(|id| self.db.event(id)).is_some_and(|e| !e.reliable()) {
-                return None;
-            }
-            let owner = op["owner"].as_str().unwrap_or(&prior_owner);
-            let wake = op["wake"].as_str().unwrap_or(&prior_wake);
-            if !matches!(owner, "user" | "shared" | "her")
-                || !matches!(wake, "" | "once" | "daily") || (owner == "her" && !wake.is_empty())
-            {
-                return None;
-            }
-            tx.execute(
-                "INSERT INTO threads(subject,summary,status,weight,follow_up_at,follow_up_until,due_at,
-                                     created_at,updated_at,source_event_id,owner,wake)
-                 VALUES(?1,?2,'open',?3,?4,?5,?4,?6,?6,?7,?8,?9)",
-                rusqlite::params![format!("E{source}"),summary,weight,when,when+OVER_AFTER,now,source,owner,wake],
-            ).ok()?;
-            if tx.execute("UPDATE threads SET status='closed',updated_at=? WHERE id=? AND status='open'",
-                          rusqlite::params![now,tid]).ok()? != 1 {
-                return None;
-            }
-            tx.commit().ok()?;
-            Some(!wake.is_empty() || owner == "her")
-        });
-        if saved.is_some() {
-            self.db.notify_changed();
+        if summary.is_empty() {
+            return None;
         }
-        saved
+        self.db.reschedule_thread_tx(&RescheduleThreadDb {
+            thread_id: tid,
+            source_event_id: source,
+            summary: &summary,
+            follow_up_at: when,
+            over_after_secs: OVER_AFTER,
+            owner_override: op["owner"].as_str(),
+            wake_override: op["wake"].as_str(),
+            now,
+        })
     }
 
     pub fn apply(&self, changes: &[Value], source_event_id: Option<i64>, now: Option<f64>) -> Vec<String> {
@@ -366,12 +263,7 @@ impl Threads {
                     change.get("follow_up_at").and_then(|v| parse_time_val(v, now, self.tz_offset_secs));
                 // Retrying the same Listen output must not duplicate an already-processed, rescheduled, or cancelled plan.
                 if let Some(source) = source_event_id.filter(|id| subject == format!("E{id}")) {
-                    if self.db.with_conn(|conn| conn.query_row(
-                        "SELECT 1 FROM threads WHERE source_event_id=?1 AND owner=?2
-                         AND (subject=?3 OR subject=?3||':listen'
-                              OR (subject LIKE ?3||':plan:%' AND follow_up_at IS ?4)) LIMIT 1",
-                        rusqlite::params![source,owner,subject,start], |_| Ok(()),
-                    ).is_ok()) {
+                    if self.db.dedup_thread_subject_exists(source, owner, &subject, start) {
                         continue;
                     }
                 }
@@ -386,10 +278,7 @@ impl Threads {
                             continue;
                         }
                         // Retrying the same utterance must not reactivate a wake-up that was cancelled, fired, or advanced to the next day.
-                        if self.db.with_conn(|conn| conn.query_row(
-                            "SELECT 1 FROM threads WHERE source_event_id=? AND subject=? AND wake<>'' LIMIT 1",
-                            rusqlite::params![source.id, subject], |_| Ok(())
-                        ).is_ok()) {
+                        if self.db.wake_thread_exists_for_source(source.id, &subject) {
                             continue;
                         }
                         mode
@@ -414,28 +303,23 @@ impl Threads {
                 };
                 let weight =
                     change.get("emotional_weight").and_then(|v| v.as_f64()).unwrap_or(0.5).clamp(0.0, 1.0);
-                let existing: Option<i64> = self.db.with_conn(|conn| {
-                    conn.query_row(
-                        "SELECT id FROM threads WHERE subject=? AND owner=? AND status='open'",
-                        rusqlite::params![subject, owner],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                });
-                if let Some(eid) = existing {
-                    if self.db.execute(
-                        "UPDATE threads SET summary=?, weight=?, follow_up_at=?, follow_up_until=?, due_at=?, updated_at=?,
-                         source_event_id=coalesce(?,source_event_id), wake=? WHERE id=? AND status='open'",
-                        &[&summary, &weight, &start, &end, &due, &now, &source_event_id, &wake, &eid],
-                    ).is_err(){continue;}
-                    log.push(format!("update T{eid}"));
-                } else if let Ok(new_id) = self.db.execute(
-                    "INSERT INTO threads(subject, summary, status, weight, follow_up_at, follow_up_until, due_at, created_at, updated_at, source_event_id,owner,wake) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                    &[&subject, &summary, &"open", &weight, &start, &end, &due, &now, &now, &source_event_id, &owner, &wake],
-                ) {
-                    log.push(format!("open T{new_id}"));
+                if let Ok((tid, created)) = self.db.upsert_thread(&UpsertThreadRow {
+                    subject: &subject,
+                    summary: &summary,
+                    weight,
+                    follow_up_at: start,
+                    follow_up_until: end,
+                    due_at: due,
+                    now,
+                    source_event_id,
+                    owner,
+                    wake,
+                }) {
+                    if created {
+                        log.push(format!("open T{tid}"));
+                    } else {
+                        log.push(format!("update T{tid}"));
+                    }
                 }
                 continue;
             }
@@ -445,34 +329,32 @@ impl Threads {
                 .and_then(|s| s.trim().strip_prefix('T'))
                 .and_then(|s| s.parse::<i64>().ok());
             let Some(tid) = tid_opt else { continue };
-            let exists = self.db.with_conn(|conn| {
-                conn.query_row("SELECT id FROM threads WHERE id=? AND status='open'", [tid], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .optional()
-                .ok()
-                .flatten()
-                .is_some()
-            });
-            if !exists {
-                continue;
-            }
-            if op == "close" || op == "resolve" {
-                let st = if op == "close" { "closed" } else { "resolved" };
-                if self
-                    .db
-                    .execute(
-                        "UPDATE threads SET status=?, updated_at=? WHERE id=? AND status='open'",
-                        &[&st, &now, &tid],
-                    )
-                    .is_err()
-                {
-                    continue;
-                }
+            if (op == "close" || op == "resolve")
+                && self.db.close_thread(tid, op == "resolve", now)
+            {
                 log.push(format!("{op} T{tid}"));
             }
         }
         log
+    }
+}
+
+fn thread_from_db_row(r: ThreadDbRow) -> ThreadRecord {
+    ThreadRecord {
+        id: r.id,
+        subject: r.subject,
+        owner: r.owner,
+        summary: r.summary,
+        status: r.status,
+        weight: r.weight,
+        follow_up_at: r.follow_up_at,
+        follow_up_until: r.follow_up_until,
+        due_at: r.due_at,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        asked_at: r.asked_at,
+        source_event_id: r.source_event_id,
+        wake: r.wake,
     }
 }
 

@@ -15,12 +15,11 @@ use crate::core_types::sanitize::{
 use crate::core_types::spec::MindSpec;
 use crate::domain::memory::{
     HippocampalHints, HotIndexSnapshot, Memory, MemoryExtra, RememberRequest, SupersedeRequest,
-    VALID_AT,
 };
 use crate::domain::threads::{planned_time, Threads};
 use crate::storage::db::{
-    Database, NewUserUnderstanding, UserUnderstandingPatch, UserUnderstandingRow,
-    CURRENT_REQUIREMENT, DELIVERED_WORDS, OWNER_WORDS,
+    Database, NewUserUnderstanding, ProfileMemoryCursor, UserUnderstandingPatch,
+    UserUnderstandingRow,
 };
 
 pub const GAP: f64 = 3600.0;
@@ -132,39 +131,28 @@ pub fn talks(db: &Database, after: i64, now: f64) -> Vec<Vec<TalkEvent>> {
     let policy = PreferencePolicy::from_db(db);
     let cloud = db.desktop.read().cloud.clone();
     let allow = |gate: &str| cloud.as_ref().is_none_or(|g| g[gate] == true);
-    let sql = format!(
-        "SELECT id,at,kind,text,meta FROM events WHERE id>? AND at<=?
-        AND (({OWNER_WORDS}) OR ({DELIVERED_WORDS})
-        OR (kind='perception' AND json_extract(meta,'$.modality') IN ('addon','vision','window','audio','media')
-             AND coalesce(json_extract(meta,'$.perception_kind'),'')<>'ambient'
-             AND (json_extract(meta,'$.modality')!='media' OR json_extract(meta,'$.attended')=1)))
-        ORDER BY id"
-    );
-
-    let rows: Vec<TalkEvent> = db.with_conn(|conn| {
-        let Ok(mut stmt) = conn.prepare(&sql) else {
-            return Vec::new();
-        };
-        let mapped = stmt.query_map(rusqlite::params![after, now], |r| {
-            let meta_str: String = r.get(4)?;
-            let meta: Value = serde_json::from_str(&meta_str).unwrap_or_default();
-            if r.get::<_, String>(2)? == "perception" {
-                let process = meta["process"]
+    let rows: Vec<TalkEvent> = db
+        .list_reflection_talk_events(after, now)
+        .into_iter()
+        .filter_map(|ev| {
+            if ev.kind == "perception" {
+                let process = ev.meta["process"]
                     .as_str()
-                    .or_else(|| meta["app"].as_str())
+                    .or_else(|| ev.meta["app"].as_str())
                     .unwrap_or_default();
-                let title = meta["title"].as_str().unwrap_or_default();
-                let allowed = match meta["modality"].as_str() {
+                let title = ev.meta["title"].as_str().unwrap_or_default();
+                let allowed = match ev.meta["modality"].as_str() {
                     Some("vision") => {
                         allow("screen")
                             && !policy.blocks_window(process, title)
                             && (policy.screen_text_enabled
-                                || (meta["perception_kind"] != "ocr" && meta["used_ocr"] != true))
+                                || (ev.meta["perception_kind"] != "ocr"
+                                    && ev.meta["used_ocr"] != true))
                     }
                     Some("window") => {
                         allow("title")
                             && !policy.blocks_window(process, title)
-                            && meta["active"] == true
+                            && ev.meta["active"] == true
                             && policy.redact_window_title(title) == title
                     }
                     Some("media") => {
@@ -178,46 +166,39 @@ pub fn talks(db: &Database, after: i64, now: f64) -> Vec<Vec<TalkEvent>> {
                     _ => false,
                 };
                 if !allowed {
-                    return Ok(None);
+                    return None;
                 }
             }
-            Ok(Some(TalkEvent {
-                id: r.get(0)?,
-                at: r.get(1)?,
-                kind: r.get(2)?,
-                text: {
-                    let raw_text: String = r.get(3)?;
-                    let k: String = r.get(2)?;
-                    if k == "perception" {
-                        sanitize_untrusted_external_text(&raw_text)
-                    } else {
-                        raw_text
-                    }
-                },
-                modality: meta
+            let text = if ev.kind == "perception" {
+                sanitize_untrusted_external_text(&ev.text)
+            } else {
+                ev.text
+            };
+            Some(TalkEvent {
+                id: ev.id,
+                at: ev.at,
+                kind: ev.kind,
+                text,
+                modality: ev
+                    .meta
                     .get("modality")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
-                emotion_peak: meta
+                emotion_peak: ev
+                    .meta
                     .get("emotion_peak")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0),
-                emotion_name: meta
+                emotion_name: ev
+                    .meta
                     .get("emotion_name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
-            }))
-        });
-        mapped
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .flatten()
-            .collect()
-    });
+            })
+        })
+        .collect();
 
     let mut out = Vec::new();
     let mut talk: Vec<TalkEvent> = Vec::new();
@@ -341,7 +322,6 @@ pub fn keep_item(req: &KeepItemRequest<'_>) -> bool {
         return false;
     }
     let ids: Vec<i64> = cited.iter().map(|e| e.id).collect();
-    let marks = vec!["?"; ids.len()].join(",");
     let category = item.get("category").and_then(|v| v.as_str()).unwrap_or("");
     let table = match category {
         "requirement" => "preferences",
@@ -373,26 +353,12 @@ pub fn keep_item(req: &KeepItemRequest<'_>) -> bool {
     };
 
     if table == "preferences" {
-        let already_pref = db.with_conn(|conn| {
-            let sql = format!(
-                "SELECT 1 FROM preferences WHERE source_event_id IN ({marks}) LIMIT 1"
-            );
-            conn.query_row(&sql, rusqlite::params_from_iter(ids.iter()), |_| Ok(()))
-                .is_ok()
-        });
-        if already_pref {
+        if db.has_preference_for_events(&ids) {
             return false;
         }
     } else if table == "memories" {
         // Do NOT abandon events that already have a `user_statement`: enrich their entities/cues instead!
-        let existing_mid: Option<i64> = db.with_conn(|conn| {
-            let sql = format!(
-                "SELECT id FROM memories WHERE source_event_id IN ({marks}) AND kind NOT IN ('felt','experience') ORDER BY id DESC LIMIT 1"
-            );
-            conn.query_row(&sql, rusqlite::params_from_iter(ids.iter()), |r| r.get::<_, i64>(0))
-                .ok()
-        });
-        if let Some(mid) = existing_mid {
+        if let Some(mid) = db.find_existing_memory_for_events(&ids) {
             if !explicit_entities.is_empty() || !explicit_cues.is_empty() {
                 return memory.merge_hippocampal_hints(mid, hints);
             }
@@ -555,38 +521,16 @@ pub fn apply_output(req: &ApplyReflectionRequest<'_>) -> Option<usize> {
 }
 
 pub fn known_summary(db: &Database, now: f64) -> Vec<String> {
-    let limit = MindSpec::global().reflection.known_candidate_limit as i64;
+    let limit = MindSpec::global().reflection.known_candidate_limit;
     let mut out = Vec::new();
-    db.with_conn(|conn| {
-        let sql = format!(
-            "SELECT id, content FROM memories WHERE kind NOT IN ('self', 'lived', 'felt') AND {VALID_AT} ORDER BY updated_at DESC LIMIT ?"
-        );
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![now, now, limit], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            }) {
-                let mut list: Vec<(i64, String)> = rows.filter_map(Result::ok).collect();
-                list.reverse();
-                for (id, c) in list {
-                    out.push(format!("M{id} {c}"));
-                }
-            }
-        }
-        let sql = format!(
-            "SELECT id, content FROM preferences WHERE {CURRENT_REQUIREMENT} ORDER BY id DESC LIMIT ?"
-        );
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map([limit], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            }) {
-                let mut list: Vec<(i64, String)> = rows.filter_map(Result::ok).collect();
-                list.reverse();
-                for (id, c) in list {
-                    out.push(format!("P{id} {c}"));
-                }
-            }
-        }
-    });
+    let mut mems = db.list_recent_valid_memories(now, limit);
+    mems.reverse();
+    for (id, c) in mems {
+        out.push(format!("M{id} {c}"));
+    }
+    for pref in db.list_active_preferences(limit) {
+        out.push(format!("P{} {}", pref.id, pref.content));
+    }
     out
 }
 
@@ -599,7 +543,7 @@ pub fn known_summary_for_talk(
     now: f64,
 ) -> Vec<String> {
     let spec = &MindSpec::global().reflection;
-    let recent_limit = spec.known_recent_limit as i64;
+    let recent_limit = spec.known_recent_limit;
     let candidate_limit = spec.known_candidate_limit;
     let mut seen_m = BTreeSet::new();
     let mut mem_items: Vec<(i64, String)> = Vec::new();
@@ -612,44 +556,20 @@ pub fn known_summary_for_talk(
     }
 
     // 2. Always include the most recent valid memories for recency continuity.
-    db.with_conn(|conn| {
-        let sql = format!(
-            "SELECT id, content FROM memories WHERE kind NOT IN ('self', 'lived', 'felt') AND {VALID_AT} ORDER BY updated_at DESC LIMIT ?"
-        );
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![now, now, recent_limit], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            }) {
-                for (id, c) in rows.filter_map(Result::ok) {
-                    if seen_m.insert(id) {
-                        mem_items.push((id, c));
-                    }
-                }
-            }
+    for (id, c) in db.list_recent_valid_memories(now, recent_limit) {
+        if seen_m.insert(id) {
+            mem_items.push((id, c));
         }
-    });
+    }
 
     let mut out: Vec<String> = mem_items
         .into_iter()
         .map(|(id, c)| format!("M{id} {c}"))
         .collect();
 
-    db.with_conn(|conn| {
-        let sql = format!(
-            "SELECT id, content FROM preferences WHERE {CURRENT_REQUIREMENT} ORDER BY id DESC LIMIT ?"
-        );
-        if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map([candidate_limit as i64], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            }) {
-                let mut list: Vec<(i64, String)> = rows.filter_map(Result::ok).collect();
-                list.reverse();
-                for (id, c) in list {
-                    out.push(format!("P{id} {c}"));
-                }
-            }
-        }
-    });
+    for pref in db.list_active_preferences(candidate_limit) {
+        out.push(format!("P{} {}", pref.id, pref.content));
+    }
     out
 }
 
@@ -680,26 +600,7 @@ pub fn build_reflection_prompt(
 
 /// Persist a milestone sentence into `narrative` without mid-sentence truncation.
 pub fn record_narrative_milestone(db: &Database, text: &str, now: f64) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let exists = db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT 1 FROM narrative WHERE text=? LIMIT 1",
-            [trimmed],
-            |r| r.get::<_, i64>(0),
-        )
-        .is_ok()
-    });
-    if exists {
-        return false;
-    }
-    db.execute(
-        "INSERT INTO narrative(at, text, thought_id) VALUES(?, ?, 0)",
-        &[&now, &trimmed],
-    )
-    .is_ok()
+    db.insert_narrative_if_new(now, text)
 }
 
 // -- Long-term user understanding (single-pass schema extraction) ------------
@@ -788,15 +689,6 @@ pub struct ProfilePass1Batch {
     visible_rows: BTreeSet<i64>,
 }
 
-fn profile_memory_condition() -> String {
-    format!(
-        "kind NOT IN ('self','lived','felt','portrait_history','web_search','perception','external','screen','vision','audio','media','addon')
-        AND coalesce(source_channel,'') NOT IN ('web_search','perception','vision','audio','media','addon')
-        AND (source_event_id IS NULL OR EXISTS(SELECT 1 FROM events WHERE id=memories.source_event_id AND {OWNER_WORDS}))
-        AND {VALID_AT}"
-    )
-}
-
 pub fn has_new_profile_memories(
     db: &Database,
     since_event_id: i64,
@@ -804,27 +696,11 @@ pub fn has_new_profile_memories(
     since_mem_id: i64,
     now: f64,
 ) -> bool {
-    db.with_conn(|conn| {
-        let sql = format!(
-            "SELECT 1 FROM memories \
-             WHERE {} AND created_at<=? AND (updated_at > ? OR (updated_at = ? AND id > ?) OR COALESCE(source_event_id, 0) > ?) \
-             LIMIT 1",
-            profile_memory_condition()
-        );
-        conn.query_row(
-            &sql,
-            rusqlite::params![
-                now,
-                now,
-                now,
-                since_mem_at,
-                since_mem_at,
-                since_mem_id,
-                since_event_id
-            ],
-            |r| r.get::<_, i64>(0),
-        )
-        .is_ok()
+    db.has_new_profile_memories(&ProfileMemoryCursor {
+        since_event_id,
+        since_mem_at,
+        since_mem_id,
+        now,
     })
 }
 
@@ -850,35 +726,15 @@ pub fn build_profile_pass1_prompt_with_limits(
 
     let existing = db.list_user_understanding(Some(&["confirmed", "tentative"]));
     let dialog_events = db.profile_dialogue(since_event_id, now, events_limit);
-    let new_memories: Vec<(i64, String, f64)> = db.with_conn(|conn| {
-        let sql = format!(
-            "SELECT id, content, updated_at FROM memories \
-             WHERE {} AND created_at<=? AND (updated_at > ? OR (updated_at = ? AND id > ?) OR COALESCE(source_event_id, 0) > ?) \
-             ORDER BY updated_at ASC, id ASC LIMIT ?",
-            profile_memory_condition()
-        );
-        let Ok(mut stmt) = conn.prepare(&sql) else {
-            return Vec::new();
-        };
-        stmt.query_map(
-            rusqlite::params![
-                now,
-                now,
-                now,
-                since_mem_at,
-                since_mem_at,
-                since_mem_id,
-                since_event_id,
-                memories_limit as i64
-            ],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)),
-        )
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .collect()
-    });
+    let new_memories = db.list_new_profile_memories(
+        &ProfileMemoryCursor {
+            since_event_id,
+            since_mem_at,
+            since_mem_id,
+            now,
+        },
+        memories_limit,
+    );
 
     if dialog_events.is_empty() && new_memories.is_empty() {
         return None;
@@ -1057,17 +913,10 @@ fn is_valid_profile_evidence_id(db: &Database, norm: &str, now: f64) -> bool {
         if mid <= 0 {
             return false;
         }
-        let sql = format!("SELECT 1 FROM memories WHERE id=? AND {}", profile_memory_condition());
-        return db.with_conn(|conn| {
-            conn.query_row(&sql, rusqlite::params![mid, now, now], |_| Ok(()))
-                .is_ok()
-        });
+        return db.is_valid_profile_memory(mid, now);
     }
     if let Some(id) = norm.strip_prefix('P').and_then(|s| s.parse::<i64>().ok()) {
-        let sql = format!(
-            "SELECT 1 FROM preferences WHERE id=? AND {CURRENT_REQUIREMENT}"
-        );
-        return db.with_conn(|conn| conn.query_row(&sql, [id], |_| Ok(())).is_ok());
+        return db.is_valid_active_preference(id);
     }
     false
 }
@@ -1252,44 +1101,25 @@ fn confirmed_talks(db: &Database, ids: &[String]) -> i64 {
     if last - first <= GAP {
         return 1;
     }
-    db.with_conn(|conn| {
-        let sql = format!(
-            "SELECT id,at FROM events WHERE at BETWEEN ? AND ? AND (({OWNER_WORDS}) OR ({DELIVERED_WORDS})) ORDER BY at,id"
-        );
-        let Ok(mut q) = conn.prepare(&sql) else {
-            return 0;
-        };
-        let Ok(rows) = q.query_map([first, last], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))) else {
-            return 0;
-        };
-        let (mut count, mut last_at, mut counted) = (0, first, false);
-        for (id, at) in rows.flatten() {
-            if at - last_at > GAP {
-                counted = false;
-            }
-            if !counted && cited.contains_key(&id) {
-                count += 1;
-                counted = true;
-            }
-            last_at = at;
+    let (mut count, mut last_at, mut counted) = (0, first, false);
+    for (id, at) in db.list_reliable_dialogue_stamps_between(first, last) {
+        if at - last_at > GAP {
+            counted = false;
         }
-        count
-    })
+        if !counted && cited.contains_key(&id) {
+            count += 1;
+            counted = true;
+        }
+        last_at = at;
+    }
+    count
 }
 
 pub(crate) fn recheck_portrait_source(db: &Database, source: i64, now: f64) {
-    let mut affected = db
-        .with_conn(|conn| {
-            let mut q = conn.prepare(
-                "SELECT 'M'||id FROM memories WHERE source_event_id=?1
-                 UNION ALL SELECT 'P'||id FROM preferences WHERE source_event_id=?1 OR EXISTS (
-                    SELECT 1 FROM json_each(CASE WHEN json_valid(source_ids) THEN source_ids ELSE '[]' END)
-                    WHERE value=?1)",
-            )?;
-            let ids = q.query_map([source], |r| r.get::<_, String>(0))?;
-            ids.collect::<rusqlite::Result<BTreeSet<_>>>()
-        })
-        .unwrap_or_default();
+    let mut affected: BTreeSet<String> = db
+        .list_affected_evidence_ids_for_event(source)
+        .into_iter()
+        .collect();
     affected.insert(format!("E{source}"));
     for row in db.list_user_understanding(Some(&["confirmed", "tentative"])) {
         if row.locked || !row.evidence_ids.iter().any(|k| affected.contains(k)) {
@@ -1694,18 +1524,12 @@ mod tests {
         assert_eq!(run_apply(&json!({"items": [], "impression": "ok"})), None);
         let long_imp = "He stayed up very late but still remembered to say goodnight warmly, which meant a lot to me today.";
         assert_eq!(run_apply(&json!({"items": [], "impression": long_imp})), Some(1));
-        let (kind, content, peak, emo): (String, String, f64, String) = db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT kind, content, emotion_peak, emotion_name FROM memories ORDER BY id DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap()
-        });
-        assert_eq!(kind, "experience");
-        assert_eq!(content, long_imp);
-        assert!((peak - 0.72).abs() < 1e-6);
-        assert_eq!(emo, "worried");
+        let latest_id = db.list_active_memories(now + 10.0, 1)[0].id;
+        let row = db.get_memory_for_supersede(latest_id, now + 10.0).unwrap();
+        assert_eq!(row.kind, "experience");
+        assert_eq!(row.content, long_imp);
+        assert!((row.emotion_peak - 0.72).abs() < 1e-6);
+        assert_eq!(row.emotion_name, "worried");
     }
 
     #[test]
@@ -1753,19 +1577,13 @@ mod tests {
             item: &item,
             his: &his,
         }));
-        let (content, src_id, entities, cues): (String, Option<i64>, String, String) = db.with_conn(|c| {
-            c.query_row(
-                "SELECT content, source_event_id, entities, trigger_cues FROM memories ORDER BY id DESC LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap()
-        });
-        assert_eq!(content, ja_content);
-        assert!(!content.contains(fx["zh_source_word"].as_str().unwrap()));
-        assert_eq!(src_id, Some(eid));
-        assert!(entities.contains(ja_ent_0) && entities.contains(ja_ent_1));
-        assert!(cues.contains(fx["ja_fact_cue_token"].as_str().unwrap()));
+        let latest_id = db.list_active_memories(now + 10.0, 1)[0].id;
+        let row = db.get_memory_for_supersede(latest_id, now + 10.0).unwrap();
+        assert_eq!(row.content, ja_content);
+        assert!(!row.content.contains(fx["zh_source_word"].as_str().unwrap()));
+        assert_eq!(row.source_event_id, Some(eid));
+        assert!(row.entities_json.contains(ja_ent_0) && row.entities_json.contains(ja_ent_1));
+        assert!(row.trigger_cues.contains(fx["ja_fact_cue_token"].as_str().unwrap()));
     }
 
     #[test]
@@ -1811,10 +1629,12 @@ mod tests {
             }),
             Some(1)
         );
-        let hist: String = db.with_conn(|c| {
-            c.query_row("SELECT content FROM memories WHERE kind='portrait_history'", [], |r| r.get(0))
-                .unwrap()
-        });
+        let hist = db
+            .list_active_memories(now + 10.0, 20)
+            .into_iter()
+            .find(|m| m.kind == "portrait_history")
+            .unwrap()
+            .content;
         let ja_expected = ctx_ja
             .her()
             .fmt_aux_portrait_history_updated(fx["ja_profile_update"].as_str().unwrap(), "x")

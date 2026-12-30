@@ -11,7 +11,7 @@ use crate::domain::daily_slices;
 use crate::domain::emotions::Emotions;
 use crate::domain::memory::{HippocampalHints, Memory, SupersedeRequest};
 use crate::domain::threads::{planned_time, Threads};
-use crate::storage::db::{Database, OWNER_WORDS};
+use crate::storage::db::Database;
 
 pub use crate::core_types::protocol::TurnSignals;
 
@@ -26,24 +26,13 @@ pub enum Correction {
 /// Cross-table domain cascade for marking a voice transcript misheard or disputing the last reply
 /// (DB transaction + daily slices retraction + portrait recheck + replacement notice).
 pub fn note_correction(db: &Database, event_id: i64, target: Correction) -> bool {
-    use rusqlite::{params, OptionalExtension};
     let Some(his) = db.verified_owner_event(event_id) else {
         return false;
     };
     let from = his.at - MindSpec::global().snapshot.corrected_within_secs;
     let previous = |before: i64| {
-        db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT id FROM events WHERE id<? AND kind IN ('user','self') ORDER BY id DESC LIMIT 1",
-                [before],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-            .ok()
-            .flatten()
-        })
-        .and_then(|id| db.event(id))
-        .filter(|e| (from..=his.at).contains(&e.at))
+        db.previous_dialogue_event_before(before)
+            .filter(|e| (from..=his.at).contains(&e.at))
     };
     let Some(last) = previous(event_id) else {
         return false;
@@ -70,14 +59,7 @@ pub fn note_correction(db: &Database, event_id: i64, target: Correction) -> bool
             if last.kind != "self" {
                 return false;
             }
-            let changed = db.with_conn(|conn| {
-                conn.execute(
-                    "UPDATE events SET meta=json_set(meta,'$.disputed',?1)
-                     WHERE id IN (?2,?3) AND kind='self' AND coalesce(json_extract(meta,'$.disputed'),0)=0",
-                    params![event_id, first.id, last.id],
-                )
-            });
-            if !matches!(changed, Ok(n) if n > 0) {
+            if db.mark_self_events_disputed(first.id, last.id, event_id) == 0 {
                 return false;
             }
             last
@@ -232,15 +214,7 @@ pub fn record_turn_signals(db: &Database, event: i64, got: &Value) -> Option<Tur
             _ => None,
         },
     };
-    let changed = db.with_conn(|conn| {
-        conn.execute(
-            &format!(
-                "UPDATE events SET meta=json_set(meta,'$.turn_signals',json(?1)) WHERE id=?2 AND {OWNER_WORDS}"
-            ),
-            rusqlite::params![json!(signals).to_string(), event],
-        )
-    });
-    if matches!(changed, Ok(1)) {
+    if db.update_event_turn_signals(event, &json!(signals).to_string()) {
         Some(signals)
     } else {
         None
@@ -248,17 +222,7 @@ pub fn record_turn_signals(db: &Database, event: i64, got: &Value) -> Option<Tur
 }
 
 pub fn intervention_blocked(db: &Database, now: f64) -> bool {
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT json_extract(meta,'$.turn_signals.intervention') FROM events
-             WHERE kind='user' AND speaker='master' AND at BETWEEN ?1 AND ?2
-               AND json_type(meta,'$.turn_signals.intervention') IN ('true','false')
-             ORDER BY id DESC LIMIT 1",
-            rusqlite::params![now - 90.0, now],
-            |row| row.get::<_, bool>(0),
-        )
-        .is_ok_and(|allowed| !allowed)
-    })
+    db.latest_intervention_signal(now - 90.0, now) == Some(false)
 }
 
 const REQUIRED: [&str; 3] = ["intent", "note_kind", "action_need"];
@@ -650,16 +614,11 @@ pub fn apply(req: &ListenApplyRequest<'_>) {
             let num = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
             if let (Some(op_name), true) = (how, is_prefixed_digits(num, b'T')) {
                 let resolved_pair: Option<(String, String)> = if how_raw == "done" {
-                    num[1..].parse::<i64>().ok().and_then(|tid| {
-                        db.with_conn(|conn| {
-                            conn.query_row(
-                                "SELECT owner, summary FROM threads WHERE id=? AND status='open'",
-                                [tid],
-                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                            )
-                            .ok()
-                        })
-                    })
+                    num[1..]
+                        .parse::<i64>()
+                        .ok()
+                        .and_then(|tid| db.get_open_thread(tid))
+                        .map(|t| (t.owner, t.summary))
                 } else {
                     None
                 };
@@ -886,13 +845,11 @@ mod tests {
             hands: false,
         });
 
-        let rows: Vec<(String, String)> = db.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT kind, content FROM memories").unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap()
-                .filter_map(Result::ok)
-                .collect()
-        });
+        let rows: Vec<(String, String)> = db
+            .list_active_memories(now + 10.0, 50)
+            .into_iter()
+            .map(|m| (m.kind, m.content))
+            .collect();
         assert_eq!(
             rows,
             vec![("experience".to_string(), "Hotpot tonight".to_string())]

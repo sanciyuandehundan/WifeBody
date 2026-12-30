@@ -291,6 +291,18 @@ pub struct EligibleRecallQuery<'a> {
     pub when: f64,
 }
 
+/// Result of `Database::read_consistent_recall_rows`, separating committed cacheable snapshots
+/// from uncommitted in-transaction reads (which must never pollute the committed row cache).
+#[derive(Debug, Clone)]
+pub enum ConsistentRecallRead {
+    CacheHit,
+    Committed {
+        revision: (i64, i64),
+        rows: Vec<RecallDbRow>,
+    },
+    Uncommitted(Vec<RecallDbRow>),
+}
+
 /// Full recall row decoded directly inside `storage::db::memory_repo` (zero `rusqlite` in `domain/`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecallDbRow {
@@ -1347,6 +1359,90 @@ impl Database {
             .filter_map(Result::ok)
             .collect();
         Ok(rows)
+    }
+
+    /// Reads eligible recall rows under a read-only consistent snapshot without taking `memory_write`.
+    /// Returns `ConsistentRecallRead::CacheHit` when `cached` matches both DB revision and eligible ID order,
+    /// and `ConsistentRecallRead::Uncommitted` when called inside an open outer transaction so callers
+    /// never pollute committed row caches with uncommitted writes.
+    pub fn read_consistent_recall_rows(
+        &self,
+        query: &EligibleRecallQuery<'_>,
+        cached: Option<((i64, i64), &[i64])>,
+    ) -> anyhow::Result<ConsistentRecallRead> {
+        struct ReadTxGuard<'a> {
+            conn: &'a rusqlite::Connection,
+            active: bool,
+        }
+        impl Drop for ReadTxGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                }
+            }
+        }
+
+        let conn = self.conn.lock();
+        if !conn.is_autocommit() {
+            let rows = self.select_eligible_recall_rows(query)?;
+            return Ok(ConsistentRecallRead::Uncommitted(rows));
+        }
+
+        conn.execute_batch("BEGIN DEFERRED;")?;
+        let mut guard = ReadTxGuard {
+            conn: &conn,
+            active: true,
+        };
+        let revision = self.recall_revision();
+        if let Some((cached_rev, cached_ids)) = cached {
+            if cached_rev == revision {
+                let ids = self.select_eligible_recall_ids(query)?;
+                if ids.as_slice() == cached_ids {
+                    conn.execute_batch("COMMIT;")?;
+                    guard.active = false;
+                    return Ok(ConsistentRecallRead::CacheHit);
+                }
+            }
+        }
+        let rows = self.select_eligible_recall_rows(query)?;
+        conn.execute_batch("COMMIT;")?;
+        guard.active = false;
+        Ok(ConsistentRecallRead::Committed { revision, rows })
+    }
+
+    /// Read-only cold warm-up helper for `memory_hot_index`: holds a single `conn` lock (zero
+    /// `memory_write` lock), verifies `pre_rev == post_rev` to prevent TOCTOU races, fetches
+    /// referenced memory & attitude embeddings, and runs `commit` while still holding `conn`
+    /// so `invalidate_hot_index` (`memory_write -> conn -> hot_index`) can never interleave.
+    pub fn load_hot_index_consistent<T, D, C>(
+        &self,
+        character_epoch: u64,
+        decode: D,
+        commit: C,
+    ) -> anyhow::Result<Option<T>>
+    where
+        D: FnOnce(&str) -> anyhow::Result<Option<(T, Vec<i64>, Vec<i64>)>>,
+        C: FnOnce((i64, i64, u64), &T, HashMap<i64, Vec<u8>>, HashMap<i64, Vec<u8>>),
+    {
+        let _conn = self.conn.lock();
+        let pre_rev = self.hot_index_revision();
+        let Some(row) = self.load_hot_index() else {
+            return Ok(None);
+        };
+        if row.character_epoch != character_epoch {
+            return Ok(None);
+        }
+        let Some((decoded, mem_ids, att_ids)) = decode(&row.payload_json)? else {
+            return Ok(None);
+        };
+        let mem_blobs = self.load_memory_embeddings_by_ids(&mem_ids);
+        let att_blobs = self.load_attitude_embeddings_by_ids(&att_ids);
+        let post_rev = self.hot_index_revision();
+        if pre_rev != post_rev {
+            return Ok(None);
+        }
+        commit(pre_rev, &decoded, mem_blobs, att_blobs);
+        Ok(Some(decoded))
     }
 
     pub fn list_affected_evidence_ids_for_event(&self, source_event_id: i64) -> Vec<String> {

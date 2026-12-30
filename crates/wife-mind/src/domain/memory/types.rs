@@ -33,13 +33,6 @@ pub const MAX_AUDIO_SECONDS: u64 = 15;
 pub const WEB_SEARCH: &str = "web_search";
 pub const FELT: &str = "felt";
 pub const REFLECTED: &str = "reflected";
-/// Excludes expired memories and those derived from unreliable (unsure/misheard/disputed) source events.
-pub const VALID_AT: &str = "(valid_from IS NULL OR valid_from<=?) AND (valid_until IS NULL OR valid_until>?)
-    AND (source_event_id IS NULL OR NOT EXISTS (
-        SELECT 1 FROM events e WHERE e.id=memories.source_event_id AND e.kind IN ('user','self')
-          AND (coalesce(json_extract(e.meta,'$.unsure'),0)<>0
-            OR coalesce(json_extract(e.meta,'$.misheard'),0)<>0
-            OR coalesce(json_extract(e.meta,'$.disputed'),0)<>0)))";
 
 pub fn is_own_kind(kind: &str) -> bool {
     matches!(kind, "self" | "lived" | "felt")

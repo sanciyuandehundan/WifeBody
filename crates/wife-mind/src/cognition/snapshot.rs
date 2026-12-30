@@ -20,13 +20,14 @@ use crate::domain::held_back::{HELD_BACK_MAX_TIMELINE, HELD_BACK_WINDOW_SECONDS}
 pub use crate::domain::lived_attitudes::{
     format_lived_attitude, render_active_attitudes, render_active_attitudes_for_locale,
 };
-use crate::domain::memory::{Memory, MemoryQueryChannels, RecallRequest, VALID_AT};
+use crate::domain::memory::{Memory, MemoryQueryChannels, RecallRequest};
 use crate::domain::presence::{desktop_event, presence, PresenceQuery};
 use crate::domain::relationship::{RelationshipState, SharedPhase};
 use crate::domain::threads::Threads;
-use crate::storage::db::{Database, EventRow, CURRENT_REQUIREMENT};
+use crate::storage::db::{
+    Database, EventRow, EventSourceTable, MediaPerceptionQuery, NarrativeWindowQuery,
+};
 use chrono::DateTime;
-use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -368,15 +369,13 @@ fn doing_at(db: &Database, at: f64, since: f64) -> String {
 }
 
 pub fn said_where(db: &Database, table: &str, row_id: i64) -> String {
-    let source_eid: Option<i64> = db.with_conn(|conn| {
-        let sql = format!("SELECT source_event_id FROM {table} WHERE id=?");
-        conn.query_row(&sql, [row_id], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
-            .flatten()
-    });
-    let Some(ev) = source_eid.and_then(|id| db.event(id)) else {
+    let src_table = match table {
+        "memories" => EventSourceTable::Memories,
+        "preferences" => EventSourceTable::Preferences,
+        "threads" => EventSourceTable::Threads,
+        _ => return String::new(),
+    };
+    let Some(ev) = db.event_source_of(src_table, row_id).and_then(|id| db.event(id)) else {
         return String::new();
     };
     if ev.kind == "user" {
@@ -1005,26 +1004,11 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
                 && line.meta.get("proactive").and_then(|v| v.as_bool()).unwrap_or(false)
                 && line.at < now - snap.perception_window_secs
             {
-                let basis = db.with_conn(|conn| {
-                    conn.query_row(
-                        "SELECT id, at, kind, speaker, text, meta FROM events WHERE kind='perception' AND id<? AND at BETWEEN ? AND ? AND coalesce(json_extract(meta, '$.modality'), '')<>'voice' AND coalesce(json_extract(meta, '$.perception_kind'), '') NOT IN ('action_result','ambient') ORDER BY id DESC LIMIT 1",
-                        params![line.id, line.at - snap.answered_within_secs, line.at],
-                        |r| {
-                            let ms: String = r.get(5)?;
-                            Ok(EventRow {
-                                id: r.get(0)?,
-                                at: r.get(1)?,
-                                kind: r.get(2)?,
-                                speaker: r.get(3)?,
-                                text: r.get(4)?,
-                                meta: serde_json::from_str(&ms).unwrap_or_else(|_| json!({})),
-                            })
-                        },
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                });
+                let basis = db.latest_proactive_basis_perception(
+                    line.id,
+                    line.at - snap.answered_within_secs,
+                    line.at,
+                );
                 if let Some(b) = basis {
                     if shown_ids.insert(b.id) {
                         extra_p.push(b);
@@ -1036,27 +1020,7 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
     }
     perc.retain(allowed);
 
-    let thoughts = db.with_conn(|conn| {
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id, at, interpretation, inner_thought, next_seed FROM thoughts WHERE at BETWEEN ? AND ? AND (interpretation<>'' OR inner_thought<>'' OR next_seed<>'') ORDER BY id DESC LIMIT ?",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map(params![now - snap.thought_window_secs, now, 64i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, f64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .collect::<Vec<_>>()
-    });
+    let thoughts = db.thoughts_in_window(now - snap.thought_window_secs, now, 64);
 
     let named_fn = then_named(db);
     let mut entries: Vec<TimelineItem> = Vec::new();
@@ -1204,27 +1168,27 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
             });
         }
     }
-    for (tid, tat, interp, inner, seed) in thoughts {
+    for th in thoughts {
         entries.push(TimelineItem {
             sources: CLOUD_ALL,
-            ts: tat,
+            ts: th.at,
             rank: instant_rank("thought"),
-            event_id: tid,
-            source_id: format!("H{tid}"),
-            at: ago(tat, now, req.tz_offset_secs),
+            event_id: th.id,
+            source_id: format!("H{}", th.id),
+            at: ago(th.at, now, req.tz_offset_secs),
             kind: "thought".to_string(),
             content: String::new(),
             disputed: false,
             unsure: false,
             misheard: false,
             channel: String::new(),
-            named: named_fn(tat),
+            named: named_fn(th.at),
             perception_kind: String::new(),
             modality: String::new(),
             source: String::new(),
-            interpretation: interp,
-            inner_thought: inner,
-            next_thought_seed: seed,
+            interpretation: th.interpretation,
+            inner_thought: th.inner_thought,
+            next_thought_seed: th.next_seed,
             fresh: false,
             since: 0.0,
             then: String::new(),
@@ -1545,68 +1509,43 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
 
     let lived_attitudes = render_active_attitudes(db, 0);
 
-    let preferences: Vec<Value> = db.with_conn(|conn| {
-        let Ok(mut stmt) = conn.prepare(&format!(
-            "SELECT id, content, created_at FROM preferences WHERE {} ORDER BY id DESC LIMIT 64",
-            CURRENT_REQUIREMENT
-        )) else {
-            return Vec::new();
-        };
-        let mut rows: Vec<Value> = stmt
-            .query_map([], |r| {
-                let id: i64 = r.get(0)?;
-                let content: String = r.get(1)?;
-                let cat: f64 = r.get(2)?;
-                let mut o = serde_json::Map::new();
-                o.insert("source_id".into(), json!(format!("P{id}")));
-                o.insert("content".into(), json!(content));
-                let w = named_fn(cat);
+    let preferences: Vec<Value> = db
+        .list_active_preferences(64)
+        .into_iter()
+        .map(|p| {
+            let mut o = serde_json::Map::new();
+            o.insert("source_id".into(), json!(format!("P{}", p.id)));
+            o.insert("content".into(), json!(p.content));
+            let w = named_fn(p.created_at);
+            if !w.is_empty() {
+                o.insert("named".into(), json!(w));
+            }
+            Value::Object(o)
+        })
+        .collect();
+
+    let mut self_narrative: Vec<Value> = db
+        .list_self_narrative(&NarrativeWindowQuery {
+            thought_from: now - snap.thought_window_secs,
+            now,
+            thought_limit: 64,
+            narrative_from: since_narr,
+            narrative_limit: 24,
+        })
+        .into_iter()
+        .map(|n| {
+            let mut o = serde_json::Map::new();
+            if n.at > 0.0 {
+                o.insert("at".into(), json!(ago(n.at, now, req.tz_offset_secs)));
+                let w = named_fn(n.at);
                 if !w.is_empty() {
                     o.insert("named".into(), json!(w));
                 }
-                Ok(Value::Object(o))
-            })
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .collect();
-        rows.reverse();
-        rows
-    });
-
-    let mut self_narrative: Vec<Value> = db.with_conn(|conn| {
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT at, text FROM narrative WHERE COALESCE(thought_id, 0) NOT IN (SELECT id FROM thoughts WHERE at BETWEEN ? AND ? ORDER BY at DESC,id DESC LIMIT ?) AND at BETWEEN ? AND ? ORDER BY at DESC,id DESC LIMIT 24",
-        ) else {
-            return Vec::new();
-        };
-        let mut rows: Vec<Value> = stmt
-            .query_map(
-                params![now - snap.thought_window_secs, now, 64i64, since_narr, now],
-                |r| {
-                    let nat: f64 = r.get(0)?;
-                    let txt: String = r.get(1)?;
-                    let mut o = serde_json::Map::new();
-                    if nat > 0.0 {
-                        o.insert("at".into(), json!(ago(nat, now, req.tz_offset_secs)));
-                        let w = named_fn(nat);
-                        if !w.is_empty() {
-                            o.insert("named".into(), json!(w));
-                        }
-                    }
-                    o.insert("text".into(), json!(txt));
-                    Ok(Value::Object(o))
-                },
-            )
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .collect();
-        rows.reverse();
-        rows
-    });
+            }
+            o.insert("text".into(), json!(n.text));
+            Value::Object(o)
+        })
+        .collect();
     if let Some(activity) = current_personal_activity_entry(db, now, req.tz_offset_secs) {
         self_narrative.push(activity);
     }
@@ -2021,43 +1960,22 @@ fn kept_memories(
         .collect();
     let mut kept: Vec<Value> = Vec::new();
     if !out.is_empty() && !shown_eids.is_empty() {
-        db.with_conn(|conn| {
-            let q = vec!["?"; shown_eids.len()].join(",");
-            let sql = format!(
-                "SELECT id, content, kind, created_at, source_channel, scene_context, media_type, media_path, emotion_name, felt_note FROM memories WHERE kind NOT IN ('self', 'felt') AND source_event_id IN ({q}) AND {VALID_AT} ORDER BY id DESC LIMIT ?"
-            );
-            let remaining = (cap - out.len()) as i64;
-            if let Ok(mut stmt) = conn.prepare(&sql) {
-                let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::new();
-                for eid in &shown_eids {
-                    params_vec.push(eid);
-                }
-                params_vec.push(&now);
-                params_vec.push(&now);
-                params_vec.push(&remaining);
-                if let Ok(rows) = stmt.query_map(params_vec.as_slice(), |r| {
-                    Ok(json!({
-                        "id": r.get::<_, i64>(0)?,
-                        "content": r.get::<_, String>(1)?,
-                        "kind": r.get::<_, String>(2)?,
-                        "created_at": r.get::<_, f64>(3)?,
-                        "source_channel": r.get::<_, String>(4)?,
-                        "scene_context": r.get::<_, String>(5)?,
-                        "media_type": r.get::<_, String>(6)?,
-                        "media_path": r.get::<_, String>(7)?,
-                        "emotion_name": r.get::<_, String>(8)?,
-                        "felt_note": r.get::<_, String>(9)?,
-                    }))
-                }) {
-                    for row in rows.filter_map(Result::ok) {
-                        let id = row.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                        if have.insert(id) {
-                            kept.push(row);
-                        }
-                    }
-                }
+        for r in db.list_memories_for_source_events(&shown_eids, now, cap - out.len()) {
+            if have.insert(r.id) {
+                kept.push(json!({
+                    "id": r.id,
+                    "content": r.content,
+                    "kind": r.kind,
+                    "created_at": r.created_at,
+                    "source_channel": r.source_channel,
+                    "scene_context": r.scene_context,
+                    "media_type": r.media_type,
+                    "media_path": r.media_path,
+                    "emotion_name": r.emotion_name,
+                    "felt_note": r.felt_note,
+                }));
             }
-        });
+        }
     }
     out.extend(kept);
     out.truncate(cap);
@@ -2326,63 +2244,44 @@ fn show_known(req: &ShowKnownRequest<'_>) -> String {
     let mut earlier = Vec::new();
     let mut chars = 0;
     let mut truncated = false;
-    db.with_conn(|conn| {
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id,text,json_extract(meta,'$.modality') FROM events
-             WHERE kind='perception' AND at BETWEEN ? AND ? AND json_extract(meta,'$.media_id')=?
-               AND json_extract(meta,'$.surface')='desktop' AND json_extract(meta,'$.addon_id') IS NULL
-               AND ((json_extract(meta,'$.modality')='vision' AND json_extract(meta,'$.perception_kind')='screen'
-                     AND (? OR coalesce(json_extract(meta,'$.used_ocr'),0)=0))
-                 OR (? AND json_extract(meta,'$.modality')='audio' AND json_extract(meta,'$.perception_kind')='computer_voice'))
-             ORDER BY at DESC,id DESC",
-        ) else {
-            return;
-        };
-        let Ok(rows) = stmt.query_map(
-            params![media.at, now, media.id, req.reads_text, req.hears_computer],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            },
-        ) else {
-            return;
-        };
-        for (id, text, channel) in rows.flatten() {
-            if text.is_empty() {
-                continue;
-            }
-            if channel == "vision" {
-                seen = true;
-                continue;
-            }
-            speech += 1;
-            if req.shown.contains(&id) {
-                recent = true;
-                continue;
-            }
-            let known_cap = snapshot_spec().known_earlier_chars;
-            if chars >= known_cap {
-                truncated = true;
-                continue;
-            }
-            let budget = known_cap.saturating_sub(chars + usize::from(!earlier.is_empty()));
-            if budget == 0 {
-                truncated = true;
-                continue;
-            }
-            let length = text.chars().count();
-            truncated |= length > budget;
-            chars += length.min(budget) + usize::from(!earlier.is_empty());
-            earlier.push(
-                text.chars()
-                    .skip(length.saturating_sub(budget))
-                    .collect::<String>(),
-            );
+    for (id, text, channel) in db.list_media_linked_perceptions(&MediaPerceptionQuery {
+        media_at: media.at,
+        now,
+        media_id: media.id,
+        reads_text: req.reads_text,
+        hears_computer: req.hears_computer,
+    }) {
+        if text.is_empty() {
+            continue;
         }
-    });
+        if channel == "vision" {
+            seen = true;
+            continue;
+        }
+        speech += 1;
+        if req.shown.contains(&id) {
+            recent = true;
+            continue;
+        }
+        let known_cap = snapshot_spec().known_earlier_chars;
+        if chars >= known_cap {
+            truncated = true;
+            continue;
+        }
+        let budget = known_cap.saturating_sub(chars + usize::from(!earlier.is_empty()));
+        if budget == 0 {
+            truncated = true;
+            continue;
+        }
+        let length = text.chars().count();
+        truncated |= length > budget;
+        chars += length.min(budget) + usize::from(!earlier.is_empty());
+        earlier.push(
+            text.chars()
+                .skip(length.saturating_sub(budget))
+                .collect::<String>(),
+        );
+    }
     let picture = if seen { "frame_seen" } else { "frame_unseen" };
     let mut result = format!("{head}, {picture}");
     if !req.hears_computer {
@@ -2433,16 +2332,7 @@ fn just_said(db: &Database, now: f64) -> Vec<String> {
         out.push(s.text);
     }
 
-    if let Some(t) = db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT inner_thought FROM thoughts WHERE at<=? ORDER BY at DESC,id DESC LIMIT 1",
-            [now],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-    }) {
+    if let Some(t) = db.latest_thought_inner(now) {
         if !t.is_empty() {
             out.push(t);
         }
@@ -2452,15 +2342,7 @@ fn just_said(db: &Database, now: f64) -> Vec<String> {
 
 fn why_line(db: &Database, now: f64, text: &str) -> String {
     let clean = sanitize_untrusted_external_text(text);
-    let is_own = db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT 1 FROM events WHERE kind='perception' AND json_extract(meta,'$.modality')='own' AND text=? AND at<=? LIMIT 1",
-            params![text, now],
-            |_| Ok(()),
-        )
-        .is_ok()
-    });
-    if is_own {
+    if db.has_own_perception_text(text, now) {
         format!("own_discovery: {clean}")
     } else {
         clean
@@ -2638,17 +2520,7 @@ pub fn back_after_long(db: &Database, req: &BackAfterRequest) -> bool {
     if req.now - sp < req.greet_after {
         return false;
     }
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT 1 FROM events WHERE kind='self' AND at>=? AND coalesce(json_extract(meta, '$.channel'), 'text') IN ('text', 'voice', 'desktop') LIMIT 1",
-            [req.now - req.greet_after],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .is_none()
-    })
+    !db.has_desktop_self_event_since(req.now - req.greet_after)
 }
 
 fn clean_ambient_cue(raw: &str) -> String {
@@ -2960,96 +2832,38 @@ pub struct SystemPromptInput<'a> {
     pub self_narrative: &'a [String],
 }
 
-pub struct SystemPrompt {
-    pub message: String,
-    l1: String,
-    l2: String,
-    l3: String,
-}
+pub fn render_system_message(
+    req: &SystemPromptInput<'_>,
+) -> crate::cognition::input_assembler::BrainSystemPrompt {
+    use crate::cognition::input_assembler::{BrainSystemInput, InputAssembler};
+    use crate::core_types::slots::SenseSlotStore;
 
-pub fn render_system_message(req: &SystemPromptInput<'_>) -> SystemPrompt {
-    use wife_i18n::PromptKey;
-    let her = req.her;
-    let caps = req.caps;
-    let card = req.card;
-    let l1_parts = vec![
-        her.text(PromptKey::CoreIdentity).into_string(),
-        her.text(PromptKey::CoreCloseness).into_string(),
-        her.text(PromptKey::CoreKnowledge).into_string(),
-        her.text(PromptKey::CoreThought).into_string(),
-        her.text(PromptKey::CoreJsonContract).into_string(),
-        her.text(PromptKey::CoreCapabilities).into_string(),
-    ];
-    let system_l1 = l1_parts.join("\n");
-
-    let system_l2 = caps
-        .render_block(her)
-        .into_iter()
-        .map(wife_i18n::PromptText::into_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let mut l3_sections = Vec::new();
-    let intimate_stage = req.relationship_stage >= 2;
-    l3_sections.push(format!(
-        "[{}]\n{}",
-        her.text(PromptKey::SectionCharacter).as_str(),
-        card.render_l3(her, intimate_stage)
-    ));
-    if !req.user_understanding.is_empty() {
-        l3_sections.push(format!(
-            "[{}]\n- {}",
-            her.text(PromptKey::SectionAboutHim).as_str(),
-            req.user_understanding.join("\n- ")
-        ));
-    }
-    if !req.requirements_her_text.is_empty() {
-        l3_sections.push(format!(
-            "[{}]\n- {}",
-            her.text(PromptKey::SectionRequirements).as_str(),
-            req.requirements_her_text.join("\n- ")
-        ));
-    }
-    l3_sections.push(format!(
-        "[{}]\n{}",
-        her.text(PromptKey::SectionRelationship).as_str(),
-        her.text(relationship_stage_key(req.relationship_stage)).as_str()
-    ));
-    if !req.lived_attitudes.is_empty() {
-        l3_sections.push(format!(
-            "[{}]\n- {}",
-            her.text(PromptKey::SectionLivedAttitudes).as_str(),
-            req.lived_attitudes.join("\n- ")
-        ));
-    }
-    if !req.self_narrative.is_empty() {
-        l3_sections.push(format!(
-            "[{}]\n- {}",
-            her.text(PromptKey::SectionSelfNarrative).as_str(),
-            req.self_narrative.join("\n- ")
-        ));
-    }
-    if !req.episodic_bridge.trim().is_empty() {
-        l3_sections.push(format!(
-            "[{}]\n{}",
-            her.text(PromptKey::SectionEpisodicBridge).as_str(),
-            req.episodic_bridge.trim()
-        ));
-    }
-    let system_l3 = l3_sections.join("\n\n");
-
-    let system_full = if system_l2.is_empty() {
-        format!("{system_l1}\n\n{system_l3}")
-    } else {
-        format!("{system_l1}\n{system_l2}\n\n{system_l3}")
-    };
-
-    SystemPrompt { message: system_full, l1: system_l1, l2: system_l2, l3: system_l3 }
+    let slot_store = SenseSlotStore::from_capabilities(req.caps);
+    InputAssembler::render_system(&BrainSystemInput {
+        her: req.her,
+        caps: req.caps,
+        slots: &slot_store,
+        episodic_bridge: req.episodic_bridge,
+        card: req.card,
+        user_understanding: req.user_understanding,
+        requirements_her_text: req.requirements_her_text,
+        relationship_stage: req.relationship_stage,
+        lived_attitudes: req.lived_attitudes,
+        self_narrative: req.self_narrative,
+    })
 }
 
 /// Assemble the full prompt from the same system message used for
 /// speculative prefill plus the authoritative history and current input.
+/// Delegates L1/L2/L3/L4/L5 formatting and `StateAnchor` rendering cleanly through
+/// `SenseAssembler` + `InputAssembler` while preserving 100% parity for callers still passing
+/// the legacy 38-slot `SensorySlotStore`.
 pub fn assemble_5layer_messages(req: &Assemble5LayerRequest<'_>) -> Assembled5Layer {
+    use crate::cognition::input_assembler::{
+        BrainSystemInput, BrainSystemPrompt, InputAssembler, L5UserMessageInput,
+    };
+    use crate::cognition::sense_assembler::{SenseAssembleRequest, SenseAssembler};
+    use crate::core_types::slots::SenseSlotStore;
     use wife_i18n::PromptKey;
 
     let her = req.her;
@@ -3057,13 +2871,24 @@ pub fn assemble_5layer_messages(req: &Assemble5LayerRequest<'_>) -> Assembled5La
     let slots = req.slots;
     let epoch = req.epoch;
     let turn = req.turn;
-    let SystemPrompt { message, l1: system_l1, l2: system_l2, l3: system_l3 } =
-        render_system_message(&SystemPromptInput {
-            her, caps, episodic_bridge: &epoch.episodic_bridge, card: req.card,
-            user_understanding: req.user_understanding,
-            requirements_her_text: req.requirements_her_text, relationship_stage: req.relationship_stage,
-            lived_attitudes: req.lived_attitudes, self_narrative: req.self_narrative,
-        });
+    let cap_store = SenseSlotStore::from_capabilities(caps);
+    let BrainSystemPrompt {
+        message,
+        l1: system_l1,
+        l2: system_l2,
+        l3: system_l3,
+    } = InputAssembler::render_system(&BrainSystemInput {
+        her,
+        caps,
+        slots: &cap_store,
+        episodic_bridge: &epoch.episodic_bridge,
+        card: req.card,
+        user_understanding: req.user_understanding,
+        requirements_her_text: req.requirements_her_text,
+        relationship_stage: req.relationship_stage,
+        lived_attitudes: req.lived_attitudes,
+        self_narrative: req.self_narrative,
+    });
     let mut messages = Vec::with_capacity(epoch.turns.len() * 2 + 2);
     messages.push(("system".to_string(), message));
     for hist in &epoch.turns {
@@ -3072,7 +2897,6 @@ pub fn assemble_5layer_messages(req: &Assemble5LayerRequest<'_>) -> Assembled5La
     }
 
     let is_epoch_head = epoch.needs_full_snapshot || epoch.turns.is_empty();
-    let mut l5_sections = Vec::new();
     let mut emitted_revisions = Vec::new();
     let mut slot_lines = Vec::new();
 
@@ -3166,93 +2990,26 @@ pub fn assemble_5layer_messages(req: &Assemble5LayerRequest<'_>) -> Assembled5La
         }
     }
 
-    if !slot_lines.is_empty() {
-        let heading = if is_epoch_head {
-            her.text(PromptKey::SectionSnapshot)
-        } else {
-            her.text(PromptKey::SectionChanges)
-        };
-        l5_sections.push(format!("[{}]\n{}", heading.as_str(), slot_lines.join("\n")));
-    }
+    let empty_revs = HashMap::new();
+    let sense_block = SenseAssembler::assemble_l5_sense_block(
+        &cap_store,
+        her,
+        &SenseAssembleRequest::full_epoch_head(turn.now, &empty_revs),
+    );
+    let state_anchor = sense_block
+        .render_state_anchor(her, caps.body_gate())
+        .into_string();
 
-    if !turn.transient_events.is_empty() {
-        l5_sections.push(format!(
-            "[{}]\n{}",
-            her.text(PromptKey::SectionEvents).as_str(),
-            turn.transient_events.join("\n")
-        ));
-    }
-
-    let mut emitted_memory_ids = Vec::new();
-    let mut recalled_lines = Vec::new();
-    for (mem_id, text) in turn.recalled_memories {
-        if *mem_id > 0 && epoch.injected_memory_ids.contains(mem_id) {
-            continue;
-        }
-        let t = text.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if *mem_id > 0 {
-            emitted_memory_ids.push(*mem_id);
-        }
-        recalled_lines.push(t.to_string());
-    }
-    if !recalled_lines.is_empty() {
-        l5_sections.push(format!(
-            "[{}]\n- {}",
-            her.text(PromptKey::SectionRecall).as_str(),
-            recalled_lines.join("\n- ")
-        ));
-    }
-
-    if let Some(anchor) = turn.time_anchor.map(str::trim).filter(|s| !s.is_empty()) {
-        l5_sections.push(format!(
-            "[{}] {anchor}",
-            her.text(PromptKey::SectionTime).as_str()
-        ));
-    }
-
-    if !turn.user_text.is_empty() {
-        l5_sections.push(format!(
-            "[{}] {}",
-            her.text(PromptKey::SectionHisWords).as_str(),
-            turn.user_text
-        ));
-    }
-
-    if let Some(note) = turn.trigger_note.map(str::trim).filter(|s| !s.is_empty()) {
-        if !rendered_st_cues.iter().any(|c| c == note) {
-            l5_sections.push(note.to_string());
-        }
-    }
-
-    let beat_line = match turn.beat_mode {
-        BeatMode::Single => format!(
-            "{} {}",
-            her.text(PromptKey::BeatSingle).as_str(),
-            her.text(PromptKey::CoreJsonSingleVoice).as_str()
-        ),
-        BeatMode::Double => her.text(PromptKey::CoreJsonDoubleVoice).into_string(),
-        BeatMode::Silent => her.text(PromptKey::BeatSilent).into_string(),
-        BeatMode::Continue => format!(
-            "{} {}",
-            her.text(PromptKey::BeatContinue).as_str(),
-            her.text(PromptKey::CoreJsonSingleVoice).as_str()
-        ),
-        BeatMode::Proactive => format!(
-            "{} {}",
-            her.text(PromptKey::BeatProactive).as_str(),
-            her.text(PromptKey::CoreJsonProactiveVoice).as_str()
-        ),
-    };
-    l5_sections.push(format!(
-        "[{}] {beat_line}",
-        her.text(PromptKey::SectionBeat).as_str()
-    ));
-    l5_sections.push(caps.render_state_anchor(her).into_string());
-
-    let current_user_content = l5_sections.join("\n");
+    let l5 = InputAssembler::assemble_l5_user_message(&L5UserMessageInput {
+        her,
+        epoch,
+        turn,
+        is_epoch_head,
+        slot_lines: &slot_lines,
+        state_anchor: &state_anchor,
+    });
+    let current_user_content = l5.content;
+    let emitted_memory_ids = l5.emitted_memory_ids;
     messages.push(("user".to_string(), current_user_content.clone()));
 
     let approx_total_tokens = messages

@@ -23,11 +23,10 @@ use crate::domain::lived_attitudes::{
 };
 use crate::domain::memory::{
     HippocampalHints, HotIndexSnapshot, Memory, MemoryExtra, RememberRequest, SupersedeRequest,
-    VALID_AT, WEB_SEARCH,
+    WEB_SEARCH,
 };
-use crate::storage::db::Database;
+use crate::storage::db::{Database, EmotionPeakDecayParams};
 use chrono::{FixedOffset, TimeZone};
-use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
@@ -161,25 +160,7 @@ pub fn build_consolidation_plan(
         .filter(|s| !s.text.trim().is_empty())
         .collect();
 
-    let dup_limit = spec.max_duplicate_candidates as i64;
-    let user_statements: Vec<(i64, String, Option<i64>)> = db.with_conn(|conn| {
-        let sql = format!(
-            "SELECT id, content, source_event_id FROM memories \
-             WHERE kind='user_statement' AND {VALID_AT} \
-             ORDER BY updated_at DESC, id DESC LIMIT ?"
-        );
-        let Ok(mut stmt) = conn.prepare(&sql) else {
-            return Vec::new();
-        };
-        stmt.query_map(params![now, now, dup_limit], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .collect()
-    });
+    let user_statements = db.list_valid_user_statements(now, spec.max_duplicate_candidates);
 
     if slices.len() < spec.min_slices_for_theme && user_statements.len() < 2 {
         return None;
@@ -285,27 +266,14 @@ fn apply_deterministic_maintenance_inner(db: &Database, now: f64) -> (Consolidat
     let high_surprise_floor = spec.living_memory.surprise_high_threshold;
     let protected_ret_min = spec.living_memory.surprise_protected_retention_min;
     let cutoff_stale_emo = eff_now - 86400.0;
-    let decayed = db
-        .with_conn(|conn| {
-            conn.execute(
-                "UPDATE memories \
-                 SET emotion_peak = ROUND(MAX(0.0, emotion_peak * CASE \
-                     WHEN retention_factor >= ?4 OR surprise_score >= ?5 THEN ?2 \
-                     WHEN retention_factor < 0.7 AND recall_count = 0 THEN ?3 \
-                     ELSE ?1 END), 4) \
-                 WHERE kind NOT IN ('self', 'felt') AND valid_until IS NULL \
-                   AND emotion_peak > 0.05 AND updated_at < ?6",
-                params![
-                    emo_decay_normal,
-                    emo_decay_protected,
-                    emo_decay_habituated,
-                    protected_ret_min,
-                    high_surprise_floor,
-                    cutoff_stale_emo
-                ],
-            )
-        })
-        .unwrap_or(0);
+    let decayed = db.decay_memory_emotion_peaks(&EmotionPeakDecayParams {
+        normal_factor: emo_decay_normal,
+        protected_factor: emo_decay_protected,
+        habituated_factor: emo_decay_habituated,
+        protected_retention_min: protected_ret_min,
+        high_surprise_floor,
+        stale_before_updated_at: cutoff_stale_emo,
+    });
     report.memories_decayed = decayed;
 
     let living = &spec.living_memory;
@@ -317,27 +285,12 @@ fn apply_deterministic_maintenance_inner(db: &Database, now: f64) -> (Consolidat
 
     // 2. Prune expired web_search memories.
     let web_cutoff = eff_now - spec.memory_decay.web_search_days * 86400.0;
-    let pruned_web = db
-        .with_conn(|conn| {
-            conn.execute(
-                "DELETE FROM memories WHERE kind=?1 AND updated_at < ?2",
-                params![WEB_SEARCH, web_cutoff],
-            )
-        })
-        .unwrap_or(0);
+    let pruned_web = db.prune_memories_by_kind_before(WEB_SEARCH, web_cutoff);
     report.web_search_pruned = pruned_web;
 
     // 3. Prune stale unconfirmed tentative user_understanding rows.
     let tentative_cutoff = eff_now - spec.consolidation.tentative_prune_days * 86400.0;
-    let pruned_tentative = db
-        .with_conn(|conn| {
-            conn.execute(
-                "UPDATE user_understanding SET status='retired', updated_at=?1 \
-                 WHERE status='tentative' AND locked=0 AND seen_count <= 1 AND updated_at < ?2",
-                params![eff_now, tentative_cutoff],
-            )
-        })
-        .unwrap_or(0);
+    let pruned_tentative = db.retire_stale_tentative_understanding(eff_now, tentative_cutoff);
     report.tentative_profiles_pruned = pruned_tentative;
 
     if decayed > 0 || decayed_assocs > 0 || pruned_web > 0 || pruned_tentative > 0 {
@@ -535,12 +488,7 @@ pub fn apply_consolidation_output(req: &ConsolidationApplyRequest<'_>) -> Option
                 user_only: true,
             }) {
                 for did in drop_ids {
-                    let _ = req.db.with_conn(|conn| {
-                        conn.execute(
-                            "UPDATE memories SET valid_until=?1 WHERE id=?2 AND (valid_until IS NULL OR valid_until>?1)",
-                            params![now, did],
-                        )
-                    });
+                    let _ = req.db.expire_memory_at(did, now);
                     let _ = req.db.upsert_directed_memory_link(&crate::storage::db::MemoryLinkWrite {
                         src_id: new_id,
                         dst_id: did,

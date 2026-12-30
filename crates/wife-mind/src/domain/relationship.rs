@@ -109,16 +109,17 @@ impl SharedMoment {
         if !finished {
             return false;
         }
-        db.with_conn(|_| {
-            let mut rel = RelationshipState::load(db);
+        db.in_transaction(|tx_db| {
+            let mut rel = RelationshipState::load(tx_db);
             if rel.last_sex_at > 0. && at - rel.last_sex_at < SEX_ENCOUNTER_DEBOUNCE_SECS {
-                return false;
+                return Ok(false);
             }
             rel.sex_count = rel.sex_count.saturating_add(1);
             rel.last_sex_at = at;
-            rel.save(db);
-            true
+            rel.save(tx_db);
+            Ok(true)
         })
+        .unwrap_or(false)
     }
 }
 
@@ -163,12 +164,14 @@ impl RelationshipState {
         now: f64,
         tz_offset_secs: i32,
     ) -> Option<String> {
-        db.with_conn(|_| {
-            let mut state = Self::load(db);
+        db.in_transaction(|tx_db| {
+            let mut state = Self::load(tx_db);
             let milestone = state.update_turn(emotion_vals, intimate_peak, now, tz_offset_secs);
-            state.save(db);
-            milestone
+            state.save(tx_db);
+            Ok(milestone)
         })
+        .ok()
+        .flatten()
     }
 
     pub fn update_turn(

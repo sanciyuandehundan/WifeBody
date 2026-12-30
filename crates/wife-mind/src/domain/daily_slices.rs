@@ -5,7 +5,7 @@ use crate::core_types::clock::TimelineItem;
 use crate::core_types::protocol::RUNAWAY_MAX_CHARS;
 use crate::core_types::sanitize::approx_token_count;
 use crate::domain::memory::Memory;
-use crate::storage::db::{Database, OWNER_WORDS};
+use crate::storage::db::Database;
 use chrono::{FixedOffset, NaiveDate, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -164,13 +164,7 @@ pub fn load_state(db: &Database) -> DailySlicesState {
     // Fetch up to 48 sources in one query; corrected slices must not trigger care or be archived.
     let ids: Vec<_> = state.slices.iter().filter_map(|s| s.source_event_id).collect();
     if !ids.is_empty() {
-        let valid = db.with_conn(|conn| {
-            let sql = format!("SELECT id FROM events WHERE id IN (SELECT value FROM json_each(?))
-                               AND {}", OWNER_WORDS);
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([json!(ids).to_string()], |r| r.get::<_, i64>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-        }).unwrap_or_default();
+        let valid = db.filter_verified_owner_event_ids(&ids);
         state.slices.retain(|s| s.source_event_id.is_none_or(|id| valid.contains(&id)));
     }
     state
@@ -330,18 +324,8 @@ pub fn rollover_if_needed(
                 let persisted = if let Some(mem) = memory {
                     mem.remember(text, EXPERIENCE_MEMORY_KIND, source, Some(now), None).is_some()
                 } else {
-                    db.execute(
-                        "INSERT INTO memories(kind, content, created_at, updated_at, source_channel, source_event_id) VALUES(?, ?, ?, ?, ?, ?)",
-                        &[
-                            &EXPERIENCE_MEMORY_KIND,
-                            &text,
-                            &now,
-                            &now,
-                            &"daily_slices",
-                            &source,
-                        ],
-                    )
-                    .is_ok()
+                    db.insert_daily_slice_memory(EXPERIENCE_MEMORY_KIND, text, now, source)
+                        .is_ok()
                 };
                 if !persisted {
                     remaining.push(entry.clone());
@@ -745,10 +729,12 @@ mod tests {
         assert_eq!(load_state(&db).day_key, "2026-12-10");
 
         // Verify memories table persisted kind="experience".
-        let exp_rows: Vec<String> = db.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT content FROM memories WHERE kind = 'experience'").unwrap();
-            stmt.query_map([], |r| r.get(0)).unwrap().filter_map(Result::ok).collect()
-        });
+        let exp_rows: Vec<String> = db
+            .list_active_memories(next_day + 1.0, 50)
+            .into_iter()
+            .filter(|m| m.kind == "experience")
+            .map(|m| m.content)
+            .collect();
         assert_eq!(exp_rows.len(), 1);
         assert!(exp_rows[0].contains("2026-12-09"));
     }
@@ -821,14 +807,12 @@ mod tests {
         assert_eq!(archived_count, 1, "concurrent rollover must archive exactly once");
         assert_eq!(load_state(&db).day_key, "2026-12-11");
 
-        let day2_rows: Vec<String> = db.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT content FROM memories WHERE kind = 'experience' AND content LIKE '2026-12-10%'",
-                )
-                .unwrap();
-            stmt.query_map([], |r| r.get(0)).unwrap().filter_map(Result::ok).collect()
-        });
+        let day2_rows: Vec<String> = db
+            .list_active_memories(t_day3 + 1.0, 50)
+            .into_iter()
+            .filter(|m| m.kind == "experience" && m.content.starts_with("2026-12-10"))
+            .map(|m| m.content)
+            .collect();
         assert_eq!(day2_rows.len(), 1);
     }
 
@@ -922,19 +906,21 @@ mod tests {
         let archived = rollover_if_needed(&db, Some(&mem_off), t_day2, TZ_SHANGHAI);
         assert!(archived.is_some());
         assert!(!load_pending_archives(&db).is_empty());
-        let count_while_private: i64 = db.with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM memories WHERE kind = 'experience'", [], |r| r.get(0))
-                .unwrap()
-        });
+        let count_while_private = db
+            .list_active_memories(t_day2 + 1.0, 50)
+            .into_iter()
+            .filter(|m| m.kind == "experience")
+            .count();
         assert_eq!(count_while_private, 0);
 
         // After memory is re-enabled, rollover_if_needed flushes and clears the staged archive.
         let _ = rollover_if_needed(&db, Some(&mem_on), t_day2 + 60.0, TZ_SHANGHAI);
         assert!(load_pending_archives(&db).is_empty());
-        let count_after_flush: i64 = db.with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM memories WHERE kind = 'experience'", [], |r| r.get(0))
-                .unwrap()
-        });
+        let count_after_flush = db
+            .list_active_memories(t_day2 + 100.0, 50)
+            .into_iter()
+            .filter(|m| m.kind == "experience")
+            .count();
         assert_eq!(count_after_flush, 1);
 
         // Clock jump forward then back: if state.day_key is >1 day ahead of today, recover safely instead of freezing.

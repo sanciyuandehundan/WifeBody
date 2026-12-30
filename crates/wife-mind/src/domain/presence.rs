@@ -1,6 +1,5 @@
 use crate::core_types::clock::run_started;
 use crate::storage::db::{Database, EventRow};
-use rusqlite::OptionalExtension;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PresenceQuery {
@@ -18,33 +17,12 @@ pub const MOBILE: &str = "wife-mobile";
 
 /// Absence state comes from the structured listening result of his latest event.
 pub fn last_presence(db: &Database, now: f64) -> (Option<f64>, bool) {
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT at, COALESCE(json_extract(meta,'$.turn_signals.left'),0)
-        FROM events WHERE kind='user' AND speaker='master' AND at<=? ORDER BY at DESC,id DESC LIMIT 1",
-            [now],
-            |r| Ok((Some(r.get(0)?), r.get(1)?)),
-        )
-        .unwrap_or((None, false))
-    })
+    db.last_master_presence(now)
 }
 
 /// Inspect only structured sources from local observers. Pick the latest boundary first, then check switches so disabled sources never leak forward.
 pub fn desktop_event(db: &Database, modality: &str, since: f64, now: f64, before: i64) -> Option<EventRow> {
-    let id: i64 = db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT id FROM events WHERE kind='perception' AND at BETWEEN ? AND ? AND id<?
-          AND json_extract(meta,'$.modality')=? AND json_extract(meta,'$.surface')='desktop'
-          AND json_extract(meta,'$.addon_id') IS NULL
-          ORDER BY at DESC,id DESC LIMIT 1",
-            rusqlite::params![since, now, before, modality],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-    })?;
-    db.event(id)
+    db.desktop_event_before(modality, since, now, before)
 }
 
 pub fn playing(db: &Database, now: f64) -> bool {
@@ -55,31 +33,12 @@ pub fn playing(db: &Database, now: f64) -> bool {
 
 fn touched(db: &Database, now: f64) -> f64 {
     let began = run_started(db);
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT coalesce(max(CASE WHEN json_extract(meta,'$.user_activity')=1 THEN at
-            ELSE json_extract(meta,'$.last_input_at') END),0)
-        FROM events WHERE kind='perception' AND at BETWEEN ? AND ?
-        AND json_extract(meta,'$.surface')='desktop' AND json_extract(meta,'$.addon_id') IS NULL",
-            [began, now],
-            |r| r.get::<_, f64>(0),
-        )
-        .unwrap_or(0.)
-    })
-    .min(now)
+    db.latest_desktop_touch_at(began, now)
 }
 
 pub fn mobile_active(db: &Database, now: f64, touched_at: f64, away_after: f64) -> bool {
-    db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT at,json_extract(meta,'$.channel') FROM events
-         WHERE kind='user' AND speaker='master' AND at<=? ORDER BY at DESC,id DESC LIMIT 1",
-            [now],
-            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, Option<String>>(1)?)),
-        )
-        .ok()
+    db.latest_master_channel(now)
         .is_some_and(|(at, ch)| ch.as_deref() == Some(MOBILE) && at >= touched_at && now - at < away_after)
-    })
 }
 
 #[derive(Debug, Clone)]
@@ -102,28 +61,13 @@ pub fn presence(db: &Database, query: &PresenceQuery) -> PresenceInfo {
     } = *query;
     let (spoke, announced_leave) = last_presence(db, now);
 
-    let there: Option<f64> = db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT max(at) FROM events WHERE kind='user' AND speaker='master' AND at<=? AND coalesce(json_extract(meta, '$.channel'), 'text') IN ('text', 'voice', 'desktop')",
-            [now],
-            |r| r.get(0),
-        )
-        .ok()
-        .flatten()
-    });
+    let there: Option<f64> =
+        db.latest_master_event_at_channels(now, &["text", "voice", "desktop"]);
     let touched_val = touched_at.filter(|t| *t <= now).unwrap_or_else(|| touched(db, now));
     let is_mobile =
         mobile.unwrap_or_else(|| mobile_active(db, now, touched_val.max(there.unwrap_or(0.0)), away_after));
     if is_mobile {
-        let phone: Option<f64> = db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT max(at) FROM events WHERE kind='user' AND speaker='master' AND at<=? AND json_extract(meta, '$.channel')=?",
-                rusqlite::params![now,MOBILE],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten()
-        });
+        let phone: Option<f64> = db.latest_master_event_at_channels(now, &[MOBILE]);
         let quiet = phone.map(|p| (now - p.max(touched_val)).max(0.)).unwrap_or(0.);
         return PresenceInfo {
             state: if quiet < HERE_SECONDS { "here" } else { "quiet" }.to_string(),

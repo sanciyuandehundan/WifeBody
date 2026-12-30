@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
-use rusqlite::params;
 
 use crate::core_types::clock::now_secs;
 use crate::core_types::spec::MindSpec;
@@ -117,39 +116,22 @@ impl Memory {
         let spec = MindSpec::global();
         let living = &spec.living_memory;
 
-        let _write = self.db.memory_write.lock();
-        self.db.with_conn(|conn| -> Result<HotIndexSnapshot> {
-            let tx = conn.unchecked_transaction()?;
-
+        self.db.in_transaction(|tx_db| -> Result<HotIndexSnapshot> {
             // 1. Active threads prioritized by wake flag, due_at, weight, and recency.
-            let active_threads: Vec<HotThreadEntry> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id, subject, summary, owner, wake, weight, due_at, follow_up_at \
-                     FROM threads WHERE status='open' \
-                     AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id=threads.source_event_id AND e.kind='user' \
-                        AND (coalesce(json_extract(e.meta,'$.misheard'),0)<>0 \
-                            OR coalesce(json_extract(e.meta,'$.unsure'),0)<>0 \
-                            OR coalesce(json_extract(e.meta,'$.disputed'),0)<>0)) \
-                     ORDER BY (wake<>'') DESC, (due_at IS NOT NULL) DESC, weight DESC, updated_at DESC, id DESC \
-                     LIMIT ?1",
-                )?;
-                let collected = stmt
-                    .query_map([living.hot_index_max_threads as i64], |r| {
-                        Ok(HotThreadEntry {
-                            id: r.get(0)?,
-                            subject: r.get(1)?,
-                            summary: r.get(2)?,
-                            owner: r.get(3)?,
-                            wake: r.get(4)?,
-                            weight: r.get(5)?,
-                            due_at: r.get(6)?,
-                            follow_up_at: r.get(7)?,
-                        })
-                    })?
-                    .filter_map(Result::ok)
-                    .collect();
-                collected
-            };
+            let active_threads: Vec<HotThreadEntry> = tx_db
+                .list_hot_open_threads(living.hot_index_max_threads)
+                .into_iter()
+                .map(|t| HotThreadEntry {
+                    id: t.id,
+                    subject: t.subject,
+                    summary: t.summary,
+                    owner: t.owner,
+                    wake: t.wake,
+                    weight: t.weight,
+                    due_at: t.due_at,
+                    follow_up_at: t.follow_up_at,
+                })
+                .collect();
 
             // 2. High-salience recent episodes + embedding lookup map for pre-compiled RAM cache.
             let rows = self.eligible_rows(when, false)?;
@@ -332,17 +314,9 @@ impl Memory {
                 core_profiles,
             };
             let payload = serde_json::to_string(&snapshot)?;
-            let epoch_i = character_epoch as i64;
-            tx.execute(
-                "INSERT INTO memory_hot_index(id, character_epoch, built_at, payload_json) \
-                 VALUES(1, ?1, ?2, ?3) \
-                 ON CONFLICT(id) DO UPDATE SET \
-                 character_epoch=excluded.character_epoch, built_at=excluded.built_at, payload_json=excluded.payload_json",
-                params![epoch_i, when, payload],
-            )?;
-            tx.commit()?;
+            tx_db.save_hot_index(character_epoch, when, &payload)?;
 
-            let db_revision = self.db.hot_index_revision();
+            let db_revision = tx_db.hot_index_revision();
             let compiled = Arc::new(CompiledHotIndex::compile(
                 snapshot.clone(),
                 db_revision,
@@ -355,91 +329,81 @@ impl Memory {
         })
     }
 
-    /// Strict hot-index invalidation: serialized under `db.conn` (clearing persisted DB FIRST,
-    /// then clearing RAM cache) so a concurrent cold loader can never resurrect a pre-invalidation snapshot.
+    /// Strict hot-index invalidation: serialized under `in_transaction` (`memory_write -> conn`,
+    /// clearing persisted DB FIRST, then clearing RAM cache) so a concurrent cold loader can never
+    /// resurrect a pre-invalidation snapshot.
     pub fn invalidate_hot_index(&self, _next_character_epoch: u64) {
-        self.db.with_conn(|_| {
-            let _ = self.db.clear_hot_index();
+        let _ = self.db.in_transaction(|tx_db| {
+            let _ = tx_db.clear_hot_index();
             *self.hot_index.write() = None;
+            Ok(())
         });
     }
 
     /// Read-only cold warm-up from persisted `memory_hot_index` when `character_epoch` matches.
-    /// Executes within a single `db.conn` acquisition, sampling `pre_rev` before reading and
-    /// verifying `pre_rev == post_rev` before installing into RAM to eliminate TOCTOU races.
+    /// Executes within a single read-only `conn` acquisition, sampling `pre_rev` before reading
+    /// and verifying `pre_rev == post_rev` before installing into RAM to eliminate TOCTOU races.
     pub fn load_persisted_hot_index(&self, character_epoch: u64) -> Result<Option<HotIndexSnapshot>> {
-        self.db.with_conn(|_| -> Result<Option<HotIndexSnapshot>> {
-            let pre_rev = self.db.hot_index_revision();
-            let Some(row) = self.db.load_hot_index() else {
-                return Ok(None);
-            };
-            if row.character_epoch != character_epoch {
-                return Ok(None);
-            }
-            let snapshot: HotIndexSnapshot = serde_json::from_str(&row.payload_json)
-                .map_err(|e| anyhow::anyhow!("corrupt memory_hot_index payload_json: {e}"))?;
-            if snapshot.character_epoch != character_epoch {
-                return Ok(None);
-            }
-
-            let mut mem_ids: Vec<i64> = Vec::with_capacity(
-                snapshot.salient_episodes.len() + snapshot.emotional_anchors.len(),
-            );
-            for ep in &snapshot.salient_episodes {
-                mem_ids.push(ep.id);
-            }
-            for anc in &snapshot.emotional_anchors {
-                mem_ids.push(anc.memory_id);
-            }
-            let mem_blobs = self.db.load_memory_embeddings_by_ids(&mem_ids);
-            let mem_vecs: HashMap<i64, Vec<f32>> = mem_blobs
-                .into_iter()
-                .filter_map(|(id, blob)| {
-                    let v = blob_to_f32(&blob).and_then(|raw| normalize_unit_vec(&raw))?;
-                    Some((id, v))
-                })
-                .collect();
-
-            let att_ids: Vec<i64> = snapshot.core_attitudes.iter().map(|a| a.id).collect();
-            let att_blobs = self.db.load_attitude_embeddings_by_ids(&att_ids);
-            let att_map: HashMap<i64, Vec<f32>> = att_blobs
-                .into_iter()
-                .filter_map(|(id, blob)| {
-                    let v = blob_to_f32(&blob).and_then(|raw| normalize_unit_vec(&raw))?;
-                    Some((id, v))
-                })
-                .collect();
-
-            let ep_vecs: Vec<Option<Vec<f32>>> = snapshot
-                .salient_episodes
-                .iter()
-                .map(|e| mem_vecs.get(&e.id).cloned())
-                .collect();
-            let anc_vecs: Vec<Option<Vec<f32>>> = snapshot
-                .emotional_anchors
-                .iter()
-                .map(|a| mem_vecs.get(&a.memory_id).cloned())
-                .collect();
-            let att_vecs: Vec<Option<Vec<f32>>> = snapshot
-                .core_attitudes
-                .iter()
-                .map(|a| att_map.get(&a.id).cloned())
-                .collect();
-
-            let post_rev = self.db.hot_index_revision();
-            if pre_rev != post_rev {
-                return Ok(None);
-            }
-            let compiled = Arc::new(CompiledHotIndex::compile(
-                snapshot.clone(),
-                pre_rev,
-                ep_vecs,
-                anc_vecs,
-                att_vecs,
-            ));
-            *self.hot_index.write() = Some(compiled);
-            Ok(Some(snapshot))
-        })
+        self.db.load_hot_index_consistent(
+            character_epoch,
+            |payload_json| {
+                let snapshot: HotIndexSnapshot = serde_json::from_str(payload_json)
+                    .map_err(|e| anyhow::anyhow!("corrupt memory_hot_index payload_json: {e}"))?;
+                if snapshot.character_epoch != character_epoch {
+                    return Ok(None);
+                }
+                let mut mem_ids: Vec<i64> = Vec::with_capacity(
+                    snapshot.salient_episodes.len() + snapshot.emotional_anchors.len(),
+                );
+                for ep in &snapshot.salient_episodes {
+                    mem_ids.push(ep.id);
+                }
+                for anc in &snapshot.emotional_anchors {
+                    mem_ids.push(anc.memory_id);
+                }
+                let att_ids: Vec<i64> = snapshot.core_attitudes.iter().map(|a| a.id).collect();
+                Ok(Some((snapshot, mem_ids, att_ids)))
+            },
+            |pre_rev, snapshot, mem_blobs, att_blobs| {
+                let mem_vecs: HashMap<i64, Vec<f32>> = mem_blobs
+                    .into_iter()
+                    .filter_map(|(id, blob)| {
+                        let v = blob_to_f32(&blob).and_then(|raw| normalize_unit_vec(&raw))?;
+                        Some((id, v))
+                    })
+                    .collect();
+                let att_map: HashMap<i64, Vec<f32>> = att_blobs
+                    .into_iter()
+                    .filter_map(|(id, blob)| {
+                        let v = blob_to_f32(&blob).and_then(|raw| normalize_unit_vec(&raw))?;
+                        Some((id, v))
+                    })
+                    .collect();
+                let ep_vecs: Vec<Option<Vec<f32>>> = snapshot
+                    .salient_episodes
+                    .iter()
+                    .map(|e| mem_vecs.get(&e.id).cloned())
+                    .collect();
+                let anc_vecs: Vec<Option<Vec<f32>>> = snapshot
+                    .emotional_anchors
+                    .iter()
+                    .map(|a| mem_vecs.get(&a.memory_id).cloned())
+                    .collect();
+                let att_vecs: Vec<Option<Vec<f32>>> = snapshot
+                    .core_attitudes
+                    .iter()
+                    .map(|a| att_map.get(&a.id).cloned())
+                    .collect();
+                let compiled = Arc::new(CompiledHotIndex::compile(
+                    snapshot.clone(),
+                    pre_rev,
+                    ep_vecs,
+                    anc_vecs,
+                    att_vecs,
+                ));
+                *self.hot_index.write() = Some(compiled);
+            },
+        )
     }
 
     /// Deterministic, strictly read-only, sub-millisecond speculative hot recall for `arch8a`

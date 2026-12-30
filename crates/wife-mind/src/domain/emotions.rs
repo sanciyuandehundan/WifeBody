@@ -687,25 +687,8 @@ impl Emotions {
         } else {
             String::new()
         };
-        if !emo_name.is_empty() {
-            let _ = self.db.execute(
-                "UPDATE events SET meta=json_set(meta,'$.emotion_peak',?,'$.emotion_name',?) WHERE id=? AND COALESCE(json_extract(meta,'$.emotion_peak'),0)<?",
-                &[&peak, &emo_name, &event_id, &peak],
-            );
-            let _ = self.db.execute(
-                "UPDATE memories SET emotion_peak=?, emotion_name=? WHERE source_event_id=? AND emotion_peak<?",
-                &[&peak, &emo_name, &event_id, &peak],
-            );
-        } else {
-            let _ = self.db.execute(
-                "UPDATE events SET meta=json_set(meta,'$.emotion_peak',?) WHERE id=? AND COALESCE(json_extract(meta,'$.emotion_peak'),0)<?",
-                &[&peak, &event_id, &peak],
-            );
-            let _ = self.db.execute(
-                "UPDATE memories SET emotion_peak=? WHERE source_event_id=? AND emotion_peak<?",
-                &[&peak, &event_id, &peak],
-            );
-        }
+        let _ = self.db.update_event_emotion_peak_max(event_id, peak, &emo_name);
+        let _ = self.db.update_memory_emotion_peak_max(event_id, peak, &emo_name);
     }
 
     fn apply_spontaneous_arousal_locked(
@@ -1364,10 +1347,10 @@ mod somatic_tests {
             ev.meta.get("emotion_name").and_then(|v| v.as_str()),
             Some(quite_aggrieved.as_str())
         );
-        let mem_emo: String = db.with_conn(|conn| {
-            conn.query_row("SELECT emotion_name FROM memories WHERE id=?", [mid], |r| r.get(0))
-                .unwrap()
-        });
+        let mem_emo = db
+            .get_memory_for_supersede(mid, t0 + 1.0)
+            .unwrap()
+            .emotion_name;
         assert_eq!(mem_emo, quite_aggrieved);
 
         emotions.on_event("user", fx["busy_first"].as_str().unwrap(), None, Some(t0), None);

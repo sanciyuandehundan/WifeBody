@@ -705,9 +705,7 @@ mod tests {
         for hl in ["zh", "ja", "en"] {
             let db = Database::open(":memory:").unwrap();
             db.add_event("user", "hello", "user", Some(100.0), serde_json::Map::new()).unwrap();
-            let ev_count: i64 = db.with_conn(|c| {
-                c.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0)).unwrap()
-            });
+            let ev_count = db.events(None, 0, 0.0, 10, None).len();
             assert_eq!(ev_count, 1, "in-memory DB for {hl} must persist events");
             let _ = db.active_preferences();
             let _ = db.latest_episodic_bridge(hl);

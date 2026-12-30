@@ -504,6 +504,28 @@ impl Database {
             .collect()
     }
 
+    pub fn list_reflection_talk_events(&self, after_id: i64, up_to_at: f64) -> Vec<EventRow> {
+        let sql = format!(
+            "SELECT id, at, kind, speaker, text, meta FROM events \
+             WHERE id > ?1 AND at <= ?2 \
+             AND (({OWNER_WORDS}) OR ({DELIVERED_WORDS}) \
+             OR (kind='perception' AND json_extract(meta,'$.modality') IN ('addon','vision','window','audio','media') \
+                 AND coalesce(json_extract(meta,'$.perception_kind'),'')<>'ambient' \
+                 AND (json_extract(meta,'$.modality')!='media' OR json_extract(meta,'$.attended')=1))) \
+             ORDER BY id ASC"
+        );
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![after_id, up_to_at], event_from_row)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .collect()
+    }
+
     pub fn verified_owner_event(&self, id: i64) -> Option<EventRow> {
         let sql =
             format!("SELECT id,at,kind,speaker,text,meta FROM events WHERE id=? AND {OWNER_WORDS}");

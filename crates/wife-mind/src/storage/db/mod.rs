@@ -16,9 +16,9 @@ pub use events_repo::{
     MediaPerceptionQuery, NewThought, ThoughtRow, ThoughtSummaryRow, UnsaidRow, VerbatimWindow,
 };
 pub use memory_repo::{
-    ActiveMemorySummary, CommitEpisodicArchiveRow, EligibleRecallQuery, EmotionPeakDecayParams,
-    ExistingMemoryQuery, ExistingMemorySnapshot, HabituatedDupQuery, HotIndexRow,
-    MemoryAssociationRow, MemoryBackfillRow, MemoryEditSnapshot, MemoryEditUpdate,
+    ActiveMemorySummary, CommitEpisodicArchiveRow, ConsistentRecallRead, EligibleRecallQuery,
+    EmotionPeakDecayParams, ExistingMemoryQuery, ExistingMemorySnapshot, HabituatedDupQuery,
+    HotIndexRow, MemoryAssociationRow, MemoryBackfillRow, MemoryEditSnapshot, MemoryEditUpdate,
     MemoryHabituatedUpdate, MemoryInsertRow, MemoryLinkCandidateRow, MemoryLinkWrite,
     MemoryMergeUpdate, MemoryReviseTx, MemorySupersedeSnapshot, ProfileMemoryCursor, RecallDbRow,
     ReconsolidationDbStats, ReconsolidationDbUpdate, SurpriseRetentionUpdate,
@@ -236,8 +236,14 @@ pub(crate) const CURRENT_REQUIREMENT: &str = "active=1 AND NOT EXISTS (
          OR coalesce(json_extract(e.meta,'$.unsure'),0)<>0
          OR coalesce(json_extract(e.meta,'$.disputed'),0)<>0))";
 
+/// Excludes expired memories and those derived from unreliable (`unsure`/`misheard`/`disputed`) source events.
 pub(super) const VALID_MEMORY_AT: &str =
-    "(valid_from IS NULL OR valid_from <= ?) AND (valid_until IS NULL OR valid_until > ?)";
+    "(valid_from IS NULL OR valid_from <= ?) AND (valid_until IS NULL OR valid_until > ?) \
+     AND (source_event_id IS NULL OR NOT EXISTS ( \
+         SELECT 1 FROM events e WHERE e.id = memories.source_event_id AND e.kind IN ('user','self') \
+           AND (coalesce(json_extract(e.meta,'$.unsure'),0) <> 0 \
+             OR coalesce(json_extract(e.meta,'$.misheard'),0) <> 0 \
+             OR coalesce(json_extract(e.meta,'$.disputed'),0) <> 0)))";
 
 const MEMORY_REVISIONS: &str = "
 CREATE TEMP TABLE recall_revision (value INTEGER NOT NULL);
@@ -364,7 +370,6 @@ impl PreferenceStore for Database {
 
 impl Database {
     pub fn configure_desktop(&self, cfg: &wife_core::config::WifeConfig) {
-        let local = cfg.get_str("cognition_execution_mode") != "full_cloud";
         let mut senses = serde_json::Map::new();
         for key in [
             "sees_screen",
@@ -400,15 +405,9 @@ impl Database {
         }
         *self.desktop.write() = DesktopPolicy {
             senses: senses.into(),
-            local,
+            local: true,
             disabled_addons: cfg.get_string_list("disabled_addons"),
-            cloud: (!local).then(|| {
-                cfg.values
-                    .get("cloud_permissions")
-                    .filter(|v| v.is_object())
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null)
-            }),
+            cloud: None,
         };
     }
 
@@ -807,6 +806,13 @@ mod tests {
             assert_eq!(policy.mic_enabled, mic);
             assert_eq!(policy.mic_recordings_enabled, mic && recording);
         }
+        // Pure local brain: legacy execution-mode strings never enable cloud state.
+        cfg.values
+            .insert("cognition_execution_mode".into(), json!("full_cloud"));
+        db.configure_desktop(&cfg);
+        let snap = db.desktop.read().clone();
+        assert!(snap.local);
+        assert!(snap.cloud.is_none());
     }
 
     #[test]

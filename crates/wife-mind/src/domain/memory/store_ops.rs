@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Result};
-use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::core_types::clock::now_secs;
@@ -12,14 +11,17 @@ use crate::core_types::spec::MindSpec;
 use crate::domain::lived_attitudes::{
     normalize_scope_key, update_surprise_momentum, SurpriseObservation, SurpriseUpdate,
 };
-use crate::storage::db::MemoryLinkWrite;
+use crate::storage::db::{
+    ExistingMemoryQuery, HabituatedDupQuery, MemoryEditUpdate, MemoryHabituatedUpdate,
+    MemoryInsertRow, MemoryLinkWrite, MemoryMergeUpdate, MemoryReviseTx, SurpriseRetentionUpdate,
+};
 
 use super::types::{
     blob_to_f32, dominant_emotion, dot_f32, f32_to_blob, feeling_excerpt, format_emotion_label,
     media_unit, merge_entities_and_cues, merge_event_ids, normalize_unit_vec, parse_entities_json,
     parse_event_ids_json, HippocampalHints, MemoryExtra, RememberMediaInput, RememberRequest,
     SupersedeRequest, SurpriseEncodingAction, SurpriseRememberOutcome, FELT, MAX_AUDIO_BYTES,
-    MAX_AUDIO_SECONDS, MAX_IMAGE_BYTES, REFLECTED, VALID_AT,
+    MAX_AUDIO_SECONDS, MAX_IMAGE_BYTES, REFLECTED,
 };
 use super::Memory;
 
@@ -386,17 +388,7 @@ impl Memory {
             return false;
         }
         let _write = self.db.memory_write.lock();
-        let existing: Option<(String, String)> = self.db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT entities, trigger_cues FROM memories WHERE id=?",
-                [memory_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()
-        });
-        let Some((cur_ent_json, cur_cues)) = existing else {
+        let Some((cur_ent_json, cur_cues)) = self.db.get_memory_hints(memory_id) else {
             return false;
         };
         let cur_entities = parse_entities_json(&cur_ent_json);
@@ -405,11 +397,7 @@ impl Memory {
         let now = now_secs();
         let ok = self
             .db
-            .execute(
-                "UPDATE memories SET entities=?, trigger_cues=?, updated_at=? WHERE id=?",
-                &[&ent_json, &merged_cues, &now, &memory_id],
-            )
-            .is_ok();
+            .update_memory_hints(memory_id, &ent_json, &merged_cues, now);
         if ok {
             self.link_memory_in_graph(memory_id, now);
         }
@@ -561,16 +549,9 @@ impl Memory {
                 }
                 let meta_json = meta_obj.to_string();
 
-                let same_media_blob: Option<Vec<u8>> = self.db.with_conn(|conn| {
-                    conn.query_row(
-                        "SELECT media_embedding FROM memories WHERE media_type=? AND json_extract(media_meta,'$.sha256')=? AND media_embedding IS NOT NULL LIMIT 1",
-                        params![media.kind, digest],
-                        |r| r.get::<_, Vec<u8>>(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                });
+                let same_media_blob = self
+                    .db
+                    .find_media_embedding_by_sha256(media.kind, &digest);
 
                 let media_blob = if let Some(mv) = media.vector {
                     let norm_vec = media_unit(mv)?;
@@ -607,82 +588,67 @@ impl Memory {
         if source_event_id.and_then(|id| self.db.event(id)).is_some_and(|e| !e.reliable()) {
             return Ok(None);
         }
-        let existing = self.db.with_conn(|conn| {
-            let sql = format!(
-                "SELECT id, emotion_peak, scene_context, emotion_name, felt_note, entities, trigger_cues, source_event_ids
-                 FROM memories WHERE kind=? AND content=? AND media_type=?
-                 AND (media_type='' OR json_extract(media_meta,'$.sha256')=?) AND {VALID_AT}"
-            );
-            conn.query_row(&sql, params![kind, trimmed, media_type, digest, created, created], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                ))
-            }).optional()
-        })?;
+        let existing = self.db.find_existing_valid_memory(&ExistingMemoryQuery {
+            kind,
+            content: trimmed,
+            media_type,
+            media_sha256: &digest,
+            at: created,
+        });
 
-        if let Some((eid, cur_peak, cur_scene, cur_emo, cur_felt, cur_ent_json, cur_cues, cur_src_ids)) = existing {
-            let next_scene = if cur_scene.is_empty() && !scene_ctx.is_empty() {
+        if let Some(ex) = existing {
+            let eid = ex.id;
+            let next_scene = if ex.scene_context.is_empty() && !scene_ctx.is_empty() {
                 scene_ctx
             } else {
-                cur_scene.as_str()
+                ex.scene_context.as_str()
             };
-            let stronger = peak > cur_peak;
-            let next_emo = if !emo_name.is_empty() && (cur_emo.is_empty() || stronger) {
+            let stronger = peak > ex.emotion_peak;
+            let next_emo = if !emo_name.is_empty() && (ex.emotion_name.is_empty() || stronger) {
                 emo_name.as_str()
             } else {
-                cur_emo.as_str()
+                ex.emotion_name.as_str()
             };
-            let next_felt = if !felt.is_empty() && (cur_felt.is_empty() || stronger) {
+            let next_felt = if !felt.is_empty() && (ex.felt_note.is_empty() || stronger) {
                 felt.as_str()
             } else {
-                cur_felt.as_str()
+                ex.felt_note.as_str()
             };
             let merged_hints = HippocampalHints {
                 entities: &final_entities,
                 trigger_cues: &final_cues,
             };
             let (next_ent, next_cues) = merge_entities_and_cues(
-                parse_entities_json(&cur_ent_json),
-                cur_cues,
+                parse_entities_json(&ex.entities_json),
+                ex.trigger_cues,
                 &merged_hints,
             );
             let next_ent_json =
                 serde_json::to_string(&next_ent).unwrap_or_else(|_| "[]".to_string());
-            let merged_src_ids = merge_event_ids(&parse_event_ids_json(&cur_src_ids), source_event_id, &src_ids);
+            let merged_src_ids = merge_event_ids(
+                &parse_event_ids_json(&ex.source_event_ids_json),
+                source_event_id,
+                &src_ids,
+            );
             let merged_src_json =
                 serde_json::to_string(&merged_src_ids).unwrap_or_else(|_| "[]".to_string());
 
-            self.db.execute(
-                "UPDATE memories SET updated_at=?, emotion_peak=max(emotion_peak,?),
-                 embedding=CASE WHEN scene_context<>? THEN ? WHEN scene_context=? THEN coalesce(embedding,?) ELSE embedding END,
-                 scene_context=?, emotion_name=?, felt_note=?, entities=?, trigger_cues=?,
-                 source_event_ids=?, media_path=?, media_meta=?, media_embedding=COALESCE(?,media_embedding) WHERE id=?",
-                &[
-                    &now,
-                    &peak,
-                    &next_scene,
-                    &blob_opt,
-                    &scene_ctx,
-                    &blob_opt,
-                    &next_scene,
-                    &next_emo,
-                    &next_felt,
-                    &next_ent_json,
-                    &next_cues,
-                    &merged_src_json,
-                    &media_name,
-                    &media_meta_str,
-                    &media_blob_opt,
-                    &eid,
-                ],
-            )?;
+            self.db.update_memory_merge(&MemoryMergeUpdate {
+                id: eid,
+                now,
+                peak,
+                next_scene,
+                scene_ctx,
+                embedding: blob_opt.as_deref(),
+                emotion_name: next_emo,
+                felt_note: next_felt,
+                entities_json: &next_ent_json,
+                trigger_cues: &next_cues,
+                source_event_ids_json: &merged_src_json,
+                media_path: &media_name,
+                media_meta_json: &media_meta_str,
+                media_embedding: media_blob_opt.as_deref(),
+            })?;
             if !media_type.is_empty() {
                 self.trim_media_quota();
             }
@@ -710,31 +676,27 @@ impl Memory {
 
         let inserted = self
             .db
-            .execute(
-                "INSERT INTO memories(kind, content, created_at, updated_at, source_event_id, source_event_ids, embedding, source_channel, scene_context, media_type, media_path, media_meta, media_embedding, emotion_peak, emotion_name, felt_note, valid_from, valid_until, entities, trigger_cues) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                &[
-                    &kind,
-                    &trimmed,
-                    &created,
-                    &now,
-                    &source_event_id,
-                    &src_ids_json,
-                    &blob_opt,
-                    &ch,
-                    &scene_ctx,
-                    &media_type,
-                    &media_name,
-                    &media_meta_str,
-                    &media_blob_opt,
-                    &peak,
-                    &emo_name,
-                    &felt,
-                    &valid_from,
-                    &Option::<f64>::None,
-                    &entities_json,
-                    &final_cues,
-                ],
-            )
+            .insert_memory(&MemoryInsertRow {
+                kind,
+                content: trimmed,
+                created_at: created,
+                updated_at: now,
+                source_event_id,
+                source_event_ids_json: &src_ids_json,
+                embedding: blob_opt.as_deref(),
+                source_channel: &ch,
+                scene_context: scene_ctx,
+                media_type,
+                media_path: &media_name,
+                media_meta_json: &media_meta_str,
+                media_embedding: media_blob_opt.as_deref(),
+                emotion_peak: peak,
+                emotion_name: &emo_name,
+                felt_note: &felt,
+                valid_from,
+                entities_json: &entities_json,
+                trigger_cues: &final_cues,
+            })
             .ok();
 
         if let Some(new_id) = inserted {
@@ -753,17 +715,7 @@ impl Memory {
         if !self.enabled {
             return None;
         }
-        let (media_type, media_path, media_meta): (String, String, String) =
-            self.db.with_conn(|conn| {
-                conn.query_row(
-                    "SELECT media_type, media_path, media_meta FROM memories WHERE id=?",
-                    [memory_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .ok()
-                .flatten()
-            })?;
+        let (media_type, media_path, media_meta) = self.db.get_memory_media_info(memory_id)?;
         if media_type.is_empty() || media_path.is_empty() {
             return None;
         }
@@ -776,40 +728,12 @@ impl Memory {
     /// Deletes the given memory; if no other memory references its media file, removes the file from disk as well,
     /// and strips dangling `M<id>` evidence citations from `user_understanding`.
     pub fn delete(&self, memory_id: i64) -> bool {
-        let deleted_media: Option<String> = self.db.with_conn(|conn| {
-            let media_path: String = conn
-                .query_row(
-                    "SELECT media_path FROM memories WHERE id=?",
-                    [memory_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten()?;
-            match conn.execute("DELETE FROM memories WHERE id=?", [memory_id]) {
-                Ok(n) if n > 0 => Some(media_path),
-                _ => None,
-            }
-        });
-        let Some(media_path) = deleted_media else {
+        let Some((media_path, still_used)) = self.db.delete_memory_and_check_media(memory_id) else {
             return false;
         };
-        self.db.notify_changed();
-        self.db
-            .prune_evidence_id_from_user_understanding(&format!("M{memory_id}"));
-        if !media_path.is_empty() {
-            let still_used = self.db.with_conn(|conn| {
-                conn.query_row(
-                    "SELECT 1 FROM memories WHERE media_path=? LIMIT 1",
-                    [media_path.as_str()],
-                    |r| r.get::<_, i64>(0),
-                )
-                .is_ok()
-            });
-            if !still_used {
-                if let Some(file_path) = self.db.media_file(&media_path) {
-                    let _ = std::fs::remove_file(file_path);
-                }
+        if !media_path.is_empty() && !still_used {
+            if let Some(file_path) = self.db.media_file(&media_path) {
+                let _ = std::fs::remove_file(file_path);
             }
         }
         true
@@ -848,10 +772,7 @@ impl Memory {
                 break;
             }
             if std::fs::remove_file(&path).is_ok() {
-                let _ = self.db.execute(
-                    "UPDATE memories SET media_path='' WHERE media_path=?",
-                    &[&name],
-                );
+                let _ = self.db.clear_media_path(&name);
                 total_bytes = total_bytes.saturating_sub(size);
                 count = count.saturating_sub(1);
             }
@@ -996,29 +917,16 @@ impl Memory {
             });
         };
 
-        let high_thr = living.surprise_high_threshold;
-        let emo_floor = living.surprise_inflection_emotion_floor;
-        let _ = self.db.execute(
-            "UPDATE memories \
-             SET surprise_score = MAX(surprise_score, ?1), \
-                 salience_boost = MAX(salience_boost, ?2), \
-                 retention_factor = CASE \
-                     WHEN retention_factor > 1.0 OR surprise_score >= ?5 OR emotion_peak >= ?6 \
-                         THEN MAX(retention_factor, ?3) \
-                     WHEN ?3 > 1.0 \
-                         THEN MAX(retention_factor, ?3) \
-                     ELSE MIN(retention_factor, ?3) \
-                 END \
-             WHERE id = ?4",
-            &[
-                &eff,
-                &initial_salience,
-                &retention_factor,
-                &memory_id,
-                &high_thr,
-                &emo_floor,
-            ],
-        );
+        let _ = self
+            .db
+            .update_memory_surprise_retention(&SurpriseRetentionUpdate {
+                memory_id,
+                surprise_score: eff,
+                salience_boost: initial_salience,
+                retention_factor,
+                high_surprise_threshold: living.surprise_high_threshold,
+                inflection_emotion_floor: living.surprise_inflection_emotion_floor,
+            });
 
         let action = if is_inflection {
             SurpriseEncodingAction::EncodedProtected { memory_id }
@@ -1040,18 +948,9 @@ impl Memory {
         now: f64,
     ) -> bool {
         let _write = self.db.memory_write.lock();
-        let existing: Option<(Option<i64>, String, String, String)> = self.db.with_conn(|conn| {
-            conn.query_row(
-                "SELECT source_event_id, source_event_ids, entities, trigger_cues \
-                 FROM memories WHERE id=?1",
-                [existing_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .ok()
-            .flatten()
-        });
-        let Some((cur_src_id, cur_src_ids_raw, cur_ent_json, cur_cues)) = existing else {
+        let Some((cur_src_id, cur_src_ids_raw, cur_ent_json, cur_cues)) =
+            self.db.get_memory_provenance(existing_id)
+        else {
             return false;
         };
         let next_src_id = cur_src_id.or(req.source_event_id);
@@ -1071,21 +970,15 @@ impl Memory {
         let next_ent_json =
             serde_json::to_string(&next_ent).unwrap_or_else(|_| "[]".to_string());
         self.db
-            .execute(
-                "UPDATE memories \
-                 SET updated_at=?1, source_event_id=?2, source_event_ids=?3, \
-                     entities=?4, trigger_cues=?5 \
-                 WHERE id=?6",
-                &[
-                    &now,
-                    &next_src_id,
-                    &merged_src_json,
-                    &next_ent_json,
-                    &next_cues,
-                    &existing_id,
-                ],
-            )
-            .is_ok()
+            .update_memory_habituated(&MemoryHabituatedUpdate {
+                id: existing_id,
+                now,
+                source_event_id: next_src_id,
+                source_event_ids_json: &merged_src_json,
+                entities_json: &next_ent_json,
+                trigger_cues: &next_cues,
+            })
+            .unwrap_or(false)
     }
 
     fn find_habituated_duplicate(
@@ -1097,30 +990,16 @@ impl Memory {
     ) -> Option<i64> {
         let living = &MindSpec::global().living_memory;
         let floor = living.surprise_duplicate_cosine_floor;
-        let high_thr = living.surprise_high_threshold;
-        let prot_ret = living.surprise_protected_retention_min;
         let incoming_unit = incoming_emb.and_then(normalize_unit_vec);
-        let rows: Vec<(i64, String, Option<Vec<u8>>)> = self.db.with_conn(|conn| {
-            let sql = format!(
-                "SELECT id, content, embedding FROM memories \
-                 WHERE kind=?1 AND {VALID_AT} \
-                   AND emotion_peak < 0.35 \
-                   AND surprise_score < ?4 \
-                   AND retention_factor < ?5 \
-                 ORDER BY updated_at DESC, id DESC LIMIT 48"
-            );
-            let Ok(mut stmt) = conn.prepare(&sql) else {
-                return Vec::new();
-            };
-            stmt.query_map(params![kind, now, now, high_thr, prot_ret], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .collect()
-        });
+        let rows = self
+            .db
+            .list_habituated_duplicate_candidates(&HabituatedDupQuery {
+                kind,
+                now,
+                high_surprise_threshold: living.surprise_high_threshold,
+                protected_retention_min: living.surprise_protected_retention_min,
+                limit: 48,
+            });
         for (id, content, emb_blob) in rows {
             if content.eq_ignore_ascii_case(trimmed_content) {
                 return Some(id);
@@ -1152,32 +1031,15 @@ impl Memory {
         if emotion.is_empty() && note.is_empty() {
             return false;
         }
-        self.db.with_conn(|conn|conn.execute(
-            "UPDATE memories SET
-             emotion_name=CASE WHEN ?1!='' AND (emotion_name='' OR ?3>emotion_peak) THEN ?1 ELSE emotion_name END,
-             felt_note=CASE WHEN ?2!='' AND (felt_note='' OR ?3>emotion_peak) THEN ?2 ELSE felt_note END,
-             emotion_peak=max(?3,emotion_peak)
-             WHERE source_event_id=?4 AND (?3>emotion_peak OR (?1!='' AND emotion_name='') OR (?2!='' AND felt_note=''))",
-            rusqlite::params![emotion,note,peak.clamp(0.,1.),source_event_id]).is_ok_and(|n|n>0))
+        self.db
+            .update_memory_felt_note(source_event_id, emotion, &note, peak)
     }
 
     pub fn sync_own(&self, items: &[String]) {
         if !self.enabled {
             return;
         }
-        let existing: Vec<(i64, String)> = self.db.with_conn(|conn| {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, content FROM memories WHERE kind='self' AND revision_of IS NULL",
-            ) else {
-                return Vec::new();
-            };
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .collect()
-        });
+        let existing = self.db.list_own_self_memories();
         for (id, content) in existing {
             if !items.contains(&content) {
                 let _ = self.delete(id);
@@ -1204,59 +1066,40 @@ impl Memory {
             return false;
         }
         let now = now_secs();
-        let prev = self.db.with_conn(|conn| {
-            let sql = format!("SELECT kind, content, scene_context, entities, trigger_cues FROM memories WHERE id=? AND {VALID_AT}");
-            conn.query_row(&sql, params![memory_id, now, now], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })
-            .optional()
-            .ok()
-            .flatten()
-        });
-        let Some((kind, prev_content, scene_context, existing_entities, existing_cues)) = prev else {
+        let Some(prev) = self.db.get_memory_for_edit(memory_id, now) else {
             return false;
         };
-        if user_only && kind != "user_statement" && kind != REFLECTED {
+        if user_only && prev.kind != "user_statement" && prev.kind != REFLECTED {
             return false;
         }
-        if matches!(kind.as_str(), "experience" | "felt" | "portrait_history") && trimmed.is_empty() {
+        if matches!(prev.kind.as_str(), "experience" | "felt" | "portrait_history") && trimmed.is_empty() {
             return false;
         }
-        let blob_opt = self.document_embedding(trimmed, scene_context.trim());
+        let blob_opt = self.document_embedding(trimmed, prev.scene_context.trim());
         let _write = self.db.memory_write.lock();
         if source_event_id.and_then(|id| self.db.event(id)).is_some_and(|e| !e.reliable()) {
             return false;
         }
 
         // Preserve existing entities and trigger_cues instead of wiping them on edit.
-        let updated = self.db.with_conn(|conn| conn.execute(
-            &format!("UPDATE memories SET content=?, updated_at=?, source_event_id=COALESCE(?, source_event_id), embedding=?, entities=?, trigger_cues=? WHERE id=? AND content=? AND scene_context=? AND {VALID_AT}"),
-            params![
-                &trimmed,
-                &now,
-                &source_event_id,
-                &blob_opt,
-                &existing_entities,
-                &existing_cues,
-                &memory_id,
-                &prev_content,
-                &scene_context,
-                &now,
-                &now,
-            ],
-        ));
-        if !matches!(updated, Ok(1)) { return false; }
-        if prev_content != trimmed {
-            self.db.note_replacement(&format!("M{memory_id}"), &prev_content, trimmed, None);
+        let updated = self.db.update_memory_edit_cas(&MemoryEditUpdate {
+            id: memory_id,
+            new_content: trimmed,
+            now,
+            source_event_id,
+            embedding: blob_opt.as_deref(),
+            entities_json: &prev.entities_json,
+            trigger_cues: &prev.trigger_cues,
+            expected_content: &prev.content,
+            expected_scene_context: &prev.scene_context,
+        });
+        if !matches!(updated, Ok(true)) {
+            return false;
         }
-        self.db.notify_changed();
-        if kind != FELT {
+        if prev.content != trimmed {
+            self.db.note_replacement(&format!("M{memory_id}"), &prev.content, trimmed, None);
+        }
+        if prev.kind != FELT {
             self.link_memory_in_graph(memory_id, now);
         }
         true
@@ -1276,45 +1119,8 @@ impl Memory {
             return None;
         }
         let now = req.now.unwrap_or_else(now_secs);
-        let old = self.db.with_conn(|conn| {
-            let sql = format!(
-                "SELECT kind, content, source_event_id, source_event_ids, source_channel, scene_context, \
-                        emotion_peak, emotion_name, felt_note, entities, trigger_cues \
-                 FROM memories WHERE id=? AND {VALID_AT}"
-            );
-            conn.query_row(&sql, params![req.old_id, now, now], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, f64>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, String>(10)?,
-                ))
-            })
-            .optional()
-            .ok()
-            .flatten()
-        })?;
-        let (
-            kind,
-            old_content,
-            old_src_id,
-            old_src_ids_raw,
-            source_channel,
-            scene_context,
-            emotion_peak,
-            emotion_name,
-            felt_note,
-            old_ent_json,
-            old_cues,
-        ) = old;
-        if req.user_only && kind != "user_statement" && kind != REFLECTED {
+        let old = self.db.get_memory_for_supersede(req.old_id, now)?;
+        if req.user_only && old.kind != "user_statement" && old.kind != REFLECTED {
             return None;
         }
         if req
@@ -1324,65 +1130,42 @@ impl Memory {
         {
             return None;
         }
-        let blob_opt = self.document_embedding(trimmed, scene_context.trim());
+        let blob_opt = self.document_embedding(trimmed, old.scene_context.trim());
         let (merged_ent, merged_cues) = merge_entities_and_cues(
-            parse_entities_json(&old_ent_json),
-            old_cues,
+            parse_entities_json(&old.entities_json),
+            old.trigger_cues,
             &req.hints,
         );
         let ent_json = serde_json::to_string(&merged_ent).unwrap_or_else(|_| "[]".to_string());
         let merged_src_ids = merge_event_ids(
-            &parse_event_ids_json(&old_src_ids_raw),
-            req.source_event_id.or(old_src_id),
+            &parse_event_ids_json(&old.source_event_ids_json),
+            req.source_event_id.or(old.source_event_id),
             req.source_event_ids,
         );
         let src_ids_json =
             serde_json::to_string(&merged_src_ids).unwrap_or_else(|_| "[]".to_string());
-        let next_src_id = req.source_event_id.or(old_src_id);
+        let next_src_id = req.source_event_id.or(old.source_event_id);
 
-        let _write = self.db.memory_write.lock();
         let new_id = self
             .db
-            .with_conn(|conn| -> rusqlite::Result<Option<i64>> {
-                let tx = conn.unchecked_transaction()?;
-                let closed = tx.execute(
-                    "UPDATE memories SET valid_until=?1 WHERE id=?2 AND (valid_until IS NULL OR valid_until>?1)",
-                    params![now, req.old_id],
-                )?;
-                if closed != 1 {
-                    return Ok(None);
-                }
-                tx.execute(
-                    "INSERT INTO memories(kind, content, created_at, updated_at, source_event_id, source_event_ids, \
-                     embedding, source_channel, scene_context, emotion_peak, emotion_name, felt_note, \
-                     valid_from, valid_until, revision_of, entities, trigger_cues) \
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?)",
-                    params![
-                        &kind,
-                        trimmed,
-                        now,
-                        now,
-                        next_src_id,
-                        &src_ids_json,
-                        &blob_opt,
-                        &source_channel,
-                        &scene_context,
-                        emotion_peak,
-                        &emotion_name,
-                        &felt_note,
-                        now,
-                        req.old_id,
-                        &ent_json,
-                        &merged_cues,
-                    ],
-                )?;
-                let inserted_id = tx.last_insert_rowid();
-                tx.commit()?;
-                Ok(Some(inserted_id))
+            .revise_memory_tx(&MemoryReviseTx {
+                old_id: req.old_id,
+                kind: &old.kind,
+                new_content: trimmed,
+                now,
+                source_event_id: next_src_id,
+                source_event_ids_json: &src_ids_json,
+                embedding: blob_opt.as_deref(),
+                source_channel: &old.source_channel,
+                scene_context: &old.scene_context,
+                emotion_peak: old.emotion_peak,
+                emotion_name: &old.emotion_name,
+                felt_note: &old.felt_note,
+                entities_json: &ent_json,
+                trigger_cues: &merged_cues,
             })
             .ok()
             .flatten()?;
-        drop(_write);
 
         let _ = self.db.upsert_directed_memory_link(&MemoryLinkWrite {
             src_id: new_id,
@@ -1391,12 +1174,11 @@ impl Memory {
             rel_type: "supersedes",
             now,
         });
-        if old_content != trimmed {
+        if old.content != trimmed {
             self.db
-                .note_replacement(&format!("M{}", req.old_id), &old_content, trimmed, Some(now));
+                .note_replacement(&format!("M{}", req.old_id), &old.content, trimmed, Some(now));
         }
-        self.db.notify_changed();
-        if kind != FELT {
+        if old.kind != FELT {
             self.link_memory_in_graph(new_id, now);
         }
         Some(new_id)

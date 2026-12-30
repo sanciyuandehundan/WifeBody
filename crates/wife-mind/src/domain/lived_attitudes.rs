@@ -13,8 +13,7 @@ use crate::core_types::continuous::{
 use crate::core_types::emotion_constants::{canonical_emotion_name, FeelingId};
 use crate::core_types::sanitize::sanitize_untrusted_external_text;
 use crate::core_types::spec::MindSpec;
-use crate::storage::db::{Database, SurpriseStateRow};
-use rusqlite::{params, OptionalExtension};
+use crate::storage::db::{Database, LivedAttitudeRecord, SurpriseStateRow, UpsertAttitudeRecord};
 use serde::{Deserialize, Serialize};
 use wife_i18n::HerLocale;
 
@@ -398,24 +397,21 @@ fn f32_to_blob(vec: &[f32]) -> Vec<u8> {
     out
 }
 
-fn row_to_attitude(r: &rusqlite::Row<'_>) -> rusqlite::Result<LivedAttitude> {
-    let ev_raw: String = r.get(8)?;
-    let source_event_ids: Vec<i64> = serde_json::from_str(&ev_raw).unwrap_or_default();
-    let emb: Option<Vec<u8>> = r.get(9)?;
-    Ok(LivedAttitude {
-        id: r.get(0)?,
-        target: r.get(1)?,
-        target_key: r.get(2)?,
-        exposure_count: r.get(3)?,
-        arousal_intensity: r.get(4)?,
-        valence_bias: r.get(5)?,
-        dominant_emotion: r.get(6)?,
-        attitude_summary: r.get(7)?,
-        source_event_ids,
-        embedding: emb,
-        created_at: r.get(10)?,
-        updated_at: r.get(11)?,
-    })
+fn record_to_attitude(r: LivedAttitudeRecord) -> LivedAttitude {
+    LivedAttitude {
+        id: r.id,
+        target: r.target,
+        target_key: r.target_key,
+        exposure_count: r.exposure_count,
+        arousal_intensity: r.arousal_intensity,
+        valence_bias: r.valence_bias,
+        dominant_emotion: r.dominant_emotion,
+        attitude_summary: r.attitude_summary,
+        source_event_ids: r.source_event_ids,
+        embedding: r.embedding,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
 }
 
 /// Computes biological habituation arousal for the `next_count`-th exposure (`>= 2`).
@@ -482,20 +478,7 @@ pub fn record_exposure(db: &Database, input: &ExposureInput<'_>) -> anyhow::Resu
     let emb_blob = input.embedding.filter(|v| !v.is_empty()).map(f32_to_blob);
     let spec = &MindSpec::global().habituation;
 
-    let existing: Option<LivedAttitude> = db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT id, target, target_key, exposure_count, arousal_intensity, valence_bias, \
-             dominant_emotion, attitude_summary, source_event_ids, embedding, created_at, updated_at \
-             FROM lived_attitudes WHERE target_key=?",
-            [&target_key],
-            row_to_attitude,
-        )
-        .optional()
-        .ok()
-        .flatten()
-    });
-
-    if let Some(prev) = existing {
+    if let Some(prev) = db.get_attitude_by_key(&target_key) {
         let next_count = prev.exposure_count.saturating_add(1);
         let elapsed = (now - prev.updated_at).max(0.0);
         let next_arousal =
@@ -508,35 +491,29 @@ pub fn record_exposure(db: &Database, input: &ExposureInput<'_>) -> anyhow::Resu
         } else {
             prev.dominant_emotion.clone()
         };
-        let next_events =
-            merge_source_event_ids(&prev.source_event_ids, input.source_event_id, spec.max_source_event_ids);
-        let events_json = serde_json::to_string(&next_events).unwrap_or_else(|_| "[]".to_string());
+        let next_events = merge_source_event_ids(
+            &prev.source_event_ids,
+            input.source_event_id,
+            spec.max_source_event_ids,
+        );
         let next_emb = emb_blob.or(prev.embedding.clone());
 
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE lived_attitudes \
-                 SET target=?, exposure_count=?, arousal_intensity=?, valence_bias=?, \
-                     dominant_emotion=?, attitude_summary=?, source_event_ids=?, \
-                     embedding=COALESCE(?, embedding), updated_at=? \
-                 WHERE id=?",
-                params![
-                    &clean_target,
-                    next_count,
-                    next_arousal,
-                    next_valence,
-                    &next_emo,
-                    &summary,
-                    &events_json,
-                    &next_emb,
-                    now,
-                    prev.id
-                ],
-            )
+        let id = db.upsert_attitude(&UpsertAttitudeRecord {
+            target: &clean_target,
+            target_key: &target_key,
+            exposure_count: next_count,
+            arousal_intensity: next_arousal,
+            valence_bias: next_valence,
+            dominant_emotion: &next_emo,
+            attitude_summary: &summary,
+            source_event_ids: &next_events,
+            embedding: next_emb.as_deref(),
+            scope: &prev.scope,
+            surprise_momentum: prev.surprise_momentum,
+            now,
         })?;
-        db.notify_changed();
         return Ok(LivedAttitude {
-            id: prev.id,
+            id,
             target: clean_target,
             target_key,
             exposure_count: next_count,
@@ -552,24 +529,20 @@ pub fn record_exposure(db: &Database, input: &ExposureInput<'_>) -> anyhow::Resu
     }
 
     let events: Vec<i64> = input.source_event_id.filter(|&id| id > 0).into_iter().collect();
-    let events_json = serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_string());
-    let id = db.execute(
-        "INSERT INTO lived_attitudes(target, target_key, exposure_count, arousal_intensity, \
-         valence_bias, dominant_emotion, attitude_summary, source_event_ids, embedding, created_at, updated_at) \
-         VALUES(?,?,1,?,?,?,?,?,?,?,?)",
-        &[
-            &clean_target,
-            &target_key,
-            &incoming_arousal,
-            &incoming_valence,
-            &emo,
-            &summary,
-            &events_json,
-            &emb_blob,
-            &now,
-            &now,
-        ],
-    )?;
+    let id = db.upsert_attitude(&UpsertAttitudeRecord {
+        target: &clean_target,
+        target_key: &target_key,
+        exposure_count: 1,
+        arousal_intensity: incoming_arousal,
+        valence_bias: incoming_valence,
+        dominant_emotion: &emo,
+        attitude_summary: &summary,
+        source_event_ids: &events,
+        embedding: emb_blob.as_deref(),
+        scope: "daily",
+        surprise_momentum: 0.0,
+        now,
+    })?;
     Ok(LivedAttitude {
         id,
         target: clean_target,
@@ -637,20 +610,7 @@ pub fn record_scoped_exposure(
         },
     )?;
 
-    let existing: Option<LivedAttitude> = db.with_conn(|conn| {
-        conn.query_row(
-            "SELECT id, target, target_key, exposure_count, arousal_intensity, valence_bias, \
-             dominant_emotion, attitude_summary, source_event_ids, embedding, created_at, updated_at \
-             FROM lived_attitudes WHERE target_key=?",
-            [&target_key],
-            row_to_attitude,
-        )
-        .optional()
-        .ok()
-        .flatten()
-    });
-
-    if let Some(prev) = existing {
+    if let Some(prev) = db.get_attitude_by_key(&target_key) {
         let next_count = prev.exposure_count.saturating_add(1);
         let elapsed = (now - prev.updated_at).max(0.0);
         let next_arousal = habituated_arousal_with_surprise(&HabituationCurveInput {
@@ -673,36 +633,25 @@ pub fn record_scoped_exposure(
             input.exposure.source_event_id,
             spec.max_source_event_ids,
         );
-        let events_json = serde_json::to_string(&next_events).unwrap_or_else(|_| "[]".to_string());
         let next_emb = emb_blob.or(prev.embedding.clone());
 
-        db.with_conn(|conn| {
-            conn.execute(
-                "UPDATE lived_attitudes \
-                 SET target=?, exposure_count=?, arousal_intensity=?, valence_bias=?, \
-                     dominant_emotion=?, attitude_summary=?, source_event_ids=?, \
-                     embedding=COALESCE(?, embedding), scope=?, surprise_momentum=?, updated_at=? \
-                 WHERE id=?",
-                params![
-                    &clean_target,
-                    next_count,
-                    next_arousal,
-                    next_valence,
-                    &next_emo,
-                    &summary,
-                    &events_json,
-                    &next_emb,
-                    &scope_key,
-                    surprise.surprise_momentum,
-                    now,
-                    prev.id
-                ],
-            )
+        let id = db.upsert_attitude(&UpsertAttitudeRecord {
+            target: &clean_target,
+            target_key: &target_key,
+            exposure_count: next_count,
+            arousal_intensity: next_arousal,
+            valence_bias: next_valence,
+            dominant_emotion: &next_emo,
+            attitude_summary: &summary,
+            source_event_ids: &next_events,
+            embedding: next_emb.as_deref(),
+            scope: &scope_key,
+            surprise_momentum: surprise.surprise_momentum,
+            now,
         })?;
-        db.notify_changed();
         return Ok(ScopedAttitudeUpdate {
             attitude: LivedAttitude {
-                id: prev.id,
+                id,
                 target: clean_target,
                 target_key,
                 exposure_count: next_count,
@@ -726,26 +675,20 @@ pub fn record_scoped_exposure(
         .filter(|&id| id > 0)
         .into_iter()
         .collect();
-    let events_json = serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_string());
-    let id = db.execute(
-        "INSERT INTO lived_attitudes(target, target_key, exposure_count, arousal_intensity, \
-         valence_bias, dominant_emotion, attitude_summary, source_event_ids, embedding, scope, surprise_momentum, created_at, updated_at) \
-         VALUES(?,?,1,?,?,?,?,?,?,?,?,?,?)",
-        &[
-            &clean_target,
-            &target_key,
-            &incoming_arousal,
-            &incoming_valence,
-            &emo,
-            &summary,
-            &events_json,
-            &emb_blob,
-            &scope_key,
-            &surprise.surprise_momentum,
-            &now,
-            &now,
-        ],
-    )?;
+    let id = db.upsert_attitude(&UpsertAttitudeRecord {
+        target: &clean_target,
+        target_key: &target_key,
+        exposure_count: 1,
+        arousal_intensity: incoming_arousal,
+        valence_bias: incoming_valence,
+        dominant_emotion: &emo,
+        attitude_summary: &summary,
+        source_event_ids: &events,
+        embedding: emb_blob.as_deref(),
+        scope: &scope_key,
+        surprise_momentum: surprise.surprise_momentum,
+        now,
+    })?;
     Ok(ScopedAttitudeUpdate {
         attitude: LivedAttitude {
             id,
@@ -767,73 +710,26 @@ pub fn record_scoped_exposure(
 }
 
 pub fn list_scoped_attitudes(db: &Database, scope: Option<&str>, limit: usize) -> Vec<ScopedLivedAttitude> {
-    let cap = limit.max(1) as i64;
     let scope_filter = scope.map(normalize_scope_key);
-    db.with_conn(|conn| {
-        let decode = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ScopedLivedAttitude> {
-            let attitude = row_to_attitude(r)?;
-            let scope: String = r.get(12)?;
-            let surprise_momentum: f64 = r.get(13)?;
-            Ok(ScopedLivedAttitude {
-                attitude,
+    db.list_scoped_attitude_records(scope_filter.as_deref(), limit)
+        .into_iter()
+        .map(|rec| {
+            let scope = rec.scope.clone();
+            let surprise_momentum = rec.surprise_momentum;
+            ScopedLivedAttitude {
+                attitude: record_to_attitude(rec),
                 scope,
                 surprise_momentum,
-            })
-        };
-        if let Some(ref sc) = scope_filter {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, target, target_key, exposure_count, arousal_intensity, valence_bias, \
-                 dominant_emotion, attitude_summary, source_event_ids, embedding, created_at, updated_at, \
-                 scope, surprise_momentum \
-                 FROM lived_attitudes WHERE scope=?1 \
-                 ORDER BY updated_at DESC, id DESC LIMIT ?2",
-            ) else {
-                return Vec::new();
-            };
-            stmt.query_map(params![sc, cap], decode)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .collect()
-        } else {
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, target, target_key, exposure_count, arousal_intensity, valence_bias, \
-                 dominant_emotion, attitude_summary, source_event_ids, embedding, created_at, updated_at, \
-                 scope, surprise_momentum \
-                 FROM lived_attitudes \
-                 ORDER BY updated_at DESC, id DESC LIMIT ?1",
-            ) else {
-                return Vec::new();
-            };
-            stmt.query_map([cap], decode)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .collect()
-        }
-    })
+            }
+        })
+        .collect()
 }
 
 pub fn list_attitudes(db: &Database, limit: usize) -> Vec<LivedAttitude> {
-    let cap = limit.max(1) as i64;
-    db.with_conn(|conn| {
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id, target, target_key, exposure_count, arousal_intensity, valence_bias, \
-             dominant_emotion, attitude_summary, source_event_ids, embedding, created_at, updated_at \
-             FROM lived_attitudes \
-             ORDER BY updated_at DESC, id DESC LIMIT ?",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map([cap], row_to_attitude)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .collect()
-    })
+    db.list_scoped_attitude_records(None, limit)
+        .into_iter()
+        .map(record_to_attitude)
+        .collect()
 }
 
 /// Fast 0-VRAM matcher returning active evolved attitudes + live emotional delta hints

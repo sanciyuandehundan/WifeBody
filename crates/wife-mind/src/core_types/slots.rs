@@ -1,4 +1,4 @@
-use crate::core_types::capability::{CapabilityId, CapabilitySet};
+use crate::core_types::capability::{CapabilityId, CapabilitySet, ClosedChannel};
 use crate::core_types::emotion_constants::FeelingId;
 use crate::core_types::spec::MindSpec;
 use serde::{Deserialize, Serialize};
@@ -1983,6 +1983,29 @@ impl SenseSlot {
         }
     }
 
+    /// Evaluates self-owned suppression against `parent` when `self.spec.suppressed_by` is set.
+    /// Specific payload pairs refine suppression (e.g. `PcRhythm` with pause/restless activity
+    /// keeps distinct signal alongside `DesktopContinuousDwell`; `HeadPosture` is suppressed only
+    /// by `ProlongedStillPosture`), while generic pairs defer to `parent.is_payload_valid(now)`.
+    pub fn is_suppressed_by(&self, parent: &SenseSlot, now: f64) -> bool {
+        if !parent.is_payload_valid(now) {
+            return false;
+        }
+        match (&self.payload, &parent.payload) {
+            (
+                Some(SensePayload::Value(SlotValue::PcRhythm { secs, switches, .. })),
+                Some(SensePayload::Trend(cue)),
+            ) => matches!(cue, SpatiotemporalCue::DesktopContinuousDwell { .. })
+                && *secs < 10
+                && *switches < 8,
+            (
+                Some(SensePayload::Value(SlotValue::HeadPosture { .. })),
+                Some(SensePayload::Trend(cue)),
+            ) => matches!(cue, SpatiotemporalCue::ProlongedStillPosture { .. }),
+            _ => true,
+        }
+    }
+
     /// Renders this slot's L5 contribution (ON payload, OFF anti-hallucination notice on epoch head
     /// or ON->OFF transition, or `None` for OFF `OffPolicy::Empty` / suppressed / unchanged delta).
     pub fn render_for_turn(
@@ -2079,12 +2102,21 @@ impl SenseSlotStore {
         rev
     }
 
+    /// Constructs a `SenseSlotStore` whose slot power states match `caps` (including one-shot
+    /// turn inputs such as `photo_now` / `screen_now`).
+    pub fn from_capabilities(caps: &CapabilitySet) -> Self {
+        let mut store = Self::new();
+        store.apply_capabilities(caps);
+        store
+    }
+
     /// Evaluates declarative `suppressed_by` metadata without hardcoding any slot IDs.
     pub fn is_suppressed(&self, id: SenseSlotId, now: f64) -> bool {
-        let Some(parent_id) = self.slots[id.index()].spec.suppressed_by else {
+        let slot = &self.slots[id.index()];
+        let Some(parent_id) = slot.spec.suppressed_by else {
             return false;
         };
-        self.slots[parent_id.index()].is_payload_valid(now)
+        slot.is_suppressed_by(&self.slots[parent_id.index()], now)
     }
 
     /// Sets explicit power state on a slot. Transitioning to `Off` immediately purges any live payload.
@@ -2136,7 +2168,9 @@ impl SenseSlotStore {
     }
 
     /// Synchronizes all capability-gated slots with `CapabilitySet`.
-    /// Preserves active `TurnScopedOn` slots when the persistent capability is disabled.
+    /// Preserves active `TurnScopedOn` slots when the persistent capability is disabled, and
+    /// maps turn-scoped photo/screen inputs (`!caps.is_closed(Sight|Screen)`) cleanly onto
+    /// `TurnScopedOn { turn_id: 0 }` so L2 & `StateAnchor` stay 1:1 with `CapabilitySet`.
     pub fn apply_capabilities(&mut self, caps: &CapabilitySet) {
         for idx in 0..self.slots.len() {
             let Some(gate) = self.slots[idx].spec.gate else {
@@ -2145,6 +2179,10 @@ impl SenseSlotStore {
             let id = self.slots[idx].spec.id;
             if caps.is_enabled(gate) {
                 self.set_power(id, SlotPowerState::On);
+            } else if id == SenseSlotId::CameraScene && !caps.is_closed(ClosedChannel::Sight) {
+                self.set_turn_scoped_on(id, 0);
+            } else if id == SenseSlotId::ScreenVision && !caps.is_closed(ClosedChannel::Screen) {
+                self.set_turn_scoped_on(id, 0);
             } else if !matches!(self.slots[idx].power, SlotPowerState::TurnScopedOn { .. }) {
                 self.set_power(id, SlotPowerState::off(OffReason::DisabledByUser));
             }

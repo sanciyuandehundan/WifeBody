@@ -40,53 +40,44 @@ pub fn grow_with_tz(
     let mut found: Vec<(String, String)> = Vec::new();
     let mut played: BTreeMap<String, f64> = BTreeMap::new();
     let mut days: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    db.with_conn(|conn| -> Result<()> {
-        let mut stmt = conn.prepare(
-            "SELECT at,speaker,meta FROM events WHERE kind='perception' AND json_valid(meta)
-            AND ((speaker='watcher' AND json_extract(meta,'$.modality')='game_session')
-                OR json_extract(meta,'$.perception_kind')='game') ORDER BY at,id",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-        })?;
-        let mut visits = BTreeSet::new();
-        for row in rows {
-            let (at, speaker, raw) = row?;
-            let meta: serde_json::Value =
-                serde_json::from_str(&raw).context("corrupt perception event meta JSON")?;
-            if speaker == "watcher"
-                && meta["surface"] == "desktop"
-                && meta["modality"] == "game_session"
-                && meta.get("addon_id").is_none()
+    let rows = db.list_game_perception_events()?;
+    let mut visits = BTreeSet::new();
+    for (at, speaker, meta) in rows {
+        if speaker == "watcher"
+            && meta["surface"] == "desktop"
+            && meta["modality"] == "game_session"
+            && meta.get("addon_id").is_none()
+        {
+            let (Some(title), Some(process), Some(start), Some(end), Some(secs)) = (
+                meta["title"].as_str().and_then(work_key),
+                meta["process"].as_str(),
+                meta["started"].as_f64(),
+                meta["ended"].as_f64(),
+                meta["duration_s"].as_f64(),
+            ) else {
+                continue;
+            };
+            if !process.is_empty()
+                && (end - at).abs() < 0.001
+                && secs > 0.
+                && secs <= end - start + 0.001
+                && visits.insert((process.to_ascii_lowercase(), start.to_bits(), end.to_bits()))
             {
-                let (Some(title), Some(process), Some(start), Some(end), Some(secs)) = (
-                    meta["title"].as_str().and_then(work_key),
-                    meta["process"].as_str(),
-                    meta["started"].as_f64(),
-                    meta["ended"].as_f64(),
-                    meta["duration_s"].as_f64(),
-                ) else {
-                    continue;
-                };
-                if !process.is_empty()
-                    && (end - at).abs() < 0.001
-                    && secs > 0.
-                    && secs <= end - start + 0.001
-                    && visits.insert((process.to_ascii_lowercase(), start.to_bits(), end.to_bits()))
-                {
-                    *played.entry(title).or_default() += secs;
-                }
-            } else if meta["perception_kind"] == "game" {
-                if let Some(id) = meta["app_context"]["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Some(dt) = chrono::DateTime::from_timestamp(at as i64, 0) {
-                        let day = dt.with_timezone(&offset).format("%Y-%m-%d").to_string();
-                        days.entry(id.to_ascii_lowercase()).or_default().insert(day);
-                    }
+                *played.entry(title).or_default() += secs;
+            }
+        } else if meta["perception_kind"] == "game" {
+            if let Some(id) = meta["app_context"]["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(dt) = chrono::DateTime::from_timestamp(at as i64, 0) {
+                    let day = dt.with_timezone(&offset).format("%Y-%m-%d").to_string();
+                    days.entry(id.to_ascii_lowercase()).or_default().insert(day);
                 }
             }
         }
-        Ok(())
-    })?;
+    }
     let his = wife_i18n::his();
     for (title, secs) in played {
         let mins = (secs / 60.).floor() as i64;

@@ -23,7 +23,7 @@ pub use types::{
     RememberRequest, SpeculativeHotRecallRequest, SpeculativeHotRecallResult, SupersedeRequest,
     SurpriseEncodingAction, SurpriseRememberOutcome, FELT, GEMMA_CLASSIFY, GEMMA_DOC,
     GEMMA_QUERY, GEMMA_SIM, MAX_AUDIO_BYTES, MAX_AUDIO_SECONDS, MAX_IMAGE_BYTES, MEDIA_DIM,
-    MEDIA_QUOTA_BYTES, MEDIA_QUOTA_FILES, REFLECTED, VALID_AT, WEB_SEARCH,
+    MEDIA_QUOTA_BYTES, MEDIA_QUOTA_FILES, REFLECTED, WEB_SEARCH,
 };
 
 use std::collections::HashMap;
