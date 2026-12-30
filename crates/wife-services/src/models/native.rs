@@ -4,7 +4,7 @@ use super::traits::{ImageSemantic, TextCondenser};
 use std::path::Path;
 use std::sync::Arc;
 use wife_i18n::Lang;
-use wife_infer::qwen4_runner::RunnerVramTelemetry;
+use wife_infer::qwen4_runner::{RunnerVramTelemetry, WhiteboxSpanContext, WhiteboxTraceConfig};
 use wife_infer::w4m::RouterStatsAccumulator;
 use wife_mind::brain::BrainClient;
 
@@ -21,6 +21,13 @@ pub trait NativeKernel: BrainClient + TextCondenser + ImageSemantic {
     }
     fn model_metadata(&self) -> Option<(String, usize, usize)> {
         None
+    }
+    fn set_whitebox_trace(&self, _cfg: Option<WhiteboxTraceConfig>) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_whitebox_span_context(&self, _ctx: WhiteboxSpanContext) {}
+    fn flush_whitebox_trace(&self) -> Result<usize, String> {
+        Ok(0)
     }
 }
 
@@ -60,6 +67,18 @@ impl NativeKernel for super::brain_qwen4::WifeBrainKernel {
 
     fn model_metadata(&self) -> Option<(String, usize, usize)> {
         self.model_metadata()
+    }
+
+    fn set_whitebox_trace(&self, cfg: Option<WhiteboxTraceConfig>) -> Result<(), String> {
+        self.set_whitebox_trace(cfg)
+    }
+
+    fn set_whitebox_span_context(&self, ctx: WhiteboxSpanContext) {
+        self.set_whitebox_span_context(ctx);
+    }
+
+    fn flush_whitebox_trace(&self) -> Result<usize, String> {
+        self.flush_whitebox_trace()
     }
 }
 

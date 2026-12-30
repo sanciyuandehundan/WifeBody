@@ -21,6 +21,7 @@ use wife_core::output_bus::{
     CapabilityHealth as BusHealth, OutputBus, OutputEvent, OutputId, OutputSink, TurnOutputControl,
 };
 use wife_i18n::{HerLocale, Lang};
+use wife_infer::qwen4_runner::{ContrastTokenPair, WhiteboxSpanContext};
 use wife_infer::w4m::{DialogueVisual, RouterStatsDumpBuilder, TaskId};
 use wife_mind::acting::{self, ActRenderTypedRequest, ActingRoundHistory, ToolDescriptor};
 use wife_mind::brain::{
@@ -196,8 +197,17 @@ impl SenseSimDriver {
             if options.dump_router_stats.is_some() {
                 kernel.set_router_stats_enabled(true);
             }
+            if let Some(ref trace_cfg) = options.trace_internal {
+                trace_cfg.validate()?;
+                kernel
+                    .set_whitebox_trace(Some(trace_cfg.clone()))
+                    .map_err(|e| anyhow!("failed to arm whitebox trace: {e}"))?;
+            }
             Some(kernel)
         };
+        if let Some(ref trace_cfg) = options.trace_internal {
+            trace_cfg.validate()?;
+        }
         let brain_client = brain_kernel
             .as_ref()
             .map(|k| Arc::clone(k) as Arc<dyn BrainClient>);
@@ -209,7 +219,28 @@ impl SenseSimDriver {
         options: SimDriverOptions,
         brain: Arc<dyn BrainClient>,
     ) -> Result<Self> {
+        if let Some(ref trace_cfg) = options.trace_internal {
+            trace_cfg.validate()?;
+        }
         Self::build_internal(options, None, Some(brain))
+    }
+
+    /// Construct a simulator driver with an injected `NativeKernel` (deterministic telemetry tests).
+    pub fn with_native_kernel_override(
+        options: SimDriverOptions,
+        kernel: Arc<dyn NativeKernel>,
+    ) -> Result<Self> {
+        if options.dump_router_stats.is_some() {
+            kernel.set_router_stats_enabled(true);
+        }
+        if let Some(ref trace_cfg) = options.trace_internal {
+            trace_cfg.validate()?;
+            kernel
+                .set_whitebox_trace(Some(trace_cfg.clone()))
+                .map_err(|e| anyhow!("failed to arm whitebox trace: {e}"))?;
+        }
+        let brain_client = Arc::clone(&kernel) as Arc<dyn BrainClient>;
+        Self::build_internal(options, Some(kernel), Some(brain_client))
     }
 
     fn build_internal(
@@ -340,7 +371,22 @@ impl SenseSimDriver {
             count += 1;
         }
         let _ = self.flush_router_stats()?;
+        let _ = self.flush_whitebox_trace()?;
         Ok(count)
+    }
+
+    /// Flush white-box internal-state NDJSON records if `--trace-internal <path>` was configured.
+    pub fn flush_whitebox_trace(&self) -> Result<Option<(PathBuf, usize)>> {
+        let Some(ref cfg) = self.options.trace_internal else {
+            return Ok(None);
+        };
+        let count = match self.brain_kernel.as_ref() {
+            Some(kernel) => kernel
+                .flush_whitebox_trace()
+                .map_err(|e| anyhow!("failed to flush whitebox trace: {e}"))?,
+            None => 0,
+        };
+        Ok(Some((cfg.output_path.clone(), count)))
     }
 
     /// Flush collected router stats JSON if `--dump-router-stats <path>` was configured.
@@ -464,6 +510,19 @@ impl SenseSimDriver {
                 raw_output,
                 ..
             } => self.handle_protocol_validate(&step_id, &beat_mode, &raw_output),
+            SimCommand::TraceConfigure {
+                contrast_pairs,
+                layers,
+                logit_lens_top_k,
+                step_stride,
+                ..
+            } => self.handle_trace_configure(TraceConfigurePatch {
+                step_id: step_id.clone(),
+                contrast_pairs,
+                layers,
+                logit_lens_top_k,
+                step_stride,
+            }),
             SimCommand::SessionEnd { .. } => self.handle_session_end(&step_id),
         };
 
@@ -1341,6 +1400,20 @@ impl SenseSimDriver {
 
         if let Some(ref k) = self.brain_kernel {
             k.reset_router_stats();
+            if self.options.trace_internal.is_some() {
+                let l1_toks = k.count_messages_tokens(&[(
+                    "system".to_string(),
+                    assembled.system_l1().to_string(),
+                )]);
+                let prompt_toks = k.count_messages_tokens(assembled.messages());
+                k.set_whitebox_span_context(WhiteboxSpanContext {
+                    turn_id: exec.turn_id.max(0) as u64,
+                    step_id: exec.step_id.clone(),
+                    task_id: task_id.clone(),
+                    l1_token_end: l1_toks,
+                    prompt_token_end: prompt_toks.max(l1_toks),
+                });
+            }
         }
 
         let brain_images: Vec<BrainImageRef> = exec
@@ -1955,6 +2028,21 @@ impl SenseSimDriver {
         };
         if let Some(ref k) = self.brain_kernel {
             k.reset_router_stats();
+            if self.options.trace_internal.is_some() {
+                let l1_toks = req
+                    .messages
+                    .first()
+                    .map(|m| k.count_messages_tokens(std::slice::from_ref(m)))
+                    .unwrap_or(0);
+                let prompt_toks = k.count_messages_tokens(&req.messages);
+                k.set_whitebox_span_context(WhiteboxSpanContext {
+                    turn_id: self.next_turn_id.load(Ordering::Relaxed).max(0) as u64,
+                    step_id: step_id.to_string(),
+                    task_id: req.task_id.clone(),
+                    l1_token_end: l1_toks,
+                    prompt_token_end: prompt_toks.max(l1_toks),
+                });
+            }
         }
         let cancel = AtomicBool::new(false);
         let t0 = Instant::now();
@@ -2142,8 +2230,50 @@ impl SenseSimDriver {
         })
     }
 
+    fn handle_trace_configure(&mut self, patch: TraceConfigurePatch) -> Result<SimResponse> {
+        let Some(ref mut cfg) = self.options.trace_internal else {
+            return Err(anyhow!(
+                "trace.configure requires --trace-internal <PATH> to be enabled"
+            ));
+        };
+        if let Some(pairs) = patch.contrast_pairs {
+            cfg.contrast_pairs = pairs;
+        }
+        if let Some(layers) = patch.layers {
+            cfg.layers = layers;
+        }
+        if let Some(top_k) = patch.logit_lens_top_k {
+            cfg.logit_lens_top_k = top_k;
+        }
+        if let Some(stride) = patch.step_stride {
+            cfg.step_stride = stride;
+        }
+        cfg.validate()?;
+        let updated = cfg.clone();
+        if let Some(ref k) = self.brain_kernel {
+            k.set_whitebox_trace(Some(updated.clone()))
+                .map_err(|e| anyhow!("failed to reconfigure whitebox trace: {e}"))?;
+        }
+        Ok(SimResponse {
+            step_id: patch.step_id,
+            ok: true,
+            error: None,
+            prompt_locales_hash: self.locales_hash(),
+            assembled: None,
+            brain: None,
+            state: Some(self.build_state_snapshot(Some(json!({
+                "trace_output_path": updated.output_path.to_string_lossy().to_string(),
+                "trace_layers": updated.layers,
+                "trace_top_k": updated.logit_lens_top_k,
+                "trace_step_stride": updated.step_stride,
+                "trace_contrast_pairs": updated.contrast_pairs.len(),
+            })))),
+        })
+    }
+
     fn handle_session_end(&mut self, step_id: &str) -> Result<SimResponse> {
         let flushed_path = self.flush_router_stats()?;
+        let flushed_trace = self.flush_whitebox_trace()?;
         self.cerebellum.stop();
         Ok(SimResponse {
             step_id: step_id.to_string(),
@@ -2154,6 +2284,8 @@ impl SenseSimDriver {
             brain: None,
             state: Some(self.build_state_snapshot(Some(json!({
                 "router_stats_written": flushed_path.map(|p| p.to_string_lossy().to_string()),
+                "whitebox_trace_written": flushed_trace.as_ref().map(|(p, _)| p.to_string_lossy().to_string()),
+                "whitebox_trace_records": flushed_trace.as_ref().map(|(_, n)| *n),
             })))),
         })
     }
@@ -2220,6 +2352,14 @@ impl SenseSimDriver {
             extra,
         }
     }
+}
+
+struct TraceConfigurePatch {
+    step_id: String,
+    contrast_pairs: Option<Vec<ContrastTokenPair>>,
+    layers: Option<Vec<usize>>,
+    logit_lens_top_k: Option<usize>,
+    step_stride: Option<usize>,
 }
 
 struct SessionInitParams {
@@ -3157,5 +3297,261 @@ mod tests {
             router_stats_group: None,
         });
         assert!(!unknown.ok, "unknown aux_kind must fail closed");
+    }
+
+    struct RecordingNativeKernel {
+        trace_configs: Mutex<Vec<Option<wife_infer::qwen4_runner::WhiteboxTraceConfig>>>,
+        span_contexts: Mutex<Vec<WhiteboxSpanContext>>,
+        flush_calls: Mutex<usize>,
+        writer: Mutex<Option<wife_infer::qwen4_runner::WhiteboxTraceWriter>>,
+    }
+
+    impl RecordingNativeKernel {
+        fn new() -> Self {
+            Self {
+                trace_configs: Mutex::new(Vec::new()),
+                span_contexts: Mutex::new(Vec::new()),
+                flush_calls: Mutex::new(0),
+                writer: Mutex::new(None),
+            }
+        }
+    }
+
+    impl crate::models::traits::TextCondenser for RecordingNativeKernel {
+        fn condense(
+            &self,
+            _existing_gist: &str,
+            _new_lines: &[String],
+            _char_budget: usize,
+            _cancel: &AtomicBool,
+        ) -> Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    impl crate::models::traits::ImageSemantic for RecordingNativeKernel {
+        fn describe_rgb(&self, _frame: &Arc<RgbFrame>, _prompt: &str) -> Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    impl BrainClient for RecordingNativeKernel {
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            if let Some(ctx) = self.span_contexts.lock().last().cloned() {
+                if let Some(ref mut w) = *self.writer.lock() {
+                    let rec = wife_infer::qwen4_runner::WhiteboxStepRecord {
+                        schema_version: wife_infer::qwen4_runner::WHITEBOX_SCHEMA_VERSION,
+                        turn_id: ctx.turn_id,
+                        step_id: ctx.step_id,
+                        task_id: ctx.task_id,
+                        decode_step: 0,
+                        seq_pos: ctx.prompt_token_end,
+                        sampled_token_id: 77,
+                        sampled_token_text: None,
+                        l1_token_end: ctx.l1_token_end,
+                        prompt_token_end: ctx.prompt_token_end,
+                        logit_lens: vec![],
+                        moe_dla: vec![],
+                        concept_projections: vec![],
+                        qsa_layers: vec![],
+                        gdn_layers: vec![],
+                    };
+                    w.write_record(&rec).map_err(|e| e.to_string())?;
+                }
+            }
+            on_chunk(r#"{"inner_thought":"ok","voice":"hello"}"#);
+            Ok(())
+        }
+
+        fn adapter_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok(json!({"ok": true}).to_string())
+        }
+
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("base_ok".to_string())
+        }
+
+        fn subtitle_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok(json!({"subtitle": "ok"}).to_string())
+        }
+
+        fn commit_delivered_text(&self, _full_generated: &str, _delivered_prefix: &str) {}
+    }
+
+    impl NativeKernel for RecordingNativeKernel {
+        fn his_language(&self) -> Lang {
+            Lang::Zh
+        }
+
+        fn set_his_language(&self, _his: Lang) -> std::result::Result<(), String> {
+            Ok(())
+        }
+
+        fn reset_character_session(&self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+
+        fn count_messages_tokens(&self, messages: &[(String, String)]) -> usize {
+            messages.iter().map(|(_, c)| approx_token_count(c)).sum()
+        }
+
+        fn vram_telemetry(
+            &self,
+        ) -> std::result::Result<Option<wife_infer::qwen4_runner::RunnerVramTelemetry>, String> {
+            Ok(None)
+        }
+
+        fn set_whitebox_trace(
+            &self,
+            cfg: Option<wife_infer::qwen4_runner::WhiteboxTraceConfig>,
+        ) -> std::result::Result<(), String> {
+            self.trace_configs.lock().push(cfg.clone());
+            *self.writer.lock() = match cfg {
+                Some(c) => Some(
+                    wife_infer::qwen4_runner::WhiteboxTraceWriter::create(&c.output_path)
+                        .map_err(|e| e.to_string())?,
+                ),
+                None => None,
+            };
+            Ok(())
+        }
+
+        fn set_whitebox_span_context(&self, ctx: WhiteboxSpanContext) {
+            self.span_contexts.lock().push(ctx);
+        }
+
+        fn flush_whitebox_trace(&self) -> std::result::Result<usize, String> {
+            *self.flush_calls.lock() += 1;
+            match self.writer.lock().as_mut() {
+                Some(w) => w.flush().map_err(|e| e.to_string()),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn sim_whitebox_trace_disabled_takes_zero_calls_and_enabled_emits_ndjson() {
+        // 1. Disabled (`trace_internal: None`) must NOT touch kernel whitebox hooks at all.
+        let kernel_off = Arc::new(RecordingNativeKernel::new());
+        let mut driver_off = SenseSimDriver::with_native_kernel_override(
+            SimDriverOptions {
+                render_only: false,
+                trace_internal: None,
+                ..Default::default()
+            },
+            Arc::clone(&kernel_off) as Arc<dyn NativeKernel>,
+        )
+        .unwrap();
+        let t_off = driver_off.step(SimCommand::UserTurn {
+            step_id: "off_t1".into(),
+            text: "hello".into(),
+            input_kind: "text".into(),
+            prosody: None,
+            photo_rgb_path: None,
+            screen_rgb_path: None,
+            beat_mode: Some("single".into()),
+            router_stats_group: None,
+        });
+        assert!(t_off.ok);
+        let cfg_err = driver_off.step(SimCommand::TraceConfigure {
+            step_id: "cfg_fail".into(),
+            contrast_pairs: Some(vec![]),
+            layers: None,
+            logit_lens_top_k: None,
+            step_stride: None,
+        });
+        assert!(!cfg_err.ok, "trace.configure must fail closed when trace is disabled");
+        let end_off = driver_off.step(SimCommand::SessionEnd {
+            step_id: "off_end".into(),
+        });
+        assert!(end_off.ok);
+        assert!(kernel_off.trace_configs.lock().is_empty());
+        assert!(kernel_off.span_contexts.lock().is_empty());
+        assert_eq!(*kernel_off.flush_calls.lock(), 0);
+
+        // 2. Enabled (`trace_internal: Some(cfg)`) wires config, L1/prompt spans, reconfigure, and NDJSON flush.
+        let tmp_trace = std::env::temp_dir().join(format!(
+            "wife_sim_whitebox_wire_{}_{}.ndjson",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let trace_cfg = wife_infer::qwen4_runner::WhiteboxTraceConfig::new(&tmp_trace);
+        let kernel_on = Arc::new(RecordingNativeKernel::new());
+        let mut driver_on = SenseSimDriver::with_native_kernel_override(
+            SimDriverOptions {
+                render_only: false,
+                trace_internal: Some(trace_cfg),
+                ..Default::default()
+            },
+            Arc::clone(&kernel_on) as Arc<dyn NativeKernel>,
+        )
+        .unwrap();
+        assert_eq!(kernel_on.trace_configs.lock().len(), 1);
+
+        let reconf = driver_on.step(SimCommand::TraceConfigure {
+            step_id: "cfg_1".into(),
+            contrast_pairs: Some(vec![ContrastTokenPair {
+                label: "ja_vs_refusal".into(),
+                positive_token_id: 11,
+                negative_token_id: 22,
+            }]),
+            layers: Some(vec![0, 24, 39]),
+            logit_lens_top_k: Some(6),
+            step_stride: Some(1),
+        });
+        assert!(reconf.ok, "trace.configure failed: {:?}", reconf.error);
+        assert_eq!(kernel_on.trace_configs.lock().len(), 2);
+
+        let t_on = driver_on.step(SimCommand::UserTurn {
+            step_id: "on_t1".into(),
+            text: "good evening".into(),
+            input_kind: "voice".into(),
+            prosody: None,
+            photo_rgb_path: None,
+            screen_rgb_path: None,
+            beat_mode: Some("single".into()),
+            router_stats_group: None,
+        });
+        assert!(t_on.ok, "traced turn failed: {:?}", t_on.error);
+        let ctxs = kernel_on.span_contexts.lock().clone();
+        assert_eq!(ctxs.len(), 1);
+        assert_eq!(ctxs[0].step_id, "on_t1");
+        assert!(ctxs[0].l1_token_end > 0);
+        assert!(ctxs[0].prompt_token_end >= ctxs[0].l1_token_end);
+
+        let end_on = driver_on.step(SimCommand::SessionEnd {
+            step_id: "on_end".into(),
+        });
+        assert!(end_on.ok);
+        let extra = end_on.state.unwrap().extra.unwrap();
+        assert_eq!(extra["whitebox_trace_records"], json!(1));
+        assert_eq!(*kernel_on.flush_calls.lock(), 1);
+
+        let raw = std::fs::read_to_string(&tmp_trace).expect("read NDJSON trace");
+        let _ = std::fs::remove_file(&tmp_trace);
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let rec = wife_infer::qwen4_runner::telemetry::decode_whitebox_record_ndjson(lines[0])
+            .expect("decode NDJSON record");
+        assert_eq!(rec.step_id, "on_t1");
+        assert_eq!(rec.l1_token_end, ctxs[0].l1_token_end);
+        assert_eq!(rec.prompt_token_end, ctxs[0].prompt_token_end);
     }
 }

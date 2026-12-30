@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wife_core::output_bus::OutputEvent;
 use wife_i18n::Lang;
+use wife_infer::qwen4_runner::{ContrastTokenPair, WhiteboxTraceConfig};
 
 /// Runtime VRAM/context profile exercised by `SenseSimDriver`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -122,6 +123,8 @@ pub struct SimDriverOptions {
     pub mode: SimMode,
     pub unmasked: bool,
     pub dump_router_stats: Option<PathBuf>,
+    /// Optional white-box internal-state trace configuration (`None` => strict zero overhead).
+    pub trace_internal: Option<WhiteboxTraceConfig>,
     pub render_only: bool,
     pub his_lang: Lang,
     pub seed: u64,
@@ -139,6 +142,7 @@ impl Default for SimDriverOptions {
             mode: SimMode::Daily,
             unmasked: false,
             dump_router_stats: None,
+            trace_internal: None,
             render_only: true,
             his_lang: Lang::Zh,
             seed: 2026_1224,
@@ -347,6 +351,19 @@ pub enum SimCommand {
         beat_mode: String,
         raw_output: String,
     },
+    #[serde(rename = "trace.configure")]
+    TraceConfigure {
+        #[serde(default)]
+        step_id: String,
+        #[serde(default)]
+        contrast_pairs: Option<Vec<ContrastTokenPair>>,
+        #[serde(default)]
+        layers: Option<Vec<usize>>,
+        #[serde(default)]
+        logit_lens_top_k: Option<usize>,
+        #[serde(default)]
+        step_stride: Option<usize>,
+    },
     #[serde(rename = "session.end")]
     SessionEnd {
         #[serde(default)]
@@ -383,6 +400,7 @@ impl SimCommand {
             | Self::AuxCall { step_id, .. }
             | Self::ContractQuery { step_id }
             | Self::ProtocolValidate { step_id, .. }
+            | Self::TraceConfigure { step_id, .. }
             | Self::SessionEnd { step_id } => step_id.as_str(),
         }
     }
