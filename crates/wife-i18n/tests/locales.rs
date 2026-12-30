@@ -94,8 +94,8 @@ fn domains_and_language_changes_are_independent() {
         .contains(fx["zh_timeout"].as_str().unwrap()));
     let input = ctx.for_lang(ctx.his().lang());
     assert!(input.text(PromptKey::AuxListen).as_str().contains("his_utterance"));
-    let workout_rendered = ctx.her().fmt_slot_workout("running", 12).into_string();
-    assert!(workout_rendered.contains("12") && workout_rendered.contains("running"), "{workout_rendered}");
+    let workout_rendered = ctx.her().fmt_slot_workout("running", "brief").into_string();
+    assert!(workout_rendered.contains("brief") && workout_rendered.contains("running"), "{workout_rendered}");
     let sub_rendered = input.fmt_aux_subtitle(Lang::Ja, Lang::Zh).into_string();
     assert!(sub_rendered.contains("ja") && sub_rendered.contains("zh"), "{sub_rendered}");
 }
@@ -113,24 +113,24 @@ fn reload_is_atomic_and_hash_covers_only_prompts() {
     pack.change(
         "ja/prompt_slots.toml",
         "slot.workout",
-        Some("{{{kind}}} {mins} {kind}"),
+        Some("{{{kind}}} {span} {kind}"),
     );
     let hash = ctx.reload_from_dir(&pack.0).unwrap();
     assert_ne!(hash, PROMPT_LOCALES_BLAKE3);
     assert_eq!(ctx.prompt_locales_hash(), hash);
     assert_eq!(
-        ctx.her().fmt_slot_workout("{mins}", 7).as_str(),
-        "{{mins}} 7 {mins}"
+        ctx.her().fmt_slot_workout("{span}", "7").as_str(),
+        "{{span}} 7 {span}"
     );
     assert_eq!(initial.prompt_locales_hash(), PROMPT_LOCALES_BLAKE3);
     assert_ne!(
-        initial.fmt_slot_workout("X", 7),
-        ctx.her().fmt_slot_workout("X", 7)
+        initial.fmt_slot_workout("X", "7"),
+        ctx.her().fmt_slot_workout("X", "7")
     );
     pack.change("ja/prompt_core.toml", "core.identity", None);
     assert!(ctx.reload_from_dir(&pack.0).is_err());
     assert_eq!(ctx.prompt_locales_hash(), hash);
-    assert_eq!(ctx.her().fmt_slot_workout("X", 7).as_str(), "{X} 7 X");
+    assert_eq!(ctx.her().fmt_slot_workout("X", "7").as_str(), "{X} 7 X");
 }
 
 #[test]

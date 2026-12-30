@@ -1091,22 +1091,39 @@ mod tests {
             let beat_pos = l5.find(&beat_hdr).expect("beat section in L5");
             let beat_schema = &l5[beat_pos..];
             let schema_open = beat_schema.find("{\"").expect("JSON schema in L5 beat");
-            let schema_close = schema_open
-                + beat_schema[schema_open..]
-                    .find('}')
-                    .expect("closing brace in L5 beat schema")
-                + 1;
-            let default_template = &beat_schema[schema_open..schema_close];
+            let mut depth = 0usize;
+            let mut schema_close = None;
+            for (offset, ch) in beat_schema[schema_open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            schema_close = Some(schema_open + offset + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let default_template =
+                &beat_schema[schema_open..schema_close.expect("balanced closing brace in L5 beat schema")];
             let p_t = default_template
                 .find("inner_thought")
                 .expect("inner_thought in L5 beat schema");
+            let p_b = default_template
+                .find("\"body\"")
+                .expect("body-first in L5 beat schema");
             let p_s = default_template
                 .find("\"voice\"")
                 .expect("voice in L5 beat schema");
-            assert!(p_t < p_s, "ja Single L5 v59 order mismatch:\n{l5}");
             assert!(
-                !default_template.contains("\"body\"") && !default_template.contains("voice_kana"),
-                "ja Single default L5 JSON template must omit optional body/voice_kana:\n{default_template}"
+                p_t < p_b && p_b < p_s,
+                "ja Single L5 v59 body-first order mismatch:\n{l5}"
+            );
+            assert!(
+                !default_template.contains("voice_kana"),
+                "ja Single default L5 JSON template must omit voice_kana:\n{default_template}"
             );
             assert_eq!(
                 resp.schema["x-key-order"],
@@ -1695,9 +1712,18 @@ mod tests {
         let l5 = &resp.messages.last().expect("rendered L5").content;
 
         let expected_lines = [
-            her_view.fmt_spatiotemporal_ambient_darkening(45).into_string(),
-            her_view.fmt_spatiotemporal_prolonged_still_posture(90).into_string(),
-            her_view.fmt_spatiotemporal_voice_fatigue_persistence(3, 25).into_string(),
+            wife_mind::slots::render_spatiotemporal_cue(
+                &her_view,
+                &wife_mind::slots::SpatiotemporalCue::AmbientDarkening { mins: 45 },
+            ),
+            wife_mind::slots::render_spatiotemporal_cue(
+                &her_view,
+                &wife_mind::slots::SpatiotemporalCue::ProlongedStillPosture { mins: 90 },
+            ),
+            wife_mind::slots::render_spatiotemporal_cue(
+                &her_view,
+                &wife_mind::slots::SpatiotemporalCue::VoiceFatiguePersistence { count: 3, mins: 25 },
+            ),
         ];
 
         let snapshot_header = format!("[{}]\n", her_view.text(wife_i18n::PromptKey::SectionSnapshot).as_str());

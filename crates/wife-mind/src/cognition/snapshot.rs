@@ -9,8 +9,8 @@ use crate::core_types::protocol::{
     normalize_primary_language, BodyLimits, SpeechContract, SpeechContractOptions, RUNAWAY_MAX_TOKENS,
 };
 use crate::core_types::slots::{
-    render_slot_value, render_spatiotemporal_cue, IntimacyPhaseKind, SensorySlotStore, SlotId,
-    SlotValue, SpatiotemporalCue,
+    render_back_after, render_slot_value, render_spatiotemporal_cue, IntimacyPhaseKind,
+    SensorySlotStore, SlotId, SlotValue, SpatiotemporalCue,
 };
 use crate::core_types::spec::MindSpec;
 use crate::domain::context_epoch::ContextEpochState;
@@ -2698,7 +2698,7 @@ fn format_away_ambient_cue(her: &wife_i18n::HerLocale<'_>, secs: f64) -> Option<
     if !secs.is_finite() || secs < 120.0 || secs >= 12.0 * 3600.0 {
         return None;
     }
-    Some(her.fmt_slot_back_after(secs.round() as u32).into_string())
+    Some(render_back_after(her, secs.round() as u32).into_string())
 }
 
 // -- 5-Layer KV-Cache-Optimal Append-Only Multi-Turn Context Assembler ---------
@@ -3096,6 +3096,25 @@ pub fn assemble_5layer_messages(req: &Assemble5LayerRequest<'_>) -> Assembled5La
             })
         )
     });
+    let has_still_posture_cue = req
+        .spatiotemporal_cues
+        .iter()
+        .any(|c| matches!(c, SpatiotemporalCue::ProlongedStillPosture { .. }));
+    let has_desktop_dwell_cue = req
+        .spatiotemporal_cues
+        .iter()
+        .any(|c| matches!(c, SpatiotemporalCue::DesktopContinuousDwell { .. }));
+    let is_suppressed_by_st = |id: SlotId, val: &SlotValue| -> bool {
+        match (id, val) {
+            (SlotId::HeadPosture, _) if has_still_posture_cue => true,
+            (SlotId::PcRhythm, SlotValue::PcRhythm { secs, switches, .. })
+                if has_desktop_dwell_cue && *secs < 10 && *switches < 8 =>
+            {
+                true
+            }
+            _ => false,
+        }
+    };
     if let Some(ref focus_slots) = req.attention_focus_slots {
         let valid_by_id: HashMap<SlotId, &crate::core_types::slots::SlotEntry> =
             valid_slots.iter().map(|e| (e.id, *e)).collect();
@@ -3110,6 +3129,9 @@ pub fn assemble_5layer_messages(req: &Assemble5LayerRequest<'_>) -> Assembled5La
             let Some(val) = entry.value.as_ref() else {
                 continue;
             };
+            if is_suppressed_by_st(entry.id, val) {
+                continue;
+            }
             let should_emit = if is_epoch_head {
                 true
             } else {
@@ -3126,6 +3148,9 @@ pub fn assemble_5layer_messages(req: &Assemble5LayerRequest<'_>) -> Assembled5La
             let Some(val) = entry.value.as_ref() else {
                 continue;
             };
+            if is_suppressed_by_st(entry.id, val) {
+                continue;
+            }
             let should_emit = if is_epoch_head {
                 true
             } else {
@@ -3364,32 +3389,47 @@ mod tests {
                 .expect("L5 must include [beat] section");
             let beat_block = &out.current_user_content[beat_pos..];
             let schema_start = beat_block.find("{\"").expect("beat JSON example");
-            let schema_end = match mode {
-                BeatMode::Double => {
-                    let first_close = beat_block[schema_start..].find('}').expect("inner close");
-                    let rest = &beat_block[schema_start + first_close + 1..];
-                    schema_start + first_close + 1 + rest.find('}').expect("outer close") + 1
+            let mut depth = 0usize;
+            let mut schema_end = None;
+            for (offset, ch) in beat_block[schema_start..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            schema_end = Some(schema_start + offset + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => schema_start + beat_block[schema_start..].find('}').expect("json close") + 1,
-            };
-            let default_template = &beat_block[schema_start..schema_end];
+            }
+            let default_template = &beat_block[schema_start..schema_end.expect("balanced json close")];
             assert!(
                 !default_template.contains("voice_kana"),
                 "default JSON template must never include voice_kana on {mode:?}: {default_template}"
             );
-            assert!(
-                !default_template.contains("\"body\""),
-                "default JSON template must never include optional body on {mode:?}: {default_template}"
-            );
             match mode {
                 BeatMode::Single | BeatMode::Continue => {
                     let p_t = default_template.find("inner_thought").expect("thought in beat");
+                    let p_b = default_template.find("\"body\"").expect("body-first in beat");
                     let p_s = default_template.find("\"voice\"").expect("voice in beat");
-                    assert!(p_t < p_s, "expected inner_thought < voice: {default_template}");
+                    assert!(
+                        p_t < p_b && p_b < p_s,
+                        "expected inner_thought < body < voice: {default_template}"
+                    );
+                    assert!(
+                        beat_block.contains("{\"inner_thought\":\"...\",\"voice\":\"...\"}"),
+                        "Single/Continue must document body-omitted form: {beat_block}"
+                    );
                     assert!(!beat_block.contains("interpretation"));
                     assert!(!beat_block.contains("follow_beat"));
                 }
                 BeatMode::Double => {
+                    assert!(
+                        !default_template.contains("\"body\""),
+                        "Double default JSON template must omit optional body: {default_template}"
+                    );
                     let p_s = default_template.find("\"voice\"").expect("voice in double beat");
                     let p_f = default_template.find("follow_beat").expect("follow_beat in double beat");
                     let p_t = default_template.rfind("inner_thought").expect("thought in double beat");
@@ -3398,10 +3438,18 @@ mod tests {
                 BeatMode::Proactive => {
                     let p_i = default_template.find("interpretation").expect("interpretation in beat");
                     let p_t = default_template.find("inner_thought").expect("thought in beat");
+                    let p_b = default_template.find("\"body\"").expect("body-first in proactive beat");
                     let p_s = default_template.find("\"voice\"").expect("voice in beat");
-                    assert!(p_i < p_t && p_t < p_s);
+                    assert!(
+                        p_i < p_t && p_t < p_b && p_b < p_s,
+                        "expected interpretation < inner_thought < body < voice: {default_template}"
+                    );
                 }
                 BeatMode::Silent => {
+                    assert!(
+                        !default_template.contains("\"body\""),
+                        "Silent default JSON template must omit optional body: {default_template}"
+                    );
                     let p_i = default_template.find("interpretation").expect("interpretation in silent beat");
                     let p_t = default_template.find("inner_thought").expect("thought in silent beat");
                     assert!(p_i < p_t);
@@ -4277,5 +4325,146 @@ mod tests {
         let expected_cue = render_spatiotemporal_cue(&her, &SpatiotemporalCue::AmbientDarkening { mins: 25 });
         assert!(focused.current_user_content.contains(&expected_cue));
         assert!(!focused.current_user_content.contains("2000"));
+    }
+
+    #[test]
+    fn l5_humanized_slots_have_zero_raw_numbers_and_deduplicate_spatiotemporal_overlap() {
+        use crate::core_types::slots::{
+            PostureKind, SleepPhaseKind, SleepVoiceMode, StepsActivity, WorkoutKind,
+        };
+        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let her = ctx.her();
+        let caps = CapabilitySet::new([false; 19], empty_gate());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-30".into());
+        let card = CharacterCardV6View {
+            name: "Hana".into(),
+            ..Default::default()
+        };
+
+        let sample_slots = [
+            SlotValue::HeadPosture { posture: PostureKind::Sitting, secs: 3600 },
+            SlotValue::BackAfter { secs: 2400 },
+            SlotValue::PcRhythm { mins: 45, secs: 12, switches: 4 },
+            SlotValue::PcRhythm { mins: 10, secs: 2, switches: 10 },
+            SlotValue::SleepRest { hours: 4.5 },
+            SlotValue::SleepRest { hours: 6.0 },
+            SlotValue::SleepRest { hours: 7.5 },
+            SlotValue::SleepRest { hours: 10.0 },
+            SlotValue::Steps { steps: 3200, activity: StepsActivity::Sedentary },
+            SlotValue::Workout { mins: 40, kind: WorkoutKind::Running },
+            SlotValue::MovingAway { meters: 6.5 },
+            SlotValue::StairsClimbed { floors: 4 },
+            SlotValue::SleepCompanion {
+                mins: 55,
+                sound: SleepVoiceMode::Whisper,
+                phase: SleepPhaseKind::P2,
+            },
+        ];
+        for val in &sample_slots {
+            let rendered = render_slot_value(&her, val).into_string();
+            assert!(
+                !rendered.bytes().any(|b| b.is_ascii_digit()),
+                "humanized slot must not expose raw dashboard digits: {rendered:?}"
+            );
+        }
+
+        let mut slots = SensorySlotStore::new();
+        slots.set(
+            SlotId::HeadPosture,
+            SlotValue::HeadPosture { posture: PostureKind::Sitting, secs: 1800 },
+            100.0,
+        );
+        slots.set(
+            SlotId::PcRhythm,
+            SlotValue::PcRhythm { mins: 50, secs: 3, switches: 2 },
+            100.0,
+        );
+
+        let turn = CurrentTurnInput {
+            user_text: "hi",
+            beat_mode: BeatMode::Single,
+            now: 120.0,
+            ..Default::default()
+        };
+        let deduped = assemble_5layer_messages(&Assemble5LayerRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &caps,
+            slots: &slots,
+            epoch: &epoch,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 2,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &turn,
+            attention_focus_slots: None,
+            spatiotemporal_cues: vec![
+                SpatiotemporalCue::ProlongedStillPosture { mins: 60 },
+                SpatiotemporalCue::DesktopContinuousDwell { mins: 50 },
+            ],
+        });
+        assert!(
+            !deduped.emitted_revisions.iter().any(|(id, _)| *id == SlotId::HeadPosture),
+            "ProlongedStillPosture must suppress redundant HeadPosture"
+        );
+        assert!(
+            !deduped.emitted_revisions.iter().any(|(id, _)| *id == SlotId::PcRhythm),
+            "DesktopContinuousDwell must suppress steady PcRhythm"
+        );
+
+        // Pause or restless switching adds distinct info -> keep PcRhythm alongside dwell cue.
+        slots.set(
+            SlotId::PcRhythm,
+            SlotValue::PcRhythm { mins: 50, secs: 15, switches: 2 },
+            110.0,
+        );
+        let kept_pause = assemble_5layer_messages(&Assemble5LayerRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &caps,
+            slots: &slots,
+            epoch: &epoch,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 2,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &turn,
+            attention_focus_slots: None,
+            spatiotemporal_cues: vec![SpatiotemporalCue::DesktopContinuousDwell { mins: 50 }],
+        });
+        assert!(
+            kept_pause.emitted_revisions.iter().any(|(id, _)| *id == SlotId::PcRhythm),
+            "PcRhythm with pause (secs>=10) must be kept alongside DesktopContinuousDwell"
+        );
+
+        slots.set(
+            SlotId::PcRhythm,
+            SlotValue::PcRhythm { mins: 20, secs: 1, switches: 9 },
+            115.0,
+        );
+        let kept_restless = assemble_5layer_messages(&Assemble5LayerRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &caps,
+            slots: &slots,
+            epoch: &epoch,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 2,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &turn,
+            attention_focus_slots: None,
+            spatiotemporal_cues: vec![SpatiotemporalCue::DesktopContinuousDwell { mins: 50 }],
+        });
+        assert!(
+            kept_restless.emitted_revisions.iter().any(|(id, _)| *id == SlotId::PcRhythm),
+            "PcRhythm with restless switches (>=8) must be kept alongside DesktopContinuousDwell"
+        );
     }
 }
