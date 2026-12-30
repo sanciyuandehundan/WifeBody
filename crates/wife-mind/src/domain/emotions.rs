@@ -273,11 +273,19 @@ impl Emotions {
         }
 
         let scale = if stage <= 1 { 2.5 } else { 1.0 };
-        let hours = (now - since) / 3600.0;
+        let hours = ((now - since) / 3600.0).max(0.0);
+        let anxious_hours = (hours - 4.0 * scale).max(0.0);
+        let scared_hours = (hours - 16.0 * scale).max(0.0);
         let mut m = HashMap::new();
         m.insert(FeelingId::Longing.as_str().to_string(), grow(hours, 6.0 * scale));
-        m.insert(FeelingId::Anxious.as_str().to_string(), 0.0);
-        m.insert(FeelingId::Scared.as_str().to_string(), 0.0);
+        m.insert(
+            FeelingId::Anxious.as_str().to_string(),
+            clamp01(grow(anxious_hours, 12.0 * scale) * 0.75),
+        );
+        m.insert(
+            FeelingId::Scared.as_str().to_string(),
+            clamp01(grow(scared_hours, 24.0 * scale) * 0.65),
+        );
         m
     }
 
@@ -702,14 +710,14 @@ impl Emotions {
         now: f64,
         tz_offset_secs: i32,
     ) -> f64 {
-        let stage = req.stage;
+        let _stage = req.stage;
         let clinging = req.clinging;
         let is_auto_turn = req.is_auto_turn;
         let allows = req.allows;
         let aroused_k = FeelingId::Aroused.as_str();
         let cur = *v.get(aroused_k).unwrap_or(&0.0);
         let allow_arousal = allows.map(|f| f(aroused_k)).unwrap_or(true);
-        if !allow_arousal || stage < 2 {
+        if !allow_arousal {
             return cur;
         }
         let get = |m: &HashMap<String, f64>, id: FeelingId| *m.get(id.as_str()).unwrap_or(&0.0);
@@ -1169,13 +1177,33 @@ mod somatic_tests {
             stage_override: None,
             allows: None,
         });
+        let away_short = emotions.absence_for_stage(2, t0 + 2.0 * 3600.0);
+        assert!(away_short["longing"] > 0.0);
+        assert_eq!(away_short["anxious"], 0.0);
+        assert_eq!(away_short["scared"], 0.0);
+
         let away_s0 = emotions.absence_for_stage(0, t0 + 12.0 * 3600.0);
         let away_s2 = emotions.absence_for_stage(2, t0 + 12.0 * 3600.0);
         assert!(away_s0["longing"] < away_s2["longing"] * 0.7);
-        assert_eq!(away_s0["anxious"], 0.0);
+        assert!(away_s2["anxious"] > away_s0["anxious"] && away_s2["anxious"] <= 1.0);
+        assert!(away_s0["anxious"] > 0.0 && away_s0["anxious"] < 0.2);
         assert_eq!(away_s0["scared"], 0.0);
-        assert_eq!(away_s2["anxious"], 0.0);
         assert_eq!(away_s2["scared"], 0.0);
+
+        let away_long_s2 = emotions.absence_for_stage(2, t0 + 30.0 * 3600.0);
+        assert!(away_long_s2["scared"] > 0.0 && away_long_s2["scared"] <= 0.65);
+        assert!(away_long_s2["anxious"] > away_s2["anxious"] && away_long_s2["anxious"] <= 0.75);
+
+        // Returning after prolonged absence transfers anxious/scared signals into return-home emotions.
+        emotions.on_event(&EmotionEvent {
+            kind: "user",
+            event_id: None,
+            now: Some(t0 + 30.0 * 3600.0),
+            stage_override: None,
+            allows: None,
+        });
+        let returned = emotions.values_for_stage(2, Some(t0 + 30.0 * 3600.0));
+        assert!(returned["anxious"] > 0.0 && returned["aggrieved"] > 0.0);
     }
 
     #[test]
@@ -1220,7 +1248,7 @@ mod somatic_tests {
     }
 
     #[test]
-    fn test_spontaneous_arousal_respects_stage_override_and_skips_forced_shy_bump() {
+    fn test_spontaneous_arousal_works_on_day1_stage0_and_skips_forced_shy_bump() {
         let evening_ts = DateTime::parse_from_rfc3339("2026-12-10T22:00:00+08:00")
             .unwrap()
             .timestamp() as f64;
@@ -1228,18 +1256,18 @@ mod somatic_tests {
         let emo = Emotions::new(Arc::clone(&db), Arc::new(|| true), Arc::new(Leanings::default))
             .with_tz_offset(28800);
 
-        // Fresh DB has raw stage == 0; passing stage_override = Some(2) must allow spontaneous arousal.
+        // Fresh DB has raw stage == 0; user-created characters have zero affinity grind on Day 1.
         emo.on_event(&EmotionEvent {
             kind: "user",
             event_id: None,
             now: Some(evening_ts),
-            stage_override: Some(2),
+            stage_override: None,
             allows: None,
         });
-        let vals = emo.values_for_stage_with_tz(2, Some(evening_ts), 28800);
+        let vals = emo.values_for_stage_with_tz(0, Some(evening_ts), 28800);
         assert!(
             vals["aroused"] > 0.0,
-            "on_event with stage_override=Some(2) must grow aroused even on raw stage=0 DB"
+            "on_event on Day-1 stage=0 must grow aroused without a multi-day grind lock"
         );
         assert_eq!(
             vals["shy"], 0.0,
@@ -1247,7 +1275,7 @@ mod somatic_tests {
         );
 
         let after_nudge = emo.spontaneous_arousal_nudge(&SpontaneousArousalRequest {
-            stage: 2,
+            stage: 0,
             clinging: true,
             is_auto_turn: true,
             now: Some(evening_ts + 60.0),
@@ -1256,7 +1284,7 @@ mod somatic_tests {
         });
         assert!(after_nudge > vals["aroused"]);
         assert_eq!(
-            emo.values_for_stage_with_tz(2, Some(evening_ts + 60.0), 28800)["shy"],
+            emo.values_for_stage_with_tz(0, Some(evening_ts + 60.0), 28800)["shy"],
             0.0
         );
     }

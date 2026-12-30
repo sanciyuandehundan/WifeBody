@@ -378,6 +378,13 @@ impl Memory {
         } else {
             terms(q_trimmed)
         };
+        let mut ambient_tokens = HashSet::new();
+        for cue in req.ambient_cues {
+            let trimmed = cue.trim();
+            if !trimmed.is_empty() {
+                ambient_tokens.extend(terms(trimmed));
+            }
+        }
         let q_vec = req.query_vector.and_then(normalize_unit_vec);
 
         let score_vec = |doc_vec: &Option<Vec<f32>>| -> f64 {
@@ -400,8 +407,9 @@ impl Memory {
                 .enumerate()
                 .map(|(i, ep)| {
                     let lex = token_overlap_ratio(&q_tokens, &compiled.episode_tokens[i]);
+                    let amb = token_overlap_ratio(&ambient_tokens, &compiled.episode_tokens[i]);
                     let vec_s = score_vec(&compiled.episode_vecs[i]);
-                    let s = ep.salience_score + 1.4 * lex + 1.8 * vec_s;
+                    let s = ep.salience_score + 1.4 * lex + 0.7 * amb + 1.8 * vec_s;
                     (s, i)
                 })
                 .collect();
@@ -424,8 +432,9 @@ impl Memory {
                 .enumerate()
                 .map(|(i, th)| {
                     let lex = token_overlap_ratio(&q_tokens, &compiled.thread_tokens[i]);
+                    let amb = token_overlap_ratio(&ambient_tokens, &compiled.thread_tokens[i]);
                     let wake_bonus = if !th.wake.is_empty() { 0.4 } else { 0.0 };
-                    let s = th.weight + wake_bonus + 1.2 * lex;
+                    let s = th.weight + wake_bonus + 1.2 * lex + 0.6 * amb;
                     (s, i)
                 })
                 .collect();
@@ -448,8 +457,9 @@ impl Memory {
                 .enumerate()
                 .map(|(i, anc)| {
                     let lex = token_overlap_ratio(&q_tokens, &compiled.anchor_tokens[i]);
+                    let amb = token_overlap_ratio(&ambient_tokens, &compiled.anchor_tokens[i]);
                     let vec_s = score_vec(&compiled.anchor_vecs[i]);
-                    let s = anc.anchor_score + 1.3 * lex + 1.6 * vec_s;
+                    let s = anc.anchor_score + 1.3 * lex + 0.65 * amb + 1.6 * vec_s;
                     (s, i)
                 })
                 .collect();

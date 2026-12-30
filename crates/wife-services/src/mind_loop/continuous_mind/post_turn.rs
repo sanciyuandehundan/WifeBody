@@ -937,7 +937,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let hands = eff.preferences.his_pc_control_allowed || eff.preferences.her_pc_enabled;
-                listening::apply(&ListenApplyRequest {
+                let applied = listening::apply(&ListenApplyRequest {
                     db: &mind.db,
                     memory: &mind.memory,
                     emotions: &mind.emotions,
@@ -949,6 +949,12 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                     now: Some(now),
                     hands,
                 });
+                if applied.quiet {
+                    proactive_arbiter
+                        .set_hushed_until(now + wife_mind::thinking::HUSH_SECONDS);
+                } else if applied.resume_voice {
+                    proactive_arbiter.clear_hush();
+                }
                 // Immediately push any newly saved owner preferences through PolicyAuthority
                 // so UI, Addons (`sensory_gates`), Mobile (`HostStateSnapshot`), and active
                 // revocation hooks converge without waiting for a restart!

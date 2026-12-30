@@ -4,11 +4,12 @@ use chrono::{FixedOffset, NaiveTime, TimeZone, Timelike};
 
 use crate::cognition::snapshot::running_game;
 use crate::core_types::clock::run_started;
-use crate::core_types::emotion_constants::FeelingId;
+use crate::core_types::emotion_constants::{format_feeling_for_locale, FeelingId};
 use crate::core_types::policy::EffectivePolicy;
 use crate::domain::presence::HERE_SECONDS;
 use crate::domain::threads::Threads;
 use crate::storage::db::{Database, DesktopPerceptionMatch};
+use wife_i18n::PromptKey;
 
 pub struct QuietReasonRequest<'a> {
     pub db: &'a Database,
@@ -169,10 +170,15 @@ pub fn quiet_reason(req: &QuietReasonRequest<'_>) -> (String, bool) {
             return (txt, false);
         }
     }
+    let her = wife_i18n::global().her();
     if !mobile && activity == "game" && policy.preferences.sees_screen {
         if let Some(game) = running_game(db, now) {
             if now - game.at >= LONG_GAME && !said_since(db, game.at + LONG_GAME, &["self"]) {
-                return (format!("long_game: {}", game.text), false);
+                return (
+                    her.fmt_proactive_trigger_kind_long_game(&game.text)
+                        .into_string(),
+                    false,
+                );
             }
         }
     }
@@ -191,7 +197,12 @@ pub fn quiet_reason(req: &QuietReasonRequest<'_>) -> (String, bool) {
             .unwrap_or(dt)
             .timestamp() as f64;
         if in_window(now, start, end, tz) && !said_since(db, began, &["self"]) {
-            return (format!("meal_time: {meal}"), false);
+            let key = if meal == "lunch" {
+                PromptKey::ProactiveTriggerKindMealLunch
+            } else {
+                PromptKey::ProactiveTriggerKindMealDinner
+            };
+            return (her.text(key).into_string(), false);
         }
     }
     if !mobile
@@ -199,7 +210,12 @@ pub fn quiet_reason(req: &QuietReasonRequest<'_>) -> (String, bool) {
         && in_window(now, SMALL_HOURS.0, SMALL_HOURS.1, tz)
         && !said_since(db, now - 4.0 * 3600.0, &["self"])
     {
-        return (format!("late_night: {:02}:00", dt.hour()), true);
+        let hour = dt.hour().to_string();
+        return (
+            her.fmt_proactive_trigger_kind_late_night(&hour)
+                .into_string(),
+            true,
+        );
     }
     let last_said_at = db.latest_self_event_at();
     if !mobile {
@@ -209,19 +225,35 @@ pub fn quiet_reason(req: &QuietReasonRequest<'_>) -> (String, bool) {
             return (s, false);
         }
     }
-    let minutes = format!("quiet_mins: {}", (quiet / 60.0).floor() as i64);
+    let quiet_mins = (quiet.max(0.0) / 60.0).floor().min(u32::MAX as f64) as u32;
     if away {
         for (name, word) in mood {
             let ascii_key = FeelingId::from_card_or_ascii(name)
                 .map(|f| f.as_str())
                 .unwrap_or(name.as_str());
             if LONGING.contains(&ascii_key) {
-                return (format!("{minutes}, feeling: {word} {ascii_key}"), false);
+                let localized_feeling = if !word.is_empty() && !word.is_ascii() {
+                    word.clone()
+                } else {
+                    format_feeling_for_locale(&her, ascii_key, word)
+                };
+                return (
+                    her.fmt_proactive_trigger_kind_quiet_absence_feeling(
+                        &localized_feeling,
+                        quiet_mins,
+                    )
+                    .into_string(),
+                    false,
+                );
             }
         }
     }
     if quiet >= QUIET_FREE.0 && quiet < QUIET_FREE.1 {
-        (minutes, false)
+        (
+            her.fmt_proactive_trigger_kind_quiet_absence(quiet_mins)
+                .into_string(),
+            false,
+        )
     } else {
         (String::new(), false)
     }
@@ -244,4 +276,67 @@ pub fn idle_seconds() -> f64 {
         .get()
         .map(|s| s.idle_seconds())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn quiet_reason_emits_pure_ja_without_ascii_trigger_labels() {
+        let db = Arc::new(Database::open(":memory:").unwrap());
+        let policy = EffectivePolicy::default();
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let threads = Threads::new(Arc::clone(&db), 8 * 3600);
+
+        // 15:00 local (outside meal and late-night windows) -> away + longing triggers pure JA call-out
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-12-10T15:00:00+08:00")
+            .unwrap()
+            .timestamp() as f64;
+        let mut mood = BTreeMap::new();
+        mood.insert("longing".to_string(), "quite".to_string());
+        let (reason, late) = quiet_reason(&QuietReasonRequest {
+            db: &db,
+            policy: &policy,
+            threads: &threads,
+            now: ts,
+            tz,
+            activity: "idle",
+            idle: 4000.0,
+            quiet: 2400.0,
+            mood: &mood,
+            away: true,
+            mobile: false,
+        });
+        assert!(!late);
+        assert!(!reason.is_empty());
+        assert!(
+            !reason.contains("quiet_mins")
+                && !reason.contains("feeling:")
+                && !reason.contains("longing"),
+            "quiet_reason must not emit raw ASCII labels: {reason}"
+        );
+        assert!(reason.chars().any(|c| !c.is_ascii()), "must be Japanese: {reason}");
+
+        // 12:00 local -> lunch window pure JA
+        let lunch_ts = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00+08:00")
+            .unwrap()
+            .timestamp() as f64;
+        let (meal_reason, _) = quiet_reason(&QuietReasonRequest {
+            db: &db,
+            policy: &policy,
+            threads: &threads,
+            now: lunch_ts,
+            tz,
+            activity: "idle",
+            idle: 10.0,
+            quiet: 600.0,
+            mood: &BTreeMap::new(),
+            away: false,
+            mobile: false,
+        });
+        assert!(!meal_reason.contains("meal_time") && !meal_reason.contains("lunch"));
+        assert!(meal_reason.chars().any(|c| !c.is_ascii()));
+    }
 }

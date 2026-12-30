@@ -785,6 +785,8 @@ impl ContinuousMind {
             approx_total_tokens,
             is_proactive,
             is_addon_interaction,
+            screen_drift_mark,
+            prefetched_raw_stream,
         } = prep;
 
         // Keep st.active_cancel & st.active_turn_id alive across stream_turn AND follow_beat
@@ -837,17 +839,32 @@ impl ContinuousMind {
         let mut emitted_thought = false;
         let mut first_body = true;
         let mut voice_kana_committed = false;
+        let mut drifted_before_speech = false;
 
         let mut receive = |piece: &str| {
+            if drifted_before_speech {
+                return;
+            }
             if raw_stream.is_empty() && !piece.is_empty() {
                 crate::models::timing::mark(turn.id, "model_piece", "");
             }
             raw_stream.push_str(piece);
             if let Ok(events) = decoder.feed(piece) {
                 for ev in events {
+                    if drifted_before_speech {
+                        break;
+                    }
                     if streamed_voice.is_empty()
                         && matches!(&ev, DecoderEvent::Voice(s) if !s.is_empty())
                     {
+                        if let Some(ref mark) = screen_drift_mark {
+                            let drift = self.world.check_screen_drift(mark, unix_now());
+                            if drift.kind != crate::senses::screen::DriftKind::None {
+                                drifted_before_speech = true;
+                                turn.cancel.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
                         crate::models::timing::mark(turn.id, "content", "");
                     }
                     match ev {
@@ -909,9 +926,34 @@ impl ContinuousMind {
                 }
             }
         };
-        let stream_res = crate::models::timing::with_model_turn(turn.id, || {
-            brain.stream_turn(&req, &turn.cancel, &mut receive)
-        });
+        let stream_res = if let Some(prefetched) = prefetched_raw_stream {
+            receive(&prefetched);
+            Ok(())
+        } else {
+            crate::models::timing::with_model_turn(turn.id, || {
+                brain.stream_turn(&req, &turn.cancel, &mut receive)
+            })
+        };
+
+        if drifted_before_speech {
+            self.cancel_pending_body_sfx();
+            self.output_bus.abort_turn(turn.id, "screen_drifted");
+            return Ok(TurnOutcome {
+                route: turn.route(),
+                turn_id: turn.id,
+                kind: turn.kind.clone(),
+                reason: turn.reason.clone(),
+                reply: String::new(),
+                follow_beat: None,
+                played: "screen_drifted".into(),
+                emotion: String::new(),
+                voice_allowed: false,
+                interrupted: true,
+                has_addon: false,
+                listen_result: None,
+                act_result: None,
+            });
+        }
 
         if turn.cancel.load(Ordering::Acquire) || !owner.is_current() {
             return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {

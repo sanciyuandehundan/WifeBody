@@ -451,7 +451,7 @@ fn continuous_living_mind_affective_kernel_and_camera_third_person_privacy() {
 }
 
 #[test]
-fn proactive_arbiter_blocks_due_thread_in_dnd_and_third_person() {
+fn proactive_arbiter_allows_due_thread_in_dnd_while_blocking_passive_dnd_and_third_person() {
     let row = PreferenceRow {
         id: 1,
         kind: "preference".into(),
@@ -474,7 +474,9 @@ fn proactive_arbiter_blocks_due_thread_in_dnd_and_third_person() {
     let arbiter = ProactiveArbiter::new(policy, Arc::clone(&world), 60.0);
 
     let due = WakeCandidate::new(WakeSource::DueThread, "check tomorrow plan", 0.9);
-    assert_eq!(arbiter.evaluate(&due, 23, 500.0), WakeVerdict::Rejected("dnd_active"));
+    let passive = WakeCandidate::new(WakeSource::Subconscious, "idle thought", 0.7);
+    assert_eq!(arbiter.evaluate(&due, 23, 500.0), WakeVerdict::Approved);
+    assert_eq!(arbiter.evaluate(&passive, 23, 500.0), WakeVerdict::Rejected("dnd_active"));
     assert_eq!(arbiter.evaluate(&due, 12, 500.0), WakeVerdict::Approved);
 
     world.mark_third_person_present(120.0, 500.0);

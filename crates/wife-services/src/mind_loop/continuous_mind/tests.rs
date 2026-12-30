@@ -3399,3 +3399,549 @@ fn w4m1_r10_sex_override_height_ssot_listen_scene_and_quiet_day_consolidation() 
     bus.stop();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn p0_5_and_p0_12_mobile_isolation_ambient_cues_and_weekday_clock_anchor() {
+    use chrono::TimeZone;
+    use wife_mind::slots::{AudioKind, SlotValue};
+
+    struct CapturingBrain {
+        reqs: Arc<Mutex<Vec<TurnRequest>>>,
+    }
+    impl BrainClient for CapturingBrain {
+        fn stream_turn(
+            &self,
+            req: &TurnRequest,
+            _cancel: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            self.reqs.lock().push(req.clone());
+            on_chunk(r#"{"inner_thought":"ok","voice":"hi"}"#);
+            Ok(())
+        }
+        fn adapter_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("wife_p0_5_12_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mind = make_test_mind(&tmp.join("char"), "mika", "Mika");
+    let now = unix_now();
+    // Seed a realistic memory set including one tied to "celeste mountain summit" (not in user text!).
+    for filler in [
+        "We bought roasted green tea at the station bakery",
+        "He likes rainy Sunday afternoons with jazz records",
+        "We talked about fixing the desk lamp cord yesterday",
+        "He cooked curry rice for dinner last weekend",
+    ] {
+        let _ = mind
+            .memory
+            .remember(filler, "experience", None, Some(now - 7200.0), None);
+    }
+    let _ = mind.memory.remember(
+        "He loves climbing celeste mountain summit together",
+        "experience",
+        None,
+        Some(now - 3600.0),
+        None,
+    );
+
+    let reqs = Arc::new(Mutex::new(Vec::new()));
+    let brain: Arc<dyn BrainClient> = Arc::new(CapturingBrain {
+        reqs: Arc::clone(&reqs),
+    });
+    let bus = OutputBus::new();
+    bus.start();
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let cm = ContinuousMind::with_client(
+        Arc::clone(&mind),
+        brain,
+        voice_out,
+        bus.clone(),
+        rt.handle().clone(),
+    );
+    cm.post_turn.set_sync_mode(true);
+    let world = cm.world();
+
+    // Populate desktop screen frame + desktop-only sense slots.
+    let stamp = world.start_capture(FrameSource::Screen);
+    let frame = Arc::new(crate::models::rgb_frame::RgbFrame {
+        width: 8,
+        height: 8,
+        rgb: Arc::new(vec![120u8; 8 * 8 * 3]),
+    });
+    assert!(world.store_frame(stamp, frame, now));
+    world.set_sense_value(
+        SenseSlotId::FgWindow,
+        SlotValue::FgWindow {
+            app: "celeste.exe".into(),
+            title: "celeste mountain summit desktop_secret".into(),
+        },
+        now,
+    );
+    world.set_sense_value(
+        SenseSlotId::ScreenVision,
+        SlotValue::ScreenVision {
+            description: "desktop_screen_vision_marker".into(),
+        },
+        now,
+    );
+    world.set_sense_value(
+        SenseSlotId::ScreenOcr,
+        SlotValue::ScreenOcr {
+            text: "desktop_ocr_marker".into(),
+        },
+        now,
+    );
+    world.set_sense_value(
+        SenseSlotId::PcAudio,
+        SlotValue::PcAudio {
+            kind: AudioKind::Music,
+            content: "desktop_pc_audio_autoplay".into(),
+        },
+        now,
+    );
+
+    // 1. Desktop turn: receives ambient_cues recall ("celeste_mountain") + pure-JA weekday clock anchor!
+    let _ = cm
+        .handle_user_input(
+            "hey",
+            UserInputOptions {
+                input_kind: InputKind::Text,
+                voice: false,
+                attach_screen: true,
+                double_beat: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let desktop_req = reqs.lock().pop().expect("desktop turn captured");
+    let desktop_prompt: String = desktop_req
+        .messages()
+        .iter()
+        .map(|(_, c)| c.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!desktop_req.images.is_empty(), "desktop turn should attach screen image");
+    assert!(
+        desktop_prompt.contains("celeste mountain summit"),
+        "desktop ambient_cues must recall memory matching active FgWindow: {desktop_prompt}"
+    );
+    let dt = mind.tz.timestamp_opt(now as i64, 0).single().unwrap();
+    let expected_anchor = wife_mind::clock::format_clock_anchor(&wife_i18n::global().her(), &dt);
+    assert_eq!(format_time_anchor(now, mind.tz), expected_anchor);
+    assert!(
+        !expected_anchor.is_ascii(),
+        "clock anchor must carry pure-JA weekday and day period: {expected_anchor}"
+    );
+    assert!(
+        desktop_prompt.contains(&expected_anchor),
+        "turn prompt must carry pure-JA weekday time anchor"
+    );
+
+    // 2. Mobile turn: MUST isolate desktop FrameSource::Screen + desktop-only sense slots!
+    let _ = cm
+        .handle_user_input(
+            "walking outside",
+            UserInputOptions {
+                route: TurnRoute::new("wife-mobile", "iphone-1"),
+                input_kind: InputKind::Text,
+                voice: false,
+                attach_screen: true,
+                double_beat: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mobile_req = reqs.lock().pop().expect("mobile turn captured");
+    let mobile_turn_msg = &mobile_req
+        .messages()
+        .last()
+        .expect("mobile turn user message")
+        .1;
+    assert!(
+        mobile_req.images.is_empty(),
+        "mobile turn must NOT attach desktop FrameSource::Screen"
+    );
+    for forbidden in [
+        "desktop_secret",
+        "desktop_screen_vision_marker",
+        "desktop_ocr_marker",
+        "desktop_pc_audio_autoplay",
+        "celeste mountain summit",
+    ] {
+        assert!(
+            !mobile_turn_msg.contains(forbidden),
+            "mobile turn leaked desktop slot {forbidden}: {mobile_turn_msg}"
+        );
+    }
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn p0_12_screen_drift_cancels_before_first_speech_and_asks_quiet_hushes_arbiter() {
+    use wife_mind::slots::SlotValue;
+
+    struct DriftAndQuietBrain {
+        world: Arc<Mutex<Option<Arc<LiveWorld>>>>,
+        drift_on_stream: AtomicBool,
+    }
+    impl BrainClient for DriftAndQuietBrain {
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            if self.drift_on_stream.load(Ordering::Acquire) {
+                on_chunk(r#"{"interpretation":"saw app A","inner_thought":"commenting on app A","#);
+                // Screen switches to a totally different window BEFORE first spoken chunk!
+                if let Some(world) = self.world.lock().as_ref().cloned() {
+                    let now = unix_now();
+                    let frame_b = crate::models::rgb_frame::RgbFrame {
+                        width: 64,
+                        height: 36,
+                        rgb: Arc::new(vec![240u8; 64 * 36 * 3]),
+                    };
+                    world.observe_screen_drift("other_app.exe", "Other Tab", &frame_b);
+                    world.set_sense_value(
+                        SenseSlotId::FgWindow,
+                        SlotValue::FgWindow {
+                            app: "other_app.exe".into(),
+                            title: "Other Tab".into(),
+                        },
+                        now,
+                    );
+                }
+                on_chunk(r#""voice":"oh look at app A!"}"#);
+            } else {
+                on_chunk(r#"{"inner_thought":"understood","voice":"okay, staying quiet"}"#);
+            }
+            Ok(())
+        }
+        fn adapter_call(
+            &self,
+            req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            if req.task_id == "listen" {
+                return Ok(json!({
+                    "intent": "other",
+                    "note_kind": "none",
+                    "action_need": "none",
+                    "quiet": "always",
+                    "agreed_quiet": true
+                })
+                .to_string());
+            }
+            Ok("{}".into())
+        }
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    struct VoiceDeltaSpy {
+        voice_deltas: Arc<Mutex<Vec<String>>>,
+    }
+    impl OutputSink for VoiceDeltaSpy {
+        fn id(&self) -> OutputId {
+            OutputId::DesktopUi
+        }
+        fn health(&self) -> wife_core::output_bus::CapabilityHealth {
+            wife_core::output_bus::CapabilityHealth::Active
+        }
+        fn on_event(&self, event: &OutputEvent) -> anyhow::Result<()> {
+            if let OutputEvent::VoiceDelta { text, .. } = event {
+                self.voice_deltas.lock().push(text.clone());
+            }
+            Ok(())
+        }
+        fn abort_turn(&self, _turn_id: i64) {}
+    }
+
+    let tmp = std::env::temp_dir().join(format!("wife_p0_12_drift_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mind = make_test_mind(&tmp.join("char"), "hana", "Hana");
+    let bus = OutputBus::new();
+    let voice_deltas = Arc::new(Mutex::new(Vec::new()));
+    bus.register_sink(Arc::new(VoiceDeltaSpy {
+        voice_deltas: Arc::clone(&voice_deltas),
+    }));
+    bus.start();
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let brain_impl = Arc::new(DriftAndQuietBrain {
+        world: Arc::new(Mutex::new(None)),
+        drift_on_stream: AtomicBool::new(true),
+    });
+    let cm = ContinuousMind::with_client(
+        Arc::clone(&mind),
+        Arc::clone(&brain_impl) as Arc<dyn BrainClient>,
+        voice_out,
+        bus.clone(),
+        rt.handle().clone(),
+    );
+    cm.post_turn.set_sync_mode(true);
+    let world = cm.world();
+    *brain_impl.world.lock() = Some(Arc::clone(&world));
+
+    // 1. Pre-speech FrameDriftDetector check: observe app A, trigger screen proactive turn -> drifts -> held back!
+    let now = unix_now();
+    let frame_a = crate::models::rgb_frame::RgbFrame {
+        width: 64,
+        height: 36,
+        rgb: Arc::new(vec![20u8; 64 * 36 * 3]),
+    };
+    world.observe_screen_drift("app_a.exe", "Page A", &frame_a);
+    world.set_sense_value(
+        SenseSlotId::FgWindow,
+        SlotValue::FgWindow {
+            app: "app_a.exe".into(),
+            title: "Page A".into(),
+        },
+        now,
+    );
+    let outcome = cm
+        .run_proactive_turn_internal(ProactiveTurnRequest {
+            beat_mode: BeatMode::Proactive,
+            trigger_note: "screen: app_a Page A".into(),
+            reason: "screen_glance".into(),
+            attach_screen: true,
+            voice: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(outcome.played, "screen_drifted");
+    assert!(outcome.reply.is_empty());
+    assert!(
+        voice_deltas.lock().is_empty(),
+        "drifted proactive screen turn must emit zero spoken chunks"
+    );
+
+    // 2. asks_quiet timed hush auto-recovery via post-turn listening::apply -> ProactiveArbiter!
+    brain_impl.drift_on_stream.store(false, Ordering::Release);
+    let _ = cm
+        .handle_user_input(
+            "be quiet for a bit",
+            UserInputOptions {
+                input_kind: InputKind::Text,
+                voice: false,
+                double_beat: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let check_now = unix_now();
+    assert!(
+        cm.proactive_arbiter().is_hushed_at(check_now + 10.0),
+        "asks_quiet from listening::apply must set timed hush on ProactiveArbiter"
+    );
+    assert!(
+        !cm.proactive_arbiter()
+            .is_hushed_at(check_now + wife_mind::thinking::HUSH_SECONDS + 5.0),
+        "timed hush must auto-recover after HUSH_SECONDS"
+    );
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn p0_12_voice_confirm_speculative_prethink_reuses_and_cancels_cleanly() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingVoiceBrain {
+        calls: Arc<AtomicUsize>,
+    }
+    impl BrainClient for CountingVoiceBrain {
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            on_chunk(&format!(
+                r#"{{"inner_thought":"prethought {n}","voice":"reply {n}"}}"#
+            ));
+            Ok(())
+        }
+        fn adapter_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("wife_p0_12_prethink_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mind = make_test_mind(&tmp.join("char"), "rin", "Rin");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let brain: Arc<dyn BrainClient> = Arc::new(CountingVoiceBrain {
+        calls: Arc::clone(&calls),
+    });
+    let bus = OutputBus::new();
+    bus.start();
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let cm = Arc::new(ContinuousMind::with_client(
+        Arc::clone(&mind),
+        brain,
+        voice_out,
+        bus.clone(),
+        rt.handle().clone(),
+    ));
+    cm.post_turn.set_sync_mode(true);
+
+    // 1. Stage voice utterance -> background pre-think finishes behind confirm gate with 0 DB writes!
+    cm.stage_pending_voice(
+        "good morning".into(),
+        UserInputOptions {
+            input_kind: InputKind::Voice,
+            voice: false,
+            double_beat: Some(false),
+            ..Default::default()
+        },
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !cm.pending_voice_prethink_ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        cm.pending_voice_prethink_ready(),
+        "speculative pre-think must prepare reply behind confirm gate"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        mind.db.events(Some(&["user"]), 0, 0.0, 10, None).is_empty(),
+        "staged voice must NOT write DB before user confirms"
+    );
+
+    // 2. Confirm unchanged -> releases pre-thought reply with ZERO duplicate brain call!
+    let confirmed = cm
+        .confirm_pending_voice(None)
+        .unwrap()
+        .expect("staged voice confirmed");
+    assert_eq!(confirmed.reply, "reply 1");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "confirm_pending_voice must reuse pre-thought reply without calling brain twice"
+    );
+    assert_eq!(mind.db.events(Some(&["user"]), 0, 0.0, 10, None).len(), 1);
+
+    // 3. Stage & discard -> cancels cleanly with ZERO DB mutation!
+    cm.stage_pending_voice(
+        "discard me".into(),
+        UserInputOptions {
+            input_kind: InputKind::Voice,
+            voice: false,
+            double_beat: Some(false),
+            ..Default::default()
+        },
+    );
+    cm.discard_pending_voice();
+    assert!(cm.confirm_pending_voice(None).unwrap().is_none());
+    assert_eq!(mind.db.events(Some(&["user"]), 0, 0.0, 10, None).len(), 1);
+
+    // 4. Stage & edit -> invalidates pre-think and runs fresh brain turn for edited text!
+    cm.stage_pending_voice(
+        "initial draft".into(),
+        UserInputOptions {
+            input_kind: InputKind::Voice,
+            voice: false,
+            double_beat: Some(false),
+            ..Default::default()
+        },
+    );
+    let calls_before_edit = calls.load(Ordering::SeqCst);
+    let edited_out = cm
+        .confirm_pending_voice(Some("actually different text"))
+        .unwrap()
+        .expect("edited confirm");
+    assert!(!edited_out.reply.is_empty());
+    assert!(
+        calls.load(Ordering::SeqCst) > calls_before_edit,
+        "edited transcript must invalidate speculative pre-think and run fresh turn"
+    );
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

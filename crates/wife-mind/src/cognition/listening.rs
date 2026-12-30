@@ -586,7 +586,14 @@ fn plan_target(got: &Value, old: &str) -> Result<Option<i64>, ()> {
     Ok(target)
 }
 
-pub fn apply(req: &ListenApplyRequest<'_>) {
+/// Summary of live runtime signals returned by `listening::apply`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub quiet: bool,
+    pub resume_voice: bool,
+}
+
+pub fn apply(req: &ListenApplyRequest<'_>) -> Applied {
     let ListenApplyRequest {
         db,
         memory,
@@ -599,9 +606,11 @@ pub fn apply(req: &ListenApplyRequest<'_>) {
         now,
         hands,
     } = *req;
-    let Some(eid) = event_id else { return };
+    let Some(eid) = event_id else {
+        return Applied::default();
+    };
     let Some(event) = db.verified_owner_event(eid).filter(|e| e.text == text) else {
-        return;
+        return Applied::default();
     };
     let closed = got["drop_concerns"]
         .as_array()
@@ -796,6 +805,11 @@ pub fn apply(req: &ListenApplyRequest<'_>) {
         if FEELINGS.contains(&f) {
             emotions.heard(f, event_id, false, Some(now));
         }
+    }
+
+    Applied {
+        quiet: got["quiet"] == "always" || got["agreed_quiet"] == true,
+        resume_voice: got["resume_voice"] == true,
     }
 }
 

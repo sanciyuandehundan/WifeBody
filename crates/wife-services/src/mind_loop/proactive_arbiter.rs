@@ -123,6 +123,7 @@ struct ArbiterState {
     last_source: Option<WakeSource>,
     in_flight_count: usize,
     pending_wakes: VecDeque<WakeCandidate>,
+    hushed_until: Option<f64>,
 }
 
 const MAX_PENDING_WAKES: usize = 8;
@@ -171,6 +172,33 @@ impl ProactiveArbiter {
         }
     }
 
+    /// Temporarily hushes passive proactive speech until `until` (e.g. `now + HUSH_SECONDS`).
+    /// Expires automatically once `now >= until` without requiring manual re-enable.
+    pub fn set_hushed_until(&self, until: f64) {
+        if !until.is_finite() {
+            return;
+        }
+        let mut st = self.state.lock();
+        st.hushed_until = Some(st.hushed_until.map_or(until, |prev| prev.max(until)));
+    }
+
+    /// Clears any active temporary hush window (e.g. user explicitly asks to resume speaking).
+    pub fn clear_hush(&self) {
+        self.state.lock().hushed_until = None;
+    }
+
+    pub fn is_hushed_at(&self, now: f64) -> bool {
+        let mut st = self.state.lock();
+        match st.hushed_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                st.hushed_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
     fn evaluate_policy_gates(
         &self,
         candidate: &WakeCandidate,
@@ -209,12 +237,16 @@ impl ProactiveArbiter {
             return Err(WakeVerdict::Rejected("third_person_privacy"));
         }
 
-        // 2. Single-source EffectivePolicy gate (honors DND even for DueThread!).
+        // 2. Single-source EffectivePolicy gate.
+        //    Explicit scheduled `WakeSource::DueThread` alarms bypass quiet_busy, DND range,
+        //    sleep companion, phone focus, and temporary hush so scheduled wake-up alarms fire
+        //    on time (still respecting FirstMeet / active speaking / cooldown / privacy).
         let eff = self.policy.snapshot();
         let prefs = &eff.preferences;
         let is_first_meet = candidate.source == WakeSource::FirstMeet;
+        let is_due_thread = candidate.source == WakeSource::DueThread;
 
-        if !is_first_meet && !is_silent_unvoiced {
+        if !is_first_meet && !is_due_thread && !is_silent_unvoiced {
             if self
                 .world
                 .get_sense_value(SenseSlotId::SleepCompanion, now)
@@ -230,16 +262,25 @@ impl ProactiveArbiter {
             }
         }
 
-        if !is_first_meet && prefs.is_dnd_at(local_hour) {
+        if !is_first_meet && !is_due_thread && prefs.is_dnd_at(local_hour) {
             return Err(WakeVerdict::Rejected("dnd_active"));
         }
         if !is_first_meet
+            && !is_due_thread
             && candidate.source != WakeSource::RequestedErrand
             && !prefs.proactive_enabled
         {
             return Err(WakeVerdict::Rejected("proactive_disabled"));
         }
-        if !is_first_meet && candidate.source != WakeSource::RequestedErrand {
+        if !is_first_meet
+            && !is_due_thread
+            && candidate.source != WakeSource::RequestedErrand
+            && !is_silent_unvoiced
+            && self.is_hushed_at(now)
+        {
+            return Err(WakeVerdict::Rejected("hushed_until_timeout"));
+        }
+        if !is_first_meet && !is_due_thread && candidate.source != WakeSource::RequestedErrand {
             let user_state = self.world.active_user_state();
             let quiet_hit = prefs.quiet_modes.is_quiet_for(&user_state)
                 || (self.world.is_watching_video() && prefs.quiet_modes.is_quiet_for("video"));
@@ -483,25 +524,79 @@ mod tests {
     }
 
     #[test]
-    fn due_thread_is_blocked_during_dnd_hours() {
+    fn due_thread_fires_during_dnd_sleep_and_idle_while_respecting_cooldown() {
         let overrides = CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
             "proactive_enabled": true,
-            "dnd_range": [22, 8]
+            "dnd_range": [22, 8],
+            "quiet_busy": true
         }))]);
         let policy = Arc::new(PolicyAuthority::new(
             HardwareMasterPolicy::default(),
             overrides,
         ));
         let world = Arc::new(LiveWorld::new());
+        world.set_active_user_state("idle");
+        world.set_sense_value(
+            SenseSlotId::SleepCompanion,
+            SlotValue::SleepCompanion {
+                mins: 5,
+                phase: wife_mind::slots::SleepPhaseKind::P1,
+                sound: wife_mind::slots::SleepVoiceMode::Breath,
+            },
+            1000.0,
+        );
         let arbiter = ProactiveArbiter::new(policy, world, 60.0);
 
-        let due = WakeCandidate::new(WakeSource::DueThread, "check dinner plan", 0.85);
+        let due = WakeCandidate::new(WakeSource::DueThread, "wake up at 07:00", 0.85);
         assert_eq!(
             arbiter.evaluate(&due, 23, 1000.0),
-            WakeVerdict::Rejected("dnd_active"),
-            "DueThread MUST NEVER bypass DND hours"
+            WakeVerdict::Approved,
+            "scheduled DueThread alarm must bypass DND, sleep companion, and idle state"
         );
-        assert_eq!(arbiter.evaluate(&due, 14, 1000.0), WakeVerdict::Approved);
+        assert_eq!(arbiter.evaluate(&due, 7, 1000.0), WakeVerdict::Approved);
+
+        // Passive wakes still respect DND and sleep companion.
+        let passive = WakeCandidate::new(WakeSource::ThinkingScheduler, "idle chat", 0.6);
+        assert_eq!(
+            arbiter.evaluate(&passive, 23, 1000.0),
+            WakeVerdict::Rejected("sleep_companion_active")
+        );
+
+        // Cooldown is still respected for back-to-back DueThread triggers.
+        arbiter.note_wake(WakeSource::DueThread, 1000.0);
+        assert_eq!(
+            arbiter.evaluate(&due, 7, 1020.0),
+            WakeVerdict::Rejected("global_cooldown")
+        );
+        assert_eq!(arbiter.evaluate(&due, 7, 1065.0), WakeVerdict::Approved);
+    }
+
+    #[test]
+    fn asks_quiet_hush_blocks_passive_wakes_and_auto_recovers_after_hush_seconds() {
+        let policy = Arc::new(PolicyAuthority::default());
+        let world = Arc::new(LiveWorld::new());
+        let arbiter = ProactiveArbiter::new(policy, world, 60.0);
+
+        let t0 = 10_000.0;
+        arbiter.set_hushed_until(t0 + wife_mind::thinking::HUSH_SECONDS);
+        assert!(arbiter.is_hushed_at(t0 + 60.0));
+
+        let passive = WakeCandidate::new(WakeSource::ThinkingScheduler, "check in", 0.7);
+        assert_eq!(
+            arbiter.evaluate(&passive, 14, t0 + 60.0),
+            WakeVerdict::Rejected("hushed_until_timeout")
+        );
+
+        // Scheduled DueThread still fires during temporary hush.
+        let due = WakeCandidate::new(WakeSource::DueThread, "alarm", 0.85);
+        assert_eq!(arbiter.evaluate(&due, 14, t0 + 60.0), WakeVerdict::Approved);
+
+        // After HUSH_SECONDS (30 min), hush auto-expires cleanly without manual intervention.
+        assert!(!arbiter.is_hushed_at(t0 + wife_mind::thinking::HUSH_SECONDS));
+        assert_eq!(
+            arbiter.evaluate(&passive, 14, t0 + wife_mind::thinking::HUSH_SECONDS),
+            WakeVerdict::Approved
+        );
     }
 
     #[test]
@@ -670,7 +765,8 @@ mod tests {
         silent.beat_mode = BeatMode::Silent;
         silent.voice = false;
 
-        // 1. SleepCompanion blocks voiced wakes across all regular sources.
+        // 1. SleepCompanion blocks passive voiced wakes, while scheduled DueThread alarms,
+        //    Silent unvoiced beats, and FirstMeet are permitted.
         world.record_sleep_companion(crate::senses::world_state::SleepCompanionState {
             mins: 30,
             sound: wife_mind::slots::SleepVoiceMode::Whisper,
@@ -679,7 +775,7 @@ mod tests {
         });
         assert_eq!(
             arbiter.evaluate(&due, 15, now + 5.0),
-            WakeVerdict::Rejected("sleep_companion_active")
+            WakeVerdict::Approved
         );
         assert_eq!(
             arbiter.evaluate(&sub, 15, now + 5.0),
@@ -693,7 +789,8 @@ mod tests {
         assert_eq!(arbiter.evaluate(&first_meet, 15, now + 5.0), WakeVerdict::Approved);
         world.clear_sense_slot(SenseSlotId::SleepCompanion);
 
-        // 2. PhonePowerFocus::Focused blocks voiced wakes across all regular sources.
+        // 2. PhonePowerFocus::Focused blocks passive voiced wakes, while scheduled DueThread alarms
+        //    and Silent unvoiced beats are permitted.
         world.set_sense_value(
             SenseSlotId::PhonePowerFocus,
             SlotValue::PhonePowerFocus(PhoneStateKind::Focused),
@@ -701,6 +798,10 @@ mod tests {
         );
         assert_eq!(
             arbiter.evaluate(&due, 15, now + 15.0),
+            WakeVerdict::Approved
+        );
+        assert_eq!(
+            arbiter.evaluate(&sub, 15, now + 15.0),
             WakeVerdict::Rejected("phone_focus_active")
         );
         assert_eq!(
@@ -715,7 +816,7 @@ mod tests {
             SlotValue::PhonePowerFocus(PhoneStateKind::Charging),
             now + 20.0,
         );
-        assert_eq!(arbiter.evaluate(&due, 15, now + 25.0), WakeVerdict::Approved);
+        assert_eq!(arbiter.evaluate(&sub, 15, now + 25.0), WakeVerdict::Approved);
     }
 
     #[test]

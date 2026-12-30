@@ -14,7 +14,7 @@
 //! Strictly Layer 3: imports ONLY `engines/`, `drivers/`, `senses/`, `outputs/`, and sibling `mind_loop/`.
 //! ZERO `bootstrap` imports. Every function has <= 5 non-self params and zero adjacent positional bools.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -25,12 +25,14 @@ use serde_json::json;
 use tokio::sync::{mpsc, Notify};
 use wife_continuous::ChannelId;
 use wife_core::output_bus::OutputEvent;
+use wife_i18n::PromptKey;
 use wife_mind::daily_slices;
 use wife_mind::emotion_constants::FeelingId;
 use wife_mind::emotions::{SomaticState, SpontaneousArousalRequest};
 use wife_mind::life;
 use wife_mind::relationship::RelationshipState;
 use wife_mind::snapshot::BeatMode;
+use wife_mind::thinking::{quiet_reason, QuietReasonRequest};
 
 use crate::mind_loop::continuous_mind::{
     ContinuousMind, InputKind, ProactiveTurnRequest, UserInputOptions,
@@ -830,13 +832,15 @@ pub fn try_trigger_spontaneous_tease(mind_w: &ContinuousMind, now: f64) -> WakeV
         return WakeVerdict::Rejected("spontaneous_tease_cooldown");
     }
 
-    let trigger_text = if mind_w.world().third_person_present(now) {
-        "secret_headphone_tease"
+    let her = wife_i18n::global().her();
+    let trigger_key = if mind_w.world().third_person_present(now) {
+        PromptKey::ProactiveTriggerKindSecretHeadphoneTease
     } else if aroused >= SPONTANEOUS_TEASE_AROUSED_THRESHOLD {
-        "spontaneous_arousal_tease"
+        PromptKey::ProactiveTriggerKindSpontaneousArousalTease
     } else {
-        "afterglow_clinging_tease"
+        PromptKey::ProactiveTriggerKindAfterglowClingingTease
     };
+    let trigger_text = her.text(trigger_key).into_string();
     let salience = aroused.max(afterglow).clamp(0.50, 0.98) as f32;
     let mut candidate = WakeCandidate::new(WakeSource::SpontaneousTease, trigger_text, salience);
     candidate.expected_owner = Some(Arc::clone(&owner));
@@ -847,6 +851,76 @@ pub fn try_trigger_spontaneous_tease(mind_w: &ContinuousMind, now: f64) -> WakeV
         active
             .db
             .set_kv(SPONTANEOUS_TEASE_LAST_AT_KV, &json!(now));
+    }
+    verdict
+}
+
+/// Persisted `wife.db` kv timestamp of the most recent organic `quiet_reason` proactive call-out.
+pub const QUIET_REASON_LAST_AT_KV: &str = "quiet_reason_last_at";
+/// Persisted cooldown (seconds) between `quiet_reason` proactive call-outs.
+pub const QUIET_REASON_COOLDOWN_SECS: f64 = 900.0;
+
+/// Evaluates `wife_mind::thinking::quiet_reason` (prolonged absence, longing, meal/late-night)
+/// and dispatches a pure-JA proactive call-out strictly through `ProactiveArbiter`.
+pub fn try_trigger_quiet_reason(mind_w: &ContinuousMind, now: f64) -> WakeVerdict {
+    if mind_w.is_busy() {
+        return WakeVerdict::Rejected("mind_busy");
+    }
+    let (owner, active) = mind_w.active_snapshot();
+    if !owner.is_current() {
+        return WakeVerdict::Rejected("stale_activation_owner");
+    }
+    let last_at = active
+        .db
+        .get_kv(QUIET_REASON_LAST_AT_KV)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(f64::NEG_INFINITY);
+    if (now - last_at) < QUIET_REASON_COOLDOWN_SECS {
+        return WakeVerdict::Rejected("quiet_reason_cooldown");
+    }
+
+    let eff = mind_w.policy_authority().snapshot();
+    let rel = RelationshipState::load(&active.db);
+    let stage = rel.effective_stage(eff.preferences.relationship_stage_override);
+    let tz_offset = active.tz.local_minus_utc();
+    let mood: BTreeMap<String, String> = active
+        .emotions
+        .mood_for_stage_with_tz(stage, Some(now), tz_offset)
+        .into_iter()
+        .collect();
+    let world = mind_w.world();
+    let activity = world.active_user_state();
+    let away = activity == "away" || !world.is_user_active(now);
+    let quiet = (now - mind_w.last_turn_at()).max(0.0);
+    let idle = wife_mind::thinking::idle_seconds();
+    let mobile = mind_w.current_route().is_mobile();
+
+    let (reason, _late_night) = quiet_reason(&QuietReasonRequest {
+        db: &active.db,
+        policy: &eff,
+        threads: &active.threads,
+        now,
+        tz: active.tz,
+        activity: &activity,
+        idle,
+        quiet,
+        mood: &mood,
+        away,
+        mobile,
+    });
+    if reason.trim().is_empty() {
+        return WakeVerdict::Rejected("no_quiet_reason");
+    }
+
+    let local_hour = mind_w.local_hour_at(now);
+    let mut candidate = WakeCandidate::new(WakeSource::ThinkingScheduler, reason, 0.72);
+    candidate.reason = "quiet_reason".into();
+    candidate.expected_owner = Some(Arc::clone(&owner));
+    let verdict = mind_w
+        .proactive_arbiter()
+        .try_dispatch(mind_w, candidate, local_hour, now);
+    if verdict == WakeVerdict::Approved && owner.commit().is_ok() {
+        active.db.set_kv(QUIET_REASON_LAST_AT_KV, &json!(now));
     }
     verdict
 }
@@ -1027,6 +1101,10 @@ impl ThinkingScheduler {
                                 }
                             {
                                 // Organic her-initiated proactive teasing dispatched through ProactiveArbiter.
+                            } else if try_trigger_quiet_reason(&mind_w, now)
+                                == WakeVerdict::Approved
+                            {
+                                // Organic absence/meal/late-night quiet_reason call-out dispatched.
                             } else if try_trigger_organic_her_life_errand(&mind_w, now).is_some() {
                                 // Autonomous `her_life` idle/away/busy errand tick executed
                                 // (and forwarded any `share == true` result via ProactiveArbiter).
@@ -1657,6 +1735,130 @@ mod tests {
             WakeVerdict::Approved
         );
         assert_eq!(turns.load(Ordering::SeqCst), 2);
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn day1_stage0_spontaneous_tease_and_quiet_reason_emit_pure_ja_triggers() {
+        use wife_mind::brain::{AuxRequest, BrainClient, TurnRequest};
+        use wife_mind::slots::SenseSlotId;
+        use wife_mind::slots::SlotValue;
+
+        struct RecordingBrain {
+            prompts: Arc<Mutex<Vec<String>>>,
+        }
+        impl BrainClient for RecordingBrain {
+            fn stream_turn(
+                &self,
+                req: &TurnRequest,
+                _cancel: &AtomicBool,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<(), String> {
+                let joined = req
+                    .messages()
+                    .iter()
+                    .map(|(_, c)| c.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.prompts.lock().push(joined);
+                on_chunk(
+                    r#"{"interpretation":"alone at night","inner_thought":"missing him","body":{"tone":"aroused","mood":"aroused"},"voice":"hey"}"#,
+                );
+                Ok(())
+            }
+            fn adapter_call(
+                &self,
+                _req: &AuxRequest,
+                _cancel: &AtomicBool,
+            ) -> std::result::Result<String, String> {
+                Ok("{}".into())
+            }
+            fn base_call(
+                &self,
+                _req: &AuxRequest,
+                _cancel: &AtomicBool,
+            ) -> std::result::Result<String, String> {
+                Ok("{}".into())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let brain: Arc<dyn BrainClient> = Arc::new(RecordingBrain {
+            prompts: Arc::clone(&prompts),
+        });
+        let (cm, bus, tmp) = make_test_cm("day1_ja_triggers", brain, rt.handle().clone());
+
+        // Zero affinity grind: raw stage == 0 with NO stage override must still trigger SpontaneousTease!
+        assert_eq!(RelationshipState::load(&cm.active_mind().db).stage, 0);
+        let now_i = unix_now().ceil() as i64;
+        let day_start = now_i - now_i.rem_euclid(86_400);
+        let candidate_22 = day_start + 22 * 3600;
+        let t0 = if candidate_22 > now_i + 60 {
+            candidate_22 as f64
+        } else {
+            (candidate_22 + 86_400) as f64
+        };
+        let mut fired_at = None;
+        for step in 0..6 {
+            let ts = t0 + (step as f64) * 30.0;
+            if try_trigger_spontaneous_tease(&cm, ts) == WakeVerdict::Approved {
+                fired_at = Some(ts);
+                break;
+            }
+        }
+        let fired = fired_at.expect("Day-1 stage 0 must trigger SpontaneousTease without grind");
+        match cm.world().get_sense_value(SenseSlotId::ProactiveTrigger, fired + 1.0) {
+            Some(SlotValue::ProactiveTrigger { reason }) => {
+                assert!(!reason.is_empty());
+                assert!(
+                    !reason.contains("spontaneous_arousal_tease")
+                        && !reason.contains("secret_headphone_tease")
+                        && !reason.contains("afterglow_clinging_tease"),
+                    "ProactiveTrigger must be pure JA, got: {reason}"
+                );
+                assert!(reason.chars().all(|c| !c.is_ascii_alphabetic()), "zero ASCII letters in trigger: {reason}");
+            }
+            other => panic!("expected ProactiveTrigger slot, got {other:?}"),
+        }
+
+        // Now wire quiet_reason absence calling: after quiet absence > 30m with longing,
+        // try_trigger_quiet_reason fires a pure-JA call-out through ProactiveArbiter!
+        let quiet_ts = fired + 2400.0;
+        cm.active_mind()
+            .emotions
+            .on_event(&wife_mind::emotions::EmotionEvent {
+                kind: "user",
+                event_id: None,
+                now: Some(quiet_ts - 8.0 * 3600.0),
+                stage_override: None,
+                allows: None,
+            });
+        cm.world().set_active_user_state("away");
+        cm.world().record_user_activity(false, quiet_ts - 2400.0);
+        let verdict = try_trigger_quiet_reason(&cm, quiet_ts);
+        assert_eq!(
+            verdict,
+            WakeVerdict::Approved,
+            "prolonged quiet absence must trigger quiet_reason through ProactiveArbiter"
+        );
+        match cm.world().get_sense_value(SenseSlotId::ProactiveTrigger, quiet_ts + 1.0) {
+            Some(SlotValue::ProactiveTrigger { reason }) => {
+                assert!(!reason.is_empty());
+                assert!(
+                    !reason.contains("quiet_mins") && !reason.contains("feeling:"),
+                    "quiet_reason ProactiveTrigger must be pure JA, got: {reason}"
+                );
+                assert!(reason.chars().any(|c| !c.is_ascii()), "must be Japanese: {reason}");
+            }
+            other => panic!("expected quiet_reason ProactiveTrigger slot, got {other:?}"),
+        }
 
         bus.stop();
         let _ = std::fs::remove_dir_all(&tmp);

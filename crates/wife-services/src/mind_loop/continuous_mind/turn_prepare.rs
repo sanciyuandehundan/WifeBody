@@ -27,7 +27,7 @@ use wife_mind::policy::PreferencePolicy;
 use wife_mind::protocol::Control;
 use wife_mind::provenance::AddonInteraction;
 use wife_mind::relationship::RelationshipState;
-use wife_mind::slots::{PostureKind, SenseSlotId, SlotValue};
+use wife_mind::slots::{OffReason, PostureKind, SenseSlotId, SenseSlotStore, SlotPowerState, SlotValue};
 use wife_mind::snapshot::{BeatMode, CharacterCardV6View, CurrentTurnInput};
 
 use crate::mind_loop::external_attention::AttentionSelectRequest;
@@ -35,13 +35,14 @@ use crate::models::rgb_frame::RgbFrame;
 use crate::models::traits::{CapabilityHealth, ServicesSpec};
 use crate::outputs::tools::tool_dispatcher::ToolInvocation;
 use crate::outputs::OutputEvent;
+use crate::senses::screen::ScreenMark;
 use crate::senses::spatiotemporal::SenseDomain;
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld};
 
 use super::speculative::SpeculativeConsumeInput;
 use super::{
     format_time_anchor, local_day_key_for, local_hour_for, unix_now, ContinuousMind, InputKind,
-    ProactiveTurnRequest, TurnOutcome, UserInputOptions,
+    PrethoughtTurn, ProactiveTurnRequest, TurnOutcome, UserInputOptions,
 };
 
 pub(super) struct AssembleTurnInput<'a> {
@@ -85,6 +86,8 @@ pub(super) struct PreparedTurn {
     pub(super) approx_total_tokens: usize,
     pub(super) is_proactive: bool,
     pub(super) is_addon_interaction: bool,
+    pub(super) screen_drift_mark: Option<ScreenMark>,
+    pub(super) prefetched_raw_stream: Option<String>,
 }
 
 pub(super) enum PrepareUserResult {
@@ -98,6 +101,7 @@ pub(super) struct PrepareUserTurnRequest<'a> {
     pub(super) opts: UserInputOptions,
     pub(super) content_id: Option<&'a str>,
     pub(super) addon_interaction: Option<&'a AddonInteraction>,
+    pub(super) prethought: Option<PrethoughtTurn>,
     pub(super) now: f64,
 }
 
@@ -498,12 +502,13 @@ impl ContinuousMind {
         let locale_ctx = LocaleContext::new(his_lang);
         let her = locale_ctx.her();
 
+        let is_mobile = turn.route().is_mobile();
         let inputs = TurnInputPresence {
             photo_now: turn.kind == "user"
                 && (!visual.photos.is_empty()
                     || (visual.camera
                         && self.world.live_frame(FrameSource::Camera, now).is_some())),
-            screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
+            screen_now: !is_mobile && self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
         let persistent_caps = self.derive_capability_set(
             &mind,
@@ -558,6 +563,9 @@ impl ContinuousMind {
             }
             s
         };
+        if is_mobile {
+            isolate_mobile_sense_slots(&mut slots);
+        }
         let SpeechBackground {
             card,
             stage,
@@ -567,7 +575,7 @@ impl ContinuousMind {
             lived_attitudes,
         } = SpeechBackground::read(&mind, policy, &her);
 
-        // Full WifeMemory v2 structured recall (with timestamps & felt_note!).
+        // Full WifeMemory v2 structured recall (with timestamps, felt_note, and live ambient cues!).
         let recent_ctx: Vec<String> = snap
             .epoch
             .turns
@@ -577,6 +585,8 @@ impl ContinuousMind {
             .map(|t| t.user_msg_content.clone())
             .collect();
         let recent_refs: Vec<&str> = recent_ctx.iter().map(String::as_str).collect();
+        let ambient_cues = collect_ambient_cues(&slots, now, is_mobile);
+        let ambient_refs: Vec<&str> = ambient_cues.iter().map(String::as_str).collect();
         let query_primary = if !turn.text.trim().is_empty() {
             turn.text.as_str()
         } else {
@@ -591,6 +601,7 @@ impl ContinuousMind {
                 .speculative_hot_recall(&SpeculativeHotRecallRequest {
                     character_epoch: snap.owner_epoch,
                     query_text: query_primary,
+                    ambient_cues: &ambient_refs,
                     max_episodes: recall_cap,
                     max_threads: 6,
                     max_anchors: recall_cap,
@@ -604,10 +615,24 @@ impl ContinuousMind {
                 let events = collect_speculative_hot_transient_events(&mind, &hot, now, tz_offset);
                 (mems, events)
             } else {
-                recall_full_context(&mind, query_primary, &recent_refs, now, tz_offset)
+                recall_full_context(RecallContextInput {
+                    mind: &mind,
+                    query_primary,
+                    recent_refs: &recent_refs,
+                    ambient_refs: &ambient_refs,
+                    now,
+                    tz_offset,
+                })
             }
         } else {
-            recall_full_context(&mind, query_primary, &recent_refs, now, tz_offset)
+            recall_full_context(RecallContextInput {
+                mind: &mind,
+                query_primary,
+                recent_refs: &recent_refs,
+                ambient_refs: &ambient_refs,
+                now,
+                tz_offset,
+            })
         };
         for line in transient_events {
             if !line.trim().is_empty() {
@@ -815,6 +840,7 @@ impl ContinuousMind {
             opts,
             content_id,
             addon_interaction,
+            mut prethought,
             now,
         } = req;
         let is_addon_interaction = addon_interaction.is_some();
@@ -911,10 +937,11 @@ impl ContinuousMind {
             None if opts.input_kind == InputKind::Voice => BeatMode::Double,
             None => BeatMode::Single,
         };
+        let is_mobile = opts.route.is_mobile();
         let visual = VisualInput {
             photos: opts.extra_images,
             camera: opts.attach_camera,
-            screen: opts.attach_screen,
+            screen: opts.attach_screen && !is_mobile,
             requested: opts.visual_requested,
             seen: opts.seen,
         };
@@ -942,7 +969,8 @@ impl ContinuousMind {
 
         // Zero-wait speculative prefill reuse when voice input matches an in-flight/ready
         // Stage-1 speculative handle with matching `(owner, text, beat_mode, route, epoch_mutation_seq)`.
-        let can_reuse_speculative = opts.input_kind == InputKind::Voice
+        let can_reuse_speculative = prethought.is_none()
+            && opts.input_kind == InputKind::Voice
             && images.is_empty()
             && visual.seen.is_empty()
             && !visual.requested
@@ -967,8 +995,20 @@ impl ContinuousMind {
         // async delivery commits (PendingDeliveryCommit::apply) are NEVER silently overwritten.
         let mut snap = initial_snap;
         let mut pending_spec = speculative_hit;
+        let mut prefetched_raw_stream: Option<String> = None;
         let assembled = loop {
-            let candidate = if let Some(spec_payload) = pending_spec.take() {
+            let candidate = if let Some(pre) = prethought.take() {
+                snap.epoch = pre.epoch_after;
+                let epoch_id = snap.epoch.epoch_id.max(1);
+                self.epoch_counter.store(epoch_id, Ordering::Release);
+                let eff = self.policy.snapshot();
+                self.affective
+                    .sync_from_mind(&mind, eff.preferences.relationship_stage_override, now);
+                let mut assembled = pre.assembled;
+                assembled.req.control_vectors = self.affective.published_control_vectors();
+                prefetched_raw_stream = Some(pre.raw_stream);
+                assembled
+            } else if let Some(spec_payload) = pending_spec.take() {
                 snap.epoch = spec_payload.epoch_after;
                 let epoch_id = snap.epoch.epoch_id.max(1);
                 self.epoch_counter.store(epoch_id, Ordering::Release);
@@ -979,6 +1019,7 @@ impl ContinuousMind {
                 assembled.req.control_vectors = self.affective.published_control_vectors();
                 assembled
             } else {
+                prefetched_raw_stream = None;
                 self.assemble_turn_request(
                     &mut snap,
                     AssembleTurnInput {
@@ -1007,6 +1048,7 @@ impl ContinuousMind {
                 break candidate;
             }
             // Concurrent async commit mutated st.epoch while assembling; rebase onto fresh state.
+            prefetched_raw_stream = None;
             snap = TurnSnapshot {
                 mind: Arc::clone(&st.mind),
                 epoch: st.epoch.clone(),
@@ -1040,6 +1082,8 @@ impl ContinuousMind {
             approx_total_tokens: assembled.approx_total_tokens,
             is_proactive: false,
             is_addon_interaction,
+            screen_drift_mark: None,
+            prefetched_raw_stream,
         }))
     }
 
@@ -1069,10 +1113,20 @@ impl ContinuousMind {
             BeatMode::Continue => BeatMode::Continue,
             _ => BeatMode::Proactive,
         };
+        let is_mobile = route.is_mobile();
+        let screen_triggered = !is_mobile
+            && (req_in.attach_screen
+                || req_in.reason.contains("screen")
+                || req_in.trigger_note.contains("screen"));
+        let screen_drift_mark = if screen_triggered {
+            self.world.mark_screen_drift(now)
+        } else {
+            None
+        };
         let visual = VisualInput {
             photos: Vec::new(),
             camera: req_in.attach_camera,
-            screen: req_in.attach_screen,
+            screen: req_in.attach_screen && !is_mobile,
             requested: false,
             seen: Vec::new(),
         };
@@ -1140,30 +1194,124 @@ impl ContinuousMind {
             approx_total_tokens: assembled.approx_total_tokens,
             is_proactive: true,
             is_addon_interaction: false,
+            screen_drift_mark,
+            prefetched_raw_stream: None,
         })
     }
 }
 
-fn recall_full_context(
-    mind: &Mind,
-    query_primary: &str,
-    recent_refs: &[&str],
+/// Masks desktop-only sensory slots on a per-turn mobile `SenseSlotStore` snapshot so phone turns
+/// never see background PC screens, OCR, foreground windows, or PC audio autoplay.
+fn isolate_mobile_sense_slots(slots: &mut SenseSlotStore) {
+    for id in [
+        SenseSlotId::ScreenVision,
+        SenseSlotId::ScreenOcr,
+        SenseSlotId::ScreenDelta,
+        SenseSlotId::ScreenTrend,
+        SenseSlotId::FgWindow,
+        SenseSlotId::PcAudio,
+        SenseSlotId::PcAudioTrend,
+        SenseSlotId::MediaPlaying,
+        SenseSlotId::PcRhythm,
+    ] {
+        slots.set_power(id, SlotPowerState::off(OffReason::HardwareUnavailable));
+    }
+}
+
+/// Collects live ambient cues (window title, playing media, screen summary, camera/ambient context)
+/// from the current turn's `SenseSlotStore`, strictly respecting mobile desktop-sense isolation.
+fn collect_ambient_cues(slots: &SenseSlotStore, now: f64, is_mobile: bool) -> Vec<String> {
+    let mut cues = Vec::new();
+    let mut push_trimmed = |s: &str| {
+        let t = s.trim();
+        if !t.is_empty() && cues.len() < 8 {
+            cues.push(t.chars().take(120).collect());
+        }
+    };
+    let read_val = |id: SenseSlotId| -> Option<&SlotValue> {
+        let slot = slots.slot(id);
+        if !slot.is_payload_valid(now) {
+            return None;
+        }
+        match slot.payload.as_ref()? {
+            wife_mind::slots::SensePayload::Value(v) => Some(v),
+            _ => None,
+        }
+    };
+
+    if !is_mobile {
+        if let Some(SlotValue::FgWindow { app, title }) = read_val(SenseSlotId::FgWindow) {
+            let line = if title.trim().is_empty() {
+                app.clone()
+            } else {
+                format!("{app} {title}")
+            };
+            push_trimmed(&line);
+        }
+        if let Some(SlotValue::MediaPlaying { app, title }) = read_val(SenseSlotId::MediaPlaying) {
+            let line = if title.trim().is_empty() {
+                app.clone()
+            } else {
+                format!("{app} {title}")
+            };
+            push_trimmed(&line);
+        }
+        if let Some(SlotValue::ScreenVision { description }) = read_val(SenseSlotId::ScreenVision) {
+            push_trimmed(description);
+        }
+        if let Some(SlotValue::ScreenOcr { text }) = read_val(SenseSlotId::ScreenOcr) {
+            push_trimmed(text);
+        }
+        if let Some(SlotValue::PcAudio { content, .. }) = read_val(SenseSlotId::PcAudio) {
+            push_trimmed(content);
+        }
+    }
+    if let Some(SlotValue::CameraScene { description }) = read_val(SenseSlotId::CameraScene) {
+        push_trimmed(description);
+    }
+    if let Some(SlotValue::HerActivity { summary }) = read_val(SenseSlotId::HerActivity) {
+        push_trimmed(summary);
+    }
+    if let Some(SlotValue::VisualObservation { description }) =
+        read_val(SenseSlotId::VisualObservation)
+    {
+        push_trimmed(description);
+    }
+    cues
+}
+
+struct RecallContextInput<'a> {
+    mind: &'a Mind,
+    query_primary: &'a str,
+    recent_refs: &'a [&'a str],
+    ambient_refs: &'a [&'a str],
     now: f64,
     tz_offset: i32,
-) -> (Vec<(i64, String)>, Vec<String>) {
-    let recalled_raw = if !query_primary.trim().is_empty() || !recent_refs.is_empty() {
-        mind.memory.recall_structured(&RecallRequest {
-            channels: MemoryQueryChannels {
-                primary: query_primary,
-                recent_context: recent_refs,
-                ambient_cues: &[],
-            },
-            now: Some(now),
-            ..Default::default()
-        })
-    } else {
-        Vec::new()
-    };
+}
+
+fn recall_full_context(input: RecallContextInput<'_>) -> (Vec<(i64, String)>, Vec<String>) {
+    let RecallContextInput {
+        mind,
+        query_primary,
+        recent_refs,
+        ambient_refs,
+        now,
+        tz_offset,
+    } = input;
+    let recalled_raw =
+        if !query_primary.trim().is_empty() || !recent_refs.is_empty() || !ambient_refs.is_empty() {
+            mind.memory.recall_structured(&RecallRequest {
+                channels: MemoryQueryChannels {
+                    primary: query_primary,
+                    recent_context: recent_refs,
+                    ambient_cues: ambient_refs,
+                },
+                now: Some(now),
+                ..Default::default()
+            })
+        } else {
+            Vec::new()
+        };
     (
         format_recalled_memories(&recalled_raw, mind.tz),
         collect_transient_events(mind, now, tz_offset),

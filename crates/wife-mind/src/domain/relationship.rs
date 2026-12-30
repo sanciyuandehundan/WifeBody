@@ -295,14 +295,12 @@ impl RelationshipState {
         caring_warmth: f64,
     ) -> f64 {
         let stage = self.effective_stage(stage_override);
-        if stage == 0 {
-            return 0.0;
-        }
         let base = match stage {
-            1 => 0.12,
-            2 => 0.32,
-            3 => 0.58,
-            _ => 0.72,
+            0 => 0.24,
+            1 => 0.32,
+            2 => 0.45,
+            3 => 0.62,
+            _ => 0.76,
         };
         let afterglow = if somatic_afterglow.is_finite() {
             somatic_afterglow.clamp(0.0, 1.0)
@@ -438,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn test_love_substrate_stage_gating_climate_and_boost() {
+    fn test_love_substrate_day1_bond_monotonic_and_boost() {
         let mut st = RelationshipState::default();
         let t0 = 1_770_000_000.0;
 
@@ -447,23 +445,24 @@ mod tests {
         let s2 = st.love_substrate(Some(2), t0, 0.0, 0.0);
         let s3 = st.love_substrate(Some(3), t0, 0.0, 0.0);
         let s4 = st.love_substrate(Some(4), t0, 0.0, 0.0);
-        assert_eq!(s0, 0.0);
-        assert!((s1 - 0.12).abs() < 1e-9);
-        assert!((s2 - 0.32).abs() < 1e-9);
-        assert!((s3 - 0.58).abs() < 1e-9);
-        assert!((s4 - 0.72).abs() < 1e-9);
-        assert!(s0 < s1 && s1 < s2 && s2 < s3 && s3 < s4);
+        assert!((s0 - 0.24).abs() < 1e-9, "user-created character starts with Day-1 love substrate");
+        assert!((s1 - 0.32).abs() < 1e-9);
+        assert!((s2 - 0.45).abs() < 1e-9);
+        assert!((s3 - 0.62).abs() < 1e-9);
+        assert!((s4 - 0.76).abs() < 1e-9);
+        assert!(s0 > 0.0 && s0 < s1 && s1 < s2 && s2 < s3 && s3 < s4);
 
-        // S0 never injects even with high afterglow/caring warmth
-        assert_eq!(st.love_substrate(Some(0), t0, 1.0, 1.0), 0.0);
+        // Day-1 stage 0 also responds to somatic afterglow and caring warmth (no stage-0 wipe)
+        let s0_boosted = st.love_substrate(Some(0), t0, 1.0, 1.0);
+        assert!((s0_boosted - 0.56).abs() < 1e-9);
 
         // Sustained warm mood is independent of love-substrate intensity.
         st.stage = 4;
         st.warm_since = Some(t0);
         let unchanged = st.love_substrate(None, t0 + 3600.0, 0.0, 0.0);
-        assert!((unchanged - 0.72).abs() < 1e-9);
+        assert!((unchanged - 0.76).abs() < 1e-9);
         let unchanged_later = st.love_substrate(None, t0 + 25.0 * 3600.0, 0.0, 0.0);
-        assert!((unchanged_later - 0.72).abs() < 1e-9);
+        assert!((unchanged_later - 0.76).abs() < 1e-9);
 
         // Afterglow + caring_warmth boost clamps at <= 1.0
         st.warm_since = None;

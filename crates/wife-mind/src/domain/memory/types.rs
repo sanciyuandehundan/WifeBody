@@ -372,6 +372,7 @@ pub struct HotIndexSnapshot {
 pub struct SpeculativeHotRecallRequest<'a> {
     pub character_epoch: u64,
     pub query_text: &'a str,
+    pub ambient_cues: &'a [&'a str],
     pub query_vector: Option<&'a [f32]>,
     pub max_episodes: usize,
     pub max_threads: usize,
@@ -386,6 +387,7 @@ impl<'a> Default for SpeculativeHotRecallRequest<'a> {
         Self {
             character_epoch: 0,
             query_text: "",
+            ambient_cues: &[],
             query_vector: None,
             max_episodes: cap,
             max_threads: 4,

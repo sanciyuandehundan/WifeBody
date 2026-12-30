@@ -343,6 +343,7 @@ pub struct LiveWorld {
     last_user_active_at: RwLock<Option<(bool, f64)>>,
     active_user_state: RwLock<String>,
     watching_video: AtomicBool,
+    screen_drift: parking_lot::Mutex<crate::senses::screen::FrameDriftDetector>,
     pulses: broadcast::Sender<OwnedPulse>,
 }
 
@@ -371,6 +372,7 @@ impl LiveWorld {
             last_user_active_at: RwLock::new(None),
             active_user_state: RwLock::new("work".to_string()),
             watching_video: AtomicBool::new(false),
+            screen_drift: parking_lot::Mutex::new(crate::senses::screen::FrameDriftDetector::default()),
             pulses,
         }
     }
@@ -476,6 +478,53 @@ impl LiveWorld {
 
     pub fn is_watching_video(&self) -> bool {
         self.watching_video.load(Ordering::Acquire)
+    }
+
+    pub fn observe_screen_drift(&self, process: &str, title: &str, frame: &RgbFrame) {
+        self.screen_drift.lock().observe(process, title, frame);
+    }
+
+    pub fn reset_screen_drift(&self) {
+        self.screen_drift.lock().reset();
+    }
+
+    pub fn mark_screen_drift(&self, now: f64) -> Option<crate::senses::screen::ScreenMark> {
+        let fg = match self.get_sense_value(SenseSlotId::FgWindow, now) {
+            Some(SlotValue::FgWindow { app, title }) if !app.trim().is_empty() => {
+                Some((app, title))
+            }
+            _ => None,
+        };
+        let guard = self.screen_drift.lock();
+        if let Some((app, title)) = fg {
+            Some(guard.mark(&app, &title))
+        } else {
+            guard.mark_latest()
+        }
+    }
+
+    pub fn check_screen_drift(
+        &self,
+        mark: &crate::senses::screen::ScreenMark,
+        now: f64,
+    ) -> crate::senses::screen::DriftResult {
+        let fg = match self.get_sense_value(SenseSlotId::FgWindow, now) {
+            Some(SlotValue::FgWindow { app, title }) if !app.trim().is_empty() => {
+                Some((app, title))
+            }
+            _ => None,
+        };
+        let guard = self.screen_drift.lock();
+        if let Some((app, title)) = fg {
+            guard.check_drift(mark, &app, &title)
+        } else if let Some((app, title)) = guard.latest_window() {
+            guard.check_drift(mark, app, title)
+        } else {
+            crate::senses::screen::DriftResult {
+                kind: crate::senses::screen::DriftKind::None,
+                diff: 0.0,
+            }
+        }
     }
 
     pub fn activation(&self) -> Arc<Activation> {

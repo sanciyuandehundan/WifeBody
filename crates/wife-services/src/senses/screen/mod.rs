@@ -167,6 +167,19 @@ impl FrameDriftDetector {
         }
     }
 
+    /// Snapshots the most recently observed `(process, title)` + thumbnail, if any.
+    pub fn mark_latest(&self) -> Option<ScreenMark> {
+        let (proc_name, title) = self.last_window.as_ref()?;
+        Some(self.mark(proc_name, title))
+    }
+
+    /// Returns the most recently observed `(process, title)` pair.
+    pub fn latest_window(&self) -> Option<(&str, &str)> {
+        self.last_window
+            .as_ref()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+    }
+
     /// Checks before first spoken audio whether the screen drifted away from `mark`.
     pub fn check_drift(
         &self,
@@ -865,6 +878,7 @@ impl ScreenCore {
         self.world.clear_sense_slot(SenseSlotId::ScreenDelta);
         self.world.clear_sense_slot(SenseSlotId::ScreenTrend);
         self.world.clear_latest_screen_frame();
+        self.world.reset_screen_drift();
         self.world.spatiotemporal().clear_domain(SenseDomain::Screen);
     }
 
@@ -929,6 +943,8 @@ impl ScreenCore {
         if !self.world.store_frame(stamp, Arc::clone(&frame_arc), at) {
             return Ok(VisionGlance::skipped("capture_invalidated"));
         }
+        self.world
+            .observe_screen_drift(&snap.process, &snap.title, &frame_arc);
 
         let ocr_budget = ServicesSpec::global().screen.vlm_budget_chars;
         if let Some(clean_ocr) = clean_sensor_line(&glance.ocr_text) {

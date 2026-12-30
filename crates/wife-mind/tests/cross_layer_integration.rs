@@ -315,7 +315,7 @@ fn calculate_schema_uses_typed_arithmetic_alphabet() {
 }
 
 #[test]
-fn test_love_substrate_steering_l1_cap_and_s0_exclusion() {
+fn test_love_substrate_steering_l1_cap_and_day1_bond() {
     let table = vec![
         ControlVectorEntry {
             emotion: "happy".into(),
@@ -347,7 +347,7 @@ fn test_love_substrate_steering_l1_cap_and_s0_exclusion() {
     s4_feelings.insert("happy".to_string(), 0.9);
     s4_feelings.insert("aroused".to_string(), 0.9);
     let love_s4 = st.love_substrate(Some(4), t0, 0.8, 0.6);
-    assert!(love_s4 > 0.72);
+    assert!(love_s4 > 0.76);
     s4_feelings.insert("love".to_string(), love_s4);
 
     let cvecs_s4 = vectors(&s4_feelings, &table);
@@ -361,13 +361,16 @@ fn test_love_substrate_steering_l1_cap_and_s0_exclusion() {
     let mut s0_feelings = HashMap::new();
     s0_feelings.insert("happy".to_string(), 0.6);
     let love_s0 = st.love_substrate(Some(0), t0, 0.9, 0.9);
-    assert_eq!(love_s0, 0.0);
-    if love_s0 > 0.0 {
-        s0_feelings.insert("love".to_string(), love_s0);
-    }
+    assert!(love_s0 > 0.24, "Day-1 user-created character keeps warm love substrate");
+    s0_feelings.insert("love".to_string(), love_s0);
     let cvecs_s0 = vectors(&s0_feelings, &table);
     assert!(
-        !cvecs_s0.iter().any(|v| v.id == 2),
-        "S0 must never inject love vector"
+        cvecs_s0.iter().any(|v| v.id == 2 && v.scale > 0.0),
+        "Day-1 stage 0 must inject love vector cleanly"
+    );
+    let l1_s0: f64 = cvecs_s0.iter().map(|v| (v.scale as f64).abs()).sum();
+    assert!(
+        l1_s0 <= DEFAULT_TOTAL_L1_CAP + 1e-6,
+        "S0 multi-emotion + love L1 exceeded cap: {l1_s0} > {DEFAULT_TOTAL_L1_CAP}"
     );
 }

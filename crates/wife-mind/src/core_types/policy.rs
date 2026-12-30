@@ -89,7 +89,7 @@ impl QuietMask {
         match user_state {
             "game" | "gaming" => self.gaming,
             "video" | "watching_video" => self.watching_video,
-            "work" | "busy" | "idle" => self.busy,
+            "work" | "busy" => self.busy,
             _ => false,
         }
     }
@@ -141,7 +141,7 @@ pub struct PreferencePolicy {
     pub blocked_processes: Vec<String>,
     pub mic_recordings_enabled: bool,
     pub window_title_redacted: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub mask_ocr: bool,
     #[serde(default)]
     pub disabled_addons: Vec<String>,
@@ -212,7 +212,7 @@ impl Default for PreferencePolicy {
             blocked_processes: Vec::new(),
             mic_recordings_enabled: true,
             window_title_redacted: false,
-            mask_ocr: true,
+            mask_ocr: false,
             disabled_addons: Vec::new(),
             // Sensory gates enabled by default
             camera_enabled: true,
@@ -1375,6 +1375,7 @@ mod tests {
         assert!(p.screen_text_enabled);
         assert!(p.mic_recordings_enabled);
         assert!(!p.window_title_redacted);
+        assert!(!p.mask_ocr, "100% local brain defaults mask_ocr to false");
         assert!(p.camera_enabled);
         assert!(p.ambient_audio_enabled);
         assert!(p.heart_rate_enabled);
@@ -1391,6 +1392,9 @@ mod tests {
     #[test]
     fn screen_mask_never_overrides_explicit_blocks() {
         let mut policy = PreferencePolicy::default();
+        assert!(!policy.mask_ocr);
+        assert!(!policy.blocks_window("consent.exe", "A"));
+        policy.mask_ocr = true;
         assert!(policy.blocks_window("consent.exe", "A"));
         policy.mask_ocr = false;
         assert!(!policy.blocks_window("consent.exe", "A"));
@@ -1399,6 +1403,17 @@ mod tests {
         assert!(policy.blocks_window("other.exe", "Doc-42"));
         policy.sees_screen = false;
         assert!(policy.blocks_window("other.exe", "B"));
+    }
+
+    #[test]
+    fn quiet_busy_does_not_block_idle_pc_state() {
+        let q = QuietMask {
+            busy: true,
+            ..Default::default()
+        };
+        assert!(q.is_quiet_for("busy"));
+        assert!(q.is_quiet_for("work"));
+        assert!(!q.is_quiet_for("idle"));
     }
 
     #[test]

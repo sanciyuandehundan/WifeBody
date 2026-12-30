@@ -115,9 +115,10 @@ fn local_hour_for(now: f64, tz: FixedOffset) -> u8 {
 }
 
 fn format_time_anchor(now: f64, tz: FixedOffset) -> String {
+    let her = wife_i18n::global().her();
     tz.timestamp_opt(now as i64, 0)
         .single()
-        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .map(|dt| wife_mind::clock::format_clock_anchor(&her, &dt))
         .unwrap_or_default()
 }
 
@@ -433,6 +434,45 @@ pub struct TurnOutcome {
     pub act_result: Option<Value>,
 }
 
+struct PrethoughtTurn {
+    assembled: turn_prepare::AssembledTurnRequest,
+    epoch_after: ContextEpochState,
+    raw_stream: String,
+}
+
+enum PendingVoicePrethinkState {
+    Pending,
+    Ready(Box<PrethoughtTurn>),
+    Cancelled,
+}
+
+struct PendingVoicePrethink {
+    owner_epoch: u64,
+    character_id: String,
+    normalized_text: String,
+    base_epoch_mutation_seq: u64,
+    route: TurnRoute,
+    cancel: Arc<AtomicBool>,
+    state: Arc<(std::sync::Mutex<PendingVoicePrethinkState>, std::sync::Condvar)>,
+}
+
+impl PendingVoicePrethink {
+    fn mark_cancelled(&self) {
+        self.cancel.store(true, Ordering::Release);
+        let (lock, cv) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = PendingVoicePrethinkState::Cancelled;
+            cv.notify_all();
+        }
+    }
+}
+
+struct PendingVoiceEntry {
+    text: String,
+    opts: UserInputOptions,
+    prethink: Option<Arc<PendingVoicePrethink>>,
+}
+
 /// Single-owner serialized inner state for `ContinuousMind` (eliminating the legacy 25-lock god-struct).
 struct MindLoopState {
     owner: Arc<Activation>,
@@ -441,7 +481,7 @@ struct MindLoopState {
     last_sense_revisions: HashMap<SenseSlotId, u64>,
     epoch_mutation_seq: u64,
     route: TurnRoute,
-    pending_voice: Option<(String, UserInputOptions)>,
+    pending_voice: Option<PendingVoiceEntry>,
     interrupted_thought: Option<InterruptedThoughtContext>,
     bedtime: BedtimeStateMachine,
     presence: Presence,
@@ -1401,8 +1441,11 @@ impl ContinuousMind {
             .collect()
     }
 
-    /// Stage a voice transcript awaiting user edit/confirmation (when push-to-confirm is active).
-    pub fn stage_pending_voice(&self, text: String, mut opts: UserInputOptions) {
+    /// Stage a voice transcript awaiting user edit/confirmation (when push-to-confirm is active),
+    /// and kick off cancellable background speculative turn assembly + reply synthesis held strictly
+    /// behind the confirm gate (zero DB writes, zero epoch mutation, zero OutputBus/TTS emissions
+    /// until `confirm_pending_voice` releases it).
+    pub fn stage_pending_voice(self: &Arc<Self>, text: String, mut opts: UserInputOptions) {
         let unsure = !opts.alt_hint.trim().is_empty();
         let owner = self.activation();
         if !owner.is_current()
@@ -1413,28 +1456,205 @@ impl ContinuousMind {
             return;
         }
         opts.character_activation_epoch = Some(owner.character_activation_epoch);
-        let mut st = self.state.lock();
-        if !owner.is_current() {
-            return;
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (prev_prethink, prethink_opt) = {
+            let mut st = self.state.lock();
+            if !owner.is_current() {
+                return;
+            }
+            let prev = st.pending_voice.take().and_then(|e| e.prethink);
+            let prethink = (!normalized.is_empty() && st.active_turn_id.is_none() && !st.archiving)
+                .then(|| {
+                    Arc::new(PendingVoicePrethink {
+                        owner_epoch: owner.character_activation_epoch,
+                        character_id: owner.character_id.clone(),
+                        normalized_text: normalized.clone(),
+                        base_epoch_mutation_seq: st.epoch_mutation_seq,
+                        route: opts.route.clone(),
+                        cancel: Arc::new(AtomicBool::new(false)),
+                        state: Arc::new((
+                            std::sync::Mutex::new(PendingVoicePrethinkState::Pending),
+                            std::sync::Condvar::new(),
+                        )),
+                    })
+                });
+            st.pending_voice = Some(PendingVoiceEntry {
+                text: text.clone(),
+                opts: opts.clone(),
+                prethink: prethink.clone(),
+            });
+            (prev, prethink)
+        };
+        if let Some(prev) = prev_prethink {
+            prev.mark_cancelled();
         }
-        st.pending_voice = Some((text.clone(), opts));
-        drop(st);
         self.voice_out
             .post_pending_confirm(&text, None, unsure, &owner.character_id);
+
+        if let Some(handle) = prethink_opt {
+            let cm = Arc::clone(self);
+            let owner_bg = Arc::clone(&owner);
+            let beat_mode = match opts.double_beat {
+                Some(true) => BeatMode::Double,
+                Some(false) => BeatMode::Single,
+                None if opts.input_kind == InputKind::Voice => BeatMode::Double,
+                None => BeatMode::Single,
+            };
+            self.post_turn.spawn_blocking(move || {
+                if handle.cancel.load(Ordering::Acquire) || !owner_bg.is_current() || cm.is_busy() {
+                    handle.mark_cancelled();
+                    return;
+                }
+                let Ok(mut snap) = cm.take_turn_snapshot(&owner_bg) else {
+                    handle.mark_cancelled();
+                    return;
+                };
+                if snap.base_epoch_mutation_seq != handle.base_epoch_mutation_seq
+                    || handle.cancel.load(Ordering::Acquire)
+                {
+                    handle.mark_cancelled();
+                    return;
+                }
+                let mut turn = wife_mind::brain::Turn::new("user", &handle.normalized_text);
+                turn.input_is_text = false;
+                turn.voice = true;
+                turn.set_route(&handle.route);
+                let visual = turn_prepare::VisualInput::default();
+                let assembled = cm.assemble_turn_request(
+                    &mut snap,
+                    turn_prepare::AssembleTurnInput {
+                        turn: &turn,
+                        beat_mode,
+                        trigger_note: None,
+                        visual: &visual,
+                        images: Vec::new(),
+                        read_only_speculative: true,
+                    },
+                );
+                if handle.cancel.load(Ordering::Acquire)
+                    || !owner_bg.is_current()
+                    || cm.epoch_mutation_seq() != handle.base_epoch_mutation_seq
+                {
+                    handle.mark_cancelled();
+                    return;
+                }
+                let brain = cm.brain();
+                let mut raw_stream = String::new();
+                let stream_res =
+                    brain.stream_turn(&assembled.req, &handle.cancel, &mut |piece: &str| {
+                        raw_stream.push_str(piece);
+                    });
+                if stream_res.is_err()
+                    || raw_stream.trim().is_empty()
+                    || handle.cancel.load(Ordering::Acquire)
+                    || !owner_bg.is_current()
+                    || cm.epoch_mutation_seq() != handle.base_epoch_mutation_seq
+                {
+                    handle.mark_cancelled();
+                    return;
+                }
+                let (lock, cv) = &*handle.state;
+                if let Ok(mut guard) = lock.lock() {
+                    if !handle.cancel.load(Ordering::Acquire) {
+                        *guard = PendingVoicePrethinkState::Ready(Box::new(PrethoughtTurn {
+                            assembled,
+                            epoch_after: snap.epoch,
+                            raw_stream,
+                        }));
+                    } else {
+                        *guard = PendingVoicePrethinkState::Cancelled;
+                    }
+                    cv.notify_all();
+                }
+            });
+        }
+    }
+
+    /// Returns true once a staged `voice_confirm_before_send` speculative reply is ready behind the gate.
+    pub fn pending_voice_prethink_ready(&self) -> bool {
+        let prethink = {
+            let st = self.state.lock();
+            st.pending_voice.as_ref().and_then(|e| e.prethink.clone())
+        };
+        let Some(handle) = prethink else {
+            return false;
+        };
+        let (lock, _) = &*handle.state;
+        lock.lock()
+            .map(|g| matches!(*g, PendingVoicePrethinkState::Ready(_)))
+            .unwrap_or(false)
     }
 
     pub fn confirm_pending_voice(&self, edited: Option<&str>) -> Result<Option<TurnOutcome>> {
         let staged = self.state.lock().pending_voice.take();
-        let Some((orig, opts)) = staged else {
+        let Some(PendingVoiceEntry {
+            text: orig,
+            opts,
+            prethink,
+        }) = staged
+        else {
             return Ok(None);
         };
         let final_text = edited.unwrap_or(&orig);
-        let outcome = self.handle_user_input(final_text, opts)?;
+        let normalized_final = final_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let prethought = prethink.and_then(|handle| {
+            let owner = self.activation();
+            let same_text = handle.normalized_text == normalized_final
+                && handle.owner_epoch == owner.character_activation_epoch
+                && handle.character_id == owner.character_id
+                && handle.route == opts.route
+                && !handle.cancel.load(Ordering::Acquire);
+            if !same_text {
+                handle.mark_cancelled();
+                return None;
+            }
+            let (lock, cv) = &*handle.state;
+            let Ok(mut guard) = lock.lock() else {
+                handle.mark_cancelled();
+                return None;
+            };
+            if matches!(*guard, PendingVoicePrethinkState::Pending) {
+                let waited = cv.wait_timeout_while(
+                    guard,
+                    std::time::Duration::from_millis(250),
+                    |st| {
+                        matches!(*st, PendingVoicePrethinkState::Pending)
+                            && !handle.cancel.load(Ordering::Acquire)
+                    },
+                );
+                guard = match waited {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                };
+            }
+            match std::mem::replace(&mut *guard, PendingVoicePrethinkState::Cancelled) {
+                PendingVoicePrethinkState::Ready(payload)
+                    if !handle.cancel.load(Ordering::Acquire)
+                        && self.epoch_mutation_seq() == handle.base_epoch_mutation_seq =>
+                {
+                    Some(*payload)
+                }
+                _ => {
+                    handle.mark_cancelled();
+                    None
+                }
+            }
+        });
+        let outcome = if let Some(prethought) = prethought {
+            self.handle_input_inner_with_prethought(final_text, opts, None, None, Some(prethought))?
+        } else {
+            self.handle_user_input(final_text, opts)?
+        };
         Ok(Some(outcome))
     }
 
     pub fn discard_pending_voice(&self) {
-        self.state.lock().pending_voice = None;
+        if let Some(entry) = self.state.lock().pending_voice.take() {
+            if let Some(prethink) = entry.prethink {
+                prethink.mark_cancelled();
+            }
+        }
+        let _ = self.cancel_speculative_prefill(None);
     }
 
     /// Record a monotonic remote playback receipt (from mobile bridge `audio-result`) for `turn_id`.
@@ -1501,6 +1721,17 @@ impl ContinuousMind {
         expected_owner: Option<&Arc<Mind>>,
         addon_interaction: Option<&AddonInteraction>,
     ) -> Result<TurnOutcome> {
+        self.handle_input_inner_with_prethought(text, opts, expected_owner, addon_interaction, None)
+    }
+
+    fn handle_input_inner_with_prethought(
+        &self,
+        text: &str,
+        opts: UserInputOptions,
+        expected_owner: Option<&Arc<Mind>>,
+        addon_interaction: Option<&AddonInteraction>,
+        mut prethought: Option<PrethoughtTurn>,
+    ) -> Result<TurnOutcome> {
         let (owner, active_mind) = self.active_snapshot();
         if let Some(expected) = expected_owner {
             let same_owner = Arc::ptr_eq(expected, &active_mind)
@@ -1539,12 +1770,14 @@ impl ContinuousMind {
             let now = unix_now();
             self.cerebellum
                 .notify_user_event(self.world.spatiotemporal(), now);
+            let taken_prethought = prethought.take();
             match self.prepare_user_turn(PrepareUserTurnRequest {
                 owner: &owner,
                 text,
                 opts: opts.clone(),
                 content_id,
                 addon_interaction,
+                prethought: taken_prethought,
                 now,
             })? {
                 PrepareUserResult::Replayed(outcome) => Ok(outcome),
