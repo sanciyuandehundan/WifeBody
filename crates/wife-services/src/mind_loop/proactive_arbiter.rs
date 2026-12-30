@@ -2,8 +2,8 @@
 //!
 //! `ProactiveArbiter` is the **SOLE** caller of `ContinuousMind::run_proactive_turn(...)`.
 //! All autonomous wake producers (`SubconsciousPump`, `ExternalAttention`, `ThinkingScheduler`,
-//! `CerebellumRuntime`, `AsyncErrand` completions, `GoingOnScheduler`) submit typed
-//! `WakeCandidate`s here.
+//! `CerebellumRuntime`, `RequestedErrand` completions, `AutonomousLife` ticks, `GoingOnScheduler`)
+//! submit typed `WakeCandidate`s here.
 //!
 //! Enforces ONE unified policy & safety gate:
 //! 1. Deadline expiry check,
@@ -30,11 +30,13 @@ use crate::senses::world_state::{Activation, LiveWorld};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WakeSource {
     FirstMeet,
+    RequestedErrand,
     DueThread,
     Subconscious,
     ExternalAttention,
     CerebellumOverdue,
     ThinkingScheduler,
+    AutonomousLife,
     GoingOn,
 }
 
@@ -42,12 +44,13 @@ impl WakeSource {
     pub const fn default_priority(self) -> u8 {
         match self {
             Self::FirstMeet => 100,
-            Self::AsyncErrand => 85,
+            Self::RequestedErrand => 85,
             Self::DueThread => 75,
             Self::Subconscious => 65,
             Self::ExternalAttention => 60,
             Self::CerebellumOverdue => 55,
             Self::ThinkingScheduler => 45,
+            Self::AutonomousLife => 40,
             Self::GoingOn => 35,
         }
     }
@@ -76,12 +79,13 @@ impl WakeCandidate {
     pub fn new(source: WakeSource, trigger_text: impl Into<String>, salience: f32) -> Self {
         let default_reason = match source {
             WakeSource::FirstMeet => "first_meet",
-            WakeSource::AsyncErrand => "async_errand",
+            WakeSource::RequestedErrand => "requested_errand",
             WakeSource::DueThread => "due_thread",
             WakeSource::Subconscious => "subconscious",
             WakeSource::ExternalAttention => "attention",
             WakeSource::CerebellumOverdue => "cerebellum_overdue",
             WakeSource::ThinkingScheduler => "thinking",
+            WakeSource::AutonomousLife => "autonomous_life",
             WakeSource::GoingOn => "going_on",
         };
         Self {
@@ -212,12 +216,12 @@ impl ProactiveArbiter {
             return Err(WakeVerdict::Rejected("dnd_active"));
         }
         if !is_first_meet
-            && candidate.source != WakeSource::AsyncErrand
+            && candidate.source != WakeSource::RequestedErrand
             && !prefs.proactive_enabled
         {
             return Err(WakeVerdict::Rejected("proactive_disabled"));
         }
-        if !is_first_meet && candidate.source != WakeSource::AsyncErrand {
+        if !is_first_meet && candidate.source != WakeSource::RequestedErrand {
             let user_state = self.world.active_user_state();
             let quiet_hit = prefs.quiet_modes.is_quiet_for(&user_state)
                 || (self.world.is_watching_video() && prefs.quiet_modes.is_quiet_for("video"));
@@ -227,7 +231,7 @@ impl ProactiveArbiter {
         }
 
         let bypass_cooldown = is_first_meet
-            || (candidate.source == WakeSource::AsyncErrand && candidate.priority >= 80);
+            || (candidate.source == WakeSource::RequestedErrand && candidate.priority >= 80);
         Ok(bypass_cooldown)
     }
 
@@ -236,7 +240,7 @@ impl ProactiveArbiter {
             Ok(b) => b,
             Err(verdict) => return verdict,
         };
-        // 3. Global anti-nagging cooldown budget (FirstMeet and high-priority AsyncErrand
+        // 3. Global anti-nagging cooldown budget (FirstMeet and high-priority RequestedErrand
         //    completions bypass the passive proactive cooldown).
         if !bypass_cooldown {
             let st = self.state.lock();
@@ -494,7 +498,7 @@ mod tests {
         let world = Arc::new(LiveWorld::new());
         let arbiter = ProactiveArbiter::new(Arc::clone(&policy), Arc::clone(&world), 90.0);
 
-        // Third-person privacy blocks even FirstMeet and AsyncErrand.
+        // Third-person privacy blocks even FirstMeet and RequestedErrand.
         world.mark_third_person_present(120.0, 500.0);
         let sub = WakeCandidate::new(WakeSource::Subconscious, "novel scene", 0.9);
         assert_eq!(
@@ -642,7 +646,7 @@ mod tests {
 
         let due = WakeCandidate::new(WakeSource::DueThread, "check reminder", 0.8);
         let sub = WakeCandidate::new(WakeSource::Subconscious, "idle thought", 0.8);
-        let errand = WakeCandidate::new(WakeSource::AsyncErrand, "errand ready", 0.85);
+        let errand = WakeCandidate::new(WakeSource::RequestedErrand, "errand ready", 0.85);
         let first_meet = WakeCandidate::new(WakeSource::FirstMeet, "hello", 1.0);
         let mut silent = WakeCandidate::new(WakeSource::ExternalAttention, "quiet note", 0.7);
         silent.beat_mode = BeatMode::Silent;
@@ -709,7 +713,7 @@ mod tests {
         let arbiter = ProactiveArbiter::new(policy, world, 60.0);
 
         let wake_a = WakeCandidate::new(WakeSource::Subconscious, "primary wake", 0.8);
-        let wake_errand = WakeCandidate::new(WakeSource::AsyncErrand, "errand share", 0.85);
+        let wake_errand = WakeCandidate::new(WakeSource::RequestedErrand, "errand share", 0.85);
         let wake_c = WakeCandidate::new(WakeSource::ThinkingScheduler, "blocked wake", 0.7);
 
         let lease_a = arbiter
@@ -717,13 +721,13 @@ mod tests {
             .expect("wake_a reserves first lease");
         assert_eq!(arbiter.in_flight_count(), 1);
 
-        // High-priority AsyncErrand bypasses cooldown concurrently and increments count to 2.
+        // High-priority RequestedErrand bypasses cooldown concurrently and increments count to 2.
         let lease_errand = arbiter
             .try_reserve(&wake_errand, 15, 3000.0)
-            .expect("high-priority AsyncErrand bypasses cooldown");
+            .expect("high-priority RequestedErrand bypasses cooldown");
         assert_eq!(arbiter.in_flight_count(), 2);
 
-        // Completing the concurrent AsyncErrand must decrement to 1 (NOT clear to 0!).
+        // Completing the concurrent RequestedErrand must decrement to 1 (NOT clear to 0!).
         drop(lease_errand);
         assert_eq!(arbiter.in_flight_count(), 1);
         assert_eq!(
@@ -736,5 +740,132 @@ mod tests {
         drop(lease_a);
         assert_eq!(arbiter.in_flight_count(), 0);
         assert_eq!(arbiter.evaluate(&wake_c, 15, 3200.0), WakeVerdict::Approved);
+    }
+
+    #[test]
+    fn autonomous_life_enforces_full_gate_suite_and_never_pollutes_proactive_trigger() {
+        let now = 4000.0;
+        let world = Arc::new(LiveWorld::new());
+        let policy = Arc::new(PolicyAuthority::new(
+            HardwareMasterPolicy::default(),
+            CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+                "proactive_enabled": false,
+                "dnd_range": [22, 8],
+                "quiet_gaming": true,
+                "quiet_video": true,
+                "quiet_busy": true
+            }))]),
+        ));
+        let arbiter = ProactiveArbiter::new(Arc::clone(&policy), Arc::clone(&world), 120.0);
+
+        let life = WakeCandidate::new(WakeSource::AutonomousLife, "browsed bilibili", 0.70);
+        let requested = WakeCandidate::new(WakeSource::RequestedErrand, "user asked lookup", 0.85);
+
+        // 1. proactive_enabled == false blocks AutonomousLife without writing ProactiveTrigger,
+        //    while user-requested RequestedErrand remains allowed.
+        assert_eq!(
+            arbiter.evaluate(&life, 14, now),
+            WakeVerdict::Rejected("proactive_disabled")
+        );
+        assert!(arbiter.try_reserve(&life, 14, now).is_err());
+        assert!(
+            world
+                .get_sense_value(SenseSlotId::ProactiveTrigger, now)
+                .is_none(),
+            "rejected AutonomousLife must never write ProactiveTrigger"
+        );
+        assert_eq!(arbiter.evaluate(&requested, 14, now), WakeVerdict::Approved);
+
+        // 2. Enable proactive_enabled; verify quiet_modes (always/gaming/video/busy), DND,
+        //    third_person_privacy, sleep_companion, phone_focus, and global_cooldown all gate AutonomousLife.
+        policy.update_overrides(CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+            "proactive_enabled": true,
+            "dnd_range": [22, 8],
+            "quiet_always": true
+        }))]));
+        assert_eq!(
+            arbiter.evaluate(&life, 14, now),
+            WakeVerdict::Rejected("quiet_mode_active")
+        );
+
+        policy.update_overrides(CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+            "proactive_enabled": true,
+            "dnd_range": [22, 8],
+            "quiet_gaming": true,
+            "quiet_video": true,
+            "quiet_busy": true
+        }))]));
+        world.set_active_user_state("gaming");
+        assert_eq!(
+            arbiter.evaluate(&life, 14, now),
+            WakeVerdict::Rejected("quiet_mode_active")
+        );
+        world.set_active_user_state("chat");
+        world.set_watching_video(true);
+        assert_eq!(
+            arbiter.evaluate(&life, 14, now),
+            WakeVerdict::Rejected("quiet_mode_active")
+        );
+        world.set_watching_video(false);
+        world.set_active_user_state("busy");
+        assert_eq!(
+            arbiter.evaluate(&life, 14, now),
+            WakeVerdict::Rejected("quiet_mode_active")
+        );
+        world.set_active_user_state("chat");
+
+        assert_eq!(
+            arbiter.evaluate(&life, 23, now),
+            WakeVerdict::Rejected("dnd_active")
+        );
+
+        world.mark_third_person_present(60.0, now);
+        assert_eq!(
+            arbiter.evaluate(&life, 14, now + 10.0),
+            WakeVerdict::Rejected("third_person_privacy")
+        );
+        let after_privacy = now + 90.0;
+
+        world.record_sleep_companion(crate::senses::world_state::SleepCompanionState {
+            mins: 15,
+            sound: wife_mind::slots::SleepVoiceMode::Whisper,
+            phase: wife_mind::slots::SleepPhaseKind::P1,
+            at: after_privacy,
+        });
+        assert_eq!(
+            arbiter.evaluate(&life, 14, after_privacy + 5.0),
+            WakeVerdict::Rejected("sleep_companion_active")
+        );
+        world.clear_sense_slot(SenseSlotId::SleepCompanion);
+
+        world.set_sense_value(
+            SenseSlotId::PhonePowerFocus,
+            SlotValue::PhonePowerFocus(PhoneStateKind::Focused),
+            after_privacy + 6.0,
+        );
+        assert_eq!(
+            arbiter.evaluate(&life, 14, after_privacy + 7.0),
+            WakeVerdict::Rejected("phone_focus_active")
+        );
+        world.clear_sense_slot(SenseSlotId::PhonePowerFocus);
+
+        // Cooldown blocks AutonomousLife even if priority is bumped.
+        arbiter.note_wake(WakeSource::Subconscious, after_privacy + 10.0);
+        let mut high_prio_life = life.clone();
+        high_prio_life.priority = 95;
+        assert_eq!(
+            arbiter.evaluate(&high_prio_life, 14, after_privacy + 30.0),
+            WakeVerdict::Rejected("global_cooldown")
+        );
+        assert_eq!(
+            arbiter.evaluate(&life, 14, after_privacy + 200.0),
+            WakeVerdict::Approved
+        );
+        assert!(
+            world
+                .get_sense_value(SenseSlotId::ProactiveTrigger, after_privacy + 200.0)
+                .is_none(),
+            "evaluate must never write ProactiveTrigger"
+        );
     }
 }

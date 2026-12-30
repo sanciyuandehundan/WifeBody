@@ -650,8 +650,8 @@ fn r4_4_post_turn_async_errand_forwards_share_true_outcome_to_proactive_arbiter(
         1,
         "post-turn AsyncErrand with share=true MUST submit WakeCandidate to ProactiveArbiter"
     );
-    let cand = proactive_arbiter.pop_pending().expect("pending AsyncErrand wake");
-    assert_eq!(cand.source, WakeSource::AsyncErrand);
+    let cand = proactive_arbiter.pop_pending().expect("pending RequestedErrand wake");
+    assert_eq!(cand.source, WakeSource::RequestedErrand);
     assert!(cand.trigger_text.contains("Found new release details"));
     assert!(cand.expected_owner.is_some());
 }

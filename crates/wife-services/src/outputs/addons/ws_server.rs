@@ -1995,6 +1995,9 @@ impl AddonApiServer {
                 Ok(ctx)
             }
             "stt" => {
+                if !self.effective_policy().preferences.mic_enabled {
+                    return Err((403, "mic_disabled".into()));
+                }
                 let bytes = upload.unwrap_or_default();
                 if bytes.is_empty() {
                     return Err((400, "empty audio".into()));
@@ -2591,5 +2594,30 @@ mod tests {
             .expect("host finish settles failed stream");
         assert_eq!(after_host_done.delivery, Delivery::Failed);
         assert!(after_host_done.all_finalized);
+    }
+
+    #[tokio::test]
+    async fn stt_rpc_fails_closed_with_403_when_mic_disabled() {
+        let mut hw = wife_mind::policy::HardwareMasterPolicy::default();
+        hw.microphone_enabled = false;
+        let policy = Arc::new(PolicyAuthority::new(hw, Default::default()));
+        let server = Arc::new(AddonApiServer::with_policy_authority(
+            0,
+            "loop-tok",
+            policy,
+        ));
+        server
+            .auth()
+            .register_addon_token("mc-maid", "maid-secret")
+            .unwrap();
+        let addr = server.start().await.expect("bind");
+
+        let (mut ws, _ready) = ws_connect_hello(addr, "mc-maid", "maid-secret").await;
+        let resp = ws_request(&mut ws, "stt-denied", "stt", json!({})).await;
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["body"]["status"], 403);
+        assert_eq!(resp["body"]["error"], "mic_disabled");
+
+        server.stop();
     }
 }

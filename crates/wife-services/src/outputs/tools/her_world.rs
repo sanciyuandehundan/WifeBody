@@ -264,8 +264,14 @@ impl HerWorld {
         }
     }
 
+    pub fn is_allowed_by(&self, effective: &EffectivePolicy) -> bool {
+        effective.preferences.her_life_enabled
+            && (self.config.addon_id.is_empty()
+                || !effective.is_addon_disabled(&self.config.addon_id))
+    }
+
     pub fn on_policy_update(&self, effective: &EffectivePolicy) {
-        if !effective.preferences.her_life_enabled {
+        if !self.is_allowed_by(effective) {
             let _ = self.stop(10);
         }
     }
@@ -297,13 +303,14 @@ impl HerWorld {
     }
 
     pub fn status(&self) -> HerWorldStatus {
+        let eff = self.policy.snapshot();
         let guard = self.process.lock();
         let (running, pid) = match guard.as_ref() {
             Some(p) if p.is_running() => (true, Some(p.pid())),
             _ => (false, None),
         };
         HerWorldStatus {
-            allowed: self.policy.snapshot().preferences.her_life_enabled,
+            allowed: self.is_allowed_by(&eff),
             eula_accepted: self.eula_accepted(),
             ready: self.ready(),
             running,
@@ -395,7 +402,8 @@ impl HerWorld {
     }
 
     pub fn start(&self) -> Result<u32> {
-        if !self.policy.snapshot().preferences.her_life_enabled {
+        let eff = self.policy.snapshot();
+        if !self.is_allowed_by(&eff) {
             bail!("{}", wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcWorldLifeDisabled));
         }
         if let Some(ref p) = *self.process.lock() {
@@ -760,6 +768,61 @@ mod tests {
                 kind: RCON_TYPE_EXEC,
                 body: "list".into()
             }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_addon_revokes_her_world_and_stops_running_server() {
+        let dir = temp_dir("disabled_addon");
+        let server = dir.join("mc_server");
+        let save = server.join("world");
+        let win_args = server.join("libraries/net/neoforged/neoforge/21.1/win_args.txt");
+        std::fs::create_dir_all(win_args.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::write(&win_args, "-cp test").unwrap();
+        std::fs::write(
+            server.join("run.bat"),
+            "java @user_jvm_args.txt @libraries/net/neoforged/neoforge/21.1/win_args.txt %*\n",
+        )
+        .unwrap();
+        std::fs::write(server.join("eula.txt"), "eula=true\n").unwrap();
+        std::fs::write(server.join("server.properties"), "enable-rcon=false\n").unwrap();
+        std::fs::write(save.join("level.dat"), b"worlddata").unwrap();
+
+        let mut cfg = HerWorldConfig::new(server, Some(save));
+        cfg.addon_id = "mc-her-world".to_string();
+
+        let spawned = Arc::new(Mutex::new(Vec::new()));
+        let stdin_cmds = Arc::new(Mutex::new(Vec::new()));
+        let auth = Arc::new(PolicyAuthority::default());
+        let world = HerWorld::with_launcher(
+            cfg,
+            Arc::clone(&auth),
+            Box::new(MockWorldLauncher {
+                spawned_args: spawned,
+                stdin_cmds: stdin_cmds.clone(),
+            }),
+        );
+
+        assert!(world.is_allowed_by(&auth.snapshot()));
+        assert!(world.status().allowed);
+        assert_eq!(world.start().unwrap(), 4242);
+        assert!(world.running());
+
+        let mut hw = HardwareMasterPolicy::default();
+        hw.disabled_addons.push("mc-her-world".to_string());
+        let eff = auth.update_hardware(hw);
+        assert!(!world.is_allowed_by(&eff));
+        assert!(!world.status().allowed);
+
+        world.on_policy_update(&eff);
+        assert!(!world.running(), "on_policy_update must stop running world when addon disabled");
+        assert_eq!(*stdin_cmds.lock(), vec!["stop"]);
+        assert!(
+            world.start().is_err(),
+            "start must fail closed while world addon is in disabled_addons"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

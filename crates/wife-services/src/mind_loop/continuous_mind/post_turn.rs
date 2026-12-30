@@ -126,6 +126,13 @@ impl PostTurnExecutor {
     }
 }
 
+/// Pre-computed online `listen` result executed synchronously in `prepare_user_turn` when
+/// intimacy or STOP-lock is active, reused by `submit_post_turn_job` to avoid double `listen` calls.
+#[derive(Debug, Clone)]
+pub(super) struct PrecomputedListenResult {
+    pub(super) parsed: Value,
+}
+
 pub(super) struct PostTurnPayload {
     pub(super) owner: Arc<Activation>,
     pub(super) mind: Arc<Mind>,
@@ -134,6 +141,7 @@ pub(super) struct PostTurnPayload {
     pub(super) user_text: String,
     pub(super) her_reply: String,
     pub(super) is_addon_interaction: bool,
+    pub(super) precomputed_listen: Option<PrecomputedListenResult>,
     pub(super) now: f64,
 }
 
@@ -260,7 +268,7 @@ impl ContinuousMind {
         if outcome.share && !outcome.summary.is_empty() && owner.is_current() {
             let local_hour = self.local_hour_at(now);
             let mut candidate =
-                WakeCandidate::new(WakeSource::AsyncErrand, outcome.summary.clone(), 0.85);
+                WakeCandidate::new(WakeSource::AutonomousLife, outcome.summary.clone(), 0.70);
             candidate.expected_owner = Some(owner);
             let _ = self
                 .proactive_arbiter
@@ -640,6 +648,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
             user_text,
             her_reply,
             is_addon_interaction,
+            precomputed_listen,
             now,
         } = payload;
         if !owner.is_current() {
@@ -655,45 +664,60 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
         // Provenance isolation seal: third-party AddonInteraction NEVER runs owner listening
         // mutations (`user_profile`, `preferences`, owner-fact `memories`, or `lived_attitudes`)!
         if !is_addon_interaction && !user_text.trim().is_empty() {
-            let prefs: Vec<String> = mind
-                .db
-                .active_preferences()
-                .into_iter()
-                .map(|p| format!("[P{}] {}", p.id, p.content))
-                .collect();
-            let open_threads = mind.threads.view(Some(now));
-            let src = json!({
-                "his_utterance": user_text,
-                "preferences": prefs,
-                "open_threads": open_threads,
-            });
-            let rendered = listening::render(&src, &her_reply);
-            let listen_msgs = listening::feedback_messages_with_locale(
-                &locale_ctx,
-                his_lang,
-                rendered,
-                world.get_sense_value(SenseSlotId::IntimatePhase, now).is_some(),
-            );
-            let req = AuxRequest {
-                messages: listen_msgs,
-                schema: Some(listening::schema()),
-                max_tokens: wife_mind::brain::production_max_tokens("listen"),
-                think: false,
-                think_budget: None,
-                sampling: SamplingParams::for_task("listen"),
-                adapter: "listen".into(),
-                control_vectors: Vec::new(),
-                task_id: "listen".into(),
-                images: Vec::new(),
-            };
-            if let Ok(raw) = brain.adapter_call(&req, &owner.cancelled) {
+            let parsed_listen = if let Some(pre) = precomputed_listen {
                 let Ok(_commit) = owner.commit() else {
                     return;
                 };
-                if let Some(obj) = listening::parse(&raw)
-                    .or_else(|| listening::read_signals(&raw))
-                    .or_else(|| wife_mind::protocol::task_object(&raw))
-                {
+                Some(pre.parsed)
+            } else {
+                let prefs: Vec<String> = mind
+                    .db
+                    .active_preferences()
+                    .into_iter()
+                    .map(|p| format!("[P{}] {}", p.id, p.content))
+                    .collect();
+                let open_threads = mind.threads.view(Some(now));
+                let src = json!({
+                    "his_utterance": user_text,
+                    "preferences": prefs,
+                    "open_threads": open_threads,
+                });
+                let rendered = listening::render(&src, &her_reply);
+                let intimate_active = world
+                    .get_sense_value(SenseSlotId::IntimatePhase, now)
+                    .is_some()
+                    || affective.is_stop_locked();
+                let listen_msgs = listening::feedback_messages_with_locale(
+                    &locale_ctx,
+                    his_lang,
+                    rendered,
+                    intimate_active,
+                );
+                let req = AuxRequest {
+                    messages: listen_msgs,
+                    schema: Some(listening::schema()),
+                    max_tokens: wife_mind::brain::production_max_tokens("listen"),
+                    think: false,
+                    think_budget: None,
+                    sampling: SamplingParams::for_task("listen"),
+                    adapter: "listen".into(),
+                    control_vectors: Vec::new(),
+                    task_id: "listen".into(),
+                    images: Vec::new(),
+                };
+                match brain.adapter_call(&req, &owner.cancelled) {
+                    Ok(raw) => {
+                        let Ok(_commit) = owner.commit() else {
+                            return;
+                        };
+                        listening::parse(&raw)
+                            .or_else(|| listening::read_signals(&raw))
+                            .or_else(|| wife_mind::protocol::task_object(&raw))
+                    }
+                    Err(_) => None,
+                }
+            };
+            if let Some(obj) = parsed_listen {
                     if let Some(eid) = user_event_id {
                         let _ = listening::record_turn_signals(&mind.db, eid, &obj);
                     }
@@ -872,7 +896,6 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                             },
                         );
                     }
-                }
             }
         }
 
@@ -897,7 +920,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                 let summary = outcome.summary.trim();
                 if outcome.share && !summary.is_empty() && owner.is_current() {
                     let mut candidate =
-                        WakeCandidate::new(WakeSource::AsyncErrand, summary.to_string(), 0.85);
+                        WakeCandidate::new(WakeSource::RequestedErrand, summary.to_string(), 0.85);
                     candidate.expected_owner = Some(Arc::clone(&owner));
                     proactive_arbiter.enqueue_candidate(candidate);
                 }

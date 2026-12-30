@@ -17,7 +17,7 @@ use crate::outputs::tools::tool_dispatcher::{
 };
 
 pub type ToolPolicyGate = fn(&EffectivePolicy) -> bool;
-pub type ToolContextGate = fn(&ToolContext) -> bool;
+pub type ToolContextGate = fn(&ToolContext, &EffectivePolicy) -> bool;
 pub type ToolExecFn = fn(&ToolDispatcher, &ToolInvocation) -> Result<ToolOutcome>;
 
 /// One co-located registration record for a built-in tool.
@@ -70,31 +70,33 @@ fn gate_his_pc(p: &EffectivePolicy) -> bool {
     p.preferences.his_pc_control_allowed
 }
 
-fn ctx_always(_: &ToolContext) -> bool {
+fn ctx_always(_: &ToolContext, _: &EffectivePolicy) -> bool {
     true
 }
 
-fn ctx_chrome_search(ctx: &ToolContext) -> bool {
+fn ctx_chrome_search(ctx: &ToolContext, _: &EffectivePolicy) -> bool {
     ctx.chrome_search.is_some()
 }
 
-fn ctx_bilibili(ctx: &ToolContext) -> bool {
+fn ctx_bilibili(ctx: &ToolContext, _: &EffectivePolicy) -> bool {
     ctx.bilibili.is_some()
 }
 
-fn ctx_her_pc(ctx: &ToolContext) -> bool {
+fn ctx_her_pc(ctx: &ToolContext, _: &EffectivePolicy) -> bool {
     ctx.her_pc.is_some()
 }
 
-fn ctx_her_sandbox(ctx: &ToolContext) -> bool {
+fn ctx_her_sandbox(ctx: &ToolContext, _: &EffectivePolicy) -> bool {
     ctx.her_sandbox.is_some()
 }
 
-fn ctx_her_world(ctx: &ToolContext) -> bool {
-    ctx.her_world.is_some()
+fn ctx_her_world(ctx: &ToolContext, effective: &EffectivePolicy) -> bool {
+    ctx.her_world
+        .as_ref()
+        .is_some_and(|w| w.is_allowed_by(effective))
 }
 
-fn ctx_pc_control(ctx: &ToolContext) -> bool {
+fn ctx_pc_control(ctx: &ToolContext, _: &EffectivePolicy) -> bool {
     ctx.pc_control.is_some()
 }
 
@@ -782,7 +784,7 @@ impl ToolRegistry {
                 continue;
             }
             if let Some(ref ctx) = ctx_opt {
-                if !(tool.context_gate)(ctx) {
+                if !(tool.context_gate)(ctx, effective) {
                     continue;
                 }
             }
@@ -835,7 +837,12 @@ impl ToolRegistry {
                 bail!("tool '{}' denied by EffectivePolicy", req.tool_name);
             }
             return match &self.backend {
-                ToolBackend::Dispatcher(d) => (entry.executor)(d, req),
+                ToolBackend::Dispatcher(d) => {
+                    if !(entry.context_gate)(&d.context(), &effective) {
+                        bail!("tool '{}' denied by context or addon policy", req.tool_name);
+                    }
+                    (entry.executor)(d, req)
+                }
                 ToolBackend::Custom(b) => b.execute(req),
             };
         }
@@ -988,5 +995,61 @@ mod tests {
                 t.name
             );
         }
+    }
+
+    #[test]
+    fn disabled_world_addon_immediately_removes_her_world_tools_from_registry() {
+        use crate::outputs::tools::her_world::{HerWorld, HerWorldConfig};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "wife_reg_world_addon_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = HerWorldConfig::new(tmp.clone(), None);
+        cfg.addon_id = "mc-her-world".to_string();
+
+        let auth = Arc::new(PolicyAuthority::default());
+        let world = Arc::new(HerWorld::new(cfg, Arc::clone(&auth)));
+        let mut ctx = ToolContext::default();
+        ctx.her_world = Some(world);
+        let disp = Arc::new(ToolDispatcher::new(ctx));
+        let reg = ToolRegistry::new(disp, Arc::clone(&auth));
+
+        let eff_enabled = auth.snapshot();
+        let active_before = reg.active_descriptors(&eff_enabled, Some(ToolMode::AsyncErrand));
+        assert!(active_before.iter().any(|d| d.name == "her_world_start"));
+        assert!(active_before.iter().any(|d| d.name == "her_world_status"));
+
+        let mut hw = HardwareMasterPolicy::default();
+        hw.disabled_addons.push("mc-her-world".to_string());
+        let eff_disabled = auth.update_hardware(hw);
+        let active_after = reg.active_descriptors(&eff_disabled, Some(ToolMode::AsyncErrand));
+        for name in [
+            "her_world_start",
+            "her_world_stop",
+            "her_world_command",
+            "her_world_status",
+            "her_world_backup",
+            "her_world_logs",
+        ] {
+            assert!(
+                !active_after.iter().any(|d| d.name == name),
+                "{name} must be removed when world addon is disabled"
+            );
+        }
+        assert!(
+            reg.execute(&ToolInvocation {
+                tool_name: "her_world_status".into(),
+                args: json!({}),
+                turn_id: 1,
+                policy: eff_disabled.preferences.clone(),
+            })
+            .is_err(),
+            "executing her_world_status must fail closed when world addon is disabled"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

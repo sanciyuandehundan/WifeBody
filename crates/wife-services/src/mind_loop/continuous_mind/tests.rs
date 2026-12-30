@@ -2419,6 +2419,7 @@ fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_ep
         approx_total_tokens: 64,
         is_proactive: false,
         is_addon_interaction: false,
+        precomputed_listen: Mutex::new(None),
         first_event_id: None,
         now: 1_770_000_000.0,
         progress: Mutex::new(DeliveryCommitState {
@@ -3212,6 +3213,304 @@ fn r6_6_post_turn_lived_attitudes_uses_canonical_feeling_id_and_bounded_target()
     );
     assert!(att.target.chars().count() <= 64);
     assert_ne!(att.target, long_user_text.trim());
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn r9_1_turn_n_sync_stop_lock_engages_before_prompt_steering_recording_and_avoids_double_listen() {
+    use crate::mind_loop::affective_kernel::{DIM_AROUSED, DIM_LOVE, NUM_AFFECTIVE_DIMS};
+    use std::sync::atomic::AtomicU32;
+    use wife_mind::relationship::{RelationshipState, SharedMoment};
+    use wife_mind::slots::{ExperienceLevel, IntimacyPhaseKind};
+
+    struct TurnNStopSpyBrain {
+        emotions: [AtomicU32; NUM_AFFECTIVE_DIMS],
+        call_log: Mutex<Vec<String>>,
+        listen_system_prompts: Mutex<Vec<String>>,
+        stream_emotions: Mutex<Vec<(f32, f32)>>,
+        stream_replies: Mutex<std::collections::VecDeque<String>>,
+        listen_queue: Mutex<std::collections::VecDeque<String>>,
+    }
+
+    impl TurnNStopSpyBrain {
+        fn new(replies: Vec<String>, listens: Vec<String>) -> Self {
+            Self {
+                emotions: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+                call_log: Mutex::new(Vec::new()),
+                listen_system_prompts: Mutex::new(Vec::new()),
+                stream_emotions: Mutex::new(Vec::new()),
+                stream_replies: Mutex::new(replies.into_iter().collect()),
+                listen_queue: Mutex::new(listens.into_iter().collect()),
+            }
+        }
+
+        fn dim(&self, idx: usize) -> f32 {
+            f32::from_bits(self.emotions[idx].load(Ordering::Acquire))
+        }
+    }
+
+    impl BrainClient for TurnNStopSpyBrain {
+        fn set_live_emotion(&self, dim: usize, value: f32) {
+            if dim < NUM_AFFECTIVE_DIMS {
+                self.emotions[dim].store(value.to_bits(), Ordering::Release);
+            }
+        }
+
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            self.call_log.lock().push("stream".into());
+            self.stream_emotions
+                .lock()
+                .push((self.dim(DIM_AROUSED), self.dim(DIM_LOVE)));
+            let next = self
+                .stream_replies
+                .lock()
+                .pop_front()
+                .unwrap_or_else(|| r#"{"inner_thought":"ok","voice":"okay"}"#.into());
+            on_chunk(&next);
+            Ok(())
+        }
+
+        fn adapter_call(
+            &self,
+            req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            if req.task_id == "listen" {
+                self.call_log.lock().push("listen".into());
+                if let Some((_, sys)) = req.messages.first() {
+                    self.listen_system_prompts.lock().push(sys.clone());
+                }
+                if let Some(next) = self.listen_queue.lock().pop_front() {
+                    return Ok(next);
+                }
+            }
+            Ok("{}".into())
+        }
+
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_r9_1_turn_n_stop_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mind = make_test_mind(&tmp, "r9_1", "Yuki");
+    let now = unix_now();
+
+    // Seed stage=3 and an active SharedMoment + prior event so Turn N is genuinely intimate.
+    let mut rel = RelationshipState::default();
+    rel.stage = 3;
+    rel.save(&mind.db);
+    let e1 = mind
+        .db
+        .add_event("user", "come closer", "master", Some(now - 5.0), Default::default())
+        .unwrap();
+    let _ = SharedMoment::observe(&mind.db, e1, "mutual", true);
+    assert!(SharedMoment::recent(&mind.db, now).is_some());
+
+    let spy_brain = Arc::new(TurnNStopSpyBrain::new(
+        vec![
+            r#"{"inner_thought":"stopping immediately","voice":"okay, I will stop right away."}"#
+                .into(),
+            r#"{"inner_thought":"welcoming resume","voice":"I am right here with you."}"#.into(),
+            r#"{"inner_thought":"casual chat","voice":"sounds good."}"#.into(),
+        ],
+        vec![
+            // Turn 1: explicit STOP during active intimacy.
+            json!({
+                "intent": "other",
+                "note_kind": "none",
+                "action_need": "none",
+                "intimate_feedback": "leave"
+            })
+            .to_string(),
+            // Turn 2: genuine mutual resume while STOP-locked.
+            json!({
+                "intent": "other",
+                "note_kind": "none",
+                "action_need": "none",
+                "intimate_feedback": "mutual"
+            })
+            .to_string(),
+            // Turn 3: normal non-intimate chat (listen must run ONLY post-turn!).
+            json!({
+                "intent": "other",
+                "note_kind": "none",
+                "action_need": "none"
+            })
+            .to_string(),
+        ],
+    ));
+
+    let bus = OutputBus::new();
+    let cb = Arc::new(ClingingBreathPlayer::new(
+        crate::outputs::voice::companionship_beds::ClingingBreathConfig {
+            sink: Arc::new(NullAudioSink::new()),
+            assets: crate::outputs::voice::FoleyAssetPool::empty(),
+            state_provider: Arc::new(
+                crate::outputs::voice::companionship_beds::ClingingBreathContext::default,
+            ),
+            sidechain: None,
+            room_tone_enabled: false,
+        },
+    ));
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let cm = ContinuousMind::with_client_and_extras(ContinuousMindClientConfig {
+        mind: Arc::clone(&mind),
+        brain: Arc::clone(&spy_brain) as Arc<dyn BrainClient>,
+        voice_out,
+        output_bus: bus.clone(),
+        rt_handle: rt.handle().clone(),
+        extras: ContinuousMindExtras {
+            clinging_breath: Some(Arc::clone(&cb)),
+            sync_post_turn: true,
+            ..Default::default()
+        },
+    });
+    set_test_ui_lang(&cm, Lang::En);
+
+    // Enable doll_carrier + aroused + love + IntimatePhase + active Presence contact + pending body SFX.
+    let mut hw = cm.policy_authority().snapshot().hardware.clone();
+    hw.doll_carrier = true;
+    cm.policy_authority().update_hardware(hw);
+    cm.affective().sync_baseline_emotions(
+        &[("love".into(), 0.88), ("aroused".into(), 0.92)],
+        now,
+    );
+    assert!(spy_brain.dim(DIM_AROUSED) > 0.5);
+    assert!(spy_brain.dim(DIM_LOVE) > 0.5);
+    cm.world()
+        .record_intimate_phase(IntimacyPhaseKind::Mutual, ExperienceLevel::L0, now);
+    let gen_before_stop = {
+        let mut st = cm.state.lock();
+        st.presence.pose = "ear".into();
+        st.presence.hand = "waist".into();
+        st.presence.hand_action = "caress".into();
+        st.presence.contact = "chest_press".into();
+        let plan = st
+            .presence
+            .apply_plan(&BodyPlanInput::default(), true)
+            .unwrap();
+        cb.enqueue_body_sfx(plan, None, TurnRoute::default())
+    };
+
+    // Turn 1 (STOP): listen MUST run synchronously BEFORE stream_turn, zeroing GPU aroused & love
+    // for Turn 1 itself, resetting Presence, cancelling body SFX, preventing sex_count increment,
+    // and NOT invoking listen a second time in post_turn!
+    let mut opts = UserInputOptions::default();
+    opts.voice = false;
+    cm.handle_user_input("please stop right now", opts.clone())
+        .unwrap();
+
+    assert_eq!(
+        *spy_brain.call_log.lock(),
+        vec!["listen".to_string(), "stream".to_string()],
+        "Turn N STOP must run listen synchronously BEFORE stream_turn and never call listen twice"
+    );
+    assert_eq!(
+        spy_brain.stream_emotions.lock()[0],
+        (0.0, 0.0),
+        "Turn N stream_turn itself must execute with GPU DIM_AROUSED=0.0 and DIM_LOVE=0.0"
+    );
+    assert!(cm.affective().is_stop_locked());
+    assert!(
+        cm.world().get_sense_payload(SenseSlotId::IntimatePhase, unix_now()).is_none(),
+        "Turn N STOP must clear IntimatePhase"
+    );
+    assert_eq!(RelationshipState::load(&mind.db).sex_count, 0);
+    {
+        let st = cm.state.lock();
+        assert_eq!(st.presence.hand, "none");
+        assert_eq!(st.presence.hand_action, "none");
+        assert_eq!(st.presence.contact, "none");
+        assert_eq!(st.presence.pose, "beside");
+    }
+    let gen_after_stop = {
+        let mut st = cm.state.lock();
+        let plan = st
+            .presence
+            .apply_plan(&BodyPlanInput::default(), true)
+            .unwrap();
+        cb.enqueue_body_sfx(plan, None, TurnRoute::default())
+    };
+    assert!(
+        gen_after_stop >= gen_before_stop + 2,
+        "Turn N STOP must cancel pending body SFX (before={gen_before_stop}, after={gen_after_stop})"
+    );
+
+    // Turn 2 (while STOP-locked): genuine mutual resume runs pre-reply listen with AuxListenFeedback
+    // and unlocks STOP lock cleanly BEFORE Turn 2 stream_turn without double listen!
+    cm.handle_user_input("okay I want to continue with you", opts.clone())
+        .unwrap();
+    assert!(!cm.affective().is_stop_locked());
+    assert_eq!(
+        *spy_brain.call_log.lock(),
+        vec![
+            "listen".to_string(),
+            "stream".to_string(),
+            "listen".to_string(),
+            "stream".to_string(),
+        ],
+        "STOP-locked resume must also run pre-reply listen once and reuse it in post_turn"
+    );
+    let expected_feedback = LocaleContext::new(Lang::En)
+        .for_lang(Lang::En)
+        .text(wife_i18n::PromptKey::AuxListenFeedback)
+        .into_string();
+    assert!(
+        spy_brain.listen_system_prompts.lock()[1].contains(&expected_feedback),
+        "STOP-locked pre-reply listen MUST include AuxListenFeedback so genuine mutual resume works"
+    );
+
+    // Turn 3 (normal non-intimate chat): clear IntimatePhase, disable doll_carrier, zero aroused ->
+    // listen MUST NOT run pre-reply (stream first, then post-turn listen!).
+    let mut hw_daily = cm.policy_authority().snapshot().hardware.clone();
+    hw_daily.doll_carrier = false;
+    cm.policy_authority().update_hardware(hw_daily);
+    cm.world().clear_sense_slot(SenseSlotId::IntimatePhase);
+    cm.affective().sync_baseline_emotions(&[], unix_now());
+    cm.handle_user_input("what is for lunch today?", opts)
+        .unwrap();
+    assert_eq!(
+        *spy_brain.call_log.lock(),
+        vec![
+            "listen".to_string(),
+            "stream".to_string(),
+            "listen".to_string(),
+            "stream".to_string(),
+            "stream".to_string(),
+            "listen".to_string(),
+        ],
+        "normal non-intimate turn must skip pre-reply listen (0 cost before stream_turn)"
+    );
 
     bus.stop();
     let _ = std::fs::remove_dir_all(&tmp);

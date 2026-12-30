@@ -35,7 +35,7 @@ use crate::senses::world_state::{Activation, HerBodyStateInput, LiveWorld};
 
 use super::post_turn::{
     schedule_epoch_compaction_with, submit_post_turn_job, EpochCompactionJob, PostTurnExecutor,
-    PostTurnJob, PostTurnPayload,
+    PostTurnJob, PostTurnPayload, PrecomputedListenResult,
 };
 use super::speculative::InterruptedThoughtContext;
 use super::turn_prepare::PreparedTurn;
@@ -143,6 +143,7 @@ pub(super) struct PendingDeliveryCommit {
     pub(super) approx_total_tokens: usize,
     pub(super) is_proactive: bool,
     pub(super) is_addon_interaction: bool,
+    pub(super) precomputed_listen: Mutex<Option<PrecomputedListenResult>>,
     pub(super) first_event_id: Option<i64>,
     pub(super) now: f64,
     pub(super) progress: Mutex<DeliveryCommitState>,
@@ -433,6 +434,7 @@ impl PendingDeliveryCommit {
                     user_text: self.user_text.clone(),
                     her_reply: confirmed.to_string(),
                     is_addon_interaction: self.is_addon_interaction,
+                    precomputed_listen: self.precomputed_listen.lock().take(),
                     now: self.now,
                 },
             });
@@ -842,6 +844,7 @@ impl ContinuousMind {
             approx_total_tokens,
             is_proactive,
             is_addon_interaction,
+            precomputed_listen,
         } = prep;
 
         // Keep st.active_cancel & st.active_turn_id alive across stream_turn AND follow_beat
@@ -1269,6 +1272,7 @@ impl ContinuousMind {
                 approx_total_tokens,
                 is_proactive,
                 is_addon_interaction,
+                precomputed_listen: Mutex::new(precomputed_listen),
                 first_event_id: first_eid,
                 now,
                 progress: Mutex::new(DeliveryCommitState {
@@ -1360,6 +1364,7 @@ impl ContinuousMind {
                         user_text: turn.text.clone(),
                         her_reply: delivered_display.clone(),
                         is_addon_interaction,
+                        precomputed_listen,
                         now,
                     });
                 }
