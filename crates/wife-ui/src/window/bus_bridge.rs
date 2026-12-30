@@ -381,24 +381,32 @@ fn handle_output_event(
             voiced,
             subtitle_pending,
         } => {
-            {
+            let follow_text = {
                 let mut tr = tracker.lock();
                 tr.reset_for(*turn_id);
-            }
+                tr.follow_reply_buf.clone()
+            };
             let mut st = state.lock();
             if !st.spotlight.accept_turn(*turn_id) {
                 return;
             }
             st.mark_db_dirty();
-            if *subtitle_pending || st.spotlight.showing_follow_beat {
+            if *subtitle_pending {
                 return;
             }
             if !st.policy.reply_subtitles || st.hide_desktop_captions {
                 return;
             }
+            let final_text = if st.spotlight.showing_follow_beat && !follow_text.is_empty() {
+                follow_text
+            } else if st.spotlight.showing_follow_beat && !st.spotlight.her_reply.is_empty() {
+                st.spotlight.her_reply.clone()
+            } else {
+                full_text.clone()
+            };
             st.spotlight.update_reply_with_voice_mode(
                 *turn_id,
-                full_text,
+                &final_text,
                 crate::spotlight::ReplyDelivery {
                     is_final: true,
                     expect_audio: *voiced,
@@ -451,15 +459,45 @@ fn handle_output_event(
             st.spotlight.her_inner_thought = full_thought;
             st.mark_db_dirty();
         }
-        OutputEvent::VoicePartial { text, .. } => {
-            let mut st = state.lock();
-            if st.policy.voice_subtitles && !st.hide_desktop_transcripts {
-                st.spotlight.set_voice_partial(text);
+        OutputEvent::VoicePartial {
+            utterance_id,
+            text,
+            is_final,
+            character_id,
+        } => {
+            let mut accepted_final = false;
+            {
+                let mut st = state.lock();
+                if !character_id.is_empty() && character_id != &st.character.id {
+                    return;
+                }
+                if st.policy.voice_subtitles && !st.hide_desktop_transcripts {
+                    st.spotlight.set_voice_partial(text);
+                }
+                if *is_final {
+                    let uid = (*utterance_id > 0).then_some(*utterance_id as i64);
+                    if st.policy.voiceprint_check && st.cold_start.count_once(uid) {
+                        st.record_user_voice_for_auto_voiceprint(text);
+                    }
+                    st.mark_db_dirty();
+                    accepted_final = true;
+                }
+            }
+            if accepted_final {
+                drain_and_dispatch_host_actions(state);
             }
         }
-        OutputEvent::VoicePendingConfirm { text, .. } => {
+        OutputEvent::VoicePendingConfirm {
+            text,
+            unsure,
+            character_id,
+            ..
+        } => {
             let mut st = state.lock();
-            st.spotlight.set_voice_pending(text, false);
+            if !character_id.is_empty() && character_id != &st.character.id {
+                return;
+            }
+            st.spotlight.set_voice_pending(text, *unsure);
         }
         OutputEvent::ShowSpotlight => {
             state.lock().spotlight.show(true);
@@ -509,13 +547,14 @@ fn handle_notify_event(state: &Arc<Mutex<WifeUiState>>, notice: &str, val: &Valu
     }
 
     match kind {
-        "voice_partial" => {
+        "voice_partial" | "voice_final" => {
             if let Some(t) = val.get("text").and_then(|v| v.as_str()) {
-                let is_final = val
-                    .get("final")
-                    .or_else(|| val.get("is_final"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let is_final = kind == "voice_final"
+                    || val
+                        .get("final")
+                        .or_else(|| val.get("is_final"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                 {
                     let mut st = state.lock();
                     if val["character_id"]

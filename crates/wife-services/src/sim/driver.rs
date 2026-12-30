@@ -21,8 +21,11 @@ use wife_core::output_bus::{
     CapabilityHealth as BusHealth, OutputBus, OutputEvent, OutputId, OutputSink, TurnOutputControl,
 };
 use wife_i18n::{HerLocale, Lang};
-use wife_infer::w4m::RouterStatsDumpBuilder;
-use wife_mind::brain::{BrainClient, BrainImageRef, Mind, SamplingParams, TurnRequest};
+use wife_infer::w4m::{DialogueVisual, RouterStatsDumpBuilder, TaskId};
+use wife_mind::acting::{self, ActRenderRequest};
+use wife_mind::brain::{
+    production_max_tokens, BrainClient, BrainImageRef, Mind, SamplingParams, TurnRequest,
+};
 use wife_mind::capability::{BodyCapabilityGate, BodyGateFlags, CapabilityId, CapabilitySet};
 use wife_mind::cognition::input_assembler::{InputAssembleRequest, InputAssembler};
 use wife_mind::cognition::sense_assembler::{SenseAssembleRequest, SenseAssembler};
@@ -30,10 +33,13 @@ use wife_mind::cognition::snapshot::{BeatMode, CharacterCardV6View, CurrentTurnI
 use wife_mind::context_epoch::{ContextEpochState, ContextTier, HistoryTurn, HistoryTurnInput};
 use wife_mind::db::Database;
 use wife_mind::emotions::{Emotions, Leanings};
+use wife_mind::listening;
 use wife_mind::memory::{Memory, MemoryQueryChannels, RecallRequest};
 use wife_mind::protocol::{
-    BodyLimits, Control, DecoderEvent, SpeechContract, SpeechContractOptions, RUNAWAY_MAX_TOKENS,
+    self, BodyLimits, Control, DecoderEvent, SpeechContract, SpeechContractOptions,
 };
+use wife_mind::reflection;
+use wife_mind::sandbox;
 use wife_mind::sanitize::approx_token_count;
 use wife_mind::slots::{
     AmbientSoundKind, AudioKind, ExpressionKind, ExternalSourceKind, FrameChangeKind, HrLevel,
@@ -211,6 +217,11 @@ impl SenseSimDriver {
         brain_kernel: Option<Arc<dyn NativeKernel>>,
         brain_client: Option<Arc<dyn BrainClient>>,
     ) -> Result<Self> {
+        if let Some(ref dir) = options.locales_dir {
+            wife_i18n::global()
+                .reload_from_dir(dir)
+                .map_err(|e| anyhow!("failed to load locales_dir {}: {e}", dir.display()))?;
+        }
         wife_i18n::global().set_his_lang(options.his_lang);
 
         let (workspace_dir, cleanup_workspace_on_drop) = match options.home_dir.clone() {
@@ -494,7 +505,7 @@ impl SenseSimDriver {
             self.epoch.episodic_bridge = bridge;
         }
         if let Some(stage) = p.relationship_stage {
-            self.relationship_stage = stage.clamp(1, 5);
+            self.relationship_stage = stage.clamp(0, 4);
         }
         self.user_understanding = p.user_understanding;
         self.requirements_her_text = p.requirements;
@@ -679,9 +690,8 @@ impl SenseSimDriver {
                     }
                 }
                 if let Some(path) = payload.get("rgb_path").and_then(Value::as_str) {
-                    if let Ok(frame) = load_rgb_frame_from_path(Path::new(path)) {
-                        self.world.set_latest_camera_frame(Arc::new(frame), ts);
-                    }
+                    let frame = load_rgb_frame_from_path(Path::new(path))?;
+                    self.world.set_latest_camera_frame(Arc::new(frame), ts);
                 }
             }
             "screen" => {
@@ -751,9 +761,8 @@ impl SenseSimDriver {
                     }
                 }
                 if let Some(path) = payload.get("rgb_path").and_then(Value::as_str) {
-                    if let Ok(frame) = load_rgb_frame_from_path(Path::new(path)) {
-                        self.world.set_latest_screen_frame(Arc::new(frame), ts);
-                    }
+                    let frame = load_rgb_frame_from_path(Path::new(path))?;
+                    self.world.set_latest_screen_frame(Arc::new(frame), ts);
                 }
             }
             "desktop_os" => {
@@ -778,6 +787,12 @@ impl SenseSimDriver {
                     ) > 0
                 {
                     updated_slots.push("fg_window".into());
+                }
+                if let Some(active) = payload.get("active").and_then(Value::as_bool) {
+                    self.world.record_user_activity(active, ts);
+                }
+                if let Some(watching) = payload.get("watching_video").and_then(Value::as_bool) {
+                    self.world.set_watching_video(watching);
                 }
                 if let Some(span) = payload.get("back_after_secs").and_then(Value::as_u64) {
                     if self.world.set_sense_value(
@@ -1062,21 +1077,21 @@ impl SenseSimDriver {
             None => BeatMode::Single,
         };
 
-        // Turn-scoped visual inputs toggle slot power to TurnScopedOn and auto-restore after turn!
+        // Fail-closed: load & validate all visual files BEFORE turning any slot TurnScopedOn!
         let mut extra_images: Vec<Arc<RgbFrame>> = Vec::new();
+        let mut scoped_slots: Vec<SenseSlotId> = Vec::new();
         if let Some(ref photo_path) = p.photo_rgb_path {
-            self.world
-                .set_turn_scoped_on(SenseSlotId::CameraScene, turn_id as u64);
-            if let Ok(frame) = load_rgb_frame_from_path(Path::new(photo_path)) {
-                extra_images.push(Arc::new(frame));
-            }
+            let frame = load_rgb_frame_from_path(Path::new(photo_path))?;
+            extra_images.push(Arc::new(frame));
+            scoped_slots.push(SenseSlotId::CameraScene);
         }
         if let Some(ref screen_path) = p.screen_rgb_path {
-            self.world
-                .set_turn_scoped_on(SenseSlotId::ScreenVision, turn_id as u64);
-            if let Ok(frame) = load_rgb_frame_from_path(Path::new(screen_path)) {
-                extra_images.push(Arc::new(frame));
-            }
+            let frame = load_rgb_frame_from_path(Path::new(screen_path))?;
+            extra_images.push(Arc::new(frame));
+            scoped_slots.push(SenseSlotId::ScreenVision);
+        }
+        for slot_id in scoped_slots {
+            self.world.set_turn_scoped_on(slot_id, turn_id as u64);
         }
         if let Some(ref prosody) = p.prosody {
             if !prosody.trim().is_empty() {
@@ -1200,22 +1215,49 @@ impl SenseSimDriver {
             intimacy_mutual,
             now: exec.now,
         };
-        let assembled = InputAssembler::assemble(&InputAssembleRequest {
-            her: &her,
-            his_lang: self.options.his_lang,
-            caps: &self.caps,
-            slots: &store,
-            epoch: &self.epoch,
-            card: &card,
-            user_understanding: &self.user_understanding,
-            requirements_her_text: &self.requirements_her_text,
-            relationship_stage: self.relationship_stage,
-            lived_attitudes: &self.lived_attitudes,
-            self_narrative: &self.self_narrative,
-            turn: &turn_input,
-            last_sense_revisions: &self.last_sense_revisions,
-            foreground_allowlist: None,
-        });
+        let assemble_once = |epoch: &ContextEpochState, last_revs: &HashMap<SenseSlotId, u64>| {
+            InputAssembler::assemble(&InputAssembleRequest {
+                her: &her,
+                his_lang: self.options.his_lang,
+                caps: &self.caps,
+                slots: &store,
+                epoch,
+                card: &card,
+                user_understanding: &self.user_understanding,
+                requirements_her_text: &self.requirements_her_text,
+                relationship_stage: self.relationship_stage,
+                lived_attitudes: &self.lived_attitudes,
+                self_narrative: &self.self_narrative,
+                turn: &turn_input,
+                last_sense_revisions: last_revs,
+                foreground_allowlist: None,
+            })
+        };
+        let initial_assembled = assemble_once(&self.epoch, &self.last_sense_revisions);
+        let day_key = date_str_at(&self.clock);
+        let assembled = if self
+            .epoch
+            .check_external_bump(
+                initial_assembled.capabilities_hash,
+                initial_assembled.l3_hash,
+                &day_key,
+            )
+            .is_some()
+        {
+            self.last_sense_revisions.clear();
+            assemble_once(&self.epoch, &self.last_sense_revisions)
+        } else {
+            initial_assembled
+        };
+
+        let task_id = TaskId::dialogue(
+            "ja",
+            DialogueVisual {
+                requested: false,
+                seen: !exec.extra_images.is_empty(),
+            },
+        )
+        .0;
 
         let l2_off_lines: Vec<String> = SenseAssembler::assemble_l2_off_block(&store, &her)
             .into_iter()
@@ -1241,6 +1283,7 @@ impl SenseSimDriver {
             control: TurnOutputControl {
                 voiced: exec.is_voice,
                 proactive: matches!(exec.beat_mode, BeatMode::Proactive | BeatMode::Silent),
+                input_is_text: !exec.is_voice,
                 ..Default::default()
             },
         });
@@ -1251,6 +1294,7 @@ impl SenseSimDriver {
         if self.options.render_only {
             for (slot_id, rev) in &assembled.emitted_revisions {
                 self.last_sense_revisions.insert(*slot_id, *rev);
+                self.epoch.record_emitted_sense_rev(*slot_id, *rev);
             }
             return Ok(SimResponse {
                 step_id: exec.step_id,
@@ -1260,7 +1304,7 @@ impl SenseSimDriver {
                 assembled: Some(assembled_snap),
                 brain: Some(SimBrainOutcome {
                     skipped_render_only: true,
-                    task_id: "speech_ja".to_string(),
+                    task_id,
                     beat_mode: beat_label,
                     raw_output: String::new(),
                     decoded: None,
@@ -1274,6 +1318,7 @@ impl SenseSimDriver {
                 }),
                 state: Some(self.build_state_snapshot(Some(json!({
                     "turn_id": exec.turn_id,
+                    "epoch_id": self.epoch.epoch_id,
                 })))),
             });
         }
@@ -1293,6 +1338,8 @@ impl SenseSimDriver {
             .iter()
             .map(|f| BrainImageRef::from_rgb(f.width, f.height, Arc::clone(&f.rgb)))
             .collect();
+        let mut sampling = SamplingParams::for_task(&task_id);
+        sampling.seed = Some(self.options.seed);
         let req = TurnRequest {
             cloud_scope: None,
             messages: assembled.messages.clone(),
@@ -1301,13 +1348,13 @@ impl SenseSimDriver {
             } else {
                 None
             },
-            max_tokens: RUNAWAY_MAX_TOKENS,
+            max_tokens: production_max_tokens(&task_id),
             think: self.options.think,
             think_budget: None,
-            sampling: SamplingParams::default(),
+            sampling,
             adapter: "speech".to_string(),
             control_vectors: Vec::new(),
-            task_id: "speech_ja".to_string(),
+            task_id: task_id.clone(),
             images: brain_images,
             epoch_checkpoint_id: Some(self.epoch.epoch_id),
             assistant_prefill: None,
@@ -1433,6 +1480,7 @@ impl SenseSimDriver {
 
         for (slot_id, rev) in &assembled.emitted_revisions {
             self.last_sense_revisions.insert(*slot_id, *rev);
+            self.epoch.record_emitted_sense_rev(*slot_id, *rev);
         }
         if !exec.user_text.is_empty() {
             let _ = self.mind.db.add_event(
@@ -1469,7 +1517,7 @@ impl SenseSimDriver {
         self.last_turn_full_spoken = Some((exec.turn_id, full_spoken));
         self.last_turn_beat_mode = exec.beat_mode;
 
-        self.record_router_stats("speech_ja", exec.router_stats_group.as_ref());
+        self.record_router_stats(&task_id, exec.router_stats_group.as_ref());
 
         let out_tokens = approx_token_count(&raw_output);
         let decode_ms = (total_ms - ttft_ms.unwrap_or(0.0)).max(0.001);
@@ -1487,7 +1535,7 @@ impl SenseSimDriver {
             assembled: Some(assembled_snap),
             brain: Some(SimBrainOutcome {
                 skipped_render_only: false,
-                task_id: "speech_ja".to_string(),
+                task_id,
                 beat_mode: beat_label,
                 raw_output,
                 decoded: decoded_json,
@@ -1504,6 +1552,7 @@ impl SenseSimDriver {
             }),
             state: Some(self.build_state_snapshot(Some(json!({
                 "turn_id": exec.turn_id,
+                "epoch_id": self.epoch.epoch_id,
                 "epoch_turns": self.epoch.turns.len(),
             })))),
         })
@@ -1573,10 +1622,35 @@ impl SenseSimDriver {
         router_stats_group: Option<&RouterStatsGroupSpec>,
     ) -> Result<SimResponse> {
         let kind_lower = aux_kind.trim().to_ascii_lowercase();
+        let locale_ctx = wife_i18n::global();
+        let her = locale_ctx.for_lang(Lang::Ja);
+        let her_name = self.mind.character.name.as_str();
+        let his_addr = self.mind.character.address.as_str();
+        let make_aux_req = |task: &str, messages: Vec<(String, String)>, schema: Value| {
+            let mut sampling = SamplingParams::for_task(task);
+            sampling.seed = Some(self.options.seed);
+            TurnRequest {
+                cloud_scope: None,
+                messages,
+                schema: Some(schema),
+                max_tokens: production_max_tokens(task),
+                think: false,
+                think_budget: None,
+                sampling,
+                adapter: task.to_string(),
+                control_vectors: Vec::new(),
+                task_id: task.to_string(),
+                images: Vec::new(),
+                epoch_checkpoint_id: None,
+                assistant_prefill: None,
+            }
+        };
+
         let mut req = match kind_lower.as_str() {
             "subtitle" => {
                 let voice_text = payload
                     .get("voice_text")
+                    .or_else(|| payload.get("text"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let recent_ctx: Vec<String> = payload
@@ -1589,10 +1663,8 @@ impl SenseSimDriver {
                             .collect()
                     })
                     .unwrap_or_default();
-                let her_name = &self.mind.character.name;
-                let his_addr = &self.mind.character.address;
-                ContinuousMind::build_subtitle_request_with_locale(&SubtitleRequestInput {
-                    locale_ctx: wife_i18n::global(),
+                let mut r = ContinuousMind::build_subtitle_request_with_locale(&SubtitleRequestInput {
+                    locale_ctx,
                     her_lang: Lang::Ja,
                     his_lang: self.options.his_lang,
                     role_name: her_name,
@@ -1600,7 +1672,183 @@ impl SenseSimDriver {
                     recent_ctx: &recent_ctx,
                     voice_text,
                     cloud_scope: None,
-                })
+                });
+                r.sampling = SamplingParams::for_task("subtitle");
+                r.sampling.seed = Some(self.options.seed);
+                r.max_tokens = production_max_tokens("subtitle");
+                r
+            }
+            "listen" => {
+                let intimate_active = payload
+                    .get("intimate_active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let prompt = if let Some(p) = payload.get("prompt").and_then(Value::as_str) {
+                    p.to_string()
+                } else if let Some(scene) = payload.get("scene") {
+                    let reply = payload.get("reply").and_then(Value::as_str).unwrap_or("");
+                    listening::render(scene, reply)
+                } else {
+                    let utt = payload
+                        .get("his_utterance")
+                        .or_else(|| payload.get("user"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    listening::render(&json!({ "his_utterance": utt }), "")
+                };
+                make_aux_req(
+                    "listen",
+                    listening::feedback_messages_with_locale(
+                        locale_ctx,
+                        self.options.his_lang,
+                        prompt,
+                        intimate_active,
+                    ),
+                    listening::schema(),
+                )
+            }
+            "act" => {
+                let declared: Vec<Value> = payload
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .map(|tools| {
+                        tools
+                            .iter()
+                            .map(|t| {
+                                t.get("name")
+                                    .and_then(Value::as_str)
+                                    .and_then(|n| sandbox::host_tool_for_locale(&her, n))
+                                    .unwrap_or_else(|| t.clone())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec![sandbox::calculate_tool_for_locale(&her)]);
+                let tools = acting::tools_from_locale(&her, &declared)?;
+                let catalog = acting::format_tool_catalog(&her, &tools);
+                let sys = acting::who_she_is_for_profile(
+                    &acting::system_prompt(&her, &catalog),
+                    &self.mind.character.profile,
+                    &her,
+                );
+                let user_prompt = if let Some(prompt) = payload.get("prompt").and_then(Value::as_str)
+                {
+                    prompt.to_string()
+                } else {
+                    let strings = |key: &str| -> Vec<String> {
+                        payload
+                            .get(key)
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let trigger = payload
+                        .get("request")
+                        .or_else(|| payload.get("trigger"))
+                        .or_else(|| payload.get("user"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let rounds: Vec<Value> = payload
+                        .get("rounds")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let wishes = strings("wishes");
+                    let recent_lines = strings("recent_lines");
+                    acting::render(&ActRenderRequest {
+                        name: her_name,
+                        address: his_addr,
+                        identity: "companion",
+                        tools: &tools,
+                        state: payload.get("state").unwrap_or(&Value::Null),
+                        wishes: &wishes,
+                        recent_lines: &recent_lines,
+                        trigger,
+                        rounds: &rounds,
+                        notes_map: None,
+                        state_label: "state",
+                    })
+                };
+                make_aux_req("act", acting::messages(sys, user_prompt), acting::schema(&declared))
+            }
+            "calculator" => {
+                let trigger = payload
+                    .get("trigger")
+                    .or_else(|| payload.get("expression"))
+                    .or_else(|| payload.get("user"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let second = payload
+                    .get("second")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let calc_tools = vec![sandbox::calculate_tool_for_locale(&her)];
+                make_aux_req(
+                    "calculator",
+                    acting::calculator_messages_with_locale(
+                        locale_ctx,
+                        self.options.his_lang,
+                        trigger,
+                        second,
+                    ),
+                    acting::schema(&calc_tools),
+                )
+            }
+            "profile" | "profile_single_pass" => {
+                let sys = reflection::profile_single_pass_prompt(&her);
+                let user_prompt = payload
+                    .get("prompt")
+                    .or_else(|| payload.get("transcript"))
+                    .or_else(|| payload.get("user"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                make_aux_req(
+                    "profile",
+                    vec![("system".into(), sys), ("user".into(), user_prompt)],
+                    reflection::profile_ops_schema(),
+                )
+            }
+            "reflect" => {
+                let sys = reflection::system_prompt(&her);
+                let body = payload
+                    .get("prompt")
+                    .or_else(|| payload.get("transcript"))
+                    .or_else(|| payload.get("user"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let user_prompt = if body.starts_with("[now] ") || body.contains("\n[now] ") {
+                    body.to_string()
+                } else {
+                    let anchor = format_sim_time_anchor(self.clock.now(), self.clock.fixed_offset());
+                    format!("[now] {anchor}\n\n{body}")
+                };
+                make_aux_req(
+                    "reflect",
+                    vec![("system".into(), sys), ("user".into(), user_prompt)],
+                    reflection::answer_schema(),
+                )
+            }
+            "episodic_bridge" => {
+                let sys = her
+                    .text(wife_i18n::PromptKey::AuxEpisodicBridge)
+                    .into_string();
+                let user_prompt = payload
+                    .get("slice_text")
+                    .or_else(|| payload.get("prompt"))
+                    .or_else(|| payload.get("user"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                make_aux_req(
+                    "episodic_bridge",
+                    vec![("system".into(), sys), ("user".into(), user_prompt)],
+                    ContextEpochState::bridge_json_schema(),
+                )
             }
             "raw_probe" => {
                 let messages: Vec<(String, String)> = payload
@@ -1622,6 +1870,8 @@ impl SenseSimDriver {
                     .get("task_id")
                     .and_then(Value::as_str)
                     .unwrap_or("raw_probe");
+                let mut sampling = SamplingParams::for_task(task_id);
+                sampling.seed = Some(self.options.seed);
                 TurnRequest {
                     cloud_scope: None,
                     messages,
@@ -1630,10 +1880,10 @@ impl SenseSimDriver {
                         .get("max_tokens")
                         .and_then(Value::as_u64)
                         .map(|v| v as usize)
-                        .unwrap_or(256),
+                        .unwrap_or_else(|| production_max_tokens(task_id)),
                     think: false,
                     think_budget: None,
-                    sampling: SamplingParams::default(),
+                    sampling,
                     adapter: "base".to_string(),
                     control_vectors: Vec::new(),
                     task_id: task_id.to_string(),
@@ -1642,43 +1892,10 @@ impl SenseSimDriver {
                     assistant_prefill: None,
                 }
             }
-            other => {
-                let sys = payload
-                    .get("system")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Return a single compact JSON object matching the schema.");
-                let user = payload
-                    .get("user")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| payload.to_string());
-                TurnRequest {
-                    cloud_scope: None,
-                    messages: vec![("system".into(), sys.into()), ("user".into(), user)],
-                    schema: if self.options.use_schema_for_aux {
-                        payload.get("json_schema").cloned().or_else(|| {
-                            Some(json!({
-                                "type": "object",
-                                "additionalProperties": true
-                            }))
-                        })
-                    } else {
-                        None
-                    },
-                    max_tokens: 512,
-                    think: false,
-                    think_budget: None,
-                    sampling: SamplingParams::default(),
-                    adapter: other.to_string(),
-                    control_vectors: Vec::new(),
-                    task_id: other.to_string(),
-                    images: Vec::new(),
-                    epoch_checkpoint_id: None,
-                    assistant_prefill: None,
-                }
-            }
+            other => anyhow::bail!("unsupported aux_kind: {other}"),
         };
 
+        let expected_schema = req.schema.clone();
         if !self.options.use_schema_for_aux {
             req.schema = None;
         }
@@ -1719,7 +1936,11 @@ impl SenseSimDriver {
                     stop_lock_active: self.stop_lock_active,
                     timing_ms: SimTimingMs::default(),
                 }),
-                state: Some(self.build_state_snapshot(None)),
+                state: Some(self.build_state_snapshot(Some(json!({
+                    "has_schema": expected_schema.is_some(),
+                    "max_tokens": req.max_tokens,
+                    "seed": req.sampling.seed,
+                })))),
             });
         }
 
@@ -1745,8 +1966,26 @@ impl SenseSimDriver {
                 .map_err(|e| anyhow!("adapter_call failed: {e}"))?,
         };
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let parsed = serde_json::from_str::<Value>(&raw_output).ok();
-        let valid_json = kind_lower == "raw_probe" || parsed.is_some();
+        let parsed = protocol::task_object(&raw_output)
+            .or_else(|| serde_json::from_str::<Value>(&raw_output).ok());
+        let (valid_json, validation_err) = if kind_lower == "raw_probe" {
+            (true, None)
+        } else if let Some(ref val) = parsed {
+            if let Some(ref schema) = expected_schema {
+                if wife_infer::grammar::validate_against_schema(val, schema) {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some(format!("aux_kind={kind_lower} output failed JSON schema validation")),
+                    )
+                }
+            } else {
+                (true, None)
+            }
+        } else {
+            (false, Some("aux output is not valid JSON".into()))
+        };
         let subtitle = parsed
             .as_ref()
             .and_then(|v| v.get("subtitle"))
@@ -1776,11 +2015,7 @@ impl SenseSimDriver {
                 decoded: parsed,
                 validation: SimValidationOutcome {
                     valid: valid_json,
-                    error: if valid_json {
-                        None
-                    } else {
-                        Some("aux output is not valid JSON".into())
-                    },
+                    error: validation_err,
                 },
                 subtitle,
                 stop_lock_active: self.stop_lock_active,
@@ -2726,11 +2961,10 @@ mod tests {
         let her = wife_i18n::global().her();
         assert_eq!(render_driver_l2_off(&driver, &her).len(), 3);
 
-        // Turn with photo_rgb_path opens CameraScene via TurnScopedOn during the turn
-        // and MUST automatically restore CameraScene to Off immediately after turn settlement!
-        let turn = driver.step(SimCommand::UserTurn {
-            step_id: "t_photo".into(),
-            text: "look at this photo".into(),
+        // 1. Nonexistent photo_rgb_path MUST fail closed and MUST NOT flip CameraScene ON!
+        let missing = driver.step(SimCommand::UserTurn {
+            step_id: "t_photo_missing".into(),
+            text: "look at missing photo".into(),
             input_kind: "photo".into(),
             prosody: None,
             photo_rgb_path: Some("nonexistent_test_photo.png".into()),
@@ -2738,7 +2972,31 @@ mod tests {
             beat_mode: Some("single".into()),
             router_stats_group: None,
         });
-        assert!(turn.ok);
+        assert!(!missing.ok, "missing photo_rgb_path must fail closed");
+        assert_eq!(render_driver_l2_off(&driver, &her).len(), 3);
+
+        // 2. Real PNG photo opens CameraScene via TurnScopedOn, routes vision_ja, and auto-restores Off!
+        let tmp_photo = std::env::temp_dir().join(format!(
+            "wife_sim_test_photo_{}_{}.png",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        image::RgbImage::from_pixel(4, 4, image::Rgb([120, 140, 160]))
+            .save(&tmp_photo)
+            .expect("write temp png");
+        let turn = driver.step(SimCommand::UserTurn {
+            step_id: "t_photo".into(),
+            text: "look at this photo".into(),
+            input_kind: "photo".into(),
+            prosody: None,
+            photo_rgb_path: Some(tmp_photo.to_string_lossy().into_owned()),
+            screen_rgb_path: None,
+            beat_mode: Some("single".into()),
+            router_stats_group: None,
+        });
+        let _ = std::fs::remove_file(&tmp_photo);
+        assert!(turn.ok, "valid photo turn failed: {:?}", turn.error);
+        assert_eq!(turn.brain.as_ref().unwrap().task_id, "vision_ja");
         // During the photo turn, CameraScene was TurnScopedOn so L2 OFF had only 2 lines (Hr + PcControlGate).
         assert_eq!(turn.assembled.as_ref().unwrap().l2_off_lines.len(), 2);
         // After turn settlement, CameraScene auto-restored to Off -> back to 3 L2 OFF lines!
@@ -2764,5 +3022,124 @@ mod tests {
         assert!(silent.ok);
         assert_eq!(silent.brain.as_ref().unwrap().beat_mode, "silent");
         assert_eq!(silent.state.as_ref().unwrap().vram_mode, "game");
+    }
+
+    #[test]
+    fn sim_parity_all_seven_aux_tasks_stage_zero_epoch_bump_and_desktop_activity() {
+        let mut driver = SenseSimDriver::new(SimDriverOptions {
+            render_only: true,
+            seed: 4242,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Stage 0 must be preserved (never clamped to 1).
+        let init = driver.step(SimCommand::SessionInit {
+            step_id: "init0".into(),
+            now_iso: Some("2026-12-30T18:00:00+08:00".into()),
+            tz_offset_secs: Some(28800),
+            character: None,
+            relationship_stage: Some(0),
+            carrier: None,
+            doll_height_restricted: None,
+            capabilities: BTreeMap::from([("camera".into(), false), ("screen_vision".into(), true)]),
+            user_understanding: vec![],
+            requirements: vec![],
+            lived_attitudes: vec![],
+            episodic_bridge: None,
+            memories: vec![],
+        });
+        assert!(init.ok);
+        assert_eq!(
+            init.state.as_ref().unwrap().extra.as_ref().unwrap()["relationship_stage"],
+            json!(0)
+        );
+
+        // desktop_os sense.event wires active + watching_video directly into LiveWorld.
+        let desk = driver.step(SimCommand::SenseEvent {
+            step_id: "desk1".into(),
+            sense: "desktop_os".into(),
+            at: None,
+            payload: json!({
+                "app": "mpv.exe",
+                "title": "episode 01",
+                "active": true,
+                "watching_video": true
+            }),
+        });
+        assert!(desk.ok);
+        assert!(driver.world().is_watching_video());
+
+        // Turn 1 initializes epoch hashes; capability.set + Turn 2 triggers external epoch bump.
+        let t1 = driver.step(SimCommand::UserTurn {
+            step_id: "t1".into(),
+            text: "hello".into(),
+            input_kind: "text".into(),
+            prosody: None,
+            photo_rgb_path: None,
+            screen_rgb_path: None,
+            beat_mode: Some("single".into()),
+            router_stats_group: None,
+        });
+        assert!(t1.ok);
+        let ep1 = t1.state.as_ref().unwrap().extra.as_ref().unwrap()["epoch_id"]
+            .as_u64()
+            .unwrap();
+        let cap = driver.step(SimCommand::CapabilitySet {
+            step_id: "cap1".into(),
+            capabilities: BTreeMap::from([("camera".into(), true)]),
+            slot_powers: BTreeMap::new(),
+            carrier: None,
+            doll_height_restricted: None,
+        });
+        assert!(cap.ok);
+        let t2 = driver.step(SimCommand::UserTurn {
+            step_id: "t2".into(),
+            text: "camera is on now".into(),
+            input_kind: "text".into(),
+            prosody: None,
+            photo_rgb_path: None,
+            screen_rgb_path: None,
+            beat_mode: Some("single".into()),
+            router_stats_group: None,
+        });
+        assert!(t2.ok);
+        let ep2 = t2.state.as_ref().unwrap().extra.as_ref().unwrap()["epoch_id"]
+            .as_u64()
+            .unwrap();
+        assert!(ep2 > ep1, "mid-session capability.set must bump ContextEpochState");
+
+        // All 7 production Aux tasks produce real prompts + mandatory 1:1 schemas + seed.
+        for (kind, payload) in [
+            ("subtitle", json!({"voice_text": "ohayou"})),
+            ("listen", json!({"his_utterance": "i am tired"})),
+            ("act", json!({"request": "calculate 19 * 23"})),
+            ("calculator", json!({"trigger": "19 * 23"})),
+            ("profile", json!({"prompt": "he likes black coffee"})),
+            ("reflect", json!({"transcript": "user: rough day"})),
+            ("episodic_bridge", json!({"slice_text": "we talked about music"})),
+        ] {
+            let resp = driver.step(SimCommand::AuxCall {
+                step_id: format!("aux_{kind}"),
+                aux_kind: kind.into(),
+                payload,
+                router_stats_group: None,
+            });
+            assert!(resp.ok, "aux_kind={kind} failed: {:?}", resp.error);
+            let asm = resp.assembled.as_ref().unwrap();
+            assert!(asm.messages.len() >= 2, "aux_kind={kind} must have system+user prompt");
+            let extra = resp.state.as_ref().unwrap().extra.as_ref().unwrap();
+            assert_eq!(extra["has_schema"], json!(true), "aux_kind={kind} must attach mandatory schema");
+            assert_eq!(extra["seed"], json!(4242), "aux_kind={kind} must apply driver seed");
+        }
+
+        // Unknown aux_kind must fail closed (zero generic stub fallback).
+        let unknown = driver.step(SimCommand::AuxCall {
+            step_id: "aux_bad".into(),
+            aux_kind: "nonexistent_aux_task".into(),
+            payload: json!({}),
+            router_stats_group: None,
+        });
+        assert!(!unknown.ok, "unknown aux_kind must fail closed");
     }
 }

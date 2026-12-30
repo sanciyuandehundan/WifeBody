@@ -239,6 +239,7 @@ mod tests {
                 route: OutputRoute::new("desktop", ""),
                 voiced: false,
                 proactive: false,
+                input_is_text: true,
             },
         });
         bus.emit(&OutputEvent::ThoughtDelta {

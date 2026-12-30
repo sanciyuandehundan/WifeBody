@@ -97,6 +97,8 @@ pub struct TurnOutputControl {
     pub route: OutputRoute,
     pub voiced: bool,
     pub proactive: bool,
+    #[serde(default)]
+    pub input_is_text: bool,
 }
 
 /// Typed resolved `body` directive emitted once a turn's body plan is finalized.
@@ -230,10 +232,18 @@ pub enum OutputEvent {
     VoicePartial {
         utterance_id: u64,
         text: String,
+        #[serde(default)]
+        is_final: bool,
+        #[serde(default)]
+        character_id: String,
     },
     VoicePendingConfirm {
         utterance_id: u64,
         text: String,
+        #[serde(default)]
+        unsure: bool,
+        #[serde(default)]
+        character_id: String,
     },
     VoiceState {
         listening: bool,
@@ -896,6 +906,7 @@ mod tests {
                 route: OutputRoute::new("desktop", "main"),
                 voiced: true,
                 proactive: false,
+                input_is_text: false,
             },
         };
         let body = OutputEvent::BodyPlan {

@@ -470,7 +470,7 @@ mod tests {
                 tokio::runtime::Handle::try_current().is_err(),
                 "test thread must not have an ambient Tokio runtime"
             );
-            let bus = wife_core::bus::Bus::new();
+            let bus = wife_core::output_bus::OutputBus::new();
             let mut st = WifeUiState::open_headless(
                 root.clone(),
                 root.join("Wife.exe"),

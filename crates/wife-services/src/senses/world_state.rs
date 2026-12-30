@@ -5,8 +5,6 @@
 //!   slots and `PcControlGate`), where each slot owns its own ON/OFF anti-hallucination semantics.
 //! - Tracks explicit `CapabilityHealth::{Active, DisabledByUser, Unavailable(reason)}` for every
 //!   engine/sense/output and broadcasts zero-copy `SensoryPulse` events to Layer 3.
-//! - Keeps a minimal temporary `SlotId` bridge exclusively for `senses/mobile/mod.rs` (owned by
-//!   peer worktree `w3a` during Stage 3; deleted in Stage 4).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,7 +20,7 @@ use wife_mind::emotion_constants::FeelingId;
 use wife_mind::slots::{
     AudioKind, Degree, ExperienceLevel, ExternalSourceKind, InputKind, IntimacyPhaseKind,
     OffReason, PostureKind, SensePayload, SenseSlotId, SenseSlotStore, SleepPhaseKind,
-    SleepVoiceMode, SlotId, SlotPowerState, SlotValue, SomaticKind, SpatiotemporalCue,
+    SleepVoiceMode, SlotPowerState, SlotValue, SomaticKind, SpatiotemporalCue,
 };
 
 use crate::models::traits::{CapabilityHealth, RgbFrame, ServicesSpec, VocalEventKind};
@@ -48,59 +46,6 @@ pub const fn trend_slot_for_domain(domain: SenseDomain) -> SenseSlotId {
         SenseDomain::Camera => SenseSlotId::CameraTrend,
         SenseDomain::Mobile => SenseSlotId::MobileTrend,
         SenseDomain::GameWorld => SenseSlotId::GameWorldTrend,
-    }
-}
-
-/// Maps a canonical `SenseSlotId` back to its corresponding `SlotId` for the 38 value slots.
-pub const fn legacy_slot_id(id: SenseSlotId) -> Option<SlotId> {
-    match id {
-        SenseSlotId::FgWindow => Some(SlotId::FgWindow),
-        SenseSlotId::ScreenVision => Some(SlotId::ScreenVision),
-        SenseSlotId::ScreenOcr => Some(SlotId::ScreenOcr),
-        SenseSlotId::ScreenDelta => Some(SlotId::ScreenDelta),
-        SenseSlotId::MediaPlaying => Some(SlotId::MediaPlaying),
-        SenseSlotId::PcAudio => Some(SlotId::PcAudio),
-        SenseSlotId::PcRhythm => Some(SlotId::PcRhythm),
-        SenseSlotId::AmbientSound => Some(SlotId::AmbientSound),
-        SenseSlotId::VocalEvent => Some(SlotId::VocalEvent),
-        SenseSlotId::VoiceProsody => Some(SlotId::VoiceProsody),
-        SenseSlotId::InputMode => Some(SlotId::InputMode),
-        SenseSlotId::AsrUnsure => Some(SlotId::AsrUnsure),
-        SenseSlotId::CameraScene => Some(SlotId::CameraScene),
-        SenseSlotId::MicroExpr => Some(SlotId::MicroExpr),
-        SenseSlotId::Hr => Some(SlotId::Hr),
-        SenseSlotId::SleepRest => Some(SlotId::SleepRest),
-        SenseSlotId::Steps => Some(SlotId::Steps),
-        SenseSlotId::Workout => Some(SlotId::Workout),
-        SenseSlotId::AudioExposureLoud => Some(SlotId::AudioExposureLoud),
-        SenseSlotId::Motion => Some(SlotId::Motion),
-        SenseSlotId::HeadPosture => Some(SlotId::HeadPosture),
-        SenseSlotId::HeadGesture => Some(SlotId::HeadGesture),
-        SenseSlotId::HeadTurn => Some(SlotId::HeadTurn),
-        SenseSlotId::HeadMicro => Some(SlotId::HeadMicro),
-        SenseSlotId::MovingAway => Some(SlotId::MovingAway),
-        SenseSlotId::StairsClimbed => Some(SlotId::StairsClimbed),
-        SenseSlotId::PhonePowerFocus => Some(SlotId::PhonePowerFocus),
-        SenseSlotId::Earbud => Some(SlotId::Earbud),
-        SenseSlotId::PhoneNight => Some(SlotId::PhoneNight),
-        SenseSlotId::HerMood => Some(SlotId::HerMood),
-        SenseSlotId::HerBody => Some(SlotId::HerBody),
-        SenseSlotId::HerSomatic => Some(SlotId::HerSomatic),
-        SenseSlotId::IntimatePhase => Some(SlotId::IntimatePhase),
-        SenseSlotId::ClimateWarm => Some(SlotId::ClimateWarm),
-        SenseSlotId::SleepCompanion => Some(SlotId::SleepCompanion),
-        SenseSlotId::InterruptedUnsaid => Some(SlotId::InterruptedUnsaid),
-        SenseSlotId::BackAfter => Some(SlotId::BackAfter),
-        SenseSlotId::ExternalContext => Some(SlotId::ExternalContext),
-        SenseSlotId::ScreenTrend
-        | SenseSlotId::PcAudioTrend
-        | SenseSlotId::DesktopTrend
-        | SenseSlotId::AmbientTrend
-        | SenseSlotId::MicVoiceTrend
-        | SenseSlotId::CameraTrend
-        | SenseSlotId::MobileTrend
-        | SenseSlotId::PcControlGate
-        | SenseSlotId::GameWorldTrend => None,
     }
 }
 
@@ -202,7 +147,7 @@ pub enum SensoryPulse {
         at: f64,
     },
     MobileTelemetry {
-        slot: SlotId,
+        slot: SenseSlotId,
         at: f64,
     },
     SlotUpdated {
@@ -659,9 +604,7 @@ impl LiveWorld {
         self.capabilities_applied.store(true, Ordering::Release);
         let rev = self.slots.write().set_power(id, power);
         if power.is_off() {
-            if let Some(legacy) = legacy_slot_id(id) {
-                self.spatiotemporal.clear_slot(legacy);
-            }
+            self.spatiotemporal.clear_slot(id);
         }
         rev
     }
@@ -684,10 +627,8 @@ impl LiveWorld {
         } else {
             unix_now()
         };
-        let st_events = match (&payload, legacy_slot_id(id)) {
-            (SensePayload::Value(v), Some(legacy)) => {
-                self.spatiotemporal.record_slot_update(legacy, v, ts)
-            }
+        let st_events = match &payload {
+            SensePayload::Value(v) => self.spatiotemporal.record_slot_update(id, v, ts),
             _ => Vec::new(),
         };
         let rev = {
@@ -738,9 +679,7 @@ impl LiveWorld {
             self.clear_sense_slot(id);
             return None;
         }
-        let st_events = legacy_slot_id(id)
-            .map(|legacy| self.spatiotemporal.record_slot_update(legacy, &value, ts))
-            .unwrap_or_default();
+        let st_events = self.spatiotemporal.record_slot_update(id, &value, ts);
         let rev = {
             let mut store = self.slots.write();
             if store.slot(id).is_off() {
@@ -763,9 +702,7 @@ impl LiveWorld {
 
     pub fn clear_sense_slot(&self, id: SenseSlotId) {
         self.slots.write().clear_payload(id);
-        if let Some(legacy) = legacy_slot_id(id) {
-            self.spatiotemporal.clear_slot(legacy);
-        }
+        self.spatiotemporal.clear_slot(id);
     }
 
     pub fn clear_all_sense_payloads(&self) {
@@ -774,16 +711,7 @@ impl LiveWorld {
 
     pub fn apply_capabilities(&self, caps: &CapabilitySet) {
         self.capabilities_applied.store(true, Ordering::Release);
-        {
-            let mut store = self.slots.write();
-            store.apply_capabilities(caps);
-            // Stage-3 bridge: AudioExposureLoud arrives via mobile HealthKit (`mobile.health`)
-            // alongside SleepRest/Steps/Workout; keep it powered when HealthSleep is enabled
-            // without opening desktop AmbientSound (which stays strictly anti-hallucination OFF).
-            if caps.is_enabled(wife_mind::capability::CapabilityId::HealthSleep) {
-                store.set_power(SenseSlotId::AudioExposureLoud, SlotPowerState::On);
-            }
-        }
+        self.slots.write().apply_capabilities(caps);
         self.spatiotemporal.apply_capabilities(caps);
     }
 
@@ -804,30 +732,6 @@ impl LiveWorld {
             SensePayload::Value(v) => Some(v),
             _ => None,
         }
-    }
-
-    // -- Temporary Stage-3 bridge ONLY for `senses/mobile/mod.rs` (owned by `w3a`; deleted in Stage 4) --
-
-    pub fn set_slot(&self, id: SlotId, value: SlotValue, at: f64) -> u64 {
-        self.set_sense_value(SenseSlotId::from_legacy(id), value, at)
-    }
-
-    pub fn set_slot_if_allowed(
-        &self,
-        id: SlotId,
-        value: SlotValue,
-        caps: &CapabilitySet,
-        at: f64,
-    ) -> Option<u64> {
-        self.set_sense_value_if_allowed(SenseSlotId::from_legacy(id), value, caps, at)
-    }
-
-    pub fn clear_slot(&self, id: SlotId) {
-        self.clear_sense_slot(SenseSlotId::from_legacy(id));
-    }
-
-    pub fn get_slot(&self, id: SlotId, now: f64) -> Option<SlotValue> {
-        self.get_sense_value(SenseSlotId::from_legacy(id), now)
     }
 
     // -- Visual capture frames (RAM-only, permission-stamped) --

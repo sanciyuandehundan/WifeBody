@@ -736,46 +736,7 @@ pub struct WifeUiState {
 
 impl WifeUiState {
     /// Headless initializer that skips probing audio devices or registry (for offline use and unit tests).
-    #[cfg(not(test))]
     pub fn open_headless(
-        project_root: PathBuf,
-        exe_path: PathBuf,
-        config_override: Option<&Path>,
-        bus: OutputBus,
-        autostart_backend: Option<&dyn AutoStartBackend>,
-    ) -> Result<Self> {
-        Self::open_headless_with_output_bus(
-            project_root,
-            exe_path,
-            config_override,
-            bus,
-            autostart_backend,
-        )
-    }
-
-    /// Headless test initializer accepting `OutputBus` (and tolerating unowned `mobile_panel.rs` test until Stage 4).
-    #[cfg(test)]
-    pub fn open_headless(
-        project_root: PathBuf,
-        exe_path: PathBuf,
-        config_override: Option<&Path>,
-        bus: impl std::any::Any,
-        autostart_backend: Option<&dyn AutoStartBackend>,
-    ) -> Result<Self> {
-        let output_bus = (&bus as &dyn std::any::Any)
-            .downcast_ref::<OutputBus>()
-            .cloned()
-            .unwrap_or_else(OutputBus::new);
-        Self::open_headless_with_output_bus(
-            project_root,
-            exe_path,
-            config_override,
-            output_bus,
-            autostart_backend,
-        )
-    }
-
-    fn open_headless_with_output_bus(
         project_root: PathBuf,
         exe_path: PathBuf,
         config_override: Option<&Path>,

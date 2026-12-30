@@ -26,7 +26,7 @@ use wife_mind::reflection::{
     self, ApplyReflectionRequest, ProfileApplyRequest, ProfilePromptRequest,
 };
 use wife_mind::relationship::RelationshipState;
-use wife_mind::slots::SlotId;
+use wife_mind::slots::SenseSlotId;
 
 use crate::models::traits::ServicesSpec;
 use crate::outputs::tools::tool_dispatcher::{
@@ -558,7 +558,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                 &locale_ctx,
                 his_lang,
                 rendered,
-                world.get_slot(SlotId::IntimatePhase, now).is_some(),
+                world.get_sense_value(SenseSlotId::IntimatePhase, now).is_some(),
             );
             let req = TurnRequest {
                 cloud_scope: None,

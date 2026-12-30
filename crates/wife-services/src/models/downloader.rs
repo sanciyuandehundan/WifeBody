@@ -13,8 +13,8 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use wife_core::bus::{Bus, Topic};
 use wife_core::home::AppHome;
+use wife_core::output_bus::{OutputBus, OutputEvent};
 
 /// Open-world model catalog slot identifier loaded from `resources/model_catalog.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -827,7 +827,7 @@ pub async fn sha256_file_hex(path: &Path) -> Result<String> {
 pub async fn download_entry(
     home: &AppHome,
     entry: &ModelCatalogEntry,
-    bus: Option<&Bus>,
+    bus: Option<&OutputBus>,
 ) -> Result<PathBuf> {
     let never_cancel = AtomicBool::new(false);
     download_entry_cancellable(home, entry, bus, &never_cancel).await
@@ -919,7 +919,7 @@ async fn ensure_single_spec_downloaded(
     mirror_override: Option<&str>,
     completed_before: u64,
     bundle_total_bytes: u64,
-    bus: Option<&Bus>,
+    bus: Option<&OutputBus>,
     cancel: &AtomicBool,
 ) -> Result<u64> {
     if cancel.load(Ordering::Relaxed) {
@@ -979,7 +979,7 @@ async fn ensure_single_spec_downloaded(
 pub async fn download_entry_cancellable(
     home: &AppHome,
     entry: &ModelCatalogEntry,
-    bus: Option<&Bus>,
+    bus: Option<&OutputBus>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
     if let SlotStatus::Ready(dir) = check_slot_status(home, entry) {
@@ -1055,9 +1055,9 @@ pub async fn download_entry_cancellable(
         completed_bytes = completed_bytes.saturating_add(actual_len);
         receipts.push((file.rel_path.clone(), actual_len, file.sha256.clone()));
         if let Some(bus) = bus {
-            bus.post(
-                Topic::Notify,
-                serde_json::json!({
+            bus.post(OutputEvent::Notify {
+                notice: "model_download_progress".into(),
+                payload: serde_json::json!({
                     "kind": "model_download_progress",
                     "slot": entry.slot,
                     "file": file.rel_path,
@@ -1065,7 +1065,7 @@ pub async fn download_entry_cancellable(
                     "total_bytes": bundle_total_bytes.max(completed_bytes),
                     "speed_bps": 0,
                 }),
-            );
+            });
         }
     }
 
@@ -1118,7 +1118,7 @@ struct FileDownloadRequest<'a> {
 async fn download_one_file(
     client: &reqwest::Client,
     req_info: &FileDownloadRequest<'_>,
-    bus: Option<&Bus>,
+    bus: Option<&OutputBus>,
     cancel: &AtomicBool,
 ) -> Result<u64> {
     let url = req_info.url;
@@ -1170,9 +1170,9 @@ async fn download_one_file(
                     .bundle_total_bytes
                     .max(req_info.completed_before.saturating_add(spec.expected_bytes))
                     .max(agg_downloaded);
-                bus.post(
-                    Topic::Notify,
-                    serde_json::json!({
+                bus.post(OutputEvent::Notify {
+                    notice: "model_download_progress".into(),
+                    payload: serde_json::json!({
                         "kind": "model_download_progress",
                         "slot": slot,
                         "file": spec.rel_path,
@@ -1180,7 +1180,7 @@ async fn download_one_file(
                         "total_bytes": agg_total,
                         "speed_bps": speed,
                     }),
-                );
+                });
                 last_report = std::time::Instant::now();
             }
         }

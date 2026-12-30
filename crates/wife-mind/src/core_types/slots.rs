@@ -1704,7 +1704,7 @@ pub const SENSE_LIST: [SenseSlotSpec; SenseSlotId::COUNT] = [
     slot_spec(
         SenseSlotId::AudioExposureLoud,
         SenseDomain::Mobile,
-        Some(CapabilityId::AmbientAudio),
+        Some(CapabilityId::HealthSleep),
         RefreshMode::Event,
         SlotTtl::Seconds(90.0),
     ),

@@ -944,19 +944,11 @@ impl VoiceOutPipeline {
         character_id: &str,
     ) {
         let uid = utterance_id.unwrap_or(0).max(0) as u64;
-        self.output_bus.post(OutputEvent::Notify {
-            notice: "voice_pending_confirm".into(),
-            payload: json!({
-                "text": text,
-                "utterance_id": utterance_id,
-                "unsure": unsure,
-                "character_id": character_id,
-                "show_subtitle": self.current_policy().voice_subtitles,
-            }),
-        });
         self.output_bus.post(OutputEvent::VoicePendingConfirm {
             utterance_id: uid,
             text: text.to_string(),
+            unsure,
+            character_id: character_id.to_string(),
         });
     }
 
@@ -973,21 +965,11 @@ impl VoiceOutPipeline {
             return false;
         }
         let uid = utterance_id.unwrap_or(0).max(0) as u64;
-        if is_final {
-            self.output_bus.post(OutputEvent::Notify {
-                notice: "voice_final".into(),
-                payload: json!({
-                    "text": text,
-                    "utterance_id": utterance_id,
-                    "final": true,
-                    "character_id": character_id,
-                    "show_subtitle": true,
-                }),
-            });
-        }
         self.output_bus.post(OutputEvent::VoicePartial {
             utterance_id: uid,
             text: text.to_string(),
+            is_final,
+            character_id: character_id.to_string(),
         });
         true
     }
@@ -1074,8 +1056,14 @@ impl VoiceOutPipeline {
         self.cue_sink.lock().stop();
     }
 
-    /// Shared non-voiced / text-only streaming delivery (used by both `text` and `stage_voice_for_kana`).
-    fn emit_unvoiced_delta_locked(&self, cur: &mut UtteranceHandle, turn: Option<&Turn>, piece: &str) {
+    /// Prepare non-voiced / text-only streaming delivery under `self.current` lock.
+    /// Returns any `OutputEvent` to post AFTER dropping `self.current.lock()`.
+    fn prepare_unvoiced_delta_locked(
+        &self,
+        cur: &mut UtteranceHandle,
+        turn: Option<&Turn>,
+        piece: &str,
+    ) -> Option<OutputEvent> {
         if !cur.voiced && cur.show_subtitle.load(Ordering::Acquire) && !cur.follow_beat_active {
             if let Some(t) = turn {
                 t.context
@@ -1086,12 +1074,14 @@ impl VoiceOutPipeline {
             cur.heard.lock().push(piece.to_owned());
         }
         if self.emit_bus_replies.load(Ordering::Acquire) {
-            self.output_bus.post(OutputEvent::SubtitleDelta {
+            Some(OutputEvent::SubtitleDelta {
                 turn_id: cur.turn_id,
                 text: cur.text.clone(),
                 voiced: cur.voiced,
                 is_final: false,
-            });
+            })
+        } else {
+            None
         }
     }
 
@@ -1102,16 +1092,21 @@ impl VoiceOutPipeline {
     ///   only once a kanji or ASCII/fullwidth alphanumeric character appears (which may be overridden
     ///   by post-`voice` `voice_kana`).
     pub fn stage_voice_for_kana(&self, turn: &Turn, piece: &str) {
+        self.stage_voice_for_kana_by_id(turn.id, Some(turn), piece);
+    }
+
+    fn stage_voice_for_kana_by_id(&self, turn_id: i64, turn: Option<&Turn>, piece: &str) {
         if piece.is_empty() {
             return;
         }
         let mut dispatched = Vec::new();
+        let mut pending_event: Option<OutputEvent> = None;
         {
             let mut guard = self.current.lock();
             let Some(ref mut cur) = *guard else {
                 return;
             };
-            if cur.turn_id != turn.id || cur.stream_ended {
+            if cur.turn_id != turn_id || cur.stream_ended {
                 return;
             }
             if !cur.bilingual_direct {
@@ -1119,54 +1114,59 @@ impl VoiceOutPipeline {
             }
             cur.raw_voice_text.push_str(piece);
             if !piece.trim().is_empty() {
-                turn.output_started.store(true, Ordering::Relaxed);
+                if let Some(t) = turn {
+                    t.output_started.store(true, Ordering::Relaxed);
+                }
             }
             if !(cur.voiced && self.tts.is_some()) {
                 if !cur.bilingual_direct {
-                    self.emit_unvoiced_delta_locked(cur, Some(turn), piece);
+                    pending_event = self.prepare_unvoiced_delta_locked(cur, turn, piece);
                 }
-                return;
-            }
-            if !cur.kana_stage_held && piece.chars().any(char_needs_kana_guard) {
-                cur.kana_stage_held = true;
-            }
-            if !cur.kana_stage_held {
-                for raw_s in cur.splitter.feed(piece) {
-                    if let Some(rel) = cur.raw_voice_text[cur.kana_streamed_bytes..].find(&raw_s) {
-                        cur.kana_streamed_bytes += rel + raw_s.len();
-                    }
-                    let cleaned = clean_tts_text(&raw_s);
-                    if cleaned.chars().any(is_meaningful_char) {
-                        let (display, bilingual_clause_idx) = if cur.bilingual_direct {
-                            (
-                                String::new(),
-                                Some(cur.bilingual_sync.register_voice_clause()),
-                            )
-                        } else {
-                            let d = if cur.pending_display_prefix.is_empty() {
-                                raw_s
-                            } else {
-                                format!("{}{raw_s}", std::mem::take(&mut cur.pending_display_prefix))
-                            };
-                            (d, None)
-                        };
-                        dispatched.push(cleaned.clone());
-                        cur.enqueued_clauses += 1;
-                        cur.kana_streamed_clauses += 1;
-                        if let Some(ref tx) = cur.sent_tx {
-                            let _ = tx.send(Some(SynthClause::Direct {
-                                display,
-                                tts_text: cleaned.clone(),
-                                heard_label: cleaned,
-                                bilingual_clause_idx,
-                                text_normalization: true,
-                            }));
+            } else {
+                if !cur.kana_stage_held && piece.chars().any(char_needs_kana_guard) {
+                    cur.kana_stage_held = true;
+                }
+                if !cur.kana_stage_held {
+                    for raw_s in cur.splitter.feed(piece) {
+                        if let Some(rel) = cur.raw_voice_text[cur.kana_streamed_bytes..].find(&raw_s) {
+                            cur.kana_streamed_bytes += rel + raw_s.len();
                         }
-                    } else if !cur.bilingual_direct {
-                        cur.pending_display_prefix.push_str(&raw_s);
+                        let cleaned = clean_tts_text(&raw_s);
+                        if cleaned.chars().any(is_meaningful_char) {
+                            let (display, bilingual_clause_idx) = if cur.bilingual_direct {
+                                (
+                                    String::new(),
+                                    Some(cur.bilingual_sync.register_voice_clause()),
+                                )
+                            } else {
+                                let d = if cur.pending_display_prefix.is_empty() {
+                                    raw_s
+                                } else {
+                                    format!("{}{raw_s}", std::mem::take(&mut cur.pending_display_prefix))
+                                };
+                                (d, None)
+                            };
+                            dispatched.push(cleaned.clone());
+                            cur.enqueued_clauses += 1;
+                            cur.kana_streamed_clauses += 1;
+                            if let Some(ref tx) = cur.sent_tx {
+                                let _ = tx.send(Some(SynthClause::Direct {
+                                    display,
+                                    tts_text: cleaned.clone(),
+                                    heard_label: cleaned,
+                                    bilingual_clause_idx,
+                                    text_normalization: true,
+                                }));
+                            }
+                        } else if !cur.bilingual_direct {
+                            cur.pending_display_prefix.push_str(&raw_s);
+                        }
                     }
                 }
             }
+        }
+        if let Some(ev) = pending_event {
+            self.output_bus.post(ev);
         }
         if !dispatched.is_empty() {
             self.dispatched_tts_clauses.lock().extend(dispatched);
@@ -1177,18 +1177,29 @@ impl VoiceOutPipeline {
     /// (`text_normalization: false` strictly per-clause, never mutating `cur.tts_opts` or
     /// `last_tts_options`) while preserving original kanji `voice_text` in UI, DB, and `heard`.
     pub fn commit_voice_with_kana(&self, turn: &Turn, voice_text: &str, voice_kana: Option<&str>) {
+        self.commit_voice_with_kana_by_id(turn.id, Some(turn), voice_text, voice_kana);
+    }
+
+    fn commit_voice_with_kana_by_id(
+        &self,
+        turn_id: i64,
+        turn: Option<&Turn>,
+        voice_text: &str,
+        voice_kana: Option<&str>,
+    ) {
         let orig = voice_text.trim();
         if orig.is_empty() {
             return;
         }
         let kana = voice_kana.map(str::trim).filter(|s| !s.is_empty());
         let mut dispatched = Vec::new();
+        let mut pending_event: Option<OutputEvent> = None;
         {
             let mut guard = self.current.lock();
             let Some(ref mut cur) = *guard else {
                 return;
             };
-            if cur.turn_id != turn.id || cur.stream_ended {
+            if cur.turn_id != turn_id || cur.stream_ended {
                 return;
             }
             let was_empty = cur.text.is_empty();
@@ -1197,99 +1208,104 @@ impl VoiceOutPipeline {
             if !cur.bilingual_direct {
                 cur.text = orig.to_string();
             }
-            turn.output_started.store(true, Ordering::Relaxed);
+            if let Some(t) = turn {
+                t.output_started.store(true, Ordering::Relaxed);
+            }
             if !(cur.voiced && self.tts.is_some()) {
                 if cur.bilingual_direct {
                     cur.bilingual_sync.mark_voice_closed();
                 } else if was_empty {
-                    self.emit_unvoiced_delta_locked(cur, Some(turn), orig);
+                    pending_event = self.prepare_unvoiced_delta_locked(cur, turn, orig);
                 }
-                return;
-            }
-            let (orig_rem, kana_rem) = if streamed_bytes > 0 {
-                let streamed_prefix = &staged_raw[..streamed_bytes];
-                let rem_o = staged_raw[streamed_bytes..].trim();
-                let rem_k = kana
-                    .and_then(|k| strip_streamed_prefix_from_kana(k, streamed_prefix))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                (rem_o, rem_k)
             } else {
-                (orig, kana)
-            };
-            let split_lang = cur.tts_opts.lock().text_lang.clone();
-            // Clear any partial tail still buffered inside `cur.splitter` from `stage_voice_for_kana`
-            // so `VoiceOutPipeline::end` never flushes the same text a second time.
-            cur.splitter = StreamingSplitter::for_lang(&split_lang);
-            if orig_rem.is_empty() {
-                if cur.bilingual_direct {
-                    cur.bilingual_sync.mark_voice_closed();
-                }
-                return;
-            }
-            let use_kana = kana_rem.is_some();
-            let synth_source = kana_rem.unwrap_or(orig_rem);
-            let mut sp = StreamingSplitter::for_lang(&split_lang);
-            let mut raw_synth = sp.feed(synth_source);
-            raw_synth.extend(sp.flush());
-            let synth_clauses: Vec<String> = raw_synth
-                .into_iter()
-                .map(|c| clean_tts_text(&c))
-                .filter(|c| c.chars().any(is_meaningful_char))
-                .collect();
-            if synth_clauses.is_empty() {
-                if cur.bilingual_direct {
-                    cur.bilingual_sync.mark_voice_closed();
-                }
-                return;
-            }
-            let mut orig_sp = StreamingSplitter::for_lang(&split_lang);
-            let mut raw_orig = orig_sp.feed(orig_rem);
-            raw_orig.extend(orig_sp.flush());
-            let orig_clauses: Vec<String> = raw_orig
-                .into_iter()
-                .map(|c| clean_tts_text(&c))
-                .filter(|c| c.chars().any(is_meaningful_char))
-                .collect();
-            let heard_labels = if orig_clauses.len() == synth_clauses.len() {
-                orig_clauses
-            } else {
-                partition_heard_labels(&clean_tts_text(orig_rem), &synth_clauses)
-            };
-            let display_prefix = std::mem::take(&mut cur.pending_display_prefix);
-            for (idx, (tts_clause, label)) in synth_clauses
-                .into_iter()
-                .zip(heard_labels.into_iter())
-                .enumerate()
-            {
-                let (display, bilingual_clause_idx) = if cur.bilingual_direct {
-                    (
-                        String::new(),
-                        Some(cur.bilingual_sync.register_voice_clause()),
-                    )
+                let (orig_rem, kana_rem) = if streamed_bytes > 0 {
+                    let streamed_prefix = &staged_raw[..streamed_bytes];
+                    let rem_o = staged_raw[streamed_bytes..].trim();
+                    let rem_k = kana
+                        .and_then(|k| strip_streamed_prefix_from_kana(k, streamed_prefix))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    (rem_o, rem_k)
                 } else {
-                    let d = if idx == 0 && !display_prefix.is_empty() {
-                        format!("{display_prefix}{label}")
-                    } else {
-                        label.clone()
-                    };
-                    (d, None)
+                    (orig, kana)
                 };
-                dispatched.push(tts_clause.clone());
-                cur.enqueued_clauses += 1;
-                if let Some(ref tx) = cur.sent_tx {
-                    let _ = tx.send(Some(SynthClause::Direct {
-                        display,
-                        tts_text: tts_clause,
-                        heard_label: label,
-                        bilingual_clause_idx,
-                        text_normalization: !use_kana,
-                    }));
+                let split_lang = cur.tts_opts.lock().text_lang.clone();
+                // Clear any partial tail still buffered inside `cur.splitter` from `stage_voice_for_kana`
+                // so `VoiceOutPipeline::end` never flushes the same text a second time.
+                cur.splitter = StreamingSplitter::for_lang(&split_lang);
+                if orig_rem.is_empty() {
+                    if cur.bilingual_direct {
+                        cur.bilingual_sync.mark_voice_closed();
+                    }
+                } else {
+                    let use_kana = kana_rem.is_some();
+                    let synth_source = kana_rem.unwrap_or(orig_rem);
+                    let mut sp = StreamingSplitter::for_lang(&split_lang);
+                    let mut raw_synth = sp.feed(synth_source);
+                    raw_synth.extend(sp.flush());
+                    let synth_clauses: Vec<String> = raw_synth
+                        .into_iter()
+                        .map(|c| clean_tts_text(&c))
+                        .filter(|c| c.chars().any(is_meaningful_char))
+                        .collect();
+                    if synth_clauses.is_empty() {
+                        if cur.bilingual_direct {
+                            cur.bilingual_sync.mark_voice_closed();
+                        }
+                    } else {
+                        let mut orig_sp = StreamingSplitter::for_lang(&split_lang);
+                        let mut raw_orig = orig_sp.feed(orig_rem);
+                        raw_orig.extend(orig_sp.flush());
+                        let orig_clauses: Vec<String> = raw_orig
+                            .into_iter()
+                            .map(|c| clean_tts_text(&c))
+                            .filter(|c| c.chars().any(is_meaningful_char))
+                            .collect();
+                        let heard_labels = if orig_clauses.len() == synth_clauses.len() {
+                            orig_clauses
+                        } else {
+                            partition_heard_labels(&clean_tts_text(orig_rem), &synth_clauses)
+                        };
+                        let display_prefix = std::mem::take(&mut cur.pending_display_prefix);
+                        for (idx, (tts_clause, label)) in synth_clauses
+                            .into_iter()
+                            .zip(heard_labels.into_iter())
+                            .enumerate()
+                        {
+                            let (display, bilingual_clause_idx) = if cur.bilingual_direct {
+                                (
+                                    String::new(),
+                                    Some(cur.bilingual_sync.register_voice_clause()),
+                                )
+                            } else {
+                                let d = if idx == 0 && !display_prefix.is_empty() {
+                                    format!("{display_prefix}{label}")
+                                } else {
+                                    label.clone()
+                                };
+                                (d, None)
+                            };
+                            dispatched.push(tts_clause.clone());
+                            cur.enqueued_clauses += 1;
+                            if let Some(ref tx) = cur.sent_tx {
+                                let _ = tx.send(Some(SynthClause::Direct {
+                                    display,
+                                    tts_text: tts_clause,
+                                    heard_label: label,
+                                    bilingual_clause_idx,
+                                    text_normalization: !use_kana,
+                                }));
+                            }
+                        }
+                        if cur.bilingual_direct {
+                            cur.bilingual_sync.mark_voice_closed();
+                        }
+                    }
                 }
             }
-            if cur.bilingual_direct {
-                cur.bilingual_sync.mark_voice_closed();
-            }
+        }
+        if let Some(ev) = pending_event {
+            self.output_bus.post(ev);
         }
         if !dispatched.is_empty() {
             self.dispatched_tts_clauses.lock().extend(dispatched);
@@ -1330,6 +1346,7 @@ impl VoiceOutPipeline {
     pub fn open_beat_gap(&self, turn_id: i64) -> bool {
         let mut flushed = Vec::new();
         let mut wait_barrier: Option<(mpsc::Receiver<bool>, Arc<AtomicBool>, Arc<AtomicBool>)> = None;
+        let mut post_speaking_false_now = false;
         {
             let mut guard = self.current.lock();
             if guard.as_ref().is_none_or(|cur| {
@@ -1376,14 +1393,17 @@ impl VoiceOutPipeline {
                     }
                     if wait_barrier.is_none() {
                         cur.in_beat_gap.store(true, Ordering::SeqCst);
-                        self.output_bus.post(OutputEvent::AiSpeaking {
-                            speaking: false,
-                            turn_id: Some(turn_id),
-                        });
+                        post_speaking_false_now = true;
                         self.start_follow_beat_presynth_locked(cur, &mut flushed);
                     }
                 }
             }
+        }
+        if post_speaking_false_now {
+            self.output_bus.post(OutputEvent::AiSpeaking {
+                speaking: false,
+                turn_id: Some(turn_id),
+            });
         }
         if !flushed.is_empty() {
             self.dispatched_tts_clauses.lock().extend(flushed);
@@ -1401,18 +1421,22 @@ impl VoiceOutPipeline {
             }
             if !cancel.load(Ordering::Relaxed) {
                 let mut presynth_dispatched = Vec::new();
+                let mut post_speaking_false_after_barrier = false;
                 {
                     let mut guard = self.current.lock();
                     if let Some(ref mut cur) = *guard {
                         if cur.turn_id == turn_id && !cur.cancel.load(Ordering::Relaxed) {
                             cur.in_beat_gap.store(true, Ordering::SeqCst);
-                            self.output_bus.post(OutputEvent::AiSpeaking {
-                                speaking: false,
-                                turn_id: Some(turn_id),
-                            });
+                            post_speaking_false_after_barrier = true;
                             self.start_follow_beat_presynth_locked(cur, &mut presynth_dispatched);
                         }
                     }
+                }
+                if post_speaking_false_after_barrier {
+                    self.output_bus.post(OutputEvent::AiSpeaking {
+                        speaking: false,
+                        turn_id: Some(turn_id),
+                    });
                 }
                 if !presynth_dispatched.is_empty() {
                     self.dispatched_tts_clauses.lock().extend(presynth_dispatched);
@@ -1428,51 +1452,61 @@ impl VoiceOutPipeline {
     /// Exit the beat gap and prepare the utterance handle to speak and display the second beat
     /// without letting the first beat overwrite the second beat's final subtitle.
     pub fn begin_follow_beat(&self, turn_id: i64, pause_ms: u64) {
-        let mut guard = self.current.lock();
-        if let Some(ref mut cur) = *guard {
-            if cur.turn_id == turn_id
-                && !cur.stream_ended
-                && !cur.audio_done.load(Ordering::Acquire)
-            {
-                if cur.first_beat_text.is_empty() {
-                    cur.first_beat_text = cur.text.clone();
-                }
-                cur.in_beat_gap.store(false, Ordering::SeqCst);
-                cur.follow_beat_active = true;
-                cur.follow_beat_pause_ms = pause_ms;
-                cur.text.clear();
-                cur.pending_display_prefix.clear();
-                let split_lang = cur.tts_opts.lock().text_lang.clone();
-                cur.splitter = StreamingSplitter::for_lang(&split_lang);
-                if cur.voiced {
-                    if let Some(ref tx) = cur.sent_tx {
-                        let _ = tx.send(Some(SynthClause::BeginFollowBeat { pause_ms }));
+        let mut post_speaking_true = false;
+        {
+            let mut guard = self.current.lock();
+            if let Some(ref mut cur) = *guard {
+                if cur.turn_id == turn_id
+                    && !cur.stream_ended
+                    && !cur.audio_done.load(Ordering::Acquire)
+                {
+                    if cur.first_beat_text.is_empty() {
+                        cur.first_beat_text = cur.text.clone();
                     }
-                    if cur.follow_beat_pre_synth.is_some() {
-                        self.output_bus.post(OutputEvent::AiSpeaking {
-                            speaking: true,
-                            turn_id: Some(turn_id),
-                        });
+                    cur.in_beat_gap.store(false, Ordering::SeqCst);
+                    cur.follow_beat_active = true;
+                    cur.follow_beat_pause_ms = pause_ms;
+                    cur.text.clear();
+                    cur.pending_display_prefix.clear();
+                    let split_lang = cur.tts_opts.lock().text_lang.clone();
+                    cur.splitter = StreamingSplitter::for_lang(&split_lang);
+                    if cur.voiced {
+                        if let Some(ref tx) = cur.sent_tx {
+                            let _ = tx.send(Some(SynthClause::BeginFollowBeat { pause_ms }));
+                        }
+                        if cur.follow_beat_pre_synth.is_some() {
+                            post_speaking_true = true;
+                        }
                     }
                 }
             }
+        }
+        if post_speaking_true {
+            self.output_bus.post(OutputEvent::AiSpeaking {
+                speaking: true,
+                turn_id: Some(turn_id),
+            });
         }
     }
 
     /// Deliver `follow_beat` beat 2 after `pause_ms` completes without interruption.
     /// Uses pre-synthesized audio buffer when available, or emits quiet text-only when beat 2 has no audio.
     pub fn deliver_follow_beat(&self, turn: &Turn, tail: &str) {
+        self.deliver_follow_beat_by_id(turn.id, Some(turn), tail);
+    }
+
+    fn deliver_follow_beat_by_id(&self, turn_id: i64, turn: Option<&Turn>, tail: &str) {
         let Some(pre) = ({
             let mut guard = self.current.lock();
             let Some(ref mut cur) = *guard else {
                 return;
             };
-            if cur.turn_id != turn.id || cur.stream_ended {
+            if cur.turn_id != turn_id || cur.stream_ended {
                 return;
             }
             if !cur.voiced || self.tts.is_none() {
                 drop(guard);
-                self.text_turn(turn, tail);
+                self.text_turn_by_id(turn_id, turn, tail);
                 return;
             }
             cur.text = if tail.is_empty() {
@@ -1483,19 +1517,25 @@ impl VoiceOutPipeline {
             cur.follow_beat_pre_synth.take()
         }) else {
             // Bilingual anomaly where beat 2 lacked valid `voice`: quiet text-only without touching Zonos3.
-            let mut guard = self.current.lock();
-            if let Some(ref mut cur) = *guard {
-                if cur.turn_id == turn.id && !cur.stream_ended && cur.voiced {
-                    cur.playback.lock().beat(true, "text");
-                    if self.emit_bus_replies.load(Ordering::Acquire) {
-                        self.output_bus.post(OutputEvent::SubtitleDelta {
-                            turn_id: turn.id,
-                            text: tail.to_string(),
-                            voiced: false,
-                            is_final: false,
-                        });
+            let mut pending_event: Option<OutputEvent> = None;
+            {
+                let mut guard = self.current.lock();
+                if let Some(ref mut cur) = *guard {
+                    if cur.turn_id == turn_id && !cur.stream_ended && cur.voiced {
+                        cur.playback.lock().beat(true, "text");
+                        if self.emit_bus_replies.load(Ordering::Acquire) {
+                            pending_event = Some(OutputEvent::SubtitleDelta {
+                                turn_id,
+                                text: tail.to_string(),
+                                voiced: false,
+                                is_final: false,
+                            });
+                        }
                     }
                 }
+            }
+            if let Some(ev) = pending_event {
+                self.output_bus.post(ev);
             }
             return;
         };
@@ -1503,7 +1543,7 @@ impl VoiceOutPipeline {
         {
             let mut guard = self.current.lock();
             if let Some(ref mut cur) = *guard {
-                if cur.turn_id == turn.id && !cur.stream_ended {
+                if cur.turn_id == turn_id && !cur.stream_ended {
                     if let Some(ref tx) = cur.sent_tx {
                         if tx.send(Some(SynthClause::PreSynthedFollowBeat(pre))).is_ok() {
                             cur.enqueued_clauses += 1;
@@ -1826,21 +1866,28 @@ impl VoiceOutPipeline {
     }
 
     pub fn text_turn(&self, turn: &Turn, piece: &str) {
+        self.text_turn_by_id(turn.id, Some(turn), piece);
+    }
+
+    fn text_turn_by_id(&self, turn_id: i64, turn: Option<&Turn>, piece: &str) {
         if piece.is_empty() {
             return;
         }
         let mut dispatched = Vec::new();
+        let mut pending_event: Option<OutputEvent> = None;
         {
             let mut guard = self.current.lock();
             let Some(ref mut cur) = *guard else {
                 return;
             };
-            if cur.turn_id != turn.id || cur.stream_ended {
+            if cur.turn_id != turn_id || cur.stream_ended {
                 return;
             }
             cur.text.push_str(piece);
             if !piece.trim().is_empty() {
-                turn.output_started.store(true, Ordering::Relaxed);
+                if let Some(t) = turn {
+                    t.output_started.store(true, Ordering::Relaxed);
+                }
             }
             if cur.voiced && self.tts.is_some() {
                 for raw_s in cur.splitter.feed(piece) {
@@ -1859,8 +1906,11 @@ impl VoiceOutPipeline {
                     }
                 }
             } else {
-                self.emit_unvoiced_delta_locked(cur, Some(turn), piece);
+                pending_event = self.prepare_unvoiced_delta_locked(cur, turn, piece);
             }
+        }
+        if let Some(ev) = pending_event {
+            self.output_bus.post(ev);
         }
         if !dispatched.is_empty() {
             self.dispatched_tts_clauses.lock().extend(dispatched);
@@ -1885,6 +1935,7 @@ impl VoiceOutPipeline {
             if cur.turn_id != turn_id || cur.stream_ended {
                 return;
             }
+            let cancelled = cancelled || cur.cancel.load(Ordering::Acquire);
             if cur.bilingual_direct {
                 cur.bilingual_direct = false;
                 cur.bilingual_sync.mark_voice_closed();
@@ -1931,6 +1982,7 @@ impl VoiceOutPipeline {
                 None
             };
             let mut end_notify = PlaybackNotify::default();
+            let mut pending_subtitle: Option<OutputEvent> = None;
             if !defer_done_to_audio {
                 if let Some(status) = immediate_played {
                     end_notify = cur.playback.lock().finish_with_notify(status);
@@ -1941,7 +1993,7 @@ impl VoiceOutPipeline {
                     self.turn_audio_cache.remember_voice(turn_id, reply);
                 }
                 if self.emit_bus_replies.load(Ordering::Acquire) {
-                    self.output_bus.post(OutputEvent::SubtitleDelta {
+                    pending_subtitle = Some(OutputEvent::SubtitleDelta {
                         turn_id,
                         text: final_text.clone(),
                         voiced: cur.voiced,
@@ -1949,8 +2001,11 @@ impl VoiceOutPipeline {
                     });
                 }
             }
-            (turn_id, final_text, immediate_played, end_notify)
+            (turn_id, final_text, immediate_played, end_notify, pending_subtitle)
         };
+        if let Some(ev) = done_payload.4 {
+            self.output_bus.post(ev);
+        }
         done_payload.3.dispatch();
         if !flushed.is_empty() {
             self.dispatched_tts_clauses.lock().extend(flushed);
@@ -1977,7 +2032,7 @@ impl VoiceOutPipeline {
         let mut turn = Turn::new(if control.proactive { "auto" } else { "user" }, "");
         turn.id = turn_id;
         turn.voice = control.voiced;
-        turn.input_is_text = !control.voiced;
+        turn.input_is_text = control.input_is_text;
         turn.set_route(&wife_mind::brain::TurnRoute::new(
             &control.route.channel,
             &control.route.session,
@@ -2036,14 +2091,17 @@ impl OutputSink for VoiceOutPipeline {
                 kana,
                 follow_beat,
             } => {
-                let mut dummy = Turn::new("user", "");
-                dummy.id = *turn_id;
                 if let Some(k) = kana.as_deref() {
-                    self.commit_voice_with_kana(&dummy, text, (!k.is_empty()).then_some(k));
+                    self.commit_voice_with_kana_by_id(
+                        *turn_id,
+                        None,
+                        text,
+                        (!k.is_empty()).then_some(k),
+                    );
                 } else if *follow_beat {
-                    self.deliver_follow_beat(&dummy, text);
+                    self.deliver_follow_beat_by_id(*turn_id, None, text);
                 } else {
-                    self.stage_voice_for_kana(&dummy, text);
+                    self.stage_voice_for_kana_by_id(*turn_id, None, text);
                 }
             }
             OutputEvent::FollowBeatPause { turn_id, pause_ms } => {

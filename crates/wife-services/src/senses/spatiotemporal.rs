@@ -33,7 +33,7 @@ use wife_continuous::{ChannelId, NUM_CHANNELS};
 use wife_mind::capability::{CapabilityId, CapabilitySet};
 use wife_mind::slots::{
     render_spatiotemporal_cue, AudioKind, ExternalSourceKind, HrLevel, MotionKind, PhoneStateKind,
-    PostureKind, ProsodyKind, SlotId, SlotValue, SpatiotemporalCue, VocalKind,
+    PostureKind, ProsodyKind, SenseSlotId, SlotValue, SpatiotemporalCue, VocalKind,
 };
 
 use crate::models::rgb_frame::{RgbFrame, THUMB_H, THUMB_W};
@@ -82,40 +82,54 @@ impl SenseDomain {
     }
 }
 
-/// Maps a `SlotId` to its owning sensory domain (proprioceptive internal slots return `None`).
-pub const fn domain_for_slot(slot: SlotId) -> Option<SenseDomain> {
+/// Maps a `SenseSlotId` to its owning sensory domain (proprioceptive internal slots return `None`).
+pub const fn domain_for_slot(slot: SenseSlotId) -> Option<SenseDomain> {
     match slot {
-        SlotId::CameraScene | SlotId::MicroExpr => Some(SenseDomain::Camera),
-        SlotId::ScreenVision | SlotId::ScreenOcr | SlotId::ScreenDelta => Some(SenseDomain::Screen),
-        SlotId::PcAudio => Some(SenseDomain::PcAudio),
-        SlotId::AmbientSound | SlotId::VocalEvent => Some(SenseDomain::Ambient),
-        SlotId::VoiceProsody | SlotId::AsrUnsure | SlotId::InputMode => Some(SenseDomain::MicVoice),
-        SlotId::FgWindow | SlotId::MediaPlaying | SlotId::PcRhythm | SlotId::BackAfter => {
-            Some(SenseDomain::DesktopOs)
+        SenseSlotId::CameraScene | SenseSlotId::MicroExpr | SenseSlotId::CameraTrend => {
+            Some(SenseDomain::Camera)
         }
-        SlotId::Hr
-        | SlotId::SleepRest
-        | SlotId::Steps
-        | SlotId::Workout
-        | SlotId::AudioExposureLoud
-        | SlotId::Motion
-        | SlotId::HeadPosture
-        | SlotId::HeadGesture
-        | SlotId::HeadTurn
-        | SlotId::HeadMicro
-        | SlotId::MovingAway
-        | SlotId::StairsClimbed
-        | SlotId::PhonePowerFocus
-        | SlotId::Earbud
-        | SlotId::PhoneNight => Some(SenseDomain::Mobile),
-        SlotId::ExternalContext => Some(SenseDomain::GameWorld),
-        SlotId::HerMood
-        | SlotId::HerBody
-        | SlotId::HerSomatic
-        | SlotId::IntimatePhase
-        | SlotId::ClimateWarm
-        | SlotId::SleepCompanion
-        | SlotId::InterruptedUnsaid => None,
+        SenseSlotId::ScreenVision
+        | SenseSlotId::ScreenOcr
+        | SenseSlotId::ScreenDelta
+        | SenseSlotId::ScreenTrend => Some(SenseDomain::Screen),
+        SenseSlotId::PcAudio | SenseSlotId::PcAudioTrend => Some(SenseDomain::PcAudio),
+        SenseSlotId::AmbientSound | SenseSlotId::VocalEvent | SenseSlotId::AmbientTrend => {
+            Some(SenseDomain::Ambient)
+        }
+        SenseSlotId::VoiceProsody
+        | SenseSlotId::AsrUnsure
+        | SenseSlotId::InputMode
+        | SenseSlotId::MicVoiceTrend => Some(SenseDomain::MicVoice),
+        SenseSlotId::FgWindow
+        | SenseSlotId::MediaPlaying
+        | SenseSlotId::PcRhythm
+        | SenseSlotId::BackAfter
+        | SenseSlotId::DesktopTrend
+        | SenseSlotId::PcControlGate => Some(SenseDomain::DesktopOs),
+        SenseSlotId::Hr
+        | SenseSlotId::SleepRest
+        | SenseSlotId::Steps
+        | SenseSlotId::Workout
+        | SenseSlotId::AudioExposureLoud
+        | SenseSlotId::Motion
+        | SenseSlotId::HeadPosture
+        | SenseSlotId::HeadGesture
+        | SenseSlotId::HeadTurn
+        | SenseSlotId::HeadMicro
+        | SenseSlotId::MovingAway
+        | SenseSlotId::StairsClimbed
+        | SenseSlotId::PhonePowerFocus
+        | SenseSlotId::Earbud
+        | SenseSlotId::PhoneNight
+        | SenseSlotId::MobileTrend => Some(SenseDomain::Mobile),
+        SenseSlotId::ExternalContext | SenseSlotId::GameWorldTrend => Some(SenseDomain::GameWorld),
+        SenseSlotId::HerMood
+        | SenseSlotId::HerBody
+        | SenseSlotId::HerSomatic
+        | SenseSlotId::IntimatePhase
+        | SenseSlotId::ClimateWarm
+        | SenseSlotId::SleepCompanion
+        | SenseSlotId::InterruptedUnsaid => None,
     }
 }
 
@@ -902,7 +916,7 @@ impl DomainBehavioralTrackers {
 struct SpatiotemporalInner {
     spec: SpatiotemporalSpec,
     dark_luma_threshold: f64,
-    channels: HashMap<SlotId, ChannelTemporalState>,
+    channels: HashMap<SenseSlotId, ChannelTemporalState>,
     camera_lighting: AmbientLightingTracker,
     camera_posture: PosturePersistenceTracker,
     semantic_rings: HashMap<SenseDomain, SemanticCheckpointRing>,
@@ -1084,7 +1098,7 @@ impl SpatiotemporalWorld {
         self.inner.read().spec.clone()
     }
 
-    pub fn channel_state(&self, slot: SlotId) -> Option<ChannelTemporalState> {
+    pub fn channel_state(&self, slot: SenseSlotId) -> Option<ChannelTemporalState> {
         self.inner.read().channels.get(&slot).cloned()
     }
 
@@ -1139,7 +1153,7 @@ impl SpatiotemporalWorld {
             return Vec::new();
         }
         let mut st = self.inner.write();
-        for slot in [SlotId::ScreenVision, SlotId::ScreenOcr] {
+        for slot in [SenseSlotId::ScreenVision, SenseSlotId::ScreenOcr] {
             if let Some(ch) = st.channels.get_mut(&slot) {
                 if at >= ch.last_seen_at {
                     ch.last_seen_at = at;
@@ -1156,7 +1170,7 @@ impl SpatiotemporalWorld {
             return Vec::new();
         }
         let mut st = self.inner.write();
-        if let Some(ch) = st.channels.get_mut(&SlotId::ExternalContext) {
+        if let Some(ch) = st.channels.get_mut(&SenseSlotId::ExternalContext) {
             if at >= ch.last_seen_at {
                 ch.last_seen_at = at;
                 ch.unchanged_secs = (at - ch.last_changed_at).max(0.0);
@@ -1192,8 +1206,8 @@ impl SpatiotemporalWorld {
         st.behavioral.desktop_dwell_emitted = false;
         st.active_observations
             .remove(&(SenseDomain::DesktopOs, "desktop_dwell".to_string()));
-        st.channels.remove(&SlotId::ScreenVision);
-        st.channels.remove(&SlotId::ScreenOcr);
+        st.channels.remove(&SenseSlotId::ScreenVision);
+        st.channels.remove(&SenseSlotId::ScreenOcr);
         st.active_observations
             .remove(&(SenseDomain::Screen, "screen_stagnation".to_string()));
     }
@@ -1223,13 +1237,13 @@ impl SpatiotemporalWorld {
     }
 
     /// Clears a single slot's temporal state, corresponding tracker/observations, AND cooldowns.
-    pub fn clear_slot(&self, slot: SlotId) {
+    pub fn clear_slot(&self, slot: SenseSlotId) {
         clear_slot_scalars(&self.scalars, slot);
         let mut st = self.inner.write();
         st.channels.remove(&slot);
         match slot {
-            SlotId::CameraScene | SlotId::MicroExpr => {
-                if !st.channels.contains_key(&SlotId::CameraScene) {
+            SenseSlotId::CameraScene | SenseSlotId::MicroExpr => {
+                if !st.channels.contains_key(&SenseSlotId::CameraScene) {
                     st.camera_lighting.reset();
                     st.camera_posture.reset();
                     st.semantic_rings.remove(&SenseDomain::Camera);
@@ -1238,9 +1252,9 @@ impl SpatiotemporalWorld {
                     st.cooldowns.retain(|(d, _), _| *d != SenseDomain::Camera);
                 }
             }
-            SlotId::ScreenVision | SlotId::ScreenOcr | SlotId::ScreenDelta => {
-                if !st.channels.contains_key(&SlotId::ScreenVision)
-                    && !st.channels.contains_key(&SlotId::ScreenOcr)
+            SenseSlotId::ScreenVision | SenseSlotId::ScreenOcr | SenseSlotId::ScreenDelta => {
+                if !st.channels.contains_key(&SenseSlotId::ScreenVision)
+                    && !st.channels.contains_key(&SenseSlotId::ScreenOcr)
                 {
                     st.semantic_rings.remove(&SenseDomain::Screen);
                     st.active_observations
@@ -1248,9 +1262,9 @@ impl SpatiotemporalWorld {
                     st.cooldowns.retain(|(d, _), _| *d != SenseDomain::Screen);
                 }
             }
-            SlotId::FgWindow | SlotId::PcRhythm => {
-                if !st.channels.contains_key(&SlotId::FgWindow)
-                    && !st.channels.contains_key(&SlotId::PcRhythm)
+            SenseSlotId::FgWindow | SenseSlotId::PcRhythm => {
+                if !st.channels.contains_key(&SenseSlotId::FgWindow)
+                    && !st.channels.contains_key(&SenseSlotId::PcRhythm)
                 {
                     st.behavioral.clear_domain(SenseDomain::DesktopOs);
                     st.active_observations
@@ -1258,39 +1272,39 @@ impl SpatiotemporalWorld {
                     st.cooldowns.retain(|(d, _), _| *d != SenseDomain::DesktopOs);
                 }
             }
-            SlotId::PcAudio => {
+            SenseSlotId::PcAudio => {
                 st.behavioral.clear_domain(SenseDomain::PcAudio);
                 st.semantic_rings.remove(&SenseDomain::PcAudio);
                 st.active_observations
                     .retain(|(d, _), _| *d != SenseDomain::PcAudio);
                 st.cooldowns.retain(|(d, _), _| *d != SenseDomain::PcAudio);
             }
-            SlotId::AmbientSound => {
+            SenseSlotId::AmbientSound => {
                 st.behavioral.ambient_is_active_sound = false;
                 let key = (SenseDomain::Ambient, "ambient_sound".to_string());
                 st.active_observations.remove(&key);
                 st.cooldowns.remove(&key);
             }
-            SlotId::VocalEvent => {
+            SenseSlotId::VocalEvent => {
                 st.behavioral.ambient_fatigue_times.clear();
                 let key = (SenseDomain::Ambient, "vocal_fatigue_cluster".to_string());
                 st.active_observations.remove(&key);
                 st.cooldowns.remove(&key);
             }
-            SlotId::VoiceProsody => {
+            SenseSlotId::VoiceProsody => {
                 st.behavioral.mic_fatigue_times.clear();
                 let key = (SenseDomain::MicVoice, "voice_fatigue".to_string());
                 st.active_observations.remove(&key);
                 st.cooldowns.remove(&key);
             }
-            SlotId::PhoneNight => {
+            SenseSlotId::PhoneNight => {
                 st.behavioral.mobile_dark_room_since = None;
                 st.behavioral.mobile_dark_room_emitted = false;
                 let key = (SenseDomain::Mobile, "mobile_dark_room".to_string());
                 st.active_observations.remove(&key);
                 st.cooldowns.remove(&key);
             }
-            SlotId::Hr => {
+            SenseSlotId::Hr => {
                 st.behavioral.mobile_hr_had_calm = false;
                 st.behavioral.mobile_hr_elevated_since = None;
                 st.behavioral.mobile_hr_drift_emitted = false;
@@ -1298,14 +1312,14 @@ impl SpatiotemporalWorld {
                 st.active_observations.remove(&key);
                 st.cooldowns.remove(&key);
             }
-            SlotId::HeadPosture | SlotId::Motion => {
+            SenseSlotId::HeadPosture | SenseSlotId::Motion => {
                 st.behavioral.mobile_still_posture_since = None;
                 st.behavioral.mobile_still_posture_emitted = false;
                 let key = (SenseDomain::Mobile, "mobile_posture".to_string());
                 st.active_observations.remove(&key);
                 st.cooldowns.remove(&key);
             }
-            SlotId::ExternalContext => {
+            SenseSlotId::ExternalContext => {
                 st.behavioral.clear_domain(SenseDomain::GameWorld);
                 st.semantic_rings.remove(&SenseDomain::GameWorld);
                 st.active_observations
@@ -1325,39 +1339,39 @@ impl SpatiotemporalWorld {
             self.clear_domain(SenseDomain::Screen);
         }
         if !caps.is_enabled(CapabilityId::ScreenText) {
-            self.clear_slot(SlotId::ScreenOcr);
+            self.clear_slot(SenseSlotId::ScreenOcr);
         }
         if !caps.is_enabled(CapabilityId::AmbientAudio) {
             self.clear_domain(SenseDomain::Ambient);
             self.clear_domain(SenseDomain::PcAudio);
         }
         if !caps.is_enabled(CapabilityId::HeartRate) {
-            self.clear_slot(SlotId::Hr);
+            self.clear_slot(SenseSlotId::Hr);
         }
         if !caps.is_enabled(CapabilityId::MotionHead) {
             for slot in [
-                SlotId::Motion,
-                SlotId::HeadPosture,
-                SlotId::HeadGesture,
-                SlotId::HeadTurn,
-                SlotId::HeadMicro,
-                SlotId::MovingAway,
-                SlotId::StairsClimbed,
+                SenseSlotId::Motion,
+                SenseSlotId::HeadPosture,
+                SenseSlotId::HeadGesture,
+                SenseSlotId::HeadTurn,
+                SenseSlotId::HeadMicro,
+                SenseSlotId::MovingAway,
+                SenseSlotId::StairsClimbed,
             ] {
                 self.clear_slot(slot);
             }
         }
         if !caps.is_enabled(CapabilityId::DeviceState) {
             for slot in [
-                SlotId::PhonePowerFocus,
-                SlotId::Earbud,
-                SlotId::PhoneNight,
+                SenseSlotId::PhonePowerFocus,
+                SenseSlotId::Earbud,
+                SenseSlotId::PhoneNight,
             ] {
                 self.clear_slot(slot);
             }
         }
         if !caps.is_enabled(CapabilityId::HealthSleep) {
-            for slot in [SlotId::SleepRest, SlotId::Steps, SlotId::Workout] {
+            for slot in [SenseSlotId::SleepRest, SenseSlotId::Steps, SenseSlotId::Workout] {
                 self.clear_slot(slot);
             }
         }
@@ -1371,7 +1385,7 @@ impl SpatiotemporalWorld {
     /// detection across all 8 domains. Returns newly triggered observations.
     pub fn record_slot_update(
         &self,
-        slot: SlotId,
+        slot: SenseSlotId,
         value: &SlotValue,
         at: f64,
     ) -> Vec<SpatiotemporalObservation> {
@@ -1381,7 +1395,7 @@ impl SpatiotemporalWorld {
         let Some(domain) = domain_for_slot(slot) else {
             return Vec::new();
         };
-        if slot == SlotId::ExternalContext
+        if slot == SenseSlotId::ExternalContext
             && !matches!(
                 value,
                 SlotValue::ExternalContext {
@@ -1706,7 +1720,7 @@ fn register_observation(
     true
 }
 
-fn slot_signature_and_summary(slot: SlotId, value: &SlotValue) -> (u64, String) {
+fn slot_signature_and_summary(slot: SenseSlotId, value: &SlotValue) -> (u64, String) {
     let serialized = serde_json::to_string(value).unwrap_or_else(|_| format!("{slot:?}"));
     let sig = fnv1a_64(serialized.as_bytes());
     let summary = match value {
@@ -1736,7 +1750,7 @@ fn advance_clock_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiotem
 fn advance_screen_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<SpatiotemporalObservation> {
     let spec = st.spec.clone();
     let mut emitted = Vec::new();
-    let last_screen_seen = [SlotId::ScreenVision, SlotId::ScreenOcr]
+    let last_screen_seen = [SenseSlotId::ScreenVision, SenseSlotId::ScreenOcr]
         .into_iter()
         .filter_map(|s| st.channels.get(&s).map(|ch| ch.last_seen_at))
         .fold(f64::NEG_INFINITY, f64::max);
@@ -1745,7 +1759,7 @@ fn advance_screen_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiote
             .remove(&(SenseDomain::Screen, "screen_stagnation".to_string()));
         return emitted;
     }
-    let max_unchanged = [SlotId::ScreenVision, SlotId::ScreenOcr]
+    let max_unchanged = [SenseSlotId::ScreenVision, SenseSlotId::ScreenOcr]
         .into_iter()
         .filter_map(|s| st.channels.get(&s))
         .filter(|ch| (now - ch.last_seen_at) <= spec.screen_active_stale_secs)
@@ -1774,7 +1788,7 @@ fn advance_screen_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiote
 fn advance_desktop_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<SpatiotemporalObservation> {
     let spec = st.spec.clone();
     let mut emitted = Vec::new();
-    let last_desktop_seen = [SlotId::FgWindow, SlotId::PcRhythm]
+    let last_desktop_seen = [SenseSlotId::FgWindow, SenseSlotId::PcRhythm]
         .into_iter()
         .filter_map(|s| st.channels.get(&s).map(|ch| ch.last_seen_at))
         .fold(f64::NEG_INFINITY, f64::max);
@@ -1827,7 +1841,7 @@ fn advance_pc_audio_locked(
             .pc_audio_active_kind
             .is_some_and(|k| k != AudioKind::Silence)
     {
-        if let Some(ch) = st.channels.get(&SlotId::PcAudio) {
+        if let Some(ch) = st.channels.get(&SenseSlotId::PcAudio) {
             if (now - ch.last_seen_at) > spec.pc_audio_active_stale_secs {
                 st.behavioral.pc_audio_active_kind = Some(AudioKind::Silence);
                 st.behavioral.pc_audio_silence_since = Some(ch.last_seen_at);
@@ -1862,7 +1876,7 @@ fn advance_pc_audio_locked(
         .pc_audio_active_kind
         .is_some_and(|k| k != AudioKind::Silence)
     {
-        if let Some(ch) = st.channels.get(&SlotId::PcAudio) {
+        if let Some(ch) = st.channels.get(&SenseSlotId::PcAudio) {
             if (now - ch.last_seen_at) <= spec.pc_audio_active_stale_secs {
                 let elapsed = (now - ch.last_changed_at).max(ch.unchanged_secs).max(0.0);
                 if elapsed >= spec.pc_audio_loop_min_secs {
@@ -1894,7 +1908,7 @@ fn advance_ambient_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiot
     if st.behavioral.ambient_is_active_sound {
         let is_fresh = st
             .channels
-            .get(&SlotId::AmbientSound)
+            .get(&SenseSlotId::AmbientSound)
             .is_some_and(|ch| (now - ch.last_seen_at) <= spec.ambient_active_stale_secs);
         if !is_fresh {
             st.behavioral.ambient_is_active_sound = false;
@@ -1902,7 +1916,7 @@ fn advance_ambient_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiot
                 .remove(&(SenseDomain::Ambient, "ambient_sound".to_string()));
             return emitted;
         }
-        if let Some(ch) = st.channels.get(&SlotId::AmbientSound) {
+        if let Some(ch) = st.channels.get(&SenseSlotId::AmbientSound) {
             let elapsed = (now - ch.last_changed_at).max(ch.unchanged_secs).max(0.0);
             if elapsed >= spec.ambient_persist_min_secs {
                 let mins = (elapsed / 60.0).round().max(1.0) as u32;
@@ -1926,8 +1940,8 @@ fn advance_ambient_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiot
     emitted
 }
 
-fn slot_ttl_secs_or(slot: SlotId, fallback: f64) -> f64 {
-    match slot.default_ttl() {
+fn slot_ttl_secs_or(slot: SenseSlotId, fallback: f64) -> f64 {
+    match slot.spec().default_ttl {
         wife_mind::slots::SlotTtl::Seconds(s) => s.min(fallback),
         wife_mind::slots::SlotTtl::Persistent => fallback,
     }
@@ -1939,10 +1953,10 @@ fn advance_mobile_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiote
     let mut emitted = Vec::new();
 
     if let Some(start) = st.behavioral.mobile_dark_room_since {
-        let limit = slot_ttl_secs_or(SlotId::PhoneNight, telemetry_stale);
+        let limit = slot_ttl_secs_or(SenseSlotId::PhoneNight, telemetry_stale);
         let fresh = st
             .channels
-            .get(&SlotId::PhoneNight)
+            .get(&SenseSlotId::PhoneNight)
             .is_some_and(|ch| (now - ch.last_seen_at) <= limit);
         if !fresh {
             st.behavioral.mobile_dark_room_since = None;
@@ -1975,10 +1989,10 @@ fn advance_mobile_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiote
 
     if st.behavioral.mobile_hr_had_calm {
         if let Some(start) = st.behavioral.mobile_hr_elevated_since {
-            let limit = slot_ttl_secs_or(SlotId::Hr, telemetry_stale);
+            let limit = slot_ttl_secs_or(SenseSlotId::Hr, telemetry_stale);
             let fresh = st
                 .channels
-                .get(&SlotId::Hr)
+                .get(&SenseSlotId::Hr)
                 .is_some_and(|ch| (now - ch.last_seen_at) <= limit);
             if !fresh {
                 st.behavioral.mobile_hr_elevated_since = None;
@@ -2012,10 +2026,10 @@ fn advance_mobile_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiote
     }
 
     if let Some(start) = st.behavioral.mobile_still_posture_since {
-        let limit = slot_ttl_secs_or(SlotId::HeadPosture, telemetry_stale);
+        let limit = slot_ttl_secs_or(SenseSlotId::HeadPosture, telemetry_stale);
         let fresh = st
             .channels
-            .get(&SlotId::HeadPosture)
+            .get(&SenseSlotId::HeadPosture)
             .is_some_and(|ch| (now - ch.last_seen_at) <= limit);
         if !fresh {
             st.behavioral.mobile_still_posture_since = None;
@@ -2054,7 +2068,7 @@ fn advance_game_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiotemp
     let mut emitted = Vec::new();
     let is_fresh = st
         .channels
-        .get(&SlotId::ExternalContext)
+        .get(&SenseSlotId::ExternalContext)
         .is_some_and(|ch| (now - ch.last_seen_at) <= spec.game_active_stale_secs);
     if !is_fresh {
         st.behavioral.game_session_start = None;
@@ -2063,7 +2077,7 @@ fn advance_game_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiotemp
             .retain(|(d, _), _| *d != SenseDomain::GameWorld);
         return emitted;
     }
-    if let Some(ch) = st.channels.get(&SlotId::ExternalContext) {
+    if let Some(ch) = st.channels.get(&SenseSlotId::ExternalContext) {
         let unchanged = (now - ch.last_changed_at).max(ch.unchanged_secs).max(0.0);
         if unchanged >= spec.game_stuck_min_secs {
             let mins = (unchanged / 60.0).round().max(1.0) as u32;
@@ -2108,7 +2122,7 @@ fn advance_game_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiotemp
 }
 
 struct SlotUpdateContext<'a> {
-    slot: SlotId,
+    slot: SenseSlotId,
     value: &'a SlotValue,
     changed_now: bool,
     at: f64,
@@ -2127,7 +2141,7 @@ fn evaluate_slot_persistence(
     } = *ctx;
     let spec = st.spec.clone();
     match (slot, value) {
-        (SlotId::ScreenVision | SlotId::ScreenOcr, _) => {
+        (SenseSlotId::ScreenVision | SenseSlotId::ScreenOcr, _) => {
             if changed_now {
                 st.active_observations
                     .remove(&(SenseDomain::Screen, "screen_stagnation".to_string()));
@@ -2135,21 +2149,21 @@ fn evaluate_slot_persistence(
                 emitted.extend(advance_screen_locked(st, at));
             }
         }
-        (SlotId::ScreenDelta, _) => {
+        (SenseSlotId::ScreenDelta, _) => {
             st.active_observations
                 .remove(&(SenseDomain::Screen, "screen_stagnation".to_string()));
         }
-        (SlotId::BackAfter, _) => {
+        (SenseSlotId::BackAfter, _) => {
             st.behavioral.desktop_session_start = Some(at);
             st.behavioral.desktop_dwell_emitted = false;
             st.active_observations
                 .remove(&(SenseDomain::DesktopOs, "desktop_dwell".to_string()));
         }
-        (SlotId::FgWindow | SlotId::PcRhythm, _) => {
+        (SenseSlotId::FgWindow | SenseSlotId::PcRhythm, _) => {
             st.behavioral.desktop_session_start.get_or_insert(at);
             emitted.extend(advance_desktop_locked(st, at));
         }
-        (SlotId::PcAudio, SlotValue::PcAudio { kind, .. }) => {
+        (SenseSlotId::PcAudio, SlotValue::PcAudio { kind, .. }) => {
             st.behavioral.pc_audio_active_kind = Some(*kind);
             if *kind == AudioKind::Silence {
                 st.active_observations
@@ -2170,7 +2184,7 @@ fn evaluate_slot_persistence(
             }
             emitted.extend(advance_pc_audio_locked(st, at));
         }
-        (SlotId::AmbientSound, SlotValue::AmbientSounds(_)) => {
+        (SenseSlotId::AmbientSound, SlotValue::AmbientSounds(_)) => {
             st.behavioral.ambient_is_active_sound = true;
             if changed_now {
                 st.active_observations
@@ -2179,12 +2193,12 @@ fn evaluate_slot_persistence(
                 emitted.extend(advance_ambient_locked(st, at));
             }
         }
-        (SlotId::AmbientSound, SlotValue::AmbientQuiet) => {
+        (SenseSlotId::AmbientSound, SlotValue::AmbientQuiet) => {
             st.behavioral.ambient_is_active_sound = false;
             st.active_observations
                 .remove(&(SenseDomain::Ambient, "ambient_sound".to_string()));
         }
-        (SlotId::VocalEvent, SlotValue::VocalEvent(kind)) => {
+        (SenseSlotId::VocalEvent, SlotValue::VocalEvent(kind)) => {
             let is_fatigue_or_care = matches!(
                 kind,
                 VocalKind::Sigh
@@ -2234,7 +2248,7 @@ fn evaluate_slot_persistence(
                 }
             }
         }
-        (SlotId::VoiceProsody, SlotValue::VoiceProsody(prosody)) => {
+        (SenseSlotId::VoiceProsody, SlotValue::VoiceProsody(prosody)) => {
             let is_tired = matches!(
                 prosody,
                 ProsodyKind::Tired
@@ -2292,17 +2306,17 @@ fn evaluate_slot_persistence(
                     .remove(&(SenseDomain::MicVoice, "voice_fatigue".to_string()));
             }
         }
-        (SlotId::PhoneNight, SlotValue::PhoneNight(PhoneStateKind::DarkRoom)) => {
+        (SenseSlotId::PhoneNight, SlotValue::PhoneNight(PhoneStateKind::DarkRoom)) => {
             st.behavioral.mobile_dark_room_since.get_or_insert(at);
             emitted.extend(advance_mobile_locked(st, at));
         }
-        (SlotId::PhoneNight, _) => {
+        (SenseSlotId::PhoneNight, _) => {
             st.behavioral.mobile_dark_room_since = None;
             st.behavioral.mobile_dark_room_emitted = false;
             st.active_observations
                 .remove(&(SenseDomain::Mobile, "mobile_dark_room".to_string()));
         }
-        (SlotId::Hr, SlotValue::Hr(level)) => match level {
+        (SenseSlotId::Hr, SlotValue::Hr(level)) => match level {
             HrLevel::Calm | HrLevel::Steady => {
                 st.behavioral.mobile_hr_had_calm = true;
                 st.behavioral.mobile_hr_elevated_since = None;
@@ -2315,7 +2329,7 @@ fn evaluate_slot_persistence(
                 emitted.extend(advance_mobile_locked(st, at));
             }
         },
-        (SlotId::HeadPosture, SlotValue::HeadPosture { posture, secs }) => {
+        (SenseSlotId::HeadPosture, SlotValue::HeadPosture { posture, secs }) => {
             let is_still = matches!(
                 posture,
                 PostureKind::Sitting
@@ -2336,14 +2350,14 @@ fn evaluate_slot_persistence(
                     .remove(&(SenseDomain::Mobile, "mobile_posture".to_string()));
             }
         }
-        (SlotId::Motion, SlotValue::Motion(MotionKind::Walking | MotionKind::Running)) => {
+        (SenseSlotId::Motion, SlotValue::Motion(MotionKind::Walking | MotionKind::Running)) => {
             st.behavioral.mobile_still_posture_since = None;
             st.behavioral.mobile_still_posture_emitted = false;
             st.active_observations
                 .remove(&(SenseDomain::Mobile, "mobile_posture".to_string()));
         }
         (
-            SlotId::ExternalContext,
+            SenseSlotId::ExternalContext,
             SlotValue::ExternalContext {
                 source: ExternalSourceKind::Addon,
                 ..
@@ -2360,48 +2374,48 @@ fn evaluate_slot_persistence(
     }
 }
 
-fn clear_slot_scalars(scalars: &ContinuousScalarFeed, slot: SlotId) {
+fn clear_slot_scalars(scalars: &ContinuousScalarFeed, slot: SenseSlotId) {
     match slot {
-        SlotId::CameraScene | SlotId::MicroExpr => {
+        SenseSlotId::CameraScene | SenseSlotId::MicroExpr => {
             scalars.clear_channel(ChannelId::CameraLuma);
             scalars.clear_channel(ChannelId::CameraMotion);
             scalars.clear_channel(ChannelId::CameraThirdPerson);
         }
-        SlotId::ScreenVision | SlotId::ScreenOcr | SlotId::ScreenDelta => {
+        SenseSlotId::ScreenVision | SenseSlotId::ScreenOcr | SenseSlotId::ScreenDelta => {
             scalars.clear_channel(ChannelId::ScreenActivity);
         }
-        SlotId::FgWindow | SlotId::PcRhythm => {
+        SenseSlotId::FgWindow | SenseSlotId::PcRhythm => {
             scalars.clear_channel(ChannelId::DesktopHidRate);
             scalars.clear_channel(ChannelId::UserPresence);
         }
-        SlotId::PcAudio => scalars.clear_channel(ChannelId::PcAudioEnergy),
-        SlotId::AmbientSound => scalars.clear_channel(ChannelId::AmbientNoiseFloor),
-        SlotId::VocalEvent => {
+        SenseSlotId::PcAudio => scalars.clear_channel(ChannelId::PcAudioEnergy),
+        SenseSlotId::AmbientSound => scalars.clear_channel(ChannelId::AmbientNoiseFloor),
+        SenseSlotId::VocalEvent => {
             scalars.clear_channel(ChannelId::AmbientCough);
             scalars.clear_channel(ChannelId::AmbientSigh);
         }
-        SlotId::VoiceProsody => scalars.clear_channel(ChannelId::MicPitchNorm),
-        SlotId::Hr => scalars.clear_channel(ChannelId::HrNorm),
+        SenseSlotId::VoiceProsody => scalars.clear_channel(ChannelId::MicPitchNorm),
+        SenseSlotId::Hr => scalars.clear_channel(ChannelId::HrNorm),
         _ => {}
     }
 }
 
 fn publish_slot_scalars(
     scalars: &ContinuousScalarFeed,
-    slot: SlotId,
+    slot: SenseSlotId,
     value: &SlotValue,
     changed_now: bool,
     at: f64,
 ) {
     match (slot, value) {
-        (SlotId::ScreenVision | SlotId::ScreenOcr | SlotId::ScreenDelta, _) => {
+        (SenseSlotId::ScreenVision | SenseSlotId::ScreenOcr | SenseSlotId::ScreenDelta, _) => {
             scalars.publish(
                 ChannelId::ScreenActivity,
                 if changed_now { 1.0 } else { 0.15 },
                 at,
             );
         }
-        (SlotId::FgWindow | SlotId::PcRhythm, _) => {
+        (SenseSlotId::FgWindow | SenseSlotId::PcRhythm, _) => {
             scalars.publish(
                 ChannelId::DesktopHidRate,
                 if changed_now { 1.0 } else { 0.35 },
@@ -2409,18 +2423,18 @@ fn publish_slot_scalars(
             );
             scalars.publish(ChannelId::UserPresence, 1.0, at);
         }
-        (SlotId::PcAudio, SlotValue::PcAudio { kind, .. }) => {
+        (SenseSlotId::PcAudio, SlotValue::PcAudio { kind, .. }) => {
             let energy = if *kind == AudioKind::Silence { 0.0 } else { 0.75 };
             scalars.publish(ChannelId::PcAudioEnergy, energy, at);
         }
-        (SlotId::AmbientSound, SlotValue::AmbientSounds(list)) => {
+        (SenseSlotId::AmbientSound, SlotValue::AmbientSounds(list)) => {
             let floor = (list.len() as f32 * 0.35).clamp(0.2, 1.0);
             scalars.publish(ChannelId::AmbientNoiseFloor, floor, at);
         }
-        (SlotId::AmbientSound, SlotValue::AmbientQuiet) => {
+        (SenseSlotId::AmbientSound, SlotValue::AmbientQuiet) => {
             scalars.publish(ChannelId::AmbientNoiseFloor, 0.0, at);
         }
-        (SlotId::VocalEvent, SlotValue::VocalEvent(kind)) => match kind {
+        (SenseSlotId::VocalEvent, SlotValue::VocalEvent(kind)) => match kind {
             VocalKind::Cough | VocalKind::ThroatClear | VocalKind::Sneeze => {
                 scalars.publish(ChannelId::AmbientCough, 1.0, at);
             }
@@ -2429,7 +2443,7 @@ fn publish_slot_scalars(
             }
             _ => {}
         },
-        (SlotId::Hr, SlotValue::Hr(level)) => {
+        (SenseSlotId::Hr, SlotValue::Hr(level)) => {
             let norm = match level {
                 HrLevel::Calm => 0.25,
                 HrLevel::Steady => 0.45,
@@ -2438,7 +2452,7 @@ fn publish_slot_scalars(
             };
             scalars.publish(ChannelId::HrNorm, norm, at);
         }
-        (SlotId::CameraScene, _) => {
+        (SenseSlotId::CameraScene, _) => {
             scalars.publish(
                 ChannelId::CameraMotion,
                 if changed_now { 0.85 } else { 0.1 },
@@ -2807,7 +2821,7 @@ mod tests {
 
         // Screen: single initial ScreenVision, then static_frame heartbeat 31m later -> ScreenStagnation!
         let _ = world.record_slot_update(
-            SlotId::ScreenVision,
+            SenseSlotId::ScreenVision,
             &SlotValue::ScreenVision {
                 description: "compiler output".into(),
             },
@@ -2820,7 +2834,7 @@ mod tests {
 
         // GameWorld: single initial addon state, then unchanged heartbeat 31m later -> GameStuckDwell!
         let _ = world.record_slot_update(
-            SlotId::ExternalContext,
+            SenseSlotId::ExternalContext,
             &SlotValue::ExternalContext {
                 source: ExternalSourceKind::Addon,
                 content: "dungeon_room_4".into(),
@@ -2834,7 +2848,7 @@ mod tests {
 
         // PcAudio: active playback followed by CED silence heartbeat -> PcAudioProlongedSilence!
         let _ = world.record_slot_update(
-            SlotId::PcAudio,
+            SenseSlotId::PcAudio,
             &SlotValue::PcAudio {
                 kind: AudioKind::Music,
                 content: "track_1".into(),
@@ -2853,16 +2867,16 @@ mod tests {
         let world = SpatiotemporalWorld::new();
         // Trigger BOTH mobile_hr_drift (HeartRate) and mobile_dark_room (DeviceState)
         // with fresh live telemetry heartbeats within telemetry_stale_secs.
-        let _ = world.record_slot_update(SlotId::Hr, &SlotValue::Hr(HrLevel::Calm), 100.0);
-        let _ = world.record_slot_update(SlotId::Hr, &SlotValue::Hr(HrLevel::Elevated), 200.0);
-        let _ = world.record_slot_update(SlotId::Hr, &SlotValue::Hr(HrLevel::Elevated), 1440.0);
+        let _ = world.record_slot_update(SenseSlotId::Hr, &SlotValue::Hr(HrLevel::Calm), 100.0);
+        let _ = world.record_slot_update(SenseSlotId::Hr, &SlotValue::Hr(HrLevel::Elevated), 200.0);
+        let _ = world.record_slot_update(SenseSlotId::Hr, &SlotValue::Hr(HrLevel::Elevated), 1440.0);
         let _ = world.record_slot_update(
-            SlotId::PhoneNight,
+            SenseSlotId::PhoneNight,
             &SlotValue::PhoneNight(PhoneStateKind::DarkRoom),
             100.0,
         );
         let _ = world.record_slot_update(
-            SlotId::PhoneNight,
+            SenseSlotId::PhoneNight,
             &SlotValue::PhoneNight(PhoneStateKind::DarkRoom),
             1440.0,
         );
@@ -2900,13 +2914,13 @@ mod tests {
         assert!(!live.is_user_active(500.0));
 
         // Ambient sound persistence with live heartbeat + vocal fatigue cluster.
-        live.set_slot(
-            SlotId::AmbientSound,
+        live.set_sense_value(
+            SenseSlotId::AmbientSound,
             SlotValue::AmbientSounds(vec![AmbientSoundKind::Rain]),
             100.0,
         );
-        live.set_slot(
-            SlotId::AmbientSound,
+        live.set_sense_value(
+            SenseSlotId::AmbientSound,
             SlotValue::AmbientSounds(vec![AmbientSoundKind::Rain]),
             1940.0,
         );
@@ -2915,9 +2929,9 @@ mod tests {
             .active_observations(2000.0)
             .iter()
             .any(|o| o.kind == SpatiotemporalKind::AmbientPersistence));
-        live.set_slot(SlotId::VocalEvent, SlotValue::VocalEvent(VocalKind::LongSigh), 100.0);
-        live.set_slot(SlotId::VocalEvent, SlotValue::VocalEvent(VocalKind::LongSigh), 300.0);
-        live.set_slot(SlotId::VocalEvent, SlotValue::VocalEvent(VocalKind::LongSigh), 500.0);
+        live.set_sense_value(SenseSlotId::VocalEvent, SlotValue::VocalEvent(VocalKind::LongSigh), 100.0);
+        live.set_sense_value(SenseSlotId::VocalEvent, SlotValue::VocalEvent(VocalKind::LongSigh), 300.0);
+        live.set_sense_value(SenseSlotId::VocalEvent, SlotValue::VocalEvent(VocalKind::LongSigh), 500.0);
         assert!(live
             .spatiotemporal()
             .active_observations(500.0)
@@ -2925,15 +2939,15 @@ mod tests {
             .any(|o| o.kind == SpatiotemporalKind::AmbientVocalFatigue));
 
         // Mic voice prosody fatigue + reset on recovery.
-        live.set_slot(SlotId::VoiceProsody, SlotValue::VoiceProsody(ProsodyKind::Tired), 100.0);
-        live.set_slot(SlotId::VoiceProsody, SlotValue::VoiceProsody(ProsodyKind::Tired), 600.0);
-        live.set_slot(SlotId::VoiceProsody, SlotValue::VoiceProsody(ProsodyKind::Tired), 1100.0);
+        live.set_sense_value(SenseSlotId::VoiceProsody, SlotValue::VoiceProsody(ProsodyKind::Tired), 100.0);
+        live.set_sense_value(SenseSlotId::VoiceProsody, SlotValue::VoiceProsody(ProsodyKind::Tired), 600.0);
+        live.set_sense_value(SenseSlotId::VoiceProsody, SlotValue::VoiceProsody(ProsodyKind::Tired), 1100.0);
         assert!(live
             .spatiotemporal()
             .active_observations(1100.0)
             .iter()
             .any(|o| o.kind == SpatiotemporalKind::VoiceFatiguePersistence));
-        live.set_slot(SlotId::VoiceProsody, SlotValue::VoiceProsody(ProsodyKind::Smiling), 1200.0);
+        live.set_sense_value(SenseSlotId::VoiceProsody, SlotValue::VoiceProsody(ProsodyKind::Smiling), 1200.0);
         assert!(live
             .spatiotemporal()
             .active_observations(1200.0)
@@ -2945,7 +2959,7 @@ mod tests {
     fn pc_audio_paused_past_staleness_transitions_to_silence_instead_of_false_loop() {
         let world = SpatiotemporalWorld::new();
         let _ = world.record_slot_update(
-            SlotId::PcAudio,
+            SenseSlotId::PcAudio,
             &SlotValue::PcAudio {
                 kind: AudioKind::Music,
                 content: "chill playlist".into(),
@@ -2971,7 +2985,7 @@ mod tests {
         // Conversely, live repeating active audio within pc_audio_active_stale_secs DOES trigger PcAudioLoop.
         let live_world = SpatiotemporalWorld::new();
         let _ = live_world.record_slot_update(
-            SlotId::PcAudio,
+            SenseSlotId::PcAudio,
             &SlotValue::PcAudio {
                 kind: AudioKind::Music,
                 content: "chill playlist".into(),
@@ -2979,7 +2993,7 @@ mod tests {
             100.0,
         );
         let _ = live_world.record_slot_update(
-            SlotId::PcAudio,
+            SenseSlotId::PcAudio,
             &SlotValue::PcAudio {
                 kind: AudioKind::Music,
                 content: "chill playlist".into(),
@@ -3000,7 +3014,7 @@ mod tests {
             app: "code.exe".into(),
             title: "main.rs".into(),
         };
-        let _ = desktop_world.record_slot_update(SlotId::FgWindow, &fg, 100.0);
+        let _ = desktop_world.record_slot_update(SenseSlotId::FgWindow, &fg, 100.0);
         desktop_world.note_desktop_away();
         assert!(desktop_world
             .active_observations(6000.0)
@@ -3008,7 +3022,7 @@ mod tests {
             .all(|o| o.kind != SpatiotemporalKind::DesktopContinuousDwell));
 
         let stale_desktop = SpatiotemporalWorld::new();
-        let _ = stale_desktop.record_slot_update(SlotId::FgWindow, &fg, 100.0);
+        let _ = stale_desktop.record_slot_update(SenseSlotId::FgWindow, &fg, 100.0);
         assert!(stale_desktop
             .active_observations(6000.0)
             .iter()
@@ -3017,7 +3031,7 @@ mod tests {
         // 2. GameWorld: stale addon past game_active_stale_secs emits neither Stuck nor Marathon.
         let game_world = SpatiotemporalWorld::new();
         let _ = game_world.record_slot_update(
-            SlotId::ExternalContext,
+            SenseSlotId::ExternalContext,
             &SlotValue::ExternalContext {
                 source: ExternalSourceKind::Addon,
                 content: "boss_room".into(),
@@ -3029,15 +3043,15 @@ mod tests {
 
         // 3. Mobile: single HR/DarkRoom/HeadPosture sample followed by disconnect emits zero ghost alerts.
         let mobile_world = SpatiotemporalWorld::new();
-        let _ = mobile_world.record_slot_update(SlotId::Hr, &SlotValue::Hr(HrLevel::Calm), 100.0);
-        let _ = mobile_world.record_slot_update(SlotId::Hr, &SlotValue::Hr(HrLevel::Elevated), 200.0);
+        let _ = mobile_world.record_slot_update(SenseSlotId::Hr, &SlotValue::Hr(HrLevel::Calm), 100.0);
+        let _ = mobile_world.record_slot_update(SenseSlotId::Hr, &SlotValue::Hr(HrLevel::Elevated), 200.0);
         let _ = mobile_world.record_slot_update(
-            SlotId::PhoneNight,
+            SenseSlotId::PhoneNight,
             &SlotValue::PhoneNight(PhoneStateKind::DarkRoom),
             100.0,
         );
         let _ = mobile_world.record_slot_update(
-            SlotId::HeadPosture,
+            SenseSlotId::HeadPosture,
             &SlotValue::HeadPosture {
                 posture: PostureKind::Sitting,
                 secs: 60,
@@ -3053,7 +3067,7 @@ mod tests {
         // 4. Ambient: stale sound past ambient_active_stale_secs or explicit note_ambient_inactive clears state.
         let amb_world = SpatiotemporalWorld::new();
         let _ = amb_world.record_slot_update(
-            SlotId::AmbientSound,
+            SenseSlotId::AmbientSound,
             &SlotValue::AmbientSounds(vec![AmbientSoundKind::Rain]),
             100.0,
         );
@@ -3061,7 +3075,7 @@ mod tests {
 
         let amb_inactive = SpatiotemporalWorld::new();
         let _ = amb_inactive.record_slot_update(
-            SlotId::AmbientSound,
+            SenseSlotId::AmbientSound,
             &SlotValue::AmbientSounds(vec![AmbientSoundKind::Rain]),
             100.0,
         );
@@ -3072,7 +3086,7 @@ mod tests {
         // or note_desktop_away() must emit zero ghost ScreenStagnation.
         let stale_screen = SpatiotemporalWorld::new();
         let _ = stale_screen.record_slot_update(
-            SlotId::ScreenVision,
+            SenseSlotId::ScreenVision,
             &SlotValue::ScreenVision {
                 description: "editor open".into(),
             },
@@ -3086,31 +3100,31 @@ mod tests {
             "stale screen channel without fresh heartbeat must never emit ScreenStagnation"
         );
         stale_screen.note_desktop_away();
-        assert!(stale_screen.channel_state(SlotId::ScreenVision).is_none());
+        assert!(stale_screen.channel_state(SenseSlotId::ScreenVision).is_none());
     }
 
     #[test]
     fn clear_slot_purges_associated_cooldowns_for_clean_reenable() {
         let world = SpatiotemporalWorld::new();
-        let _ = world.record_slot_update(SlotId::Hr, &SlotValue::Hr(HrLevel::Calm), 100.0);
-        let _ = world.record_slot_update(SlotId::Hr, &SlotValue::Hr(HrLevel::Elevated), 200.0);
-        let _ = world.record_slot_update(SlotId::Hr, &SlotValue::Hr(HrLevel::Elevated), 1440.0);
+        let _ = world.record_slot_update(SenseSlotId::Hr, &SlotValue::Hr(HrLevel::Calm), 100.0);
+        let _ = world.record_slot_update(SenseSlotId::Hr, &SlotValue::Hr(HrLevel::Elevated), 200.0);
+        let _ = world.record_slot_update(SenseSlotId::Hr, &SlotValue::Hr(HrLevel::Elevated), 1440.0);
         let obs = world.active_observations(1500.0);
         assert!(obs.iter().any(|o| o.kind == SpatiotemporalKind::MobileHrDrift));
         world.mark_delivered(SenseDomain::Mobile, "mobile_hr_drift", 1500.0);
         assert!(world.is_in_cooldown(SenseDomain::Mobile, "mobile_hr_drift", 1600.0));
 
         // Disabling HeartRate clears slot + purges associated cooldown so re-enable starts fresh.
-        world.clear_slot(SlotId::Hr);
+        world.clear_slot(SenseSlotId::Hr);
         assert!(!world.is_in_cooldown(SenseDomain::Mobile, "mobile_hr_drift", 1600.0));
 
         // Same check for PhoneNight and HeadPosture.
         world.mark_delivered(SenseDomain::Mobile, "mobile_dark_room", 1500.0);
-        world.clear_slot(SlotId::PhoneNight);
+        world.clear_slot(SenseSlotId::PhoneNight);
         assert!(!world.is_in_cooldown(SenseDomain::Mobile, "mobile_dark_room", 1600.0));
 
         world.mark_delivered(SenseDomain::Mobile, "mobile_posture", 1500.0);
-        world.clear_slot(SlotId::HeadPosture);
+        world.clear_slot(SenseSlotId::HeadPosture);
         assert!(!world.is_in_cooldown(SenseDomain::Mobile, "mobile_posture", 1600.0));
     }
 }

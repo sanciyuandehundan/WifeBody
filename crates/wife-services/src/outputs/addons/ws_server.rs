@@ -2537,13 +2537,18 @@ impl AddonToolDelegate for AddonApiServer {
     }
 }
 
+struct DeferredAudioDone {
+    delivered_text: String,
+    status: String,
+}
+
 struct PendingAddonFinal {
     voiced: bool,
     emotion: String,
     proactive: bool,
     route_channel: String,
-    audio_done_pending: bool,
     route_session: String,
+    deferred_audio_done: Option<DeferredAudioDone>,
 }
 
 /// Plug-and-play `OutputSink` adapter for `AddonApiServer`.
@@ -2552,6 +2557,7 @@ pub struct AddonOutputSink {
     health: RwLock<BusCapabilityHealth>,
     turn_meta: Mutex<HashMap<i64, PendingAddonFinal>>,
     pending_finals: Mutex<HashMap<i64, PendingAddonFinal>>,
+    finalized_routes: Mutex<HashMap<i64, (String, String)>>,
 }
 
 impl AddonOutputSink {
@@ -2561,7 +2567,38 @@ impl AddonOutputSink {
             health: RwLock::new(BusCapabilityHealth::Active),
             turn_meta: Mutex::new(HashMap::new()),
             pending_finals: Mutex::new(HashMap::new()),
+            finalized_routes: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn publish_audio_done(
+        &self,
+        turn_id: i64,
+        delivered_text: &str,
+        status: &str,
+        source: &str,
+        session: &str,
+    ) {
+        let played = matches!(status, "full" | "partial");
+        self.server.publish(
+            "reply.audio_done",
+            json!({
+                "turn_id": turn_id,
+                "played": played,
+                "status": status,
+                "delivered_text": delivered_text,
+                "source": source,
+                "session": session,
+            }),
+        );
+    }
+
+    fn remember_finalized_route(&self, turn_id: i64, source: String, session: String) {
+        let mut routes = self.finalized_routes.lock();
+        if routes.len() >= 128 {
+            routes.clear();
+        }
+        routes.insert(turn_id, (source, session));
     }
 }
 
@@ -2584,8 +2621,8 @@ impl OutputSink for AddonOutputSink {
                         emotion: control.emotion.clone(),
                         proactive: control.proactive,
                         route_channel: control.route.channel.clone(),
-                        audio_done_pending: control.voiced,
                         route_session: control.route.session.clone(),
+                        deferred_audio_done: None,
                     },
                 );
             }
@@ -2633,15 +2670,19 @@ impl OutputSink for AddonOutputSink {
                                 "voice_allowed": true,
                             }),
                         );
-                        if meta.audio_done_pending {
-                            self.server.publish(
-                                "reply.audio_done",
-                                json!({
-                                    "turn_id": turn_id,
-                                    "played": true,
-                                    "source": meta.route_channel,
-                                    "session": meta.route_session,
-                                }),
+                        if let Some(done) = meta.deferred_audio_done {
+                            self.publish_audio_done(
+                                *turn_id,
+                                &done.delivered_text,
+                                &done.status,
+                                &meta.route_channel,
+                                &meta.route_session,
+                            );
+                        } else {
+                            self.remember_finalized_route(
+                                *turn_id,
+                                meta.route_channel,
+                                meta.route_session,
                             );
                         }
                     } else {
@@ -2680,8 +2721,8 @@ impl OutputSink for AddonOutputSink {
                         emotion: String::new(),
                         proactive: false,
                         route_channel: String::new(),
-                        audio_done_pending: *voiced,
                         route_session: String::new(),
+                        deferred_audio_done: None,
                     });
                 if *subtitle_pending {
                     self.pending_finals.lock().insert(*turn_id, meta);
@@ -2700,22 +2741,48 @@ impl OutputSink for AddonOutputSink {
                             "voice_allowed": true,
                         }),
                     );
-                    if *voiced {
-                        self.server.publish(
-                            "reply.audio_done",
-                            json!({
-                                "turn_id": turn_id,
-                                "played": true,
-                                "source": meta.route_channel,
-                                "session": meta.route_session,
-                            }),
-                        );
+                    self.remember_finalized_route(
+                        *turn_id,
+                        meta.route_channel,
+                        meta.route_session,
+                    );
+                }
+            }
+            OutputEvent::ReplyAudioDone {
+                turn_id,
+                delivered_text,
+                status,
+            } => {
+                if matches!(status.as_str(), "forwarded" | "pending" | "partial_pending") {
+                    return Ok(());
+                }
+                {
+                    let mut pending = self.pending_finals.lock();
+                    if let Some(meta) = pending.get_mut(turn_id) {
+                        meta.deferred_audio_done = Some(DeferredAudioDone {
+                            delivered_text: delivered_text.clone(),
+                            status: status.clone(),
+                        });
+                        return Ok(());
                     }
                 }
+                let (source, session) = self
+                    .finalized_routes
+                    .lock()
+                    .remove(turn_id)
+                    .or_else(|| {
+                        self.turn_meta
+                            .lock()
+                            .get(turn_id)
+                            .map(|m| (m.route_channel.clone(), m.route_session.clone()))
+                    })
+                    .unwrap_or_default();
+                self.publish_audio_done(*turn_id, delivered_text, status, &source, &session);
             }
             OutputEvent::TurnAborted { turn_id, reason } => {
                 self.turn_meta.lock().remove(turn_id);
                 self.pending_finals.lock().remove(turn_id);
+                self.finalized_routes.lock().remove(turn_id);
                 self.server.publish(
                     "reply.cancel",
                     json!({ "turn_id": turn_id, "reason": reason }),
@@ -2741,6 +2808,7 @@ impl OutputSink for AddonOutputSink {
     fn abort_turn(&self, turn_id: i64) {
         self.turn_meta.lock().remove(&turn_id);
         self.pending_finals.lock().remove(&turn_id);
+        self.finalized_routes.lock().remove(&turn_id);
         self.server.finish_relay_turn(Some(turn_id), false);
     }
 }

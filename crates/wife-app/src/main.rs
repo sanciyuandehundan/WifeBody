@@ -1240,7 +1240,7 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
                 let res = wife_services::model_downloader::download_entry_cancellable(
                     &home,
                     &entry,
-                    None,
+                    Some(&bus),
                     &cancel,
                 )
                 .await;

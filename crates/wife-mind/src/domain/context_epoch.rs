@@ -1,5 +1,5 @@
 use crate::core_types::protocol::{task_object, RUNAWAY_MAX_CHARS};
-use crate::core_types::slots::SlotId;
+use crate::core_types::slots::{SenseSlotId, SlotId};
 use crate::core_types::spec::MindSpec;
 use crate::storage::db::{CommitEpisodicArchiveRow, Database};
 use serde::{Deserialize, Serialize};
@@ -147,6 +147,8 @@ pub struct ContextEpochState {
     pub episodic_bridge: String,
     pub turns: Vec<HistoryTurn>,
     pub emitted_slot_revisions: Vec<u64>,
+    #[serde(default)]
+    pub emitted_sense_revisions: Vec<u64>,
     pub injected_memory_ids: HashSet<i64>,
     pub pending_archive: Option<PendingArchive>,
     pub needs_full_snapshot: bool,
@@ -171,6 +173,7 @@ impl ContextEpochState {
             episodic_bridge: String::new(),
             turns: Vec::new(),
             emitted_slot_revisions: vec![0; SlotId::ALL.len()],
+            emitted_sense_revisions: vec![0; SenseSlotId::COUNT],
             injected_memory_ids: HashSet::new(),
             pending_archive: None,
             needs_full_snapshot: true,
@@ -320,6 +323,7 @@ impl ContextEpochState {
         if !self.session.is_empty() && self.session != trimmed {
             self.epoch_id = self.epoch_id.saturating_add(1);
             self.emitted_slot_revisions.fill(0);
+            self.emitted_sense_revisions.fill(0);
             self.needs_full_snapshot = true;
         }
         self.session = trimmed.to_string();
@@ -483,6 +487,7 @@ impl ContextEpochState {
     fn perform_bump_reset(&mut self, reason: EpochBumpReason) {
         self.epoch_id = self.epoch_id.saturating_add(1);
         self.emitted_slot_revisions.fill(0);
+        self.emitted_sense_revisions.fill(0);
         self.injected_memory_ids = self.turns.iter()
             .flat_map(|t| t.memory_ids.iter().copied()).collect();
         self.needs_full_snapshot = true;
@@ -503,6 +508,23 @@ impl ContextEpochState {
         }
         if rev > self.emitted_slot_revisions[idx] {
             self.emitted_slot_revisions[idx] = rev;
+        }
+    }
+
+    pub fn last_emitted_sense_rev(&self, slot: SenseSlotId) -> u64 {
+        self.emitted_sense_revisions
+            .get(slot.index())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn record_emitted_sense_rev(&mut self, slot: SenseSlotId, rev: u64) {
+        let idx = slot.index();
+        if idx >= self.emitted_sense_revisions.len() {
+            self.emitted_sense_revisions.resize(SenseSlotId::COUNT.max(idx + 1), 0);
+        }
+        if rev > self.emitted_sense_revisions[idx] {
+            self.emitted_sense_revisions[idx] = rev;
         }
     }
 
@@ -539,6 +561,7 @@ impl ContextEpochState {
         s.tier = tier;
         // Sensor revisions are process-local. Never compare them across hub lifetimes.
         s.emitted_slot_revisions = vec![0; SlotId::ALL.len()];
+        s.emitted_sense_revisions = vec![0; SenseSlotId::COUNT];
         s.needs_full_snapshot = true;
         s.try_commit_epoch_bump(true, 0);
         Ok(s)

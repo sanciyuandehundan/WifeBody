@@ -1175,6 +1175,16 @@ impl CerebellumCore {
     }
 }
 
+struct CerebellumThreadLaunch {
+    core: Box<CerebellumCore>,
+    deps: ContinuousTickerDeps,
+    cfg: ContinuousTickerConfig,
+    recorder: Option<AsyncTimelineRecorderHandle>,
+    runtime_cfg: Option<ContinuousRuntimeConfig>,
+    output_bus: Option<(OutputBus, OutputSubscriptionId)>,
+    has_recorder: bool,
+}
+
 enum CerebellumCommand {
     ResetEpoch(u64),
     ReloadWeights {
@@ -1187,6 +1197,14 @@ enum CerebellumCommand {
     LastSnapshot(SyncSender<ContinuousSnapshot>),
     StepDeterministic {
         input: Box<DeterministicStepInput>,
+        reply: SyncSender<ContinuousSnapshot>,
+    },
+    StepFromScalars {
+        x_obs: [f32; NUM_CHANNELS],
+        obs_mask: [f32; NUM_CHANNELS],
+        phase: MindPhase,
+        tts_speaking: bool,
+        now: f64,
         reply: SyncSender<ContinuousSnapshot>,
     },
     EvalThirdPerson {
@@ -1369,6 +1387,18 @@ fn handle_command(
         }
         CerebellumCommand::StepDeterministic { input, reply } => {
             let snap = core.step_deterministic(*input);
+            let _ = reply.send(snap);
+            false
+        }
+        CerebellumCommand::StepFromScalars {
+            x_obs,
+            obs_mask,
+            phase,
+            tts_speaking,
+            now,
+            reply,
+        } => {
+            let snap = core.step_from_scalars(x_obs, obs_mask, phase, tts_speaking, now);
             let _ = reply.send(snap);
             false
         }
@@ -1653,7 +1683,15 @@ impl CerebellumRuntime {
             EngineOwner::Running(_) => unreachable!("stop_locked guarantees Inline"),
         };
         core.mode = cfg.mode;
-        let running = Self::spawn_thread_from_core(core, deps, cfg, recorder, None, None, has_recorder)?;
+        let running = Self::spawn_thread_from_core(CerebellumThreadLaunch {
+            core,
+            deps,
+            cfg,
+            recorder,
+            runtime_cfg: None,
+            output_bus: None,
+            has_recorder,
+        })?;
         *guard = EngineOwner::Running(running);
         Ok(true)
     }
@@ -1791,15 +1829,15 @@ impl CerebellumRuntime {
             cfg.timeline_ring_capacity,
             mode,
         ));
-        match Self::spawn_thread_from_core(
+        match Self::spawn_thread_from_core(CerebellumThreadLaunch {
             core,
             deps,
             cfg,
             recorder,
-            Some(runtime_cfg),
-            Some((handles.output_bus.clone(), ai_speaking_sub)),
+            runtime_cfg: Some(runtime_cfg),
+            output_bus: Some((handles.output_bus.clone(), ai_speaking_sub)),
             has_recorder,
-        ) {
+        }) {
             Ok(running) => {
                 *self.owner.lock() = EngineOwner::Running(running);
                 Ok(true)
@@ -1811,15 +1849,16 @@ impl CerebellumRuntime {
         }
     }
 
-    fn spawn_thread_from_core(
-        core: Box<CerebellumCore>,
-        deps: ContinuousTickerDeps,
-        cfg: ContinuousTickerConfig,
-        recorder: Option<AsyncTimelineRecorderHandle>,
-        runtime_cfg: Option<ContinuousRuntimeConfig>,
-        output_bus: Option<(OutputBus, OutputSubscriptionId)>,
-        has_recorder: bool,
-    ) -> Result<RunningCerebellum> {
+    fn spawn_thread_from_core(launch: CerebellumThreadLaunch) -> Result<RunningCerebellum> {
+        let CerebellumThreadLaunch {
+            core,
+            deps,
+            cfg,
+            recorder,
+            runtime_cfg,
+            output_bus,
+            has_recorder,
+        } = launch;
         let (cmd_tx, cmd_rx) =
             mpsc::sync_channel::<CerebellumCommand>(DEFAULT_COMMAND_CHANNEL_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -2094,19 +2133,13 @@ impl CerebellumRuntime {
             }
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let input = DeterministicStepInput {
-            x_obs,
-            obs_mask,
-            dt_secs: 0.05,
-            phase,
-            tts_speaking,
-            event_reset: None,
-            mono_secs: now,
-            wall_unix_secs: now,
-        };
         if tx
-            .send(CerebellumCommand::StepDeterministic {
-                input: Box::new(input),
+            .send(CerebellumCommand::StepFromScalars {
+                x_obs,
+                obs_mask,
+                phase,
+                tts_speaking,
+                now,
                 reply: reply_tx,
             })
             .is_ok()

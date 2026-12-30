@@ -1,5 +1,5 @@
 //! Layer 2a (`senses/mobile`): Desktop-managed phone bridge + quantized mobile biometric/motion/head/
-//! earbud/device telemetry sense -> writes ALL 15 mobile `SlotId`s into `LiveWorld` + `ListenerHeadPose`.
+//! earbud/device telemetry sense -> writes ALL 15 mobile `SenseSlotId`s into `LiveWorld` + `ListenerHeadPose`.
 //! Strictly Layer 2a: ZERO cross-sense imports, ZERO imports of `outputs/`, `mind_loop/`, or `bootstrap`.
 
 use anyhow::Result;
@@ -12,7 +12,7 @@ use std::sync::{
 use wife_core::config::SharedListenerHeadPose;
 use wife_mind::slots::{
     EarbudStateKind, GestureKind, HrLevel, MicroMotionKind, MotionKind, PhoneStateKind,
-    PostureKind, SlotId, SlotValue, StepsActivity, TurnKind, WorkoutKind,
+    PostureKind, SenseSlotId, SlotValue, StepsActivity, TurnKind, WorkoutKind,
 };
 
 use crate::models::traits::CapabilityHealth;
@@ -40,7 +40,7 @@ pub enum MobileTelemetryEvent {
     ListenerHeadPose { yaw_deg: f32, pitch_deg: f32, roll_deg: f32, at_ms: u64 },
 }
 
-/// Plug-and-play mobile telemetry sense writing all 15 mobile `SlotId`s into `LiveWorld`
+/// Plug-and-play mobile telemetry sense writing all 15 mobile `SenseSlotId`s into `LiveWorld`
 /// and updating shared `ListenerHeadPose` for binaural counter-rotation.
 pub struct MobileSense {
     world: Arc<LiveWorld>,
@@ -84,21 +84,21 @@ impl MobileSense {
     }
 
     /// Ingest one typed mobile telemetry event, quantizing values into `LiveWorld` slots.
-    pub fn ingest(&self, event: MobileTelemetryEvent) -> Option<SlotId> {
+    pub fn ingest(&self, event: MobileTelemetryEvent) -> Option<SenseSlotId> {
         if !self.running.load(Ordering::Acquire) {
             return None;
         }
         let (slot, val, at) = match event {
             MobileTelemetryEvent::HeartRate { bpm, baseline_bpm, at } => (
-                SlotId::Hr,
+                SenseSlotId::Hr,
                 SlotValue::Hr(Self::quantize_hr(bpm, baseline_bpm)),
                 at,
             ),
             MobileTelemetryEvent::SleepRest { hours, at } => {
-                (SlotId::SleepRest, SlotValue::SleepRest { hours }, at)
+                (SenseSlotId::SleepRest, SlotValue::SleepRest { hours }, at)
             }
             MobileTelemetryEvent::Steps { steps, active, at } => (
-                SlotId::Steps,
+                SenseSlotId::Steps,
                 SlotValue::Steps {
                     steps,
                     activity: if active {
@@ -110,36 +110,36 @@ impl MobileSense {
                 at,
             ),
             MobileTelemetryEvent::Workout { mins, kind, at } => {
-                (SlotId::Workout, SlotValue::Workout { mins, kind }, at)
+                (SenseSlotId::Workout, SlotValue::Workout { mins, kind }, at)
             }
             MobileTelemetryEvent::AudioExposureLoud { at } => {
-                (SlotId::AudioExposureLoud, SlotValue::AudioExposureLoud, at)
+                (SenseSlotId::AudioExposureLoud, SlotValue::AudioExposureLoud, at)
             }
             MobileTelemetryEvent::Motion { kind, at } => {
-                (SlotId::Motion, SlotValue::Motion(kind), at)
+                (SenseSlotId::Motion, SlotValue::Motion(kind), at)
             }
             MobileTelemetryEvent::HeadPosture { posture, secs, at } => (
-                SlotId::HeadPosture,
+                SenseSlotId::HeadPosture,
                 SlotValue::HeadPosture { posture, secs },
                 at,
             ),
             MobileTelemetryEvent::HeadGesture { gesture, at } => {
-                (SlotId::HeadGesture, SlotValue::HeadGesture(gesture), at)
+                (SenseSlotId::HeadGesture, SlotValue::HeadGesture(gesture), at)
             }
             MobileTelemetryEvent::HeadTurn { turn, at } => {
-                (SlotId::HeadTurn, SlotValue::HeadTurn(turn), at)
+                (SenseSlotId::HeadTurn, SlotValue::HeadTurn(turn), at)
             }
             MobileTelemetryEvent::HeadMicro { micro, at } => {
-                (SlotId::HeadMicro, SlotValue::HeadMicro(micro), at)
+                (SenseSlotId::HeadMicro, SlotValue::HeadMicro(micro), at)
             }
             MobileTelemetryEvent::MovingAway { meters, at } => {
-                (SlotId::MovingAway, SlotValue::MovingAway { meters }, at)
+                (SenseSlotId::MovingAway, SlotValue::MovingAway { meters }, at)
             }
             MobileTelemetryEvent::StairsClimbed { floors, at } => {
-                (SlotId::StairsClimbed, SlotValue::StairsClimbed { floors }, at)
+                (SenseSlotId::StairsClimbed, SlotValue::StairsClimbed { floors }, at)
             }
             MobileTelemetryEvent::PhonePowerFocus { state, at } => (
-                SlotId::PhonePowerFocus,
+                SenseSlotId::PhonePowerFocus,
                 SlotValue::PhonePowerFocus(state),
                 at,
             ),
@@ -153,10 +153,10 @@ impl MobileSense {
                 } else {
                     EarbudStateKind::Removed
                 };
-                (SlotId::Earbud, SlotValue::Earbud(state), obs.at)
+                (SenseSlotId::Earbud, SlotValue::Earbud(state), obs.at)
             }
             MobileTelemetryEvent::PhoneNight { state, at } => {
-                (SlotId::PhoneNight, SlotValue::PhoneNight(state), at)
+                (SenseSlotId::PhoneNight, SlotValue::PhoneNight(state), at)
             }
             MobileTelemetryEvent::ListenerHeadPose {
                 yaw_deg,
@@ -170,16 +170,16 @@ impl MobileSense {
                 return None;
             }
         };
-        self.world.set_slot(slot, val, at);
+        self.world.set_sense_value(slot, val, at);
         self.world
             .emit_pulse(SensoryPulse::MobileTelemetry { slot, at });
         Some(slot)
     }
 
     /// Parse and ingest a mobile bridge telemetry JSON payload (`biometrics`, `health`,
-    /// `life_state`, `motion`, `head`, `device`, `location`) writing ALL 15 mobile `SlotId`s
+    /// `life_state`, `motion`, `head`, `device`, `location`) writing ALL 15 mobile `SenseSlotId`s
     /// plus `SharedListenerHeadPose` without silently dropping any field.
-    pub fn ingest_telemetry_json(&self, kind: &str, body: &Value, at: f64) -> Vec<SlotId> {
+    pub fn ingest_telemetry_json(&self, kind: &str, body: &Value, at: f64) -> Vec<SenseSlotId> {
         if !self.running.load(Ordering::Acquire) {
             return Vec::new();
         }
@@ -601,23 +601,23 @@ impl SenseSocket for MobileSense {
     fn stop(&self) {
         self.running.store(false, Ordering::Release);
         for slot in [
-            SlotId::Hr,
-            SlotId::SleepRest,
-            SlotId::Steps,
-            SlotId::Workout,
-            SlotId::AudioExposureLoud,
-            SlotId::Motion,
-            SlotId::HeadPosture,
-            SlotId::HeadGesture,
-            SlotId::HeadTurn,
-            SlotId::HeadMicro,
-            SlotId::MovingAway,
-            SlotId::StairsClimbed,
-            SlotId::PhonePowerFocus,
-            SlotId::Earbud,
-            SlotId::PhoneNight,
+            SenseSlotId::Hr,
+            SenseSlotId::SleepRest,
+            SenseSlotId::Steps,
+            SenseSlotId::Workout,
+            SenseSlotId::AudioExposureLoud,
+            SenseSlotId::Motion,
+            SenseSlotId::HeadPosture,
+            SenseSlotId::HeadGesture,
+            SenseSlotId::HeadTurn,
+            SenseSlotId::HeadMicro,
+            SenseSlotId::MovingAway,
+            SenseSlotId::StairsClimbed,
+            SenseSlotId::PhonePowerFocus,
+            SenseSlotId::Earbud,
+            SenseSlotId::PhoneNight,
         ] {
-            self.world.clear_slot(slot);
+            self.world.clear_sense_slot(slot);
         }
         self.world
             .spatiotemporal()
@@ -648,7 +648,7 @@ mod tests {
             &json!({ "bpm": 106.0, "baseline_bpm": 68.0 }),
             now,
         );
-        assert_eq!(bio_slots, vec![SlotId::Hr]);
+        assert_eq!(bio_slots, vec![SenseSlotId::Hr]);
 
         let health_slots = sense.ingest_telemetry_json(
             "health",
@@ -660,10 +660,10 @@ mod tests {
             }),
             now,
         );
-        assert!(health_slots.contains(&SlotId::SleepRest));
-        assert!(health_slots.contains(&SlotId::Steps));
-        assert!(health_slots.contains(&SlotId::Workout));
-        assert!(health_slots.contains(&SlotId::AudioExposureLoud));
+        assert!(health_slots.contains(&SenseSlotId::SleepRest));
+        assert!(health_slots.contains(&SenseSlotId::Steps));
+        assert!(health_slots.contains(&SenseSlotId::Workout));
+        assert!(health_slots.contains(&SenseSlotId::AudioExposureLoud));
 
         let life_slots = sense.ingest_telemetry_json(
             "life_state",
@@ -692,31 +692,31 @@ mod tests {
         );
 
         let expected_all_15 = [
-            SlotId::Hr,
-            SlotId::SleepRest,
-            SlotId::Steps,
-            SlotId::Workout,
-            SlotId::AudioExposureLoud,
-            SlotId::Motion,
-            SlotId::HeadPosture,
-            SlotId::HeadGesture,
-            SlotId::HeadTurn,
-            SlotId::HeadMicro,
-            SlotId::MovingAway,
-            SlotId::StairsClimbed,
-            SlotId::PhonePowerFocus,
-            SlotId::Earbud,
-            SlotId::PhoneNight,
+            SenseSlotId::Hr,
+            SenseSlotId::SleepRest,
+            SenseSlotId::Steps,
+            SenseSlotId::Workout,
+            SenseSlotId::AudioExposureLoud,
+            SenseSlotId::Motion,
+            SenseSlotId::HeadPosture,
+            SenseSlotId::HeadGesture,
+            SenseSlotId::HeadTurn,
+            SenseSlotId::HeadMicro,
+            SenseSlotId::MovingAway,
+            SenseSlotId::StairsClimbed,
+            SenseSlotId::PhonePowerFocus,
+            SenseSlotId::Earbud,
+            SenseSlotId::PhoneNight,
         ];
         assert_eq!(life_slots.len(), 10);
         for slot in expected_all_15 {
             assert!(
-                world.get_slot(slot, now + 1.0).is_some(),
+                world.get_sense_value(slot, now + 1.0).is_some(),
                 "missing mobile telemetry slot {slot:?} in LiveWorld"
             );
         }
         assert_eq!(
-            world.get_slot(SlotId::Earbud, now + 1.0),
+            world.get_sense_value(SenseSlotId::Earbud, now + 1.0),
             Some(SlotValue::Earbud(EarbudStateKind::SingleOff))
         );
 
@@ -747,23 +747,23 @@ mod tests {
             at: now,
         });
         assert_eq!(
-            world.get_slot(SlotId::PhonePowerFocus, now + 10.0),
+            world.get_sense_value(SenseSlotId::PhonePowerFocus, now + 10.0),
             Some(SlotValue::PhonePowerFocus(PhoneStateKind::Focused))
         );
         assert_eq!(
-            world.get_slot(SlotId::Earbud, now + 10.0),
+            world.get_sense_value(SenseSlotId::Earbud, now + 10.0),
             Some(SlotValue::Earbud(EarbudStateKind::Connected))
         );
 
         sense.stop();
         assert!(
-            world.get_slot(SlotId::PhonePowerFocus, now + 20.0).is_none(),
+            world.get_sense_value(SenseSlotId::PhonePowerFocus, now + 20.0).is_none(),
             "MobileSense::stop must clear persistent PhonePowerFocus slot"
         );
         assert!(
-            world.get_slot(SlotId::Earbud, now + 20.0).is_none(),
+            world.get_sense_value(SenseSlotId::Earbud, now + 20.0).is_none(),
             "MobileSense::stop must clear persistent Earbud slot"
         );
-        assert!(world.get_slot(SlotId::Hr, now + 20.0).is_none());
+        assert!(world.get_sense_value(SenseSlotId::Hr, now + 20.0).is_none());
     }
 }

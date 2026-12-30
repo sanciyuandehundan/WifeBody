@@ -26,7 +26,7 @@ use wife_mind::emotions::{Emotions, Leanings};
 use wife_mind::lived_attitudes::{record_exposure, ExposureInput};
 use wife_mind::memory::Memory;
 use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::{AudioKind, SenseSlotId, SlotId, SlotValue};
+use wife_mind::slots::{AudioKind, SenseSlotId, SlotValue};
 use wife_mind::threads::Threads;
 
 use wife_services::drivers::waveout_sink::NullAudioSink;
@@ -1408,7 +1408,7 @@ async fn switch_character_updates_voice_dir_and_clears_character_scoped_slots() 
         .unwrap()
         .as_secs_f64();
     rt.world.record_interrupted_unsaid("stale unsaid line", now);
-    assert!(rt.world.get_slot(SlotId::InterruptedUnsaid, now).is_some());
+    assert!(rt.world.get_sense_value(SenseSlotId::InterruptedUnsaid, now).is_some());
 
     let switched = rt.switch_character("char_b").expect("switch_character succeeds");
     assert_eq!(switched.id, "char_b");
@@ -1418,7 +1418,7 @@ async fn switch_character_updates_voice_dir_and_clears_character_scoped_slots() 
         rt.active_voice_dir()
     );
     assert!(
-        rt.world.get_slot(SlotId::InterruptedUnsaid, now + 1.0).is_none(),
+        rt.world.get_sense_value(SenseSlotId::InterruptedUnsaid, now + 1.0).is_none(),
         "switch_character must clear stale character-scoped slots in LiveWorld"
     );
 
@@ -3675,7 +3675,7 @@ async fn wave_e_p2_new_1_bilingual_deferred_audio_done_strictly_follows_reply_fi
     .unwrap();
     let _ = ws.next().await.unwrap().unwrap();
 
-    // 1. Live bilingual voiced TurnStreamEnded defers BOTH reply.final and reply.audio_done!
+    // 1. Live bilingual voiced TurnStreamEnded + early real ReplyAudioDone defers BOTH reply.final and reply.audio_done!
     sink.on_event(&OutputEvent::TurnStarted {
         turn_id: 42,
         control: TurnOutputControl {
@@ -3683,6 +3683,7 @@ async fn wave_e_p2_new_1_bilingual_deferred_audio_done_strictly_follows_reply_fi
             emotion: "warm".into(),
             route: OutputRoute::new("wife-mobile", "bilingual-order-sess"),
             proactive: false,
+            input_is_text: false,
         },
     })
     .unwrap();
@@ -3691,6 +3692,12 @@ async fn wave_e_p2_new_1_bilingual_deferred_audio_done_strictly_follows_reply_fi
         full_text: "ohayou".into(),
         voiced: true,
         subtitle_pending: true,
+    })
+    .unwrap();
+    sink.on_event(&OutputEvent::ReplyAudioDone {
+        turn_id: 42,
+        delivered_text: "ohayou".into(),
+        status: "full".into(),
     })
     .unwrap();
 
@@ -3741,6 +3748,65 @@ async fn wave_e_p2_new_1_bilingual_deferred_audio_done_strictly_follows_reply_fi
     );
     assert_eq!(received[1].1["turn_id"], 42);
     assert_eq!(received[1].1["played"], true);
+    assert_eq!(received[1].1["status"], "full");
+
+    // 2b. Non-deferred TurnStreamEnded MUST NOT fabricate premature reply.audio_done before real ReplyAudioDone.
+    sink.on_event(&OutputEvent::TurnStarted {
+        turn_id: 44,
+        control: TurnOutputControl {
+            voiced: true,
+            emotion: "warm".into(),
+            route: OutputRoute::new("wife-mobile", "bilingual-order-sess"),
+            proactive: false,
+            input_is_text: false,
+        },
+    })
+    .unwrap();
+    sink.on_event(&OutputEvent::TurnStreamEnded {
+        turn_id: 44,
+        full_text: "done".into(),
+        voiced: true,
+        subtitle_pending: false,
+    })
+    .unwrap();
+    let mut got_final_44 = false;
+    let dl_44 = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    while std::time::Instant::now() < dl_44 {
+        match tokio::time::timeout(std::time::Duration::from_millis(60), ws.next()).await {
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let ty = v["type"].as_str().unwrap_or("");
+                assert_ne!(ty, "reply.audio_done", "TurnStreamEnded must NEVER fabricate reply.audio_done");
+                if ty == "reply.final" && v["body"]["turn_id"] == 44 {
+                    got_final_44 = true;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(got_final_44, "non-deferred TurnStreamEnded must emit reply.final");
+    sink.on_event(&OutputEvent::ReplyAudioDone {
+        turn_id: 44,
+        delivered_text: "done".into(),
+        status: "failed".into(),
+    })
+    .unwrap();
+    let mut got_failed_done = false;
+    let dl_44b = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while std::time::Instant::now() < dl_44b {
+        if let Ok(Some(Ok(Message::Text(txt)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(80), ws.next()).await
+        {
+            let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+            if v["type"].as_str() == Some("reply.audio_done") && v["body"]["turn_id"] == 44 {
+                assert_eq!(v["body"]["played"], false);
+                assert_eq!(v["body"]["status"], "failed");
+                got_failed_done = true;
+                break;
+            }
+        }
+    }
+    assert!(got_failed_done, "real ReplyAudioDone must propagate truthful played/status");
 
     // 3. Aborting a deferred bilingual turn suppresses BOTH deferred reply.final and reply.audio_done.
     sink.on_event(&OutputEvent::TurnStarted {
@@ -3750,6 +3816,7 @@ async fn wave_e_p2_new_1_bilingual_deferred_audio_done_strictly_follows_reply_fi
             emotion: "calm".into(),
             route: OutputRoute::new("wife-mobile", "bilingual-order-sess"),
             proactive: false,
+            input_is_text: false,
         },
     })
     .unwrap();
@@ -3998,21 +4065,21 @@ async fn spatiotemporal_external_attention_and_dynamic_l5_end_to_end() {
 
     // Populate old unchanged low-salience background slots (should be pruned from L5).
     let old_t = now - 3600.0;
-    world.set_slot(
-        SlotId::Steps,
+    world.set_sense_value(
+        SenseSlotId::Steps,
         SlotValue::Steps {
             steps: 2500,
             activity: StepsActivity::Sedentary,
         },
         old_t,
     );
-    world.set_slot(
-        SlotId::Earbud,
+    world.set_sense_value(
+        SenseSlotId::Earbud,
         SlotValue::Earbud(EarbudStateKind::Connected),
         old_t,
     );
-    world.set_slot(
-        SlotId::PhonePowerFocus,
+    world.set_sense_value(
+        SenseSlotId::PhonePowerFocus,
         SlotValue::PhonePowerFocus(PhoneStateKind::Charging),
         old_t,
     );
@@ -4132,18 +4199,18 @@ async fn spatiotemporal_external_attention_and_dynamic_l5_end_to_end() {
 
     // Even if a brand-new non-urgent cue (AmbientVocalFatigue) appears 15s later,
     // the 900s global proactive cooldown consumed post-delivery MUST suppress waking!
-    world.set_slot(
-        SlotId::VocalEvent,
+    world.set_sense_value(
+        SenseSlotId::VocalEvent,
         SlotValue::VocalEvent(wife_mind::slots::VocalKind::LongSigh),
         now + 10.0,
     );
-    world.set_slot(
-        SlotId::VocalEvent,
+    world.set_sense_value(
+        SenseSlotId::VocalEvent,
         SlotValue::VocalEvent(wife_mind::slots::VocalKind::LongSigh),
         now + 12.0,
     );
-    world.set_slot(
-        SlotId::VocalEvent,
+    world.set_sense_value(
+        SenseSlotId::VocalEvent,
         SlotValue::VocalEvent(wife_mind::slots::VocalKind::LongSigh),
         now + 14.0,
     );
@@ -4444,23 +4511,23 @@ async fn addon_ws_disconnect_fires_on_addon_disconnected_and_clears_game_world()
     .unwrap();
     let _ = ws.next().await.unwrap().unwrap();
     let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while world.get_slot(SlotId::ExternalContext, 105.0).is_none()
+    while world.get_sense_value(SenseSlotId::ExternalContext, 105.0).is_none()
         && std::time::Instant::now() < dl
     {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
-    assert!(world.get_slot(SlotId::ExternalContext, 105.0).is_some());
+    assert!(world.get_sense_value(SenseSlotId::ExternalContext, 105.0).is_some());
 
     // Close the last WebSocket peer for "touhou-little-maid" -> clears GameWorld immediately!
     ws.close(None).await.unwrap();
     let dl2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while world.get_slot(SlotId::ExternalContext, 110.0).is_some()
+    while world.get_sense_value(SenseSlotId::ExternalContext, 110.0).is_some()
         && std::time::Instant::now() < dl2
     {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
     assert!(
-        world.get_slot(SlotId::ExternalContext, 110.0).is_none(),
+        world.get_sense_value(SenseSlotId::ExternalContext, 110.0).is_none(),
         "closing last addon WS peer must immediately clear ExternalContext"
     );
     assert_eq!(
@@ -5264,7 +5331,7 @@ fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
         .unwrap()
         .as_secs_f64();
     assert!(
-        world.get_slot(SlotId::InterruptedUnsaid, after_t2).is_none(),
+        world.get_sense_value(SenseSlotId::InterruptedUnsaid, after_t2).is_none(),
         "SlotId::InterruptedUnsaid must be cleared once 2-turn TTL completes, never linger 90s"
     );
     assert!(cm.pending_interrupted_thought().is_none());

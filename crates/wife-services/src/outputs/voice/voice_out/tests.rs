@@ -2799,3 +2799,56 @@ fn voice_out_interrupt_and_clear_turn_audio_always_reset_duck_flag_and_stitch_si
     );
     bus.stop();
 }
+
+#[test]
+fn voice_out_inline_output_bus_subscriber_querying_state_never_deadlocks() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // Intentionally keep OutputBus UNSTARTED so `post()` dispatches synchronously inline.
+    let bus = OutputBus::new();
+    let pipe = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    pipe.set_emit_bus_replies(true);
+
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pipe_sub = Arc::clone(&pipe);
+    let hits_sub = Arc::clone(&hits);
+    bus.subscribe_kinds(
+        &[
+            wife_core::output_bus::OutputEventKind::SubtitleDelta,
+            wife_core::output_bus::OutputEventKind::AiSpeaking,
+            wife_core::output_bus::OutputEventKind::VoicePartial,
+            wife_core::output_bus::OutputEventKind::VoicePendingConfirm,
+        ],
+        Arc::new(move |_ev| {
+            // Re-entering `self.current.lock()` from inside an inline OutputBus callback
+            // would immediately self-deadlock if VoiceOutPipeline ever posted while holding it.
+            let _ = pipe_sub.is_speaking();
+            let _ = pipe_sub.saying();
+            hits_sub.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    let turn = Turn::new("user", "hello");
+    let ctrl = Control::default();
+    assert!(pipe.begin_text_only(&turn, &ctrl));
+    pipe.stage_voice_for_kana(&turn, "first ");
+    pipe.text_turn(&turn, "beat.");
+    pipe.set_follow_beat(turn.id, 50, "second beat.", None);
+    assert!(pipe.open_beat_gap(turn.id));
+    pipe.begin_follow_beat(turn.id, 50);
+    pipe.deliver_follow_beat(&turn, "second beat.");
+    pipe.end_turn(&turn);
+    pipe.publish_voice_subtitle("heard", Some(1), true, "char-a");
+    pipe.post_pending_confirm("confirm?", Some(2), true, "char-a");
+
+    assert!(
+        hits.load(Ordering::SeqCst) >= 5,
+        "inline subscriber must observe events cleanly without deadlocking"
+    );
+}

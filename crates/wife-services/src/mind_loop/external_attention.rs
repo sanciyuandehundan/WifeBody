@@ -1,7 +1,7 @@
 //! Layer 3 (`mind_loop/external_attention`): 0-VRAM Multi-Factor External Attention & Salience Router.
 //!
-//! Replaces flat "dump all 38 slots into L5" context stuffing with budgeted multi-factor salience
-//! scoring across all active `SlotId`s, cross-modal `SpatiotemporalObservation`s, recalled
+//! Replaces flat "dump all 47 slots into L5" context stuffing with budgeted multi-factor salience
+//! scoring across all active `SenseSlotId`s, cross-modal `SpatiotemporalObservation`s, recalled
 //! `WifeMemory v2` memories, `lived_attitudes` habituation, and 16D `SensoryIntuition` deltas:
 //!
 //!   `salience = w_recency * recency
@@ -34,7 +34,7 @@ use wife_mind::lived_attitudes::match_attitudes;
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::slots::{
     render_slot_value, AudioKind, ExternalSourceKind, HrLevel, MicroMotionKind, PhoneStateKind,
-    RefreshMode, SensePayload, SenseSlot, SenseSlotId, SenseSlotStore, SlotId, SlotValue,
+    RefreshMode, SensePayload, SenseSlot, SenseSlotId, SenseSlotStore, SlotValue,
     SpatiotemporalCue, VocalKind,
 };
 use wife_mind::snapshot::BeatMode;
@@ -44,12 +44,12 @@ use crate::mind_loop::subconscious::SubconsciousSnapshot;
 use crate::senses::spatiotemporal::{
     domain_for_slot, SenseDomain, SpatiotemporalKind, SpatiotemporalObservation,
 };
-use crate::senses::world_state::{legacy_slot_id, trend_slot_for_domain, LiveWorld};
+use crate::senses::world_state::{trend_slot_for_domain, LiveWorld};
 
 /// One scored sensory slot in the attention routing decision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoredSlot {
-    pub id: SlotId,
+    pub id: SenseSlotId,
     pub salience: f32,
     pub reason: String,
 }
@@ -76,7 +76,7 @@ pub struct ProactiveWakeDecision {
 /// Budgeted attention packet passed from `ExternalAttention` to dynamic L5 prompt assembly.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AttentionSelection {
-    pub essential_slots: Vec<SlotId>,
+    pub essential_slots: Vec<SenseSlotId>,
     pub foreground_slots: Vec<ScoredSlot>,
     pub spatiotemporal_focus: Vec<ScoredSpatiotemporal>,
     pub dropped_background_slots: Vec<ScoredSlot>,
@@ -87,9 +87,9 @@ pub struct AttentionSelection {
 pub type AttentionPacket = AttentionSelection;
 
 impl AttentionSelection {
-    /// Returns the ordered, deduplicated list of `SlotId`s to render into L5
+    /// Returns the ordered, deduplicated list of `SenseSlotId`s to render into L5
     /// (`essential_slots` first, followed by highest-salience `foreground_slots`).
-    pub fn focused_slot_ids(&self) -> Vec<SlotId> {
+    pub fn focused_slot_ids(&self) -> Vec<SenseSlotId> {
         let mut seen = HashSet::with_capacity(
             self.essential_slots.len() + self.foreground_slots.len(),
         );
@@ -118,10 +118,10 @@ impl AttentionSelection {
                 + self.spatiotemporal_focus.len(),
         );
         for &id in &self.essential_slots {
-            out.insert(SenseSlotId::from_legacy(id));
+            out.insert(id);
         }
         for s in &self.foreground_slots {
-            out.insert(SenseSlotId::from_legacy(s.id));
+            out.insert(s.id);
         }
         for s in &self.spatiotemporal_focus {
             out.insert(trend_slot_for_domain(s.observation.domain));
@@ -267,18 +267,16 @@ impl ExternalAttention {
             if !slot.is_payload_valid(now) {
                 continue;
             }
-            let Some(legacy_id) = legacy_slot_id(slot.spec.id) else {
-                continue;
-            };
+            let slot_id = slot.spec.id;
             let Some(SensePayload::Value(val)) = slot.payload.as_ref() else {
                 continue;
             };
-            if is_essential_slot(legacy_id, val, privacy_guarded) {
-                essential_slots.push(legacy_id);
+            if is_essential_slot(slot_id, val, privacy_guarded) {
+                essential_slots.push(slot_id);
                 continue;
             }
             let rendered = render_slot_value(req.her, val).into_string();
-            candidates.push((slot, legacy_id, val, rendered));
+            candidates.push((slot, slot_id, val, rendered));
         }
         let observations: Vec<_> = active_st.into_iter().map(|obs| {
             let rendered = obs.render_for_her(req.her);
@@ -287,10 +285,10 @@ impl ExternalAttention {
         let texts = candidates.iter().map(|(_, _, _, text)| text.as_str())
             .chain(observations.iter().map(|(_, text)| text.as_str()));
         let scene = self.scene(&query_ctx, texts);
-        for (slot, legacy_id, val, rendered) in candidates {
+        for (slot, slot_id, val, rendered) in candidates {
             let scored = self.score_slot_entry(&SlotScoreContext {
                 slot,
-                legacy_id,
+                slot_id,
                 value: val,
                 rendered: &rendered,
                 epoch: req.epoch,
@@ -432,7 +430,7 @@ impl ExternalAttention {
     }
 
     fn score_slot_entry(&self, ctx: &SlotScoreContext<'_>) -> ScoredSlot {
-        let ch_state = self.world.spatiotemporal().channel_state(ctx.legacy_id);
+        let ch_state = self.world.spatiotemporal().channel_state(ctx.slot_id);
         let unchanged_secs = if ctx.slot.spec.refresh_mode == RefreshMode::Event {
             (ctx.now - ctx.slot.updated_at).max(0.0)
         } else {
@@ -445,7 +443,7 @@ impl ExternalAttention {
         let recency = (-std::f64::consts::LN_2 * (unchanged_secs / half_life)).exp() as f32;
 
         let already_emitted = ctx.epoch.is_some_and(|ep| {
-            !ep.needs_full_snapshot && ctx.slot.revision <= ep.last_emitted_rev(ctx.legacy_id)
+            !ep.needs_full_snapshot && ctx.slot.revision <= ep.last_emitted_sense_rev(ctx.slot_id)
         });
 
         let passive_stopped = matches!(
@@ -460,7 +458,7 @@ impl ExternalAttention {
         let domain_boost = if passive_stopped {
             0.0
         } else {
-            domain_for_slot(ctx.legacy_id)
+            domain_for_slot(ctx.slot_id)
                 .and_then(|d| ctx.domain_st_peak.get(&d).copied())
                 .unwrap_or(0.0)
         };
@@ -489,7 +487,7 @@ impl ExternalAttention {
         let intuition_delta = self
             .intuition_strength(ctx.rendered, ctx.subconscious, ctx.scene)
             .max(slot_affective_prior(&self.spec, ctx.value));
-        let care_priority = slot_care_priority(&self.spec, ctx.legacy_id, ctx.value)
+        let care_priority = slot_care_priority(&self.spec, ctx.slot_id, ctx.value)
             .max(domain_boost * self.spec.domain_care_boost_scale);
 
         let salience = self.combine_factors(&SalienceFactors {
@@ -508,7 +506,7 @@ impl ExternalAttention {
             care_priority
         );
         ScoredSlot {
-            id: ctx.legacy_id,
+            id: ctx.slot_id,
             salience,
             reason,
         }
@@ -661,7 +659,7 @@ struct SalienceFactors {
 
 struct SlotScoreContext<'a> {
     slot: &'a SenseSlot,
-    legacy_id: SlotId,
+    slot_id: SenseSlotId,
     value: &'a SlotValue,
     rendered: &'a str,
     epoch: Option<&'a ContextEpochState>,
@@ -692,21 +690,21 @@ struct ProactiveEvalContext<'a> {
 
 /// Returns true for core proprioceptive, conversational, and safety slots that are ALWAYS
 /// pinned in L5 whenever valid.
-pub fn is_essential_slot(id: SlotId, value: &SlotValue, privacy_guarded: bool) -> bool {
+pub fn is_essential_slot(id: SenseSlotId, value: &SlotValue, privacy_guarded: bool) -> bool {
     match id {
-        SlotId::InputMode
-        | SlotId::AsrUnsure
-        | SlotId::VoiceProsody
-        | SlotId::HerMood
-        | SlotId::HerBody
-        | SlotId::HerSomatic
-        | SlotId::IntimatePhase
-        | SlotId::ClimateWarm
-        | SlotId::SleepCompanion
-        | SlotId::InterruptedUnsaid
-        | SlotId::BackAfter => true,
-        SlotId::CameraScene => privacy_guarded,
-        SlotId::ExternalContext => !matches!(
+        SenseSlotId::InputMode
+        | SenseSlotId::AsrUnsure
+        | SenseSlotId::VoiceProsody
+        | SenseSlotId::HerMood
+        | SenseSlotId::HerBody
+        | SenseSlotId::HerSomatic
+        | SenseSlotId::IntimatePhase
+        | SenseSlotId::ClimateWarm
+        | SenseSlotId::SleepCompanion
+        | SenseSlotId::InterruptedUnsaid
+        | SenseSlotId::BackAfter => true,
+        SenseSlotId::CameraScene => privacy_guarded,
+        SenseSlotId::ExternalContext => !matches!(
             value,
             SlotValue::ExternalContext {
                 source: ExternalSourceKind::Addon,
@@ -737,43 +735,43 @@ fn slot_affective_prior(spec: &ExternalAttentionSpec, value: &SlotValue) -> f32 
     }
 }
 
-fn slot_care_priority(spec: &ExternalAttentionSpec, id: SlotId, value: &SlotValue) -> f32 {
+fn slot_care_priority(spec: &ExternalAttentionSpec, id: SenseSlotId, value: &SlotValue) -> f32 {
     match (id, value) {
-        (SlotId::Hr, SlotValue::Hr(HrLevel::Spike)) => spec.care_hr_spike,
-        (SlotId::Hr, SlotValue::Hr(HrLevel::Elevated)) => spec.care_hr_elevated,
-        (SlotId::AudioExposureLoud, _) => spec.care_audio_loud,
+        (SenseSlotId::Hr, SlotValue::Hr(HrLevel::Spike)) => spec.care_hr_spike,
+        (SenseSlotId::Hr, SlotValue::Hr(HrLevel::Elevated)) => spec.care_hr_elevated,
+        (SenseSlotId::AudioExposureLoud, _) => spec.care_audio_loud,
         (
-            SlotId::VocalEvent,
+            SenseSlotId::VocalEvent,
             SlotValue::VocalEvent(VocalKind::Sob | VocalKind::Cough | VocalKind::LongSigh),
         ) => spec.care_vocal_urgent,
-        (SlotId::VocalEvent, _) => spec.care_vocal_general,
-        (SlotId::MicroExpr, _) => spec.care_micro_expr,
+        (SenseSlotId::VocalEvent, _) => spec.care_vocal_general,
+        (SenseSlotId::MicroExpr, _) => spec.care_micro_expr,
         (
-            SlotId::HeadMicro,
+            SenseSlotId::HeadMicro,
             SlotValue::HeadMicro(MicroMotionKind::DeskHeadRest | MicroMotionKind::BedTossing),
         ) => spec.care_head_micro,
         (
-            SlotId::PhoneNight,
+            SenseSlotId::PhoneNight,
             SlotValue::PhoneNight(PhoneStateKind::DarkRoom | PhoneStateKind::LateWake),
         ) => spec.care_phone_night,
-        (SlotId::CameraScene, _) => spec.care_camera_scene,
-        (SlotId::ScreenVision, _) => spec.care_screen_vision,
-        (SlotId::ScreenOcr, _) => spec.care_screen_ocr,
-        (SlotId::ScreenDelta, _) => spec.care_screen_delta,
+        (SenseSlotId::CameraScene, _) => spec.care_camera_scene,
+        (SenseSlotId::ScreenVision, _) => spec.care_screen_vision,
+        (SenseSlotId::ScreenOcr, _) => spec.care_screen_ocr,
+        (SenseSlotId::ScreenDelta, _) => spec.care_screen_delta,
         (
-            SlotId::PcAudio,
+            SenseSlotId::PcAudio,
             SlotValue::PcAudio {
                 kind: AudioKind::Silence,
                 ..
             },
         ) => spec.care_passive_stopped,
-        (SlotId::PcAudio, _) => spec.care_pc_audio,
-        (SlotId::MediaPlaying, SlotValue::MediaStopped) => spec.care_passive_stopped,
-        (SlotId::AmbientSound, SlotValue::AmbientQuiet) => spec.care_ambient_quiet,
-        (SlotId::Steps, _) => spec.care_steps,
-        (SlotId::PhonePowerFocus, _) => spec.care_phone_power,
-        (SlotId::Earbud, _) => spec.care_earbud,
-        (SlotId::Motion, _) => spec.care_motion,
+        (SenseSlotId::PcAudio, _) => spec.care_pc_audio,
+        (SenseSlotId::MediaPlaying, SlotValue::MediaStopped) => spec.care_passive_stopped,
+        (SenseSlotId::AmbientSound, SlotValue::AmbientQuiet) => spec.care_ambient_quiet,
+        (SenseSlotId::Steps, _) => spec.care_steps,
+        (SenseSlotId::PhonePowerFocus, _) => spec.care_phone_power,
+        (SenseSlotId::Earbud, _) => spec.care_earbud,
+        (SenseSlotId::Motion, _) => spec.care_motion,
         _ => spec.care_default,
     }
 }
@@ -867,27 +865,27 @@ mod tests {
         let world = Arc::new(LiveWorld::new());
         let now = 4000.0;
 
-        world.set_slot(
-            SlotId::Steps,
+        world.set_sense_value(
+            SenseSlotId::Steps,
             SlotValue::Steps {
                 steps: 3200,
                 activity: StepsActivity::Sedentary,
             },
             100.0,
         );
-        world.set_slot(
-            SlotId::PhonePowerFocus,
+        world.set_sense_value(
+            SenseSlotId::PhonePowerFocus,
             SlotValue::PhonePowerFocus(PhoneStateKind::Charging),
             100.0,
         );
-        world.set_slot(
-            SlotId::Earbud,
+        world.set_sense_value(
+            SenseSlotId::Earbud,
             SlotValue::Earbud(EarbudStateKind::Connected),
             100.0,
         );
-        world.set_slot(SlotId::MediaPlaying, SlotValue::MediaStopped, 100.0);
-        world.set_slot(
-            SlotId::FgWindow,
+        world.set_sense_value(SenseSlotId::MediaPlaying, SlotValue::MediaStopped, 100.0);
+        world.set_sense_value(
+            SenseSlotId::FgWindow,
             SlotValue::FgWindow {
                 app: "notes.exe".into(),
                 title: "todo".into(),
@@ -895,15 +893,15 @@ mod tests {
             100.0,
         );
 
-        world.set_slot(SlotId::InputMode, SlotValue::InputMode(InputKind::Voice), now);
-        world.set_slot(SlotId::Hr, SlotValue::Hr(HrLevel::Spike), now);
-        world.set_slot(
-            SlotId::VocalEvent,
+        world.set_sense_value(SenseSlotId::InputMode, SlotValue::InputMode(InputKind::Voice), now);
+        world.set_sense_value(SenseSlotId::Hr, SlotValue::Hr(HrLevel::Spike), now);
+        world.set_sense_value(
+            SenseSlotId::VocalEvent,
             SlotValue::VocalEvent(VocalKind::Cough),
             now,
         );
-        world.set_slot(
-            SlotId::ScreenVision,
+        world.set_sense_value(
+            SenseSlotId::ScreenVision,
             SlotValue::ScreenVision {
                 description: "compiler error trace in main.rs".into(),
             },
@@ -912,27 +910,27 @@ mod tests {
 
         let eval_now = 6000.0;
         // Refresh active desktop foreground heartbeat so DesktopOs stays live (not stale/away).
-        world.set_slot(
-            SlotId::FgWindow,
+        world.set_sense_value(
+            SenseSlotId::FgWindow,
             SlotValue::FgWindow {
                 app: "notes.exe".into(),
                 title: "todo".into(),
             },
             eval_now - 60.0,
         );
-        world.set_slot(
-            SlotId::InputMode,
+        world.set_sense_value(
+            SenseSlotId::InputMode,
             SlotValue::InputMode(InputKind::Voice),
             eval_now,
         );
-        world.set_slot(SlotId::Hr, SlotValue::Hr(HrLevel::Spike), eval_now);
-        world.set_slot(
-            SlotId::VocalEvent,
+        world.set_sense_value(SenseSlotId::Hr, SlotValue::Hr(HrLevel::Spike), eval_now);
+        world.set_sense_value(
+            SenseSlotId::VocalEvent,
             SlotValue::VocalEvent(VocalKind::Cough),
             eval_now,
         );
-        world.set_slot(
-            SlotId::ScreenVision,
+        world.set_sense_value(
+            SenseSlotId::ScreenVision,
             SlotValue::ScreenVision {
                 description: "compiler error trace in main.rs".into(),
             },
@@ -957,17 +955,17 @@ mod tests {
             now: eval_now,
         });
 
-        assert!(sel.essential_slots.contains(&SlotId::InputMode));
-        let fg_ids: Vec<SlotId> = sel.foreground_slots.iter().map(|s| s.id).collect();
-        assert!(fg_ids.contains(&SlotId::Hr));
-        assert!(fg_ids.contains(&SlotId::VocalEvent));
-        assert!(fg_ids.contains(&SlotId::ScreenVision));
+        assert!(sel.essential_slots.contains(&SenseSlotId::InputMode));
+        let fg_ids: Vec<SenseSlotId> = sel.foreground_slots.iter().map(|s| s.id).collect();
+        assert!(fg_ids.contains(&SenseSlotId::Hr));
+        assert!(fg_ids.contains(&SenseSlotId::VocalEvent));
+        assert!(fg_ids.contains(&SenseSlotId::ScreenVision));
 
-        let dropped_ids: Vec<SlotId> = sel.dropped_background_slots.iter().map(|s| s.id).collect();
-        assert!(dropped_ids.contains(&SlotId::Steps));
-        assert!(dropped_ids.contains(&SlotId::PhonePowerFocus));
-        assert!(dropped_ids.contains(&SlotId::Earbud));
-        assert!(dropped_ids.contains(&SlotId::MediaPlaying));
+        let dropped_ids: Vec<SenseSlotId> = sel.dropped_background_slots.iter().map(|s| s.id).collect();
+        assert!(dropped_ids.contains(&SenseSlotId::Steps));
+        assert!(dropped_ids.contains(&SenseSlotId::PhonePowerFocus));
+        assert!(dropped_ids.contains(&SenseSlotId::Earbud));
+        assert!(dropped_ids.contains(&SenseSlotId::MediaPlaying));
         assert!(!sel.spatiotemporal_focus.is_empty());
         assert_eq!(
             sel.spatiotemporal_focus[0].observation.kind,
@@ -982,8 +980,8 @@ mod tests {
             app: "editor".into(),
             title: "work".into(),
         };
-        world.set_slot(SlotId::FgWindow, fg.clone(), 100.0);
-        world.set_slot(SlotId::FgWindow, fg, 5940.0);
+        world.set_sense_value(SenseSlotId::FgWindow, fg.clone(), 100.0);
+        world.set_sense_value(SenseSlotId::FgWindow, fg, 5940.0);
         // Third person is in the 60s privacy window, while attention_tension has already relaxed.
         world.mark_third_person_present(60.0, 5980.0);
 
@@ -1021,18 +1019,18 @@ mod tests {
             app: "editor".into(),
             title: "work".into(),
         };
-        world.set_slot(SlotId::FgWindow, fg.clone(), 100.0);
-        world.set_slot(SlotId::FgWindow, fg, 5940.0);
-        world.set_slot(
-            SlotId::HeadPosture,
+        world.set_sense_value(SenseSlotId::FgWindow, fg.clone(), 100.0);
+        world.set_sense_value(SenseSlotId::FgWindow, fg, 5940.0);
+        world.set_sense_value(
+            SenseSlotId::HeadPosture,
             SlotValue::HeadPosture {
                 posture: PostureKind::Sitting,
                 secs: 300,
             },
             6000.0,
         );
-        world.set_slot(
-            SlotId::Motion,
+        world.set_sense_value(
+            SenseSlotId::Motion,
             SlotValue::Motion(MotionKind::Stationary),
             6000.0,
         );

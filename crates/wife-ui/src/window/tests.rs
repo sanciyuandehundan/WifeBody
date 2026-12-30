@@ -548,6 +548,8 @@ fn external_display_suppresses_captions_and_transcripts_until_release() {
         bus.emit(&OutputEvent::VoicePartial {
             utterance_id: 1,
             text: "B".into(),
+            is_final: false,
+            character_id: String::new(),
         });
         let st = view.lock();
         assert_eq!(st.spotlight.her_reply.is_empty(), hidden);
@@ -1329,5 +1331,130 @@ fn desktop_shell_drops_webviews_before_windows_and_implements_drop() {
         shell_src.contains("impl Drop for DesktopShell")
             && shell_src.contains("self.teardown_windows_and_services();"),
         "DesktopShell must implement Drop calling idempotent teardown_windows_and_services()"
+    );
+}
+
+#[test]
+fn double_beat_turn_stream_ended_finalizes_spotlight_with_follow_beat_text() {
+    let ws = wife_core::TestWorkspace::new("double_beat_finalize");
+    let root = ws.path();
+    let bus = OutputBus::new();
+    let view = Arc::new(Mutex::new(
+        WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus.clone(), None)
+            .unwrap(),
+    ));
+    attach_bus_listeners(&view);
+
+    bus.emit(&OutputEvent::TurnStarted {
+        turn_id: 42,
+        control: wife_core::output_bus::TurnOutputControl {
+            emotion: "warm".into(),
+            route: wife_core::output_bus::OutputRoute::new("desktop", "desktop"),
+            voiced: false,
+            proactive: false,
+            input_is_text: true,
+        },
+    });
+    bus.emit(&OutputEvent::VoiceDelta {
+        turn_id: 42,
+        text: "First beat.".into(),
+        kana: None,
+        follow_beat: false,
+    });
+    bus.emit(&OutputEvent::VoiceDelta {
+        turn_id: 42,
+        text: "Second beat.".into(),
+        kana: None,
+        follow_beat: true,
+    });
+    assert!(view.lock().spotlight.showing_follow_beat);
+    assert!(view.lock().spotlight.subtitle_hold_until.is_none());
+
+    bus.emit(&OutputEvent::TurnStreamEnded {
+        turn_id: 42,
+        full_text: "First beat. Second beat.".into(),
+        voiced: false,
+        subtitle_pending: false,
+    });
+    let st = view.lock();
+    assert_eq!(st.spotlight.her_reply, "Second beat.");
+    assert!(
+        st.spotlight.subtitle_hold_until.is_some(),
+        "BeatMode::Double TurnStreamEnded with subtitle_pending=false must finalize spotlight"
+    );
+}
+
+#[test]
+fn voice_final_and_pending_confirm_preserve_unsure_and_character_guard() {
+    let ws = wife_core::TestWorkspace::new("voice_final_unsure_guard");
+    let root = ws.path();
+    let bus = OutputBus::new();
+    let view = Arc::new(Mutex::new(
+        WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus.clone(), None)
+            .unwrap(),
+    ));
+    attach_bus_listeners(&view);
+    let active_char = view.lock().character.id.clone();
+
+    // Wrong character_id must be rejected by both VoicePendingConfirm and VoicePartial.
+    bus.emit(&OutputEvent::VoicePendingConfirm {
+        utterance_id: 7,
+        text: "stale".into(),
+        unsure: true,
+        character_id: "other-character".into(),
+    });
+    assert!(view.lock().spotlight.pending_voice.is_none());
+
+    bus.emit(&OutputEvent::VoicePendingConfirm {
+        utterance_id: 8,
+        text: "did you mean this?".into(),
+        unsure: true,
+        character_id: active_char.clone(),
+    });
+    {
+        let st = view.lock();
+        let pv = st.spotlight.pending_voice.as_ref().expect("pending_voice set");
+        assert_eq!(pv.text, "did you mean this?");
+        assert!(pv.unsure, "VoicePendingConfirm must preserve unsure=true");
+    }
+
+    // Both typed VoicePartial(is_final=true) and Notify("voice_final") must update spotlight
+    // and enforce character_id guard.
+    bus.emit(&OutputEvent::Notify {
+        notice: "voice_final".into(),
+        payload: json!({
+            "text": "wrong char final",
+            "utterance_id": 9,
+            "final": true,
+            "character_id": "other-character",
+            "show_subtitle": true
+        }),
+    });
+    assert!(view.lock().spotlight.voice_partial.is_empty());
+
+    bus.emit(&OutputEvent::Notify {
+        notice: "voice_final".into(),
+        payload: json!({
+            "text": "hello via notify voice_final",
+            "utterance_id": 10,
+            "final": true,
+            "character_id": active_char.clone(),
+            "show_subtitle": true
+        }),
+    });
+    assert_eq!(
+        view.lock().spotlight.voice_partial,
+        "hello via notify voice_final"
+    );
+
+    bus.emit(&OutputEvent::VoicePartial {
+        utterance_id: 11,
+        text: "hello via typed final".into(),
+        is_final: true,
+        character_id: active_char,
+    });
+    assert_eq!(
+        view.lock().spotlight.voice_partial,
+        "hello via typed final"
     );
 }

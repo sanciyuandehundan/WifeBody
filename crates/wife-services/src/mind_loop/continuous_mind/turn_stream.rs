@@ -29,7 +29,7 @@ use crate::outputs::voice::voice_out::{PlaybackSettlement, TranslationCommit};
 use crate::senses::cerebellum::MindPhase;
 use crate::senses::mic_voice::DuplexVoiceSpec;
 use crate::senses::spatiotemporal::SenseDomain;
-use crate::senses::world_state::{legacy_slot_id, Activation, HerBodyStateInput, LiveWorld};
+use crate::senses::world_state::{Activation, HerBodyStateInput, LiveWorld};
 
 use super::post_turn::{
     schedule_epoch_compaction_with, submit_post_turn_job, EpochCompactionJob, PostTurnExecutor,
@@ -216,9 +216,7 @@ fn commit_turn_epoch(commit: EpochTurnCommit<'_>) -> bool {
         if rev > *entry {
             *entry = rev;
         }
-        if let Some(legacy) = legacy_slot_id(slot_id) {
-            st.epoch.record_emitted_rev(legacy, rev);
-        }
+        st.epoch.record_emitted_sense_rev(slot_id, rev);
     }
     st.epoch.mark_memories_injected(&commit.emitted_memory_ids);
     let is_epoch_head = st.epoch.turns.is_empty();
@@ -801,19 +799,20 @@ impl ContinuousMind {
         };
         crate::models::timing::mark(turn.id, "route", destination);
         crate::models::timing::mark(turn.id, "speech", "");
-        let sink_started = turn.voice && self.voice_out.begin_turn(&turn, &control);
-        let is_voiced = sink_started && self.voice_out.is_turn_voiced(turn.id);
-
+        let should_voice = self.voice_out.should_voice(&turn, &control);
         let route_start = turn.route();
         let _ = self.output_bus.emit(&OutputEvent::TurnStarted {
             turn_id: turn.id,
             control: TurnOutputControl {
                 emotion: control.tts_emotion.clone(),
                 route: OutputRoute::new(route_start.channel, route_start.session),
-                voiced: is_voiced,
+                voiced: should_voice,
                 proactive: is_proactive,
+                input_is_text: turn.input_is_text,
             },
         });
+        let is_voiced = should_voice && self.voice_out.is_turn_voiced(turn.id);
+        let sink_started = is_voiced;
 
         let mut decoder = wife_mind::protocol::SpeechContract::from_beat_mode(
             beat_mode,
@@ -1136,7 +1135,8 @@ impl ContinuousMind {
             .then(|| self.voice_out.playback(turn.id))
             .flatten();
 
-        let played_status = if is_voiced && has_spoken_output && playback_handle.is_some() {
+        let is_voiced_playback = is_voiced && has_spoken_output && playback_handle.is_some();
+        let played_status = if is_voiced_playback {
             let pb = playback_handle.unwrap();
             let _commit_permit = owner.commit()?;
             let mut first_meta = serde_json::Map::new();
@@ -1226,14 +1226,8 @@ impl ContinuousMind {
             if let Some(s) = immediate_settlement {
                 commit.apply(s);
             }
-            if sink_started {
-                self.voice_out.end_turn(&turn);
-            }
-            self.voice_out.playback_state(turn.id).to_string()
+            String::new()
         } else {
-            if sink_started {
-                self.voice_out.end_turn(&turn);
-            }
             if has_spoken_output {
                 let _commit_permit = owner.commit()?;
                 let mut self_meta = serde_json::Map::new();
@@ -1301,13 +1295,19 @@ impl ContinuousMind {
             }
         };
 
-        // Emit TurnStreamEnded BEFORE async bilingual subtitle so AddonOutputSink can coalesce cleanly.
+        // Emit TurnStreamEnded BEFORE async bilingual subtitle so VoiceOutPipeline ends
+        // cleanly via OutputBus and AddonOutputSink can coalesce cleanly.
         let _ = self.output_bus.emit(&OutputEvent::TurnStreamEnded {
             turn_id: turn.id,
             full_text: delivered_display.clone(),
             voiced: is_voiced,
             subtitle_pending: async_bilingual_pending,
         });
+        let played_status = if is_voiced_playback {
+            self.voice_out.playback_state(turn.id).to_string()
+        } else {
+            played_status
+        };
 
         if async_bilingual_pending {
             let _ = self.run_bilingual_subtitle_translation(&BilingualSubtitleJob {
