@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::drivers::wasapi_endpoint::{
     classify_audio_error, classify_wasapi_hresult, enumerate_endpoints,
-    resolve_endpoint_with_fallback, wait_interruptible_with_flags, AudioErrorKind,
+    resolve_endpoint, wait_interruptible_with_flags, AudioErrorKind,
     EndpointDirection, HotSwapBackoff, HotSwapBackoffConfig,
 };
 
@@ -2245,13 +2245,12 @@ impl WasapiMicCapture {
             &mut self.backoff,
             move || {
                 let endpoints = enumerate_endpoints(EndpointDirection::Input);
-                let resolved = resolve_endpoint_with_fallback(
+                let resolved = resolve_endpoint(
                     &endpoints,
                     pref_id.as_deref(),
                     pref_name.as_deref(),
-                    true,
                 )
-                .ok_or_else(|| anyhow::anyhow!("no active Windows capture endpoint available"))?;
+                .ok_or_else(|| anyhow::anyhow!("no matching active Windows capture endpoint available"))?;
                 let new_inner = Self::open_endpoint_inner(
                     &resolved.endpoint.id,
                     sr,

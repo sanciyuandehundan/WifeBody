@@ -90,17 +90,15 @@ enum Cmd {
 }
 
 fn resolve_home_and_exe(cli_home: Option<&Path>) -> Result<(wife_core::home::AppHome, PathBuf)> {
-    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Wife.exe"));
+    let exe_path = std::env::current_exe()?;
     let home = wife_core::home::AppHome::resolve(cli_home)?;
     home.bootstrap()?;
-    let init_cfg = WifeConfig::load(home.root(), None);
+    let init_cfg = WifeConfig::load(home.root(), None)?;
     if init_cfg.get_bool(
         wife_services::continuous_runtime::CONFIG_KEY_CONTINUOUS_MIND_ENABLED,
         true,
     ) {
-        if let Err(err) = wife_services::continuous_runtime::bootstrap_continuous_dirs(&home) {
-            tracing::warn!(%err, "failed to bootstrap continuous directories; continuing startup");
-        }
+        wife_services::continuous_runtime::bootstrap_continuous_dirs(&home)?;
     }
     let _ = wife_core::character::ensure_default_character(&home)?;
     let cfg_file = home.config_file();
@@ -109,7 +107,7 @@ fn resolve_home_and_exe(cli_home: Option<&Path>) -> Result<(wife_core::home::App
             "ui_language": wife_i18n::Lang::Zh.code(),
             "model_search_dirs": [],
         });
-        let _ = wife_core::config::write_text_atomic(&cfg_file, &serde_json::to_string_pretty(&init)?);
+        wife_core::config::write_text_atomic(&cfg_file, &serde_json::to_string_pretty(&init)?)?;
     }
     Ok((home, exe_path))
 }
@@ -152,9 +150,9 @@ fn show_error_dialog(title: &str, text: &str) {
 
 fn resolve_manifest(home: &wife_core::home::AppHome, manifest: Option<PathBuf>) -> Result<PathBuf> {
     match manifest {
+        Some(path) if path.is_dir() => Ok(path.join(wife_services::models_shelf::BRAIN_MANIFEST_FILENAME)),
         Some(path) => Ok(path),
-        None => default_manifest_path(home)
-            .ok_or_else(|| anyhow::anyhow!("no active brain manifest configured under {}", home.models_dir().display())),
+        None => default_manifest_path(home),
     }
 }
 
@@ -411,7 +409,7 @@ fn launch_wake_runtime_thread(
                 return;
             }
             let res: Result<Arc<WifeRuntime>> = (|| {
-                let cfg_store = WifeConfig::load(&spec.project_root, None);
+                let cfg_store = WifeConfig::load(&spec.project_root, None)?;
                 let character = load_runtime_character(&cfg_store)?;
                 let home = wife_core::home::AppHome::from_root(&spec.project_root);
                 let manifest_path = if cfg_store.get_str("cognition_execution_mode") == "full_cloud" {
@@ -432,14 +430,8 @@ fn launch_wake_runtime_thread(
                 };
                 let rt = WifeRuntime::bootstrap(rt_cfg)?;
                 if !spec.shutdown_requested.load(Ordering::SeqCst) {
-                    if let Err(err) = rt
-                        .coordinator
-                        .start_continuous_ticker_for_home(&home, &cfg_store)
-                    {
-                        let msg = format!("arch8 continuous ticker startup warning: {err}");
-                        tracing::warn!("{msg}");
-                        log_startup_error(&spec.project_root, &msg);
-                    }
+                    rt.coordinator
+                        .start_continuous_ticker_for_home(&home, &cfg_store)?;
                 }
                 Ok(rt)
             })();
@@ -748,19 +740,29 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
     UiCallbacks {
         on_policy_changed: Some(Arc::new(move |_| {
             if let Some(rt) = rt_policy.lock().as_ref().cloned() {
-                let _ = rt.reload_policy();
-                let cfg_store = WifeConfig::load(rt.home.root(), None);
-                if let Err(err) = rt
-                    .coordinator
-                    .reconfigure_continuous_ticker_for_home(&rt.home, &cfg_store)
-                {
-                    tracing::warn!(%err, "failed to reconfigure arch8 continuous ticker");
+                if let Err(err) = rt.reload_policy() {
+                    tracing::error!(%err, "failed to reload runtime policy");
+                }
+                match WifeConfig::load(rt.home.root(), None) {
+                    Ok(cfg_store) => {
+                        if let Err(err) = rt
+                            .coordinator
+                            .reconfigure_continuous_ticker_for_home(&rt.home, &cfg_store)
+                        {
+                            tracing::error!(%err, "failed to reconfigure arch8 continuous ticker");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(%err, "failed to load config during policy reload");
+                    }
                 }
             }
         })),
         on_ui_language_changed: Some(Arc::new(move |lang| {
             if let Some(rt) = rt_lang.lock().as_ref().cloned() {
-                rt.set_ui_language(lang);
+                if let Err(err) = rt.set_ui_language(lang) {
+                    tracing::error!(%err, "failed to switch UI/his language");
+                }
             }
         })),
         on_character_switched: Some(Arc::new(move |char_id| {
@@ -1491,7 +1493,7 @@ fn main() -> Result<()> {
             let rt_handle = tokio_rt.handle().clone();
 
             if cli_mode {
-                let cfg_store = WifeConfig::load(&project_root, None);
+                let cfg_store = WifeConfig::load(&project_root, None)?;
                 let manifest_path = if cfg_store.get_str("cognition_execution_mode") == "full_cloud" {
                     None
                 } else {
@@ -1510,12 +1512,9 @@ fn main() -> Result<()> {
                     bus: Some(bus),
                 };
                 let runtime = WifeRuntime::bootstrap(rt_cfg)?;
-                if let Err(err) = runtime
+                runtime
                     .coordinator
-                    .start_continuous_ticker_for_home(&home, &cfg_store)
-                {
-                    tracing::warn!(%err, "arch8 continuous ticker startup warning");
-                }
+                    .start_continuous_ticker_for_home(&home, &cfg_store)?;
                 println!(
                     "WifeBody runtime started in CLI mode (addon ws://127.0.0.1:{}/v1/addon). Type messages + Enter or /quit to exit:",
                     runtime.bound_addon_addr.port()
@@ -1597,9 +1596,14 @@ fn main() -> Result<()> {
                     );
                 }
                 let addon_port = if addon_port == 0 {
-                    u16::try_from(state.config.get_u64("addon_api_port", 18765))
-                        .ok().filter(|p| *p != 0).unwrap_or(18765)
-                } else { addon_port };
+                    let raw_port = state.config.get_u64("addon_api_port", 18765);
+                    let port = u16::try_from(raw_port)
+                        .map_err(|_| anyhow::anyhow!("invalid addon_api_port {raw_port} in wife_config.json"))?;
+                    anyhow::ensure!(port != 0, "addon_api_port in wife_config.json must be non-zero");
+                    port
+                } else {
+                    addon_port
+                };
                 let mobile = state.start_mobile_service(addon_port, rt_handle.clone());
                 let auto_wake = state.devices.auto_wake;
                 state.awake = false;
@@ -1709,8 +1713,7 @@ struct DiagnosticScene {
 fn diagnostic_scene(input: &str, _previous: usize) -> Result<DiagnosticScene> {
     let profile: serde_json::Value =
         serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON)?;
-    let her_lang = wife_core::i18n::Lang::Ja;
-    let ctx = wife_core::i18n::LocaleContext::new(her_lang, wife_core::i18n::Lang::Zh);
+    let ctx = wife_core::i18n::LocaleContext::new(wife_core::i18n::Lang::Zh);
     let caps = wife_mind::capability::CapabilitySet::new(
         [false; 19],
         wife_mind::capability::BodyCapabilityGate::from_flags(
@@ -1720,7 +1723,6 @@ fn diagnostic_scene(input: &str, _previous: usize) -> Result<DiagnosticScene> {
     let slots = wife_mind::slots::SensorySlotStore::new();
     let epoch = wife_mind::context_epoch::ContextEpochState::new(
         wife_mind::context_epoch::ContextTier::Daily131K,
-        her_lang,
         "2026-12-23".into(),
     );
     let card = CharacterCardV6View::from_profile("diagnostic", "you", "you", &profile);

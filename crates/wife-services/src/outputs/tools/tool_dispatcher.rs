@@ -178,7 +178,7 @@ impl ToolDispatcher {
             self.run_async(async move {
                 let loc = store_c
                     .resolve_for_weather_async(true)
-                    .await
+                    .await?
                     .ok_or_else(|| anyhow!("current user location unavailable"))?;
                 let place = loc.display_place();
                 lookup::fetch_weather_by_coords(loc.lat, loc.lon, &place, &day_c).await

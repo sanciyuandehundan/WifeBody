@@ -103,7 +103,9 @@ impl PromptCache {
     }
 
     pub(super) fn encode(&mut self, living: &LivingBrain, messages: &[(String, String)]) -> PromptTokens {
-        let tokenizer = &living.tokenizer;
+        let Some(tokenizer) = living.tokenizer.as_ref() else {
+            return PromptTokens::default();
+        };
         if !self.tokenizer.ptr_eq(&Arc::downgrade(tokenizer)) {
             self.blocks.clear();
             self.tokenizer = Arc::downgrade(tokenizer);
@@ -182,7 +184,9 @@ const AUX_PROMPT_CACHE_MAX_BLOCKS: usize = 32;
 
 impl AuxPromptCache {
     pub(super) fn encode(&mut self, living: &LivingBrain, messages: &[(String, String)]) -> Vec<u32> {
-        let tokenizer = &living.tokenizer;
+        let Some(tokenizer) = living.tokenizer.as_ref() else {
+            return Vec::new();
+        };
         if !self.tokenizer.ptr_eq(&Arc::downgrade(tokenizer)) {
             self.blocks.clear();
             self.order.clear();

@@ -346,10 +346,13 @@ struct MindLoopState {
 
 impl MindLoopState {
     fn new(mind: Arc<Mind>, n_ctx: usize, owner: Arc<Activation>) -> Self {
-        let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
         let day_key = local_day_key_for(unix_now(), mind.tz);
         let tier = ContextTier::from_n_ctx(n_ctx);
-        let epoch = ContextEpochState::load_from_db(&mind.db, tier, her_lang, day_key);
+        let epoch = ContextEpochState::load_from_db(&mind.db, tier, day_key.clone())
+            .unwrap_or_else(|err| {
+                tracing::error!(%err, "failed to load context epoch from db; initializing fresh epoch");
+                ContextEpochState::new(tier, day_key)
+            });
         Self {
             owner,
             mind,
@@ -687,10 +690,9 @@ impl ContinuousMind {
         let active = self.active_mind();
         let policy = PreferencePolicy::from_db(&active.db);
         let local_hour = local_hour_for(now, active.tz);
-        let her_lang = wife_core::character::parse_her_lang(&active.character.primary_language);
         let his_lang = *self.his_lang.read();
-        let locale_ctx = LocaleContext::new(her_lang, his_lang);
-        let her = locale_ctx.for_lang(her_lang);
+        let locale_ctx = LocaleContext::new(his_lang);
+        let her = locale_ctx.her();
         let slots = self.world.snapshot_slots();
         let sub_snap = self.subconscious.snapshot();
         self.external_attention.select(&AttentionSelectRequest {

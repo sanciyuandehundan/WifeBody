@@ -111,15 +111,6 @@ impl BilingualDisplayState {
         self.pending_final.take().map(|send| (send, text))
     }
 
-    pub(super) fn fallback_missing(&mut self) {
-        for (voice, text) in self.originals.iter().zip([&mut self.reply_text, &mut self.follow_text]) {
-            if !voice.is_empty() && text.is_empty() {
-                *text = wife_i18n::global().her().fmt_voice_tag_orig(&voice).into_string();
-                self.subtitle_unavailable = true;
-            }
-        }
-    }
-
     pub(super) fn push_piece(&mut self, piece: &str) {
         if piece.is_empty() || self.reply_closed {
             return;
@@ -243,7 +234,7 @@ impl BilingualDisplaySync {
                 return Some(display);
             }
             if self.cvar.wait_until(&mut g, deadline).timed_out() {
-                g.fallback_missing();
+                g.subtitle_unavailable = true;
                 let result = g.complete();
                 let ready = g.ready_final();
                 drop(g);

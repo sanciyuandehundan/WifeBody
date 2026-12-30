@@ -527,7 +527,15 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
         .brains
         .iter()
         .map(|b| {
+            let folder_name = b
+                .manifest_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or(&b.title)
+                .to_string();
             json!({
+                "folder": folder_name,
                 "title": b.title,
                 "manifest_path": b.manifest_path.display().to_string(),
             })
@@ -741,8 +749,9 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
         },
         "brain": {
             "execution_mode": st.config.get_str("cognition_execution_mode"),
-            "selected_manifest": st.config.get_str("local_cognition_managed_manifest_path"),
-            "vram_mode": st.config.vram_mode(),
+            "active_brain": st.config.get_str("active_brain"),
+            "selected_manifest": st.config.get_str("active_brain"),
+            "vram_mode": st.config.vram_mode().unwrap_or("auto"),
             "brains": brains,
             "cloud_providers": cloud_providers,
             "cloud_provider": st.config.get_str("cloud_provider"),
@@ -1049,9 +1058,16 @@ pub fn handle_ui_command(
                 fx.sync_modal = true;
             }
             UiCommand::SetUiLanguage { lang } => {
-                let parsed = Lang::from_code(&lang);
-                if let Err(e) = st.apply_ui_language(parsed) {
-                    st.status_message = his().fmt_error_config_save(&e.to_string()).into_string();
+                match Lang::try_from_code(&lang) {
+                    Some(parsed) => {
+                        if let Err(e) = st.apply_ui_language(parsed) {
+                            st.status_message =
+                                his().fmt_error_config_save(&e.to_string()).into_string();
+                        }
+                    }
+                    None => {
+                        st.status_message = format!("unsupported UI language code: {lang}");
+                    }
                 }
                 fx.sync_capsule = true;
                 fx.sync_ctx_menu = true;
@@ -1416,20 +1432,38 @@ pub fn handle_ui_command(
                         .insert("cognition_execution_mode".into(), json!(norm));
                 }
                 if let Some(mp) = manifest_path {
-                    st.config
-                        .values
-                        .insert("local_cognition_managed_manifest_path".into(), json!(mp));
+                    let trimmed = mp.trim();
+                    let folder = if trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        let p = std::path::Path::new(trimmed);
+                        if p.file_name().and_then(|n| n.to_str()) == Some("manifest.json") {
+                            p.parent()
+                                .and_then(|parent| parent.file_name())
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(trimmed)
+                                .to_string()
+                        } else {
+                            trimmed.to_string()
+                        }
+                    };
+                    st.config.values.insert("active_brain".into(), json!(folder));
                 }
                 if let Some(vm) = vram_mode {
-                    let norm = match vm.as_str() {
-                        "full" => "full",
-                        "low" => "low",
-                        _ => "auto",
+                    let norm = match vm.trim().to_ascii_lowercase().as_str() {
+                        "full" => Some("full"),
+                        "low" => Some("low"),
+                        "auto" => Some("auto"),
+                        _ => None,
                     };
-                    st.config.values.insert("vram_mode".into(), json!(norm));
-                    st.config
-                        .values
-                        .insert("game_coexist_mode".into(), json!(norm == "low"));
+                    if let Some(norm) = norm {
+                        st.config.values.insert("vram_mode".into(), json!(norm));
+                        st.config
+                            .values
+                            .insert("game_coexist_mode".into(), json!(norm == "low"));
+                    } else {
+                        st.status_message = format!("unsupported vram_mode: {vm}");
+                    }
                 }
                 if let Some(prov) = cloud_provider {
                     if let Some(&(name, url, env, models)) = crate::settings::CLOUD_PROVIDERS

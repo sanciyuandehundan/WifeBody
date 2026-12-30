@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn test_5layer_assembly_and_protocol_decoder() {
         let _db = Arc::new(Database::open(":memory:").unwrap());
-        let ctx = LocaleContext::new(Lang::Zh, Lang::Zh);
+        let ctx = LocaleContext::new(Lang::Zh);
         let caps = CapabilitySet::new(
             [false; 19],
             BodyCapabilityGate::from_flags(BodyGateFlags::default()),
@@ -91,7 +91,7 @@ mod tests {
             },
             100.0,
         );
-        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Zh, "2026-12-23".into());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-23".into());
         let fx: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/lib.json")).unwrap();
         let card = CharacterCardV6View {
@@ -198,8 +198,8 @@ mod tests {
         ];
 
         for lang in [Lang::Zh, Lang::Ja, Lang::En] {
-            let ctx = LocaleContext::new(lang, lang);
-            let her = ctx.her();
+            let ctx = LocaleContext::new(lang);
+            let her = ctx.for_lang(lang);
 
             let refl_prompt = her.text(PromptKey::AuxReflection);
             assert_keys_appear_in_order(
@@ -472,7 +472,7 @@ mod tests {
         assert_eq!(report.attitudes_evolved, 1);
 
         // 5. Cross-session ContextEpochState continuity & PendingArchive commit
-        let mut epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Zh, "2026-12-23".into());
+        let mut epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-23".into());
         epoch.episodic_bridge = "Morning coffee chat".into();
         epoch.append_turn(HistoryTurn::new(HistoryTurnInput {
             event_id: Some(e1),
@@ -501,7 +501,7 @@ mod tests {
 
         // Day rollover must NOT invalidate KV cache
         assert!(epoch
-            .check_external_bump(epoch.last_capabilities_hash, epoch.last_l3_hash, Lang::Zh, "2026-12-24")
+            .check_external_bump(epoch.last_capabilities_hash, epoch.last_l3_hash, "2026-12-24")
             .is_none());
         assert_eq!(epoch.last_day_key, "2026-12-24");
 

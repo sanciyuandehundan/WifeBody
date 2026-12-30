@@ -391,7 +391,9 @@ pub struct UserUnderstandingRow {
 
 fn user_understanding_from_row(row: &Row<'_>) -> rusqlite::Result<UserUnderstandingRow> {
     let ev_str: String = row.get(4)?;
-    let evidence_ids: Vec<String> = serde_json::from_str(&ev_str).unwrap_or_default();
+    let evidence_ids: Vec<String> = serde_json::from_str(&ev_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(UserUnderstandingRow {
         id: row.get(0)?,
         facet: row.get(1)?,
@@ -408,7 +410,9 @@ fn user_understanding_from_row(row: &Row<'_>) -> rusqlite::Result<UserUnderstand
 
 fn event_from_row(row: &Row<'_>) -> rusqlite::Result<EventRow> {
     let meta_str: String = row.get(5)?;
-    let meta: Value = serde_json::from_str(&meta_str).unwrap_or_else(|_| json!({}));
+    let meta: Value = serde_json::from_str(&meta_str).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(EventRow {
         id: row.get(0)?,
         at: row.get(1)?,
@@ -538,9 +542,6 @@ impl Database {
         let media_root = if !is_mem {
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent)?;
-                if p.file_name().is_some_and(|name| name == "wife.db") {
-                    super::character_store::prepare(&p)?;
-                }
                 let canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
                 let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 Some(canon.join("media").join(stem))

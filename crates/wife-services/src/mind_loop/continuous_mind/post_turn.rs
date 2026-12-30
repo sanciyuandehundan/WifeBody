@@ -216,9 +216,8 @@ impl ContinuousMind {
         if talk_groups.is_empty() {
             return Ok(0);
         }
-        let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
-        let locale_ctx = LocaleContext::new(her_lang, wife_i18n::global().his().lang());
-        let her = locale_ctx.for_lang(her_lang);
+        let locale_ctx = LocaleContext::new(wife_i18n::global().his().lang());
+        let her = locale_ctx.her();
         let now_anchor = format_time_anchor(now, tz);
         let mut total_kept = 0usize;
         let mut max_seen = last_id;
@@ -332,9 +331,8 @@ impl ContinuousMind {
             return Ok(0);
         }
 
-        let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
-        let locale_ctx = LocaleContext::new(her_lang, wife_i18n::global().his().lang());
-        let her = locale_ctx.for_lang(her_lang);
+        let locale_ctx = LocaleContext::new(wife_i18n::global().his().lang());
+        let her = locale_ctx.her();
         let policy = PreferencePolicy::from_db(&mind.db);
         let stage = RelationshipState::load(&mind.db)
             .effective_stage(policy.relationship_stage_override);
@@ -462,8 +460,7 @@ pub(super) fn schedule_epoch_compaction_with(job: EpochCompactionJob<'_>) {
             .map(|t| format!("U: {}\nA: {}", t.user_msg_content, t.assistant_raw_json))
             .collect::<Vec<_>>()
             .join("\n---\n");
-        let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
-        let locale_ctx = LocaleContext::new(her_lang, his_lang);
+        let locale_ctx = LocaleContext::new(his_lang);
         let sys_prompt = reflection::system_prompt(&locale_ctx.her());
         let req = TurnRequest {
             cloud_scope: None,
@@ -539,9 +536,8 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
         let tz = mind.tz;
         let tz_offset = tz.local_minus_utc();
         let policy = PreferencePolicy::from_db(&mind.db);
-        let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
-        let locale_ctx = LocaleContext::new(her_lang, his_lang);
-        let her = locale_ctx.for_lang(her_lang);
+        let locale_ctx = LocaleContext::new(his_lang);
+        let her = locale_ctx.her();
 
         let mut action_need = String::from("none");
         if !user_text.trim().is_empty() {
@@ -690,7 +686,11 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) {
     if declared.is_empty() {
         return;
     }
-    let catalog = acting::format_tool_catalog(her, &acting::tools_from_locale(her, &declared));
+    let Ok(tool_specs) = acting::tools_from_locale(her, &declared) else {
+        tracing::warn!(turn_id, "missing i18n PromptKey for declared acting tool; aborting act turn");
+        return;
+    };
+    let catalog = acting::format_tool_catalog(her, &tool_specs);
     let sys_base = acting::system_prompt(her, &catalog);
     let sys_prompt = acting::who_she_is_with_locale(&sys_base, &mind.character, her);
     let schema = acting::schema(&declared);
@@ -803,8 +803,7 @@ fn execute_consolidation_with_brain(
         return Ok(None);
     }
 
-    let her_lang = wife_core::character::parse_her_lang(&mind.character.primary_language);
-    let locale_ctx = LocaleContext::new(her_lang, wife_i18n::global().his().lang());
+    let locale_ctx = LocaleContext::new(wife_i18n::global().his().lang());
     let sys_prompt = reflection::system_prompt(&locale_ctx.her());
     let req = TurnRequest {
         cloud_scope: None,

@@ -56,7 +56,6 @@ pub struct BreathyControlSpec {
 #[derive(Debug, Clone, Deserialize)]
 pub struct WhisperTailSpec {
     pub min_chars: usize,
-    pub fallback_tail_fraction: f32,
     pub delivery_whisper: f32,
     pub mood_arousal: f32,
     pub control_span_follow: String,
@@ -162,13 +161,9 @@ pub fn blend_mood_controls(
     out
 }
 
-/// Computes the trailing-clause character range `[start_char, end_char)` for `body.whisper_tail == true`:
-/// prefers the last punctuation-delimited clause when well-formed, otherwise the final `fallback_fraction` (~30%).
-pub fn whisper_tail_char_span(
-    text: &str,
-    fallback_fraction: f32,
-    min_chars: usize,
-) -> Option<(usize, usize)> {
+/// Computes the trailing-clause character range `[start_char, end_char)` for `body.whisper_tail == true`
+/// strictly from the last punctuation-delimited clause (returns `None` if no clause boundary exists).
+pub fn whisper_tail_char_span(text: &str, min_chars: usize) -> Option<(usize, usize)> {
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     if n < min_chars.max(2) {
@@ -181,7 +176,6 @@ pub fn whisper_tail_char_span(
     {
         scan_end -= 1;
     }
-    let mut punct_cut = None;
     for idx in (0..scan_end).rev() {
         let c = chars[idx];
         if wife_core::text::is_clause_punct(c) || wife_core::text::is_hard_sentence_end(c) {
@@ -190,18 +184,13 @@ pub fn whisper_tail_char_span(
                 start += 1;
             }
             let tail_len = n.saturating_sub(start);
-            if tail_len >= 2 && tail_len * 3 <= n * 2 {
-                punct_cut = Some(start);
+            if tail_len >= 2 && tail_len * 3 <= n * 2 && start < n {
+                return Some((start, n));
             }
             break;
         }
     }
-    let start = punct_cut.unwrap_or_else(|| {
-        let frac = fallback_fraction.clamp(0.1, 0.6);
-        let tail_len = ((n as f32) * frac).round().max(1.0) as usize;
-        n.saturating_sub(tail_len).min(n - 1)
-    });
-    (start < n).then_some((start, n))
+    None
 }
 
 // -- Base 15-D emotion vectors and spatial scene mapping (for existing callers) --
@@ -1471,11 +1460,9 @@ pub fn build_synth_request_with_meta(input: ZonosRequestPlanInput<'_>) -> Zonos3
     };
     let char_count = normalized_text.chars().count();
     if whisper_tail && !explicit_normal && !japanese_whisper {
-        if let Some((start_char, end_char)) = whisper_tail_char_span(
-            &normalized_text,
-            tier2.whisper_tail.fallback_tail_fraction,
-            tier2.whisper_tail.min_chars,
-        ) {
+        if let Some((start_char, end_char)) =
+            whisper_tail_char_span(&normalized_text, tier2.whisper_tail.min_chars)
+        {
             push_non_overlapping_span(
                 &mut control_spans,
                 Zonos3ControlSpan {

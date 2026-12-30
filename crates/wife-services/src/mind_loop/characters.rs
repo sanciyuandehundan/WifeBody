@@ -259,7 +259,15 @@ pub fn summarize_character(char_dir: &Path, project_root: &Path) -> Result<Chara
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Wife".to_string());
     let runtime = profile.get("runtime_persona");
-    let lang = wife_core::character::parse_her_lang(language_code(&profile));
+    let lang_code = language_code(&profile);
+    if !lang_code.trim().eq_ignore_ascii_case("ja") {
+        anyhow::bail!(
+            "character '{}' has unsupported her_lang '{}' (only 'ja' is supported)",
+            id,
+            lang_code
+        );
+    }
+    let lang = wife_i18n::Lang::Ja;
     let name = profile["ui_display"][wife_i18n::his().lang().code()]["name"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -336,13 +344,19 @@ pub fn create_character(req: CreateCharacterRequest<'_>) -> Result<CharacterSumm
         character_profile,
         scenario,
     } = req;
+    if !primary_language.trim().eq_ignore_ascii_case("ja") {
+        anyhow::bail!(
+            "unsupported companion primary_language '{}' (only 'ja' is supported)",
+            primary_language
+        );
+    }
     let folder_name = safe_name(name);
     let dir = characters_dir.join(&folder_name);
     std::fs::create_dir_all(characters_dir)?;
     std::fs::create_dir(&dir)?;
     std::fs::create_dir(dir.join("state"))?;
     std::fs::create_dir(dir.join("voice"))?;
-    let lang = wife_core::character::parse_her_lang(primary_language);
+    let lang = wife_i18n::Lang::Ja;
     let addr = if husband_address.trim().is_empty() {
         default_address(lang)
     } else {
@@ -465,6 +479,21 @@ fn normalize_imported_card(raw_json: &str) -> Result<(String, Value)> {
         }
     }
 
+    if let Some(raw_lang) = card
+        .get("her_lang")
+        .or_else(|| card.get("primary_language"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !raw_lang.eq_ignore_ascii_case("ja") {
+            anyhow::bail!(
+                "unsupported companion her_lang '{}' in imported character card (only 'ja' is supported)",
+                raw_lang
+            );
+        }
+    }
+
     if validate_complete_v6_import(&card).is_ok() {
         let obj = card
             .as_object_mut()
@@ -475,7 +504,7 @@ fn normalize_imported_card(raw_json: &str) -> Result<(String, Value)> {
         return Ok((name, card));
     }
 
-    // Legacy non-JA or incomplete Schema v6 card: extract source notes cleanly and stage for pure-JA compilation.
+    // Incomplete pure-JA Schema v6 card: extract source notes cleanly and stage for pure-JA compilation.
     let rp = card.get("runtime_persona").unwrap_or(&Value::Null);
     let addr = rp
         .get("husband_address")
@@ -1584,12 +1613,23 @@ mod tests {
         let invalid_card = fx["invalid_card"].as_str().unwrap();
         let root = temp_dir("crud");
         let chars_dir = root.join("data").join("characters");
-        let created = create_character(CreateCharacterRequest {
+        // Non-ja primary_language is rejected fail-closed.
+        assert!(create_character(CreateCharacterRequest {
             characters_dir: &chars_dir,
             project_root: &root,
             name,
             husband_address: address,
             primary_language: lang,
+            character_profile: personality,
+            scenario: background,
+        })
+        .is_err());
+        let created = create_character(CreateCharacterRequest {
+            characters_dir: &chars_dir,
+            project_root: &root,
+            name,
+            husband_address: address,
+            primary_language: "ja",
             character_profile: personality,
             scenario: background,
         })
@@ -1623,7 +1663,7 @@ mod tests {
         assert_eq!(samples[0].ref_text, ref_text);
 
         // Switch character via WifeConfig
-        let mut cfg = WifeConfig::load(&root, None);
+        let mut cfg = WifeConfig::load(&root, None).unwrap();
         let active = switch_character(&mut cfg, &created.dir).unwrap();
         assert_eq!(active.name, name);
         assert_eq!(active.address, address);
@@ -1846,14 +1886,22 @@ mod tests {
         assert_eq!(imported_profile["needs_card_compile"], json!(false));
         assert_eq!(live_card_compile_status(&imported.dir, false), CardCompileStatus::Ready);
 
-        // 5. Legacy non-JA or incomplete Schema v6 import preserves notes & sets needs_card_compile=true
+        // 5. Non-JA card import is rejected fail-closed
         let mut legacy_zh = compiled.clone();
         legacy_zh.as_object_mut().unwrap().remove("user_notes");
         legacy_zh["her_lang"] = json!("zh");
         legacy_zh["runtime_persona"]["character_name"] = json!("LegacyZh");
-        legacy_zh["runtime_persona"]["summary"] = json!("Legacy non-ja summary");
-        legacy_zh["scenario"] = json!("Legacy non-ja scenario");
-        let staged = import_character_card(&chars_dir, &root, &legacy_zh.to_string()).unwrap();
+        assert!(import_character_card(&chars_dir, &root, &legacy_zh.to_string()).is_err());
+
+        // 6. Incomplete pure-JA Schema v6 import preserves notes & sets needs_card_compile=true
+        let mut incomplete_ja = compiled.clone();
+        incomplete_ja.as_object_mut().unwrap().remove("user_notes");
+        incomplete_ja["her_lang"] = json!("ja");
+        incomplete_ja["runtime_persona"]["character_name"] = json!("IncompleteJa");
+        incomplete_ja["runtime_persona"]["summary"] = json!("Incomplete JA summary");
+        incomplete_ja["scenario"] = json!("Incomplete JA scenario");
+        incomplete_ja["runtime_persona"]["tags"]["expressions"] = json!({});
+        let staged = import_character_card(&chars_dir, &root, &incomplete_ja.to_string()).unwrap();
         let staged_profile = load_profile(&staged.dir).unwrap();
         assert_eq!(staged_profile["her_lang"], json!("ja"));
         assert_eq!(staged_profile["needs_card_compile"], json!(true));
@@ -1862,8 +1910,8 @@ mod tests {
         assert!(staged_profile["user_notes"]["personality"]
             .as_str()
             .unwrap()
-            .contains("Legacy non-ja summary"));
-        assert_eq!(staged_profile["user_notes"]["scenario"], json!("Legacy non-ja scenario"));
+            .contains("Incomplete JA summary"));
+        assert_eq!(staged_profile["user_notes"]["scenario"], json!("Incomplete JA scenario"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

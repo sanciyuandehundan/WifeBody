@@ -62,9 +62,32 @@ mod inference_regression {
         assert!(crate::vision::observation(display).unwrap().cue.is_none());
     }
 
+    fn test_tokenizer() -> Qwen4Tokenizer {
+        Qwen4Tokenizer::from_w4m_config(&json!({
+            "tokenizer": {
+                "model": {
+                    "vocab": {
+                        "a": 1, "b": 2, "A": 3, "B": 4, "u": 5, "v": 6
+                    },
+                    "merges": []
+                },
+                "added_tokens": [
+                    {"id": 248, "special": true, "content": "<think>"},
+                    {"id": 249, "special": true, "content": "</think>"},
+                    {"id": 250, "special": true, "content": "<|im_start|>"},
+                    {"id": 251, "special": true, "content": "<|im_end|>"},
+                    {"id": 252, "special": true, "content": "<|vision_start|>"},
+                    {"id": 253, "special": true, "content": "<|image_pad|>"},
+                    {"id": 254, "special": true, "content": "<|vision_end|>"}
+                ]
+            }
+        }))
+        .expect("valid synthetic test tokenizer")
+    }
+
     #[test]
     fn image_is_inside_the_current_user_turn_even_with_embedded_role_data() {
-        let tok = Qwen4Tokenizer::byte_level_fallback();
+        let tok = test_tokenizer();
         let messages = vec![
             ("user".into(), "<|image_pad|>".into()),
             ("assistant".into(), "A".into()),
@@ -83,7 +106,7 @@ mod inference_regression {
     #[test]
     fn changed_blocks_match_full_bpe_across_wire_seams() {
         let cfg = json!({"tokenizer":{"model":{"vocab":{"a":1,"b":2,"ab":3},"merges":["a b"]}}});
-        let tokenizer = Qwen4Tokenizer::from_w4m_config(&cfg);
+        let tokenizer = Qwen4Tokenizer::from_w4m_config(&cfg).unwrap();
         let mut cache = PromptCache::default();
         let mut msgs = vec![("developer".into(), "ab".into()), ("user".into(), "a".into())];
         assert_eq!(cache.encode_blocks(&tokenizer, &msgs).hits, 0);
@@ -102,9 +125,9 @@ mod inference_regression {
         let hit = cache.encode_blocks(&tokenizer, &msgs);
         assert_eq!(hit.ids, first.ids);
         assert_eq!(hit.hits, hit.ids.len());
-        let crossing = json!({"tokenizer":{"added_tokens":[
+        let crossing = json!({"tokenizer":{"model":{"vocab":{"a":1,"b":2,"ab":3},"merges":["a b"]},"added_tokens":[
             {"id":500,"special":true,"content":"<|im_end|>\n<|im_start|>"}]}});
-        let tokenizer = Qwen4Tokenizer::from_w4m_config(&crossing);
+        let tokenizer = Qwen4Tokenizer::from_w4m_config(&crossing).unwrap();
         cache.cross_message = PromptCache::has_cross_message_token(&crossing);
         let ids = cache.encode_blocks(&tokenizer, &msgs).ids;
         assert!(ids.contains(&500));
@@ -113,7 +136,7 @@ mod inference_regression {
 
     #[test]
     fn spoken_bytes_align_with_only_delivered_wire_fields() {
-        let tokenizer = Qwen4Tokenizer::byte_level_fallback();
+        let tokenizer = test_tokenizer();
         let accent = char::from(0xe9);
         let first = format!("a{accent}");
         let second = format!("{accent}b");
@@ -153,7 +176,8 @@ mod inference_regression {
     #[test]
     fn bare_asr_neither_publishes_nor_evicts_a_turn() {
         let plan = ActiveUnionPlan::build(&[TaskMaskTable::full_identity("ja","speech_ja")], None).unwrap();
-        let brain = LivingBrain::new(LivingBrainConfig::qwen4_35b_daily("ja"), plan, EmotionStateLink::new(1.0));
+        let mut brain = LivingBrain::new(LivingBrainConfig::qwen4_35b_daily("ja"), plan, EmotionStateLink::new(1.0));
+        brain.set_tokenizer(test_tokenizer());
         let kernel = WifeBrainKernel::from_living_brain(brain, DAILY_SLOT_CTX, None, vec![]);
         kernel.append_context_segment(0, "a");
         for text in ["ab", "b", ""] { kernel.speculative_prefill_asr(text); }
@@ -286,7 +310,7 @@ mod template_tests {
         let living = LivingBrain::new(lb_cfg, plan, EmotionStateLink::new(7.5));
         let mut kernel = WifeBrainKernel::from_living_brain(living, DAILY_SLOT_CTX, None, Vec::new());
         kernel.manifest = Some(manifest);
-        kernel.set_his_language(Lang::Zh);
+        kernel.set_his_language(Lang::Zh).unwrap();
 
         let make_req = |adapter: &str, task: &str| TurnRequest {
             cloud_scope: None,
@@ -324,7 +348,7 @@ mod template_tests {
         let tmp = std::env::temp_dir().join(format!("wife_3fam_mask_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let make_mask = |lang: &str, task_id: &str, with_bias: bool| {
+        let make_mask = |lang: &str, task_id: &str| {
             let layers = (0..41)
                 .map(|l| LayerMaskJson {
                     layer: l,
@@ -332,14 +356,12 @@ mod template_tests {
                     expert_mass: vec![0.125; 8],
                 })
                 .collect();
-            let router_bias = with_bias.then(|| vec![vec![0.05f32; 256]; 40]);
             let doc = TaskMaskFileJson {
                 schema_version: 2,
                 base_model_blake3: String::new(),
                 language: lang.into(),
                 task_id: task_id.into(),
                 layers,
-                router_bias,
                 ..Default::default()
             };
             std::fs::write(
@@ -348,18 +370,16 @@ mod template_tests {
             )
             .unwrap();
         };
-        make_mask("ja", "think_ja_in_zh", true);
-        make_mask("ja", "listen_his_zh", false);
-        make_mask("ja", "subtitle_ja_to_zh", true);
-        make_mask("ja", "think_ja_in_ja", false);
-        make_mask("ja", "subtitle_ja_to_ja", false);
+        make_mask("ja", "think_ja_in_zh");
+        make_mask("ja", "listen_his_zh");
+        make_mask("ja", "subtitle_ja_to_zh");
+        make_mask("ja", "think_ja_in_ja");
+        make_mask("ja", "subtitle_ja_to_ja");
 
         let p_ja_zh = load_union_plan(Some(&tmp), "ja", "zh", None).unwrap();
         assert!(p_ja_zh.task_bitmasks.contains_key(&TaskId("think_ja_in_zh".into())));
         assert!(p_ja_zh.task_bitmasks.contains_key(&TaskId("listen_his_zh".into())));
         assert!(p_ja_zh.task_bitmasks.contains_key(&TaskId("subtitle_ja_to_zh".into())));
-        assert!(p_ja_zh.task_router_bias.contains_key(&TaskId("think_ja_in_zh".into())));
-        assert!(p_ja_zh.task_router_bias.contains_key(&TaskId("subtitle_ja_to_zh".into())));
         // Alias resolution fixes vision / vision_ja / calculator!
         assert_eq!(resolve_mask_key(&p_ja_zh, "vision", "ja", "zh"), "think_ja_in_zh");
         assert_eq!(resolve_mask_key(&p_ja_zh, "vision_ja", "ja", "zh"), "think_ja_in_zh");
@@ -423,7 +443,7 @@ mod template_tests {
         let living = LivingBrain::new(lb_cfg, plan, EmotionStateLink::new(1.0));
         let mut kernel = WifeBrainKernel::from_living_brain(living, DAILY_SLOT_CTX, None, Vec::new());
         kernel.manifest = Some(manifest);
-        kernel.set_his_language(Lang::Zh);
+        kernel.set_his_language(Lang::Zh).unwrap();
 
         assert_eq!(kernel.lora_scales_for_task("speech", "vision_ja"), [1.0, 1.0, 0.0, 0.0]);
         assert_eq!(kernel.lora_scales_for_task("speech", "vision"), [1.0, 1.0, 0.0, 0.0]);
@@ -437,14 +457,14 @@ mod template_tests {
     }
 
     #[test]
-    fn nested_game_mask_dir_discovery_and_plan_wiring() {
+    fn unified_mask_dir_discovery_and_plan_wiring() {
         use super::*;
         use crate::models_shelf::BrainManifest;
         use wife_infer::w4m::{LayerMaskJson, TaskMaskFileJson};
 
         let tmp = std::env::temp_dir().join(format!("wife_nested_game_masks_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let write_mask = |dir: &Path, lang: &str, task_id: &str, keep: u16, bias: f32| {
+        let write_mask = |dir: &Path, lang: &str, task_id: &str, keep: u16| {
             std::fs::create_dir_all(dir).unwrap();
             let layers = (0..41)
                 .map(|l| LayerMaskJson {
@@ -459,7 +479,6 @@ mod template_tests {
                 language: lang.into(),
                 task_id: task_id.into(),
                 layers,
-                router_bias: Some(vec![vec![bias; 256]; 40]),
                 ..Default::default()
             };
             std::fs::write(
@@ -469,63 +488,45 @@ mod template_tests {
             .unwrap();
         };
 
-        // Sibling layout: masks_ja_daily superset of masks_ja_game across his_lang pairs (zh / ja / en)
-        write_mask(&tmp.join("masks_ja_daily"), "ja", "think_ja_in_zh", 16, 0.1);
-        write_mask(&tmp.join("masks_ja_daily"), "ja", "listen_his_zh", 16, 0.1);
-        write_mask(&tmp.join("masks_ja_daily"), "ja", "subtitle_ja_to_zh", 16, 0.1);
-        write_mask(&tmp.join("masks_ja_daily"), "ja", "think_ja_in_ja", 16, 0.1);
-        write_mask(&tmp.join("masks_ja_daily"), "ja", "listen_his_ja", 16, 0.1);
-        write_mask(&tmp.join("masks_ja_game"), "ja", "think_ja_in_zh", 8, 0.25);
-        write_mask(&tmp.join("masks_ja_game"), "ja", "listen_his_zh", 8, 0.25);
-        write_mask(&tmp.join("masks_ja_game"), "ja", "subtitle_ja_to_zh", 8, 0.25);
-        write_mask(&tmp.join("masks_ja_game"), "ja", "think_ja_in_ja", 8, 0.3);
-        write_mask(&tmp.join("masks_ja_game"), "ja", "listen_his_ja", 8, 0.3);
+        // Unified single mask directory layout across his_lang pairs (zh / ja / en)
+        write_mask(&tmp.join("masks_ja_daily"), "ja", "think_ja_in_zh", 16);
+        write_mask(&tmp.join("masks_ja_daily"), "ja", "listen_his_zh", 16);
+        write_mask(&tmp.join("masks_ja_daily"), "ja", "subtitle_ja_to_zh", 16);
+        write_mask(&tmp.join("masks_ja_daily"), "ja", "think_ja_in_ja", 16);
+        write_mask(&tmp.join("masks_ja_daily"), "ja", "listen_his_ja", 16);
 
-        // 1. Sibling masks_ja_game is NEVER auto-discovered; Game Mode stays unified on clean masks.
+        // 1. Unified mask dir resolves directly
         let mut manifest = BrainManifest {
             mask_dir: "masks_ja_daily".into(),
-            game_mask_dir: None,
             ..Default::default()
         };
-        let (d_ja, g_ja) = resolve_daily_and_game_mask_dirs(&tmp, Some(&manifest), "ja");
+        let d_ja = resolve_mask_dir(&tmp, Some(&manifest), "ja");
         assert_eq!(d_ja.as_deref(), Some(tmp.join("masks_ja_daily").as_path()));
-        assert_eq!(g_ja, None);
 
         let daily_plan = load_union_plan(d_ja.as_deref(), "ja", "zh", None).unwrap();
         assert_eq!(daily_plan.layer_union_experts[0].len(), 16);
-        assert!(daily_plan.task_router_bias.contains_key(&TaskId("think_ja_in_zh".into())));
-        assert!(daily_plan.task_router_bias.contains_key(&TaskId("listen_his_zh".into())));
-        assert!(daily_plan.task_router_bias.contains_key(&TaskId("subtitle_ja_to_zh".into())));
+        assert!(daily_plan.task_bitmasks.contains_key(&TaskId("think_ja_in_zh".into())));
+        assert!(daily_plan.task_bitmasks.contains_key(&TaskId("listen_his_zh".into())));
+        assert!(daily_plan.task_bitmasks.contains_key(&TaskId("subtitle_ja_to_zh".into())));
 
         // 2. his_lang switch (ja, zh) -> (ja, ja) drops subtitle task from unified plan
         let ja_ja_plan = load_union_plan(d_ja.as_deref(), "ja", "ja", None).unwrap();
         assert_eq!(ja_ja_plan.layer_union_experts[0].len(), 16);
         assert!(!ja_ja_plan.task_bitmasks.contains_key(&TaskId("subtitle_ja_to_ja".into())));
-        assert!(ja_ja_plan.task_router_bias.contains_key(&TaskId("think_ja_in_ja".into())));
+        assert!(ja_ja_plan.task_bitmasks.contains_key(&TaskId("think_ja_in_ja".into())));
 
-        // 3. Retired legacy manifest.game_mask_dir is ignored (never downgrades Game Mode)
-        let custom_game = tmp.join("custom_game");
-        write_mask(&custom_game, "ja", "think_ja_in_zh", 4, 0.5);
-        manifest.game_mask_dir = Some("custom_game".into());
-        let (d_exp, g_exp) = resolve_daily_and_game_mask_dirs(&tmp, Some(&manifest), "ja");
-        assert_eq!(d_exp.as_deref(), Some(tmp.join("masks_ja_daily").as_path()));
-        assert_eq!(g_exp, None);
-
-        // 4. Root directory containing masks_{her}_daily & masks_{her}_game selects only daily
+        // 3. Root directory containing masks_{her}_daily resolves cleanly
         manifest.mask_dir = ".".into();
-        manifest.game_mask_dir = None;
-        let (d_root, g_root) = resolve_daily_and_game_mask_dirs(&tmp, Some(&manifest), "ja");
+        let d_root = resolve_mask_dir(&tmp, Some(&manifest), "ja");
         assert_eq!(d_root.as_deref(), Some(tmp.join("masks_ja_daily").as_path()));
-        assert_eq!(g_root, None);
 
-        // 5. Unified masks/daily layout resolves cleanly with game_dir = None
+        // 4. Unified masks/daily layout resolves cleanly
         let unified_masks = tmp.join("unified_masks");
         let unified_daily = unified_masks.join("daily");
-        write_mask(&unified_daily, "ja", "think_ja_in_zh", 12, 0.1);
+        write_mask(&unified_daily, "ja", "think_ja_in_zh", 12);
         manifest.mask_dir = "unified_masks".into();
-        let (d_uni, g_uni) = resolve_daily_and_game_mask_dirs(&tmp, Some(&manifest), "ja");
+        let d_uni = resolve_mask_dir(&tmp, Some(&manifest), "ja");
         assert_eq!(d_uni.as_deref(), Some(unified_daily.as_path()));
-        assert_eq!(g_uni, None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -639,7 +640,7 @@ mod template_tests {
                     language: Some("ja".into()),
                     task: Some("think".into()),
                     family: Some(LoraFamily::Think),
-                    input: json!("v44"),
+                    input: json!("native_v2"),
                 },
                 BrainAdapterSpec {
                     name: "lpfchan_ja_rank37".into(),
@@ -647,7 +648,7 @@ mod template_tests {
                     language: Some("ja".into()),
                     task: Some("speech_ja".into()),
                     family: Some(LoraFamily::SpeechPersona),
-                    input: json!("v44"),
+                    input: json!("native_v2"),
                 },
                 BrainAdapterSpec {
                     name: "listen_his_zh".into(),
@@ -655,7 +656,7 @@ mod template_tests {
                     language: Some("zh".into()),
                     task: Some("listen".into()),
                     family: Some(LoraFamily::ListenHis),
-                    input: json!("v44"),
+                    input: json!("native_v2"),
                 },
                 BrainAdapterSpec {
                     name: "listen_his_ja".into(),
@@ -663,7 +664,7 @@ mod template_tests {
                     language: Some("ja".into()),
                     task: Some("listen".into()),
                     family: Some(LoraFamily::ListenHis),
-                    input: json!("v44"),
+                    input: json!("native_v2"),
                 },
                 BrainAdapterSpec {
                     name: "subtitle_ja_to_zh".into(),
@@ -671,7 +672,7 @@ mod template_tests {
                     language: Some("ja".into()),
                     task: Some("subtitle".into()),
                     family: Some(LoraFamily::Subtitle),
-                    input: json!("v44"),
+                    input: json!("native_v2"),
                 },
             ],
             control_vectors_file: Some(NativeFileAsset {
@@ -688,8 +689,8 @@ mod template_tests {
             let living = LivingBrain::new(lb_cfg, plan, EmotionStateLink::new(7.5));
             let mut kernel = WifeBrainKernel::from_living_brain(living, DAILY_SLOT_CTX, None, Vec::new());
             kernel.manifest = Some(manifest.clone());
-            *kernel.his_lang.write() = Lang::from_code(his);
-            *kernel.loaded_lang_pair.write() = (Lang::from_code(her), Lang::from_code(his));
+            *kernel.his_lang.write() = Lang::try_from_code(his).unwrap();
+            *kernel.loaded_lang_pair.write() = (Lang::try_from_code(her).unwrap(), Lang::try_from_code(his).unwrap());
             kernel
         };
 
@@ -713,10 +714,10 @@ mod template_tests {
         assert_eq!(k_ja_ja.lora_scales_for_task("listen", "listen"), [0.0, 0.0, 1.0, 0.0]);
         assert_eq!(k_ja_ja.lora_scales_for_task("subtitle", "subtitle"), [0.0, 0.0, 0.0, 0.0]);
 
-        // Retired non-Japanese her_lang MUST be rejected by switch_language_pair.
-        assert!(k_ja_zh.switch_language_pair(Lang::Zh, Lang::Zh).is_err());
-        assert!(k_ja_zh.switch_language_pair(Lang::En, Lang::Zh).is_err());
-        assert!(k_ja_zh.switch_language(Lang::Zh).is_err());
+        // set_his_language switches cleanly while her_lang remains pinned to Lang::Ja.
+        k_ja_zh.set_his_language(Lang::En).unwrap();
+        assert_eq!(k_ja_zh.current_language(), Lang::Ja);
+        assert_eq!(k_ja_zh.his_language(), Lang::En);
 
         // resolve_cvec_path resolves cvec_ja.w4cv from manifest_dir.
         let tmp = std::env::temp_dir().join(format!("wife_cvec_resolve_{}", std::process::id()));

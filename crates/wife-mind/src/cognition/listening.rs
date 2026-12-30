@@ -156,7 +156,7 @@ pub fn system_prompt_with_locale(
 }
 
 pub fn system_prompt(his_lang: Lang, intimate_active: bool) -> String {
-    let ctx = LocaleContext::new(his_lang, his_lang);
+    let ctx = LocaleContext::new(his_lang);
     system_prompt_with_locale(&ctx, his_lang, intimate_active)
 }
 
@@ -201,7 +201,7 @@ pub fn feedback_messages_for_lang(
     prompt: String,
     active: bool,
 ) -> Vec<(String, String)> {
-    let ctx = LocaleContext::new(his_lang, his_lang);
+    let ctx = LocaleContext::new(his_lang);
     feedback_messages_with_locale(&ctx, his_lang, prompt, active)
 }
 

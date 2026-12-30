@@ -1699,31 +1699,6 @@ __global__ void hc_combine_steer_kernel_f16(
     res_hc[idx] = __float2half_rn(prev + cur * scale);
 }
 
-// ---------- Fuse 16-dim Emotion Steering Vectors ----------
-__global__ void fuse_steer_vectors_kernel(
-    const __half* __restrict__ table,
-    const float* __restrict__ scales,
-    float* __restrict__ out_deltas,
-    int num_layers,
-    int num_emotions,
-    int hidden
-) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = num_layers * hidden;
-    if (idx >= total) return;
-    int l = idx / hidden;
-    int d = idx % hidden;
-    float acc = 0.0f;
-    const size_t layer_base = static_cast<size_t>(l) * num_emotions * hidden;
-    for (int k = 0; k < num_emotions; ++k) {
-        float s = scales[k];
-        if (s != 0.0f) {
-            acc += s * __half2float(table[layer_base + static_cast<size_t>(k) * hidden + d]);
-        }
-    }
-    out_deltas[idx] = acc;
-}
-
 // ---------- PLE Gather Q8_0 ----------
 __global__ void ple_gather_q8_0_kernel(
     const uint8_t* __restrict__ ple_table_q8,
@@ -3162,24 +3137,6 @@ int qwen4_hc_combine_steer_f16(
     int blocks = (total + 255) / 256;
     hc_combine_steer_kernel_f16<<<blocks, 256, 0, stream>>>(
         res_hc, block_out, inject, steer_delta, steer_enabled, t, hc, d
-    );
-    return check_cuda(cudaGetLastError());
-}
-
-int qwen4_fuse_steer_vectors_f16(
-    const __half* table,
-    const float* scales,
-    float* out_deltas,
-    int num_layers,
-    int num_emotions,
-    int hidden,
-    cudaStream_t stream
-) {
-    int total = num_layers * hidden;
-    if (total <= 0) return 0;
-    int blocks = (total + 255) / 256;
-    fuse_steer_vectors_kernel<<<blocks, 256, 0, stream>>>(
-        table, scales, out_deltas, num_layers, num_emotions, hidden
     );
     return check_cuda(cudaGetLastError());
 }

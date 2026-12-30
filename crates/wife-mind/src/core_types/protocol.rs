@@ -432,15 +432,9 @@ pub fn speech_character_classes() -> Value {
 }
 pub use wife_infer::RUNAWAY_MAX_CHARS;
 
-/// Normalizes a character's `her_lang` value strictly to Japanese (`"ja"`).
-pub fn normalize_primary_language(_raw: &str) -> &'static str {
-    "ja"
-}
-
 /// Deterministic structural non-empty check on model-produced Japanese `voice`.
 pub fn is_valid_voice_for_language(voice: &str, _primary_language: &str) -> bool {
-    let cleaned = crate::core_types::sanitize::clean_model_text(voice);
-    let trimmed = cleaned.trim();
+    let trimmed = voice.trim();
     !trimmed.is_empty() && trimmed.chars().any(is_protocol_letter)
 }
 
@@ -483,7 +477,7 @@ impl Default for Control {
 
 impl Control {
     pub fn voice_emotion(&self) -> &str {
-        if self.tts_emotion.is_empty() || self.tts_emotion == "neutral" {
+        if self.tts_emotion.is_empty() {
             "general"
         } else {
             &self.tts_emotion
@@ -524,7 +518,7 @@ pub fn parse_thought_field(key: &str, raw: &str) -> Result<String, ProtocolError
             "thought must not contain native <think> tags".into(),
         ));
     }
-    let cleaned = crate::core_types::sanitize::clean_model_text(raw);
+    let cleaned = raw.trim();
     if cleaned.is_empty() {
         return Err(ProtocolError(format!("{key} must not be empty")));
     }
@@ -545,7 +539,7 @@ pub fn parse_voice_kana_field(raw: &str) -> Result<String, ProtocolError> {
             "voice_kana must not contain ASCII letters".into(),
         ));
     }
-    let cleaned = crate::core_types::sanitize::clean_model_text(raw);
+    let cleaned = raw.trim();
     if cleaned.is_empty() || !cleaned.chars().any(is_protocol_letter) {
         return Err(ProtocolError("voice_kana must not be empty".into()));
     }
@@ -1530,7 +1524,7 @@ impl Decoder {
                                 self.fail("invalid follow_beat", &events)?;
                                 break;
                             };
-                            let v_clean = crate::core_types::sanitize::clean_model_text(raw_voice);
+                            let v_clean = raw_voice.trim();
                             if !v_clean.is_empty() {
                                 val[VOICE] = json!(v_clean);
                                 self.follow_beat = Some(val);
@@ -1641,7 +1635,7 @@ impl Decoder {
             return Err(ProtocolError("empty voice must not include body".into()));
         }
         let voice = if self.voice_seen {
-            let cleaned = crate::core_types::sanitize::clean_model_text(&self.voice);
+            let cleaned = self.voice.trim();
             if cleaned.is_empty() && !self.voice.is_empty() {
                 return Err(ProtocolError("voice contains only protocol fragments".into()));
             }
@@ -2392,7 +2386,6 @@ mod tests {
         let result = decode_with_case(raw, DecodeTestCase::answering_follow()).unwrap();
         assert_eq!(result.utterance(), "back already");
         assert_eq!(result.thought["inner_thought"], "missed him");
-        assert_eq!(crate::core_types::sanitize::clean_model_text("check `follow_beat`"), "check `follow_beat`");
     }
 
     #[test]

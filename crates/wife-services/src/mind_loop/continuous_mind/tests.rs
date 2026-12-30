@@ -353,9 +353,9 @@ fn wave_d_p1_4_async_epoch_compaction_guarded_against_switch_character_race() {
     let reloaded_a = ContextEpochState::load_from_db(
         &mind_a.db,
         ContextTier::Daily131K,
-        Lang::En,
         "2026-12-28".into(),
-    );
+    )
+    .unwrap();
     assert_eq!(reloaded_a.epoch_id, char_a_initial_epoch_id);
     assert_eq!(
         reloaded_a.turns.len(),
@@ -1032,7 +1032,7 @@ fn v59_p1_2_p1_4_p1_5_contract_redlines_single_foley_owner_and_error_sfx_cancel(
 
         // 3. P1-5: When decode fails AFTER DecoderEvent::Body enqueued SFX, cancel_body_sfx MUST clear pending SFX!
         cb.cancel_body_sfx();
-        let dummy_plan = cm.state.lock().presence.apply_plan(&BodyPlanInput::default(), true);
+        let dummy_plan = cm.state.lock().presence.apply_plan(&BodyPlanInput::default(), true).unwrap();
         let gen_before = cb.enqueue_body_sfx(dummy_plan.clone(), None, TurnRoute::default());
         *brain_rec.raw.lock() =
             r#"{"inner_thought":"broken","body":{"head":"ear","oral":"kiss_ear"},"voice":"unclosed"#.into();
@@ -1066,7 +1066,7 @@ fn card_compile_reload_preserves_expected_owner_in_handle_input_for() {
         },
     )
     .unwrap();
-    let mut cfg = wife_core::config::WifeConfig::load(&root, None);
+    let mut cfg = wife_core::config::WifeConfig::load(&root, None).unwrap();
     let character =
         crate::mind_loop::characters::switch_character(&mut cfg, &created.dir).unwrap();
     let db = Arc::new(Database::open(character.db_path()).unwrap());

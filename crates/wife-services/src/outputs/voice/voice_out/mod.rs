@@ -10,10 +10,7 @@ mod tests;
 
 pub use bilingual_sync::TranslationCommit;
 pub use duplex::{BackchannelDuckEnvelope, VoiceDuplexSpec};
-pub use splitter::{
-    apply_ja_tts_pronunciation, apply_ja_tts_pronunciation_from_root, clean_tts_text,
-    normalize_tts_lang, split_spoken_unspoken, StreamingSplitter,
-};
+pub use splitter::{clean_tts_text, split_spoken_unspoken, StreamingSplitter};
 pub use workers::{Playback, PlaybackSettlement, RemotePlaybackReceipt};
 pub(crate) use workers::PlaybackNotify;
 
@@ -146,11 +143,8 @@ fn tts_options_from_turn(turn: &Turn, control: &Control) -> TtsOptions {
     let mut opts = TtsOptions::for_her(control.voice_emotion());
     opts.utterance = Some(turn.id.max(1));
     if let Ok(ctx) = turn.context.lock() {
-        if let Some(s) = ctx.get("her_lang").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-            let lang = normalize_tts_lang(s);
-            opts.ref_lang = lang.to_string();
-            opts.text_lang = lang.to_string();
-        }
+        opts.ref_lang = "ja".to_string();
+        opts.text_lang = "ja".to_string();
         if let Some(s) = ctx.get("ref_lang").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             opts.ref_lang = s.to_string();
         }
@@ -408,17 +402,16 @@ impl VoiceOutPipeline {
         self.last_tts_options.lock().clone()
     }
 
-    /// Build base `TtsOptions` from the character's `primary_language` (language, emotion, `voice_dir`,
+    /// Build base `TtsOptions` (pure-JA companion voice, emotion, `voice_dir`,
     /// and binaural spatial coordinates inherited from active state and adjusted by emotion).
-    pub fn tts_options_for_language(&self, emotion: &str, primary_language: &str) -> TtsOptions {
-        let emo = if emotion.trim().is_empty() || emotion == "neutral" {
+    pub fn tts_options_for_language(&self, emotion: &str, _primary_language: &str) -> TtsOptions {
+        let emo = if emotion.trim().is_empty() {
             "general"
         } else {
             emotion.trim()
         };
-        let lang = normalize_tts_lang(primary_language);
         let last = self.last_tts_options.lock().clone();
-        let mut opts = TtsOptions::for_lang(lang, emo);
+        let mut opts = TtsOptions::for_lang("ja", emo);
         opts.voice_dir = self.voice_dir();
         opts.head_pose = self.head_pose.lock().clone();
 
@@ -712,7 +705,7 @@ impl VoiceOutPipeline {
     }
 
     /// Shared oneshot synthesis helper (e.g. `addon_api::dispatch_tts`):
-    /// cleans via `clean_model_text` + `clean_tts_text`, builds `TtsOptions` pinned to Japanese (`ja`),
+    /// trims via `clean_tts_text`, builds `TtsOptions` pinned to Japanese (`ja`),
     /// and synthesizes the provided Japanese `voice` text.
     pub async fn synthesize_oneshot_pcm(
         &self,
@@ -770,8 +763,7 @@ impl VoiceOutPipeline {
         let mut stitch_frames: Vec<[f32; 2]> = Vec::new();
         let crossfade_ms = VoiceDuplexSpec::global().cross_clause_crossfade_ms;
         for clause in clauses {
-            let root = self.project_root.lock().clone();
-            let synth_input = apply_ja_tts_pronunciation_from_root(&clause, &target_lang, root.as_deref());
+            let synth_input = clause;
             // Synthesize only the unfinished clause; never re-run already synthesized prefixes.
             let mut clause_chunks: Vec<AudioChunk> = Vec::new();
             for attempt in 0..3 {
@@ -1226,14 +1218,8 @@ impl VoiceOutPipeline {
                 let streamed_prefix = &staged_raw[..streamed_bytes];
                 let rem_o = staged_raw[streamed_bytes..].trim();
                 let rem_k = kana
-                    .map(|k| {
-                        strip_streamed_prefix_from_kana(
-                            k,
-                            streamed_prefix,
-                            cur.kana_streamed_clauses,
-                        )
-                        .trim()
-                    })
+                    .and_then(|k| strip_streamed_prefix_from_kana(k, streamed_prefix))
+                    .map(str::trim)
                     .filter(|s| !s.is_empty());
                 (rem_o, rem_k)
             } else {

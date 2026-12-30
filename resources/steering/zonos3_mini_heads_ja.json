@@ -6,7 +6,6 @@
  "n_utts": 32,
  "seed": 1234,
  "frames_per_token": 3.2281746031746033,
- "fallback": false,
  "heads": [
   {
    "layer": 7,

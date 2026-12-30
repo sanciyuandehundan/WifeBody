@@ -25,13 +25,6 @@ pub(super) fn hash_task_mask(plan: &ActiveUnionPlan, mask_key: &str) -> u64 {
     };
     mix(&mut h, mask_key.as_bytes());
     let id = TaskId(mask_key.to_string());
-    if let Some(rows) = plan.task_router_bias.get(&id) {
-        for row in rows.iter() {
-            for value in row {
-                mix(&mut h, &value.to_le_bytes());
-            }
-        }
-    }
     if let Some(bms) = plan.task_bitmasks.get(&id) {
         for row in bms {
             for &w in row {
@@ -59,21 +52,8 @@ pub(super) fn is_foreground_dialogue_task(task: &str) -> bool {
 }
 
 impl WifeBrainKernel {
-    pub fn set_his_language(&self, his: Lang) {
-        let her = *self.current_lang.read();
-        if let Err(e) = self.switch_language_pair(her, his) {
-            tracing::warn!(%e, ?his, "set_his_language plan rebuild failed");
-            // Never silently leave stale loaded_lang_pair pretending the new his_lang is active!
-        }
-    }
-
-    pub fn switch_language_pair(&self, her: Lang, his: Lang) -> Result<(), String> {
-        if her != Lang::Ja {
-            return Err(format!(
-                "non-Japanese companion her_lang is retired; expected ja, got {}",
-                her.code()
-            ));
-        }
+    pub fn set_his_language(&self, his: Lang) -> Result<(), String> {
+        let her = Lang::Ja;
         let t0 = Instant::now();
         // Wait for active foreground turns to drain before atomic state swap.
         let mut st = self.calls.lock();
@@ -87,14 +67,11 @@ impl WifeBrainKernel {
 
         let her_code = her.code();
         let his_code = his.code();
-        let (mask_dir, game_mask_dir) =
-            resolve_daily_and_game_mask_dirs(&self.manifest_dir, self.manifest.as_ref(), her_code);
+        let mask_dir = resolve_mask_dir(&self.manifest_dir, self.manifest.as_ref(), her_code);
         let _lease = self.speech.lock();
         self.owner.fetch_add(1, Ordering::AcqRel);
         let mut living = self.brain.lock();
         if *self.loaded_lang_pair.read() == (her, his) {
-            // A character change within a language pair keeps both resident mask
-            // tables intact, including whichever tier is currently on the GPU.
             if let Some(runner) = living.gpu_runner.as_mut() {
                 runner.reset_state().map_err(|e| e.to_string())?;
                 runner.retire_owner();
@@ -121,19 +98,8 @@ impl WifeBrainKernel {
             .transpose()
             .map_err(|e| e.to_string())?;
         let header = file.as_ref().map(|f| &f.header);
-        let new_plan = load_union_plan(
-            mask_dir.as_deref(),
-            her_code,
-            his_code,
-            header,
-        )
-        .map_err(|e| e.to_string())?;
-        let new_game_plan = game_mask_dir
-            .as_deref()
-            .map(|gd| load_union_plan(Some(gd), her_code, his_code, header))
-            .transpose()
+        let new_plan = load_union_plan(mask_dir.as_deref(), her_code, his_code, header)
             .map_err(|e| e.to_string())?;
-        let cvec_path = resolve_cvec_path(&self.manifest_dir, self.manifest.as_ref(), her_code);
         if let Some(r) = living.gpu_runner.as_mut() {
             if let (Some(file), Some(m)) = (&file, &self.manifest) {
                 let paths: Vec<_> = m
@@ -142,7 +108,7 @@ impl WifeBrainKernel {
                     .map(|a| self.manifest_dir.join(a.path.trim()))
                     .collect();
                 let refs: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
-                r.switch_language_assets(file, &new_plan, new_game_plan.as_ref(), &refs, cvec_path.as_deref())
+                r.switch_plan(file, &new_plan, &refs)
                     .map_err(|e| e.to_string())?;
             } else {
                 r.switch_task_masks(&new_plan).map_err(|e| e.to_string())?;
@@ -163,8 +129,7 @@ impl WifeBrainKernel {
         *self.anchors.lock() = Anchors::default();
         *self.prompt_cache.lock() = PromptCache::default();
         *self.aux_prompt_cache.lock() = AuxPromptCache::default();
-        living.switch_language(her_code, new_plan);
-        living.install_game_plan(new_game_plan);
+        living.replace_plan(new_plan);
         self.delivery.lock().take();
         *self.last_prefix_key.lock() = None;
         *self.current_lang.write() = her;
@@ -296,28 +261,18 @@ pub(super) fn resolve_cvec_path(
     Some(base_path)
 }
 
-/// Resolve the unified clean mask directory for `her_lang`.
-///
-/// Game Mode is unified onto the 3-Tier ProMoE clean expert set (VRAM Tier 0 + Pinned-RAM Tier 1),
-/// retiring legacy crippled 2-tier `game_mask` directories.
-///   - Supports `masks/daily/`, `masks/masks_{her}_daily/`, cross-language sibling
-///     `masks_{her}_daily/`, or direct `masks/`.
-///   - Never auto-discovers legacy `masks_*_game/` directories.
-///   - If a legacy manifest still sets `game_mask_dir`, logs a warning and returns `None` for
-///     the second tuple element so 3-Tier ProMoE is never downgraded.
-pub(super) fn resolve_daily_and_game_mask_dirs(
+/// Resolve the unified clean mask directory for `her_lang` (3-Tier ProMoE clean expert set).
+pub(super) fn resolve_mask_dir(
     manifest_dir: &Path,
     manifest: Option<&BrainManifest>,
     her_lang: &str,
-) -> (Option<PathBuf>, Option<PathBuf>) {
-    let Some(m) = manifest else {
-        return (None, None);
-    };
+) -> Option<PathBuf> {
+    let m = manifest?;
     let her = her_lang.trim().to_ascii_lowercase();
     let her_daily_name = format!("masks_{her}_daily");
 
     let base_mask_dir = (!m.mask_dir.trim().is_empty()).then(|| manifest_dir.join(m.mask_dir.trim()));
-    let daily_dir = base_mask_dir.as_deref().map(|md| {
+    base_mask_dir.as_deref().map(|md| {
         let unified_daily = md.join("daily");
         if unified_daily.is_dir() {
             return unified_daily;
@@ -326,34 +281,8 @@ pub(super) fn resolve_daily_and_game_mask_dirs(
         if child.is_dir() {
             return child;
         }
-        let is_lang_daily_dir = md
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with("masks_") && name.ends_with("_daily"));
-        if is_lang_daily_dir {
-            if let Some(parent) = md.parent() {
-                let sibling = parent.join(&her_daily_name);
-                if sibling.is_dir() {
-                    return sibling;
-                }
-            }
-        }
         md.to_path_buf()
-    });
-
-    if let Some(explicit) = m
-        .game_mask_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        tracing::warn!(
-            legacy_game_mask_dir = explicit,
-            "ignoring retired legacy game_mask_dir; Game Mode uses unified 3-Tier ProMoE clean masks"
-        );
-    }
-
-    (daily_dir, None)
+    })
 }
 
 /// Load 41-layer mask union plan for `(her_lang, his_lang)`:

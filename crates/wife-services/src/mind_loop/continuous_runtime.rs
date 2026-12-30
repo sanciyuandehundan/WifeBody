@@ -156,34 +156,24 @@ impl ContinuousRuntimeConfig {
 }
 
 /// Spawn the 20Hz CPU ticker using portable `ContinuousRuntimeConfig`: loads `.w4cm` weights if
-/// present and valid (`TrainedNeural`), or cleanly falls back to lightweight deterministic
-/// baseline (`ScalarCaptureOnly`) without failing startup so `.w4tl` recording starts immediately.
+/// present (`TrainedNeural`, failing closed on corrupt `.w4cm` files), or starts in lightweight
+/// deterministic baseline (`ScalarCaptureOnly`) when no `.w4cm` file exists yet.
+/// Fails closed if `.w4tl` timeline recorder initialization fails when recording is enabled.
 pub fn spawn_ticker_for_runtime(
     runtime_cfg: &ContinuousRuntimeConfig,
     deps: ContinuousTickerDeps,
     initial_epoch: u64,
 ) -> Result<ContinuousMindTicker> {
     let (weights, mode) = match runtime_cfg.w4cm_path.as_deref() {
-        Some(path) => match ContinuousMindWeights::load_w4cm(path) {
-            Ok(w) => {
-                tracing::info!(
-                    path = %path.display(),
-                    "arch8 continuous ticker loaded trained .w4cm weights"
-                );
-                (w, ContinuousTickerMode::TrainedNeural)
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    %err,
-                    "failed to load .w4cm weights; running arch8 ticker in scalar-only .w4tl capture mode"
-                );
-                (
-                    ContinuousMindWeights::deterministic_seeded(32, 4, 8, 8, 20261229)?,
-                    ContinuousTickerMode::ScalarCaptureOnly,
-                )
-            }
-        },
+        Some(path) => {
+            let w = ContinuousMindWeights::load_w4cm(path)
+                .with_context(|| format!("failed to load .w4cm weights from {}", path.display()))?;
+            tracing::info!(
+                path = %path.display(),
+                "arch8 continuous ticker loaded trained .w4cm weights"
+            );
+            (w, ContinuousTickerMode::TrainedNeural)
+        }
         None => {
             tracing::info!(
                 recording = runtime_cfg.recording_enabled,
@@ -200,34 +190,14 @@ pub fn spawn_ticker_for_runtime(
     let mut cfg = ContinuousTickerConfig::default();
     cfg.initial_epoch = initial_epoch.max(1);
     cfg.mode = mode;
-
-    if let Some(rec_cfg) = runtime_cfg.to_recorder_config() {
-        let mut cfg_with_rec = cfg.clone();
-        cfg_with_rec.recorder = Some(rec_cfg);
-        match ContinuousMindTicker::spawn(weights.clone(), deps.clone(), cfg_with_rec) {
-            Ok(ticker) => return Ok(ticker),
-            Err(err) => {
-                tracing::warn!(
-                    dir = %runtime_cfg.timelines_dir.display(),
-                    %err,
-                    "failed to start .w4tl timeline recorder; degrading cleanly to recorder-off mode"
-                );
-            }
-        }
-    }
-    cfg.recorder = None;
+    cfg.recorder = runtime_cfg.to_recorder_config();
     ContinuousMindTicker::spawn(weights, deps, cfg)
 }
 
-fn ensure_models_dir_best_effort(home: &AppHome) {
+fn ensure_models_dir(home: &AppHome) -> Result<()> {
     let dir = continuous_models_dir(home);
-    if let Err(err) = std::fs::create_dir_all(&dir) {
-        tracing::warn!(
-            dir = %dir.display(),
-            %err,
-            "failed to create continuous models directory; continuing"
-        );
-    }
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("failed to create continuous models directory {}", dir.display()))
 }
 
 /// Runtime wiring bundle passed from `ContinuousMind` into `ContinuousTickerSlot`.
@@ -285,7 +255,7 @@ impl ContinuousTickerSlot {
             }
             return Ok(false);
         }
-        ensure_models_dir_best_effort(home);
+        ensure_models_dir(home)?;
         self.apply_config_locked(runtime_cfg, handles)
     }
 
@@ -329,7 +299,7 @@ impl ContinuousTickerSlot {
             }
             return Ok(false);
         }
-        ensure_models_dir_best_effort(home);
+        ensure_models_dir(home)?;
         self.apply_config_locked(next_cfg, handles)
     }
 

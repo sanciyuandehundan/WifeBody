@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
+
 use crate::storage::db::Database;
 
 pub fn header() -> String {
@@ -20,7 +22,7 @@ fn work_key(name: &str) -> Option<String> {
     (!name.is_empty() && !name.contains('#') && !name.chars().any(char::is_control)).then(|| name.to_owned())
 }
 
-pub fn grow(db: &Database, folder: Option<&Path>, today: Option<&str>) -> Vec<String> {
+pub fn grow(db: &Database, folder: Option<&Path>, today: Option<&str>) -> Result<Vec<String>> {
     let tz_offset_secs = chrono::Local::now().offset().local_minus_utc();
     grow_with_tz(db, folder, today, tz_offset_secs)
 }
@@ -30,30 +32,28 @@ pub fn grow_with_tz(
     folder: Option<&Path>,
     today: Option<&str>,
     tz_offset_secs: i32,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let offset = chrono::FixedOffset::east_opt(tz_offset_secs)
-        .unwrap_or_else(|| *chrono::Local::now().offset());
+        .context("invalid timezone offset seconds")?;
     let default_dir = PathBuf::from("data").join("his_works");
     let dir: PathBuf = folder.unwrap_or(&default_dir).to_path_buf();
     let mut found: Vec<(String, String)> = Vec::new();
     let mut played: BTreeMap<String, f64> = BTreeMap::new();
     let mut days: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    db.with_conn(|conn| {
-        let Ok(mut stmt) = conn.prepare(
+    db.with_conn(|conn| -> Result<()> {
+        let mut stmt = conn.prepare(
             "SELECT at,speaker,meta FROM events WHERE kind='perception' AND json_valid(meta)
             AND ((speaker='watcher' AND json_extract(meta,'$.modality')='game_session')
                 OR json_extract(meta,'$.perception_kind')='game') ORDER BY at,id",
-        ) else {
-            return;
-        };
-        let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-        else {
-            return;
-        };
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, f64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
         let mut visits = BTreeSet::new();
-        for (at, speaker, raw) in rows.flatten() {
-            let Ok(meta) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        for row in rows {
+            let (at, speaker, raw) = row?;
+            let meta: serde_json::Value =
+                serde_json::from_str(&raw).context("corrupt perception event meta JSON")?;
             if speaker == "watcher"
                 && meta["surface"] == "desktop"
                 && meta["modality"] == "game_session"
@@ -85,7 +85,8 @@ pub fn grow_with_tz(
                 }
             }
         }
-    });
+        Ok(())
+    })?;
     let his = wife_i18n::his();
     for (title, secs) in played {
         let mins = (secs / 60.).floor() as i64;
@@ -107,24 +108,22 @@ pub fn grow_with_tz(
         }
     }
     if found.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let path = dir.join(WORKS_FILE);
     let record_path = dir.join(RECORD);
     let existing = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(_) => return Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let mut present: BTreeSet<String> =
         existing.lines().filter_map(|l| work_key(l.split('#').next()?)).collect();
     let mut record: BTreeMap<String, String> = match std::fs::read_to_string(&record_path) {
-        Ok(s) => match serde_json::from_str(&s) {
-            Ok(r) => r,
-            Err(_) => return Vec::new(),
-        },
+        Ok(s) => serde_json::from_str(&s)
+            .with_context(|| format!("parse corrupt {}", record_path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(_) => return Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", record_path.display())),
     };
     present.extend(record.values().cloned());
 
@@ -143,25 +142,25 @@ pub fn grow_with_tz(
         lines.push(his.fmt_his_works_auto_line(&today_str, &why, &work).into_string());
     }
     if !lines.is_empty() {
-        if std::fs::create_dir_all(&dir).is_err() {
-            return Vec::new();
-        }
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create {}", dir.display()))?;
         let header_line = header();
         let nl = if !existing.is_empty() && !existing.ends_with('\n') { "\n" } else { "" };
         let head = if existing.lines().any(|s| s == header_line) { String::new() } else { format!("{header_line}\n") };
         let chunk = format!("{nl}{head}{}\n", lines.join("\n"));
-        let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else {
-            return Vec::new();
-        };
-        if file.write_all(chunk.as_bytes()).is_err() {
-            return Vec::new();
-        }
-        if let Ok(json_str) = serde_json::to_string_pretty(&record) {
-            let _ = std::fs::write(&record_path, json_str);
-        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        file.write_all(chunk.as_bytes())
+            .with_context(|| format!("write {}", path.display()))?;
+        let json_str = serde_json::to_string_pretty(&record)?;
+        std::fs::write(&record_path, json_str)
+            .with_context(|| format!("write {}", record_path.display()))?;
     }
 
-    added
+    Ok(added)
 }
 
 #[cfg(test)]
@@ -194,12 +193,15 @@ mod tests {
         observe(1000., 898.5, "watcher", "G");
         observe(2000., 3000., "addon", "A");
         observe(5000., 3000., "watcher", "B\nC");
-        assert!(grow(&db, Some(&folder), None).is_empty());
+        assert!(grow(&db, Some(&folder), None).unwrap().is_empty());
         observe(9000., 0.25, "watcher", "G");
-        assert_eq!(grow(&db, Some(&folder), None), vec!["G"]);
+        assert_eq!(grow(&db, Some(&folder), None).unwrap(), vec!["G"]);
         let list = folder.join(WORKS_FILE);
         std::fs::write(&list, "").unwrap();
-        assert!(grow(&db, Some(&folder), None).is_empty());
+        assert!(grow(&db, Some(&folder), None).unwrap().is_empty());
+        // Corrupt record JSON must fail closed instead of silently returning empty.
+        std::fs::write(folder.join(RECORD), "{not-valid-json").unwrap();
+        assert!(grow(&db, Some(&folder), None).is_err());
         std::fs::remove_file(list).unwrap();
         std::fs::remove_file(folder.join(RECORD)).unwrap();
         std::fs::remove_dir(folder).unwrap();
@@ -228,10 +230,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_utc);
         let _ = std::fs::remove_dir_all(&dir_cn);
 
-        let added_utc = grow_with_tz(&db, Some(&dir_utc), Some("12-10"), 0);
+        let added_utc = grow_with_tz(&db, Some(&dir_utc), Some("12-10"), 0).unwrap();
         assert!(added_utc.is_empty(), "UTC+0 should see 1 day, got: {added_utc:?}");
 
-        let added_cn = grow_with_tz(&db, Some(&dir_cn), Some("12-10"), 8 * 3600);
+        let added_cn = grow_with_tz(&db, Some(&dir_cn), Some("12-10"), 8 * 3600).unwrap();
         assert_eq!(added_cn, vec!["minecraft".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir_utc);

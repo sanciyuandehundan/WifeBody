@@ -45,9 +45,9 @@ pub use arch7_seka::{
     GATE_MODE_ABOVE_COS, GATE_MODE_ALWAYS, GATE_MODE_BELOW_COS, JA_LOCK_AXIS,
     MEM_INCEPTION_FLAG_NEAR_QUERY, MEM_INCEPTION_FORMAT_VERSION, MEM_INCEPTION_MAGIC,
     MEM_INCEPTION_MAX_BYTES, SEKA_FORMAT_VERSION, SEKA_MAGIC, STEERING_MODE_ANGULAR_GCAD,
-    STEERING_MODE_LINEAR, W4CV_FLAG_ANGULAR_ROTATION, W4CV_FLAG_GCAD_CROPPING,
+    W4CV_FLAG_ANGULAR_ROTATION, W4CV_FLAG_GCAD_CROPPING,
     W4CV_FLAG_HAS_ANTI_ASSISTANT, W4CV_FLAG_HAS_AXIS_META, W4CV_FLAG_HAS_JA_LOCK,
-    W4CV_V1_CONTAINER_VERSION, W4CV_V2_CONTAINER_VERSION, W4CV_V2_SCHEMA_VERSION,
+    W4CV_V2_CONTAINER_VERSION, W4CV_V2_SCHEMA_VERSION,
 };
 pub use audio_llm_cpu::{
     AudioLlmArch, AudioMelExtractor, AudioPcmRing, GgufLoraAdapter, NativeCpuAudioLlm,
@@ -67,12 +67,12 @@ pub use embed_cpu::{
     NativeCpuEmbedder,
 };
 pub use dma_pipeline::{
-    execute_diff_reload, load_expert_slabs_parallel_4t, DmaFeederStats, HotSwitchReport,
+    execute_diff_reload, load_expert_slabs_parallel_4t, HotSwitchReport,
     PleMmapSource, PleStagingRing, ProMoEDoubleBufferPlanner, ProMoEExecutionPhase,
-    ProMoELayerSchedule, ProMoEOverlapStats, DEFAULT_DMA_TIMEOUT_NS, DEFAULT_GAP_MERGE_BYTES,
+    ProMoELayerSchedule, ProMoEOverlapStats, DEFAULT_GAP_MERGE_BYTES,
 };
 #[cfg(not(cpu_only))]
-pub use dma_pipeline::{DmaFeeder, ProMoECleanOffloadEngine, ProMoELayerOffloadBinding};
+pub use dma_pipeline::{ProMoECleanOffloadEngine, ProMoELayerOffloadBinding};
 pub use engine::{
     ActiveLoraSlot, ActiveLoraSlots, BranchAuxResult, BranchHandle, ContextLayer,
     EmotionStateLink, LivingBrain, LivingBrainConfig, LivingStream, SpeechStreamRequest, VramMode,
@@ -82,7 +82,7 @@ pub use grammar::{
 };
 pub use kv_cache::{KvPage, LayerPagedKv, PagedKvPool, PAGE_TOKENS};
 pub use onnx_simd::{NativeOnnxSession, OnnxInput, SUPPORTED_ONNX_OPS};
-pub use qwen4_runner::{load_vit_from_w4m, load_w4cv_f16, load_w4lora, Qwen4RuntimeConfig};
+pub use qwen4_runner::{load_vit_from_w4m, load_w4lora, Qwen4RuntimeConfig};
 #[cfg(not(cpu_only))]
 pub use qwen4_runner::{GpuStateSnapshot, Qwen4GpuRunner};
 pub use repeat_breaker::RepeatLoopBreaker;
@@ -110,9 +110,9 @@ pub use w4m::{
     ActiveUnionPlan, ExpertSlabEntry, ExpertSlabHeader, ExpertTier, ProMoERoutePartition,
     RouterCalibrationTable, RouterLayerBatch, RouterStatsAccumulator, RouterStatsDump,
     RouterStatsDumpBuilder, RouterStatsGroup, RouterStatsPhase, TaskId, TaskMaskTable, TensorDesc,
-    ThreeTierExpertPlan, UnionDiff, W4CvHeader, W4LoraHeader, W4LoraTargetDesc, W4mFile, W4mHeader,
+    ThreeTierExpertPlan, UnionDiff, W4LoraHeader, W4LoraTargetDesc, W4mFile, W4mHeader,
     W4mThreeTierConfig, WeightCodec, FLAG_HAS_TIER_METADATA, FLAG_MIXED_PRECISION_EXPERTS,
-    TIER_PINNED_RAM_CLEAN_OFFLOAD, TIER_PRUNED_DEAD, TIER_VRAM_RESIDENT, W4M_FORMAT_VERSION_V1,
+    TIER_PINNED_RAM_CLEAN_OFFLOAD, TIER_PRUNED_DEAD, TIER_VRAM_RESIDENT,
 };
 pub use zonos3_tts::{
     discover_zonos3_model_dir, estimate_zonos3_weight_bytes, load_npy_f32_1d, load_npy_i32_2d,

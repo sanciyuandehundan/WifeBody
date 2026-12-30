@@ -2,8 +2,7 @@
 //!
 //! Backends are injectable (off-screen Chrome CDP, HTTP JSON proxy, or test mock) so tests never
 //! launch a real browser or hit the network. Never attempts to solve or bypass any CAPTCHA gate:
-//! if Google returns `/sorry` or a CAPTCHA, gracefully falls back to Bing Search, and aborts
-//! honestly if Bing is also blocked.
+//! if Google returns `/sorry` or a CAPTCHA, returns `SearchError::Blocked` explicitly.
 
 use crate::outputs::tools::browser_common::{
     block_on_async, find_browser_binary, BrowserDiscoverySpec, DiscoveryFallbackOrder,
@@ -124,32 +123,6 @@ pub const EXTRACT_SERP_JS: &str = r#"
       snippet = sp ? sp.innerText.trim() : box.innerText.replace(h3.innerText, '').trim();
     }
     items.push({ title: h3.innerText.trim(), url: a.href, snippet });
-    if (items.length >= 6) break;
-  }
-  return { blocked: false, url, title, items };
-})()
-"#;
-
-pub const EXTRACT_BING_SERP_JS: &str = r#"
-(() => {
-  const url = location.href;
-  const title = document.title || '';
-  const bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
-  const bodyLower = bodyText.toLowerCase();
-  const isBlocked = (bodyLower.includes('captcha') || bodyLower.includes('are you a robot') || bodyLower.includes('verify you are human')) && !document.querySelector('li.b_algo h2 a');
-  if (isBlocked) {
-    return { blocked: true, reason: 'bing_captcha', url, title, items: [] };
-  }
-  const items = [];
-  const seen = new Set();
-  for (const li of document.querySelectorAll('li.b_algo')) {
-    const a = li.querySelector('h2 a');
-    if (!a || !a.href || !a.href.startsWith('http')) continue;
-    if (seen.has(a.href)) continue;
-    seen.add(a.href);
-    const sp = li.querySelector('.b_caption p, .b_algoSlug, p');
-    const snippet = sp ? sp.innerText.trim() : '';
-    items.push({ title: (a.innerText || '').trim(), url: a.href, snippet });
     if (items.length >= 6) break;
   }
   return { blocked: false, url, title, items };
@@ -338,10 +311,6 @@ pub fn find_chrome() -> Option<PathBuf> {
 
 pub trait SearchBackend: Send + Sync {
     fn query(&self, query: &str) -> Result<RawSearchPage>;
-    /// Optional graceful fallback query (e.g. Bing when Google returns `/sorry` or CAPTCHA).
-    fn query_fallback(&self, _query: &str) -> Option<Result<RawSearchPage>> {
-        None
-    }
     fn close(&self) {}
 }
 
@@ -419,7 +388,7 @@ impl ChromeCdpBackend {
         Ok(port)
     }
 
-    async fn query_cdp_async(port: u16, query: &str, use_bing: bool) -> Result<RawSearchPage> {
+    async fn query_cdp_async(port: u16, query: &str) -> Result<RawSearchPage> {
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(3))
@@ -444,20 +413,13 @@ impl ChromeCdpBackend {
             tokio::time::sleep(Duration::from_millis(250)).await;
         };
 
-        let (search_url, extract_js) = if use_bing {
-            let mut u = Url::parse("https://www.bing.com/search")?;
-            u.query_pairs_mut()
-                .append_pair("q", query)
-                .append_pair("setlang", "zh-Hans");
-            (u, EXTRACT_BING_SERP_JS)
-        } else {
-            let mut u = Url::parse("https://www.google.com/search")?;
-            u.query_pairs_mut()
-                .append_pair("q", query)
-                .append_pair("hl", "zh-CN")
-                .append_pair("num", "6");
-            (u, EXTRACT_SERP_JS)
-        };
+        let mut search_url = Url::parse("https://www.google.com/search")?;
+        search_url
+            .query_pairs_mut()
+            .append_pair("q", query)
+            .append_pair("hl", "zh-CN")
+            .append_pair("num", "6");
+        let extract_js = EXTRACT_SERP_JS;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await?;
         let mut seq = 0u64;
@@ -532,24 +494,11 @@ impl SearchBackend for ChromeCdpBackend {
     fn query(&self, query: &str) -> Result<RawSearchPage> {
         let port = self.ensure_browser()?;
         let q = query.to_string();
-        let res = block_on_async(async move { Self::query_cdp_async(port, &q, false).await });
+        let res = block_on_async(async move { Self::query_cdp_async(port, &q).await });
         if res.is_err() {
             self.close();
         }
         res
-    }
-
-    fn query_fallback(&self, query: &str) -> Option<Result<RawSearchPage>> {
-        let port = match self.ensure_browser() {
-            Ok(p) => p,
-            Err(e) => return Some(Err(e)),
-        };
-        let q = query.to_string();
-        let res = block_on_async(async move { Self::query_cdp_async(port, &q, true).await });
-        if res.is_err() {
-            self.close();
-        }
-        Some(res)
     }
 
     fn close(&self) {
@@ -607,11 +556,10 @@ impl SearchBackend for HttpJsonSearchBackend {
     }
 }
 
-/// Thread-safe structured web search client with rate limiting, TTL caching, graceful Bing
-/// fallback on Google CAPTCHA/empty SERP, and mandatory [`SEARCH_SOURCE_TAG`] provenance tagging.
+/// Thread-safe structured web search client with rate limiting, TTL caching, explicit CAPTCHA
+/// error propagation (Google only, zero Bing fallback), and mandatory [`SEARCH_SOURCE_TAG`] provenance.
 pub struct ChromeGoogleSearch {
     backend: Box<dyn SearchBackend>,
-    fallback_backend: Option<Box<dyn SearchBackend>>,
     min_interval: Duration,
     cache_ttl: Duration,
     state: Mutex<SearchState>,
@@ -639,22 +587,6 @@ impl ChromeGoogleSearch {
     ) -> Self {
         Self {
             backend,
-            fallback_backend: None,
-            min_interval,
-            cache_ttl,
-            state: Mutex::new(SearchState::default()),
-        }
-    }
-
-    pub fn with_fallback_backend(
-        backend: Box<dyn SearchBackend>,
-        fallback_backend: Box<dyn SearchBackend>,
-        min_interval: Duration,
-        cache_ttl: Duration,
-    ) -> Self {
-        Self {
-            backend,
-            fallback_backend: Some(fallback_backend),
             min_interval,
             cache_ttl,
             state: Mutex::new(SearchState::default()),
@@ -715,56 +647,15 @@ impl ChromeGoogleSearch {
             }
         }
         let raw = raw_res?;
-        let primary_hits = if raw.blocked {
-            Vec::new()
-        } else {
-            filter_hits(&raw.items)
-        };
-
-        let hits = if !raw.blocked && !primary_hits.is_empty() {
-            primary_hits
-        } else {
-            // Gracefully fall back to Bing Search when Google hits `/sorry` / CAPTCHA or returns no hits.
-            let fallback_opt = match self.fallback_backend {
-                Some(ref fb) => Some(fb.query(&clean)),
-                None => self.backend.query_fallback(&clean),
-            };
-            match fallback_opt {
-                Some(Ok(fb_raw)) => {
-                    if fb_raw.blocked {
-                        return Err(SearchError::Blocked(if fb_raw.reason.is_empty() {
-                            "captcha".into()
-                        } else {
-                            fb_raw.reason
-                        })
-                        .into());
-                    }
-                    filter_hits(&fb_raw.items)
-                }
-                Some(Err(err)) => {
-                    if raw.blocked {
-                        return Err(SearchError::Blocked(if raw.reason.is_empty() {
-                            "captcha".into()
-                        } else {
-                            raw.reason
-                        })
-                        .into());
-                    }
-                    return Err(err);
-                }
-                None => {
-                    if raw.blocked {
-                        return Err(SearchError::Blocked(if raw.reason.is_empty() {
-                            "captcha".into()
-                        } else {
-                            raw.reason
-                        })
-                        .into());
-                    }
-                    primary_hits
-                }
-            }
-        };
+        if raw.blocked {
+            return Err(SearchError::Blocked(if raw.reason.is_empty() {
+                "captcha".into()
+            } else {
+                raw.reason
+            })
+            .into());
+        }
+        let hits = filter_hits(&raw.items);
         {
             let mut st = self.state.lock();
             st.cache.insert(key, (Instant::now(), hits.clone()));
@@ -778,9 +669,6 @@ impl ChromeGoogleSearch {
 
     pub fn close(&self) {
         self.backend.close();
-        if let Some(ref fb) = self.fallback_backend {
-            fb.close();
-        }
     }
 }
 
@@ -950,37 +838,9 @@ mod tests {
     }
 
     #[test]
-    fn test_google_blocked_falls_back_to_bing_preserving_source_tag_and_baike_filter() {
+    fn test_google_blocked_returns_explicit_error_without_fallback() {
         let primary_calls = Arc::new(AtomicUsize::new(0));
-        let bing_calls = Arc::new(AtomicUsize::new(0));
-
-        let fx: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tests/fixtures/chrome_search_cjk.json")).unwrap();
-        let must_block = fx["must_block_snippet"].as_str().unwrap();
-        let source_tag = search_source_tag();
-        let bing_page = RawSearchPage {
-            blocked: false,
-            items: vec![
-                RawSearchItem {
-                    title: "Rust Reference Wiki".into(),
-                    url: "https://baike.baidu.com/item/Rust".into(),
-                    snippet: must_block.into(),
-                },
-                RawSearchItem {
-                    title: fx["rust_jingyan_title"].as_str().unwrap().into(),
-                    url: "https://jingyan.baidu.com/article/rust".into(),
-                    snippet: must_block.into(),
-                },
-                RawSearchItem {
-                    title: "The Rust Programming Language".into(),
-                    url: "https://github.com/rust-lang/rust".into(),
-                    snippet: "A language empowering everyone to build reliable software.".into(),
-                },
-            ],
-            ..Default::default()
-        };
-
-        let client = ChromeGoogleSearch::with_fallback_backend(
+        let client = ChromeGoogleSearch::with_backend(
             Box::new(MockSearchBackend {
                 page: RawSearchPage {
                     blocked: true,
@@ -989,46 +849,12 @@ mod tests {
                 },
                 calls: Arc::clone(&primary_calls),
             }),
-            Box::new(MockSearchBackend {
-                page: bing_page,
-                calls: Arc::clone(&bing_calls),
-            }),
             Duration::ZERO,
             Duration::from_secs(60),
         );
-
-        let res = client.search("rust lang", 4).unwrap();
+        let err = client.search("rust lang", 4).unwrap_err();
         assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(bing_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(res.source_tag, search_source_tag());
-        assert_eq!(res.hits.len(), 1);
-        assert_eq!(res.hits[0].site, "GitHub");
-        assert_eq!(res.hits[0].source_tag, search_source_tag());
-        assert!(res.format_for_model().contains(&source_tag));
-
-        // If Bing is also blocked, honestly return SearchError::Blocked
-        let both_blocked = ChromeGoogleSearch::with_fallback_backend(
-            Box::new(MockSearchBackend {
-                page: RawSearchPage {
-                    blocked: true,
-                    reason: "google_sorry_or_captcha".into(),
-                    ..Default::default()
-                },
-                calls: Arc::new(AtomicUsize::new(0)),
-            }),
-            Box::new(MockSearchBackend {
-                page: RawSearchPage {
-                    blocked: true,
-                    reason: "bing_captcha".into(),
-                    ..Default::default()
-                },
-                calls: Arc::new(AtomicUsize::new(0)),
-            }),
-            Duration::ZERO,
-            Duration::from_secs(60),
-        );
-        let err = both_blocked.search("rust", 4).unwrap_err();
-        assert!(err.to_string().contains("bing_captcha"));
+        assert!(err.to_string().contains("google_sorry_or_captcha"));
     }
 
     #[test]

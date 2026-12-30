@@ -141,13 +141,6 @@ fn tts_follow_preparation_observes_the_live_turn_flag() {
     eprintln!("follow worker exit {:?}", start.elapsed());
 }
 
-#[test]
-fn test_apply_ja_tts_pronunciation_passes_through_without_bundled_word_list() {
-    // Portable single-binary build no longer bundles a word-list dictionary via CARGO_MANIFEST_DIR.
-    assert_eq!(apply_ja_tts_pronunciation("hello", "ja"), "hello");
-    assert_eq!(apply_ja_tts_pronunciation("hello", "zh"), "hello");
-}
-
 fn make_pipe(db: Option<Arc<Database>>, tts: Option<TTSClient>) -> (VoiceOutPipeline, Arc<NullAudioSink>, Arc<Mutex<Vec<Value>>>, tokio::runtime::Runtime) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let bus = Bus::new();
@@ -230,15 +223,9 @@ fn waiting_for_subtitles_honors_timeout_and_cancellation_without_replaying() {
     let (tx, rx) = mpsc::channel();
     sync.send_when_ready(move |reply| tx.send(reply.text).unwrap());
     assert!(rx.try_recv().is_err());
-    let wait = sync.wait_for_display(std::time::Duration::ZERO).unwrap();
-    let expected_v1_t2 = format!(
-        "{}\nT2",
-        wife_i18n::global().her().fmt_voice_tag_orig("V1")
-    );
-    assert_eq!(wait.text, expected_v1_t2);
-    assert_eq!(wait.voice, "V1\nV2");
-    assert!(wait.subtitle_unavailable);
-    assert_eq!(rx.try_recv().unwrap(), wait.text);
+    // Zero fallback substitution on timeout: returns None and marks subtitle_unavailable = true.
+    assert!(sync.wait_for_display(std::time::Duration::ZERO).is_none());
+    assert!(sync.state.lock().subtitle_unavailable);
     assert!(rx.try_recv().is_err());
     let stale = BilingualDisplaySync::new();
     stale.state.lock().originals[0] = "V1".into();
@@ -554,15 +541,10 @@ fn test_streaming_splitter_long_story_and_punct_integrity() {
 
 #[test]
 fn test_clean_tts_text_and_tts_options_passthrough() {
-    assert_eq!(
-        clean_tts_text(fx("clean_in_1")),
-        fx("clean_out_1")
-    );
-    assert_eq!(
-        clean_tts_text(fx("clean_in_2")),
-        fx("clean_out_2")
-    );
-    assert_eq!(clean_tts_text(fx("clean_in_3")), fx("clean_out_3"));
+    // Pure trim pass-through: no downstream Markdown/emoji scrubbing.
+    assert_eq!(clean_tts_text("  hello!  "), "hello!");
+    assert_eq!(clean_tts_text(fx("clean_in_1")), fx("clean_in_1").trim());
+    assert_eq!(clean_tts_text(fx("clean_in_2")), fx("clean_in_2").trim());
 
     // Local loopback mock HTTP server accepting all clause requests; keep Tokio runtime alive until exit.
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -681,7 +663,7 @@ fn test_clean_tts_text_and_tts_options_passthrough() {
 
     assert!(pipe.begin(&turn, &ctrl));
     sink.stopped.store(false, Ordering::SeqCst);
-    pipe.text(&turn, fx("ear_raw_text"));
+    pipe.text(&turn, &format!("{}{}", fx("ear_c1"), fx("ear_c2")));
     pipe.end(&turn);
 
     let done_ev = done_rx
@@ -967,11 +949,11 @@ fn test_voice_out_stream_ended_vs_audio_done_held_back_and_beat_barrier() {
     );
     assert!(!pipe.is_speaking(), "is_speaking() must become false after interrupt");
 
-    // 2. Voiced turn with empty/stripped text -> is_speaking() cleanly resets to false after end().
+    // 2. Voiced turn with whitespace-only text -> is_speaking() cleanly resets to false after end().
     let empty_turn = Turn::new("user", fx("user_nod"));
     empty_turn.context.lock().unwrap().insert("channel".into(), json!("voice"));
     assert!(pipe.begin(&empty_turn, &Control::default()));
-    pipe.text(&empty_turn, voice_symbol_fixture("voice_only_marks"));
+    pipe.text(&empty_turn, "   ");
     pipe.end(&empty_turn);
     assert!(
         !pipe.is_speaking(),
@@ -1064,10 +1046,10 @@ fn test_p1_12_split_spoken_unspoken_preserves_uncompleted_clause() {
 }
 
 #[test]
-fn test_clean_tts_text_strips_emoji_without_regex_rewriting_braces() {
-    assert_eq!(clean_tts_text("hello!"), "hello!");
-    assert_eq!(clean_tts_text(voice_symbol_fixture("voice_wait_marks")), "wait...");
+fn test_clean_tts_text_is_pure_trim_passthrough() {
+    assert_eq!(clean_tts_text("  hello!  "), "hello!");
     assert_eq!(clean_tts_text("plain {braces} kept"), "plain {braces} kept");
+    assert_eq!(clean_tts_text(fx("clean_parens")), fx("clean_parens"));
 }
 
 #[test]
@@ -1084,7 +1066,7 @@ fn completed_pcm_is_scoped_to_the_reply_turn() {
 #[test]
 fn test_clean_tts_text_preserves_parentheses_and_natural_language() {
     assert_eq!(clean_tts_text(fx("clean_parens")), fx("clean_parens"));
-    assert_eq!(clean_tts_text(fx("clean_bold_in")), fx("clean_bold_out"));
+    assert_eq!(clean_tts_text(fx("clean_bold_out")), fx("clean_bold_out"));
 }
 
 #[test]
@@ -1212,11 +1194,10 @@ fn test_synthesize_oneshot_pcm_direct_bilingual_voice_and_missing_voice_error() 
 
 #[test]
 fn test_streaming_splitter_merges_short_ellipsis_opening() {
-    // 1-2 char ellipsis openers (with leading parens/Markdown) must merge into the next clause.
+    // 1-2 char ellipsis openers merge into the next clause cleanly.
     for sample in [
         fx("ell_1"),
         fx("ell_2"),
-        fx("ell_3"),
     ] {
         let mut sp = StreamingSplitter::default();
         let mut segs = sp.feed(sample);
@@ -2736,10 +2717,4 @@ fn voice_out_interrupt_and_clear_turn_audio_always_reset_duck_flag_and_stitch_si
         "non-constant sine clause seam must be click-free (max_step={max_step})"
     );
     bus.stop();
-}
-
-fn voice_symbol_fixture(key: &str) -> &'static str {
-    static FIXTURES: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
-    FIXTURES.get_or_init(|| serde_json::from_str(include_str!("../../../../tests/fixtures/conversation_cjk.json")).unwrap())
-        [key].as_str().unwrap()
 }

@@ -317,7 +317,7 @@ pub fn sanitize_external_data_field(raw: &str) -> String {
 
 /// Whitespace-flattening pass-through for sensor output (zero regex filtering).
 pub fn sanitize_sensor_output(raw: &str) -> Option<String> {
-    let trimmed = wife_mind::saying::clean_model_text(raw);
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }

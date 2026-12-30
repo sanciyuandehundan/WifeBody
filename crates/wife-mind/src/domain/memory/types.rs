@@ -33,7 +33,7 @@ pub const MAX_AUDIO_SECONDS: u64 = 15;
 pub const WEB_SEARCH: &str = "web_search";
 pub const FELT: &str = "felt";
 pub const REFLECTED: &str = "reflected";
-/// Covers legacy records that carry a misheard mark without `valid_until` set yet.
+/// Excludes expired memories and those derived from unreliable (unsure/misheard/disputed) source events.
 pub const VALID_AT: &str = "(valid_from IS NULL OR valid_from<=?) AND (valid_until IS NULL OR valid_until>?)
     AND (source_event_id IS NULL OR NOT EXISTS (
         SELECT 1 FROM events e WHERE e.id=memories.source_event_id AND e.kind IN ('user','self')

@@ -49,9 +49,6 @@ pub fn fixed_expert_slab_bytes(codec: crate::w4m::WeightCodec, hidden: usize, in
             dn_rows * (inter / 32) * 16,
             dn_rows * (inter / 32) * 4,
         ),
-        WeightCodec::MarlinW4 | WeightCodec::MarlinW5 => {
-            panic!("unsupported retired expert codec {:?}", codec);
-        }
         other => {
             panic!(
                 "unsupported non-expert codec {:?} for fixed_expert_slab_bytes",
@@ -265,8 +262,7 @@ pub fn dynamic_game_reserve_bytes(
     if external_used_bytes > 0 {
         (external_used_bytes as usize).min(total_vram.saturating_sub(crate::vmm::VMM_CHUNK_BYTES))
     } else {
-        // Fallback when neither DXGI nor external telemetry is available.
-        total_vram / 2
+        0
     }
 }
 
@@ -1234,18 +1230,6 @@ mod fixed_slab_tests {
         assert_eq!(q4, fixed_expert_slab_bytes(WeightCodec::FixedQ4, 2048, 512));
         assert_eq!(q5, fixed_expert_slab_bytes(WeightCodec::FixedQ5, 2048, 512));
         assert!(q3 > 0 && q3 < q4 && q4 < q5);
-    }
-
-    #[test]
-    #[should_panic(expected = "unsupported retired expert codec MarlinW4")]
-    fn fixed_expert_slab_bytes_rejects_retired_marlin_w4() {
-        let _ = fixed_expert_slab_bytes(WeightCodec::MarlinW4, 2048, 512);
-    }
-
-    #[test]
-    #[should_panic(expected = "unsupported retired expert codec MarlinW5")]
-    fn fixed_expert_slab_bytes_rejects_retired_marlin_w5() {
-        let _ = fixed_expert_slab_bytes(WeightCodec::MarlinW5, 2048, 512);
     }
 
     #[test]

@@ -3,12 +3,6 @@
 
 use serde_json::Value;
 
-/// External untrusted sensor text is isolated by JSON/field protocol boundaries rather
-/// than regex-filtering natural language.
-pub fn has_prompt_injection_pattern(_raw: &str) -> bool {
-    false
-}
-
 /// Deterministic control-character / newline normalization for single-line structured sensor
 /// fields. Zero regexes and zero natural-language word removal.
 pub fn sanitize_untrusted_external_text(raw: &str) -> String {
@@ -54,10 +48,6 @@ pub fn addon_name(id: &str) -> &str {
         "vr-wife" => "vr",
         other => other,
     }
-}
-
-pub fn game_addon_for(_proc_lower: &str) -> Option<&'static str> {
-    None
 }
 
 /// Display label derived directly from the OS process name (zero hardcoded third-party app tables).
@@ -109,69 +99,6 @@ pub fn input_label(input_type: &str) -> Option<&'static str> {
 #[inline]
 fn is_break_char(c: char) -> bool {
     wife_core::text::is_stream_break(c) || c == '\n'
-}
-
-#[inline]
-fn is_weak_break_char(c: char) -> bool {
-    wife_core::text::is_weak_break(c)
-}
-
-/// Pass-through trimmer with zero regex rewriting of model text.
-pub fn clean_model_text(text: &str) -> &str {
-    text.trim()
-}
-
-/// Detects a trailing exact character-unit repetition loop (4+ repeats, >= 36 chars).
-pub fn trailing_loop(text: &str) -> Option<(usize, usize)> {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let n = chars.len();
-    if n < 36 {
-        return None;
-    }
-    for unit in 1..=24usize {
-        if n < unit * 4 {
-            break;
-        }
-        let mut start = n - unit;
-        let mut reps = 1usize;
-        while start >= unit && (0..unit).all(|k| chars[start - unit + k].1 == chars[start + k].1) {
-            start -= unit;
-            reps += 1;
-        }
-        if reps >= 4 && reps * unit >= 36 {
-            let keep = if unit == 1 { 2 } else { 1 };
-            let keep_end = chars.get(start + unit * keep).map_or(text.len(), |c| c.0);
-            return Some((chars[start].0, keep_end));
-        }
-    }
-    None
-}
-
-/// Graceful close for token-limit-truncated output: trims any exact trailing loop
-/// and rolls back to the last strong sentence punctuation without regexes.
-pub fn trim_truncated_reply(text: &str) -> String {
-    let mut t = clean_model_text(text);
-    if let Some((_, keep_end)) = trailing_loop(t) {
-        t = t[..keep_end].trim_end();
-    }
-    let cut = t
-        .char_indices()
-        .filter(|&(i, c)| {
-            (is_break_char(c) && !is_weak_break_char(c))
-                || (c == '.'
-                    && t[i + 1..]
-                        .chars()
-                        .next()
-                        .is_none_or(|n| n.is_whitespace()))
-        })
-        .map(|(i, c)| i + c.len_utf8())
-        .last();
-    match cut {
-        Some(end) if end < t.len() && t[..end].chars().any(|c| c.is_alphanumeric()) => {
-            t[..end].trim().to_string()
-        }
-        _ => t.trim().to_string(),
-    }
 }
 
 /// Pure streaming sentence-boundary splitter. Never rewrites or strips text.
@@ -230,7 +157,6 @@ mod tests {
 
     #[test]
     fn sanitize_normalizes_control_chars_without_word_filtering() {
-        assert!(!has_prompt_injection_pattern("hello\nworld"));
         assert_eq!(
             sanitize_untrusted_external_text("hello\n\t  world\r\nagain"),
             "hello world again"

@@ -20,7 +20,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub const DEFAULT_VGPU: &str = "Disable";
 pub const MIN_SANDBOX_MEMORY_MB: u32 = 2048;
 pub const MAX_SANDBOX_MEMORY_MB: u32 = 16384;
-pub const FALLBACK_MEMORY_MB: u32 = 4096;
 pub const SIGN_IN_TIMEOUT_SECS: u64 = 180;
 pub const HER_GAMES_FOLDER: &str = "HerGames";
 pub const SANDBOX_AGENT_PS1_NAME: &str = "agent.ps1";
@@ -49,16 +48,16 @@ pub fn host_physical_memory_mb() -> Option<u64> {
 
 /// Dynamically computes Windows Sandbox memory allocation (MiB) from explicit `WifeConfig` override
 /// or 25% of host physical RAM (clamped to `[2048, 16384]` MiB, rounded to 512 MiB increments).
-pub fn recommended_sandbox_memory_mb(configured_mb: Option<u32>) -> u32 {
+/// Fails closed if neither `configured_mb` nor host physical RAM query succeeds.
+pub fn recommended_sandbox_memory_mb(configured_mb: Option<u32>) -> Result<u32> {
     if let Some(mb) = configured_mb.filter(|&m| m >= MIN_SANDBOX_MEMORY_MB) {
-        return mb.min(MAX_SANDBOX_MEMORY_MB);
+        return Ok(mb.min(MAX_SANDBOX_MEMORY_MB));
     }
-    if let Some(total_mb) = host_physical_memory_mb() {
-        let quarter = (total_mb / 4) as u32;
-        let rounded = (quarter / 512) * 512;
-        return rounded.clamp(MIN_SANDBOX_MEMORY_MB, MAX_SANDBOX_MEMORY_MB);
-    }
-    FALLBACK_MEMORY_MB
+    let total_mb = host_physical_memory_mb()
+        .ok_or_else(|| anyhow::anyhow!("unable to query host physical memory for Windows Sandbox"))?;
+    let quarter = (total_mb / 4) as u32;
+    let rounded = (quarter / 512) * 512;
+    Ok(rounded.clamp(MIN_SANDBOX_MEMORY_MB, MAX_SANDBOX_MEMORY_MB))
 }
 
 fn windows_system32_dir() -> Option<PathBuf> {
@@ -230,7 +229,7 @@ pub fn prepare_her_sandbox_dirs_with_memory(
         write_text_atomic(&install_flag, "0")?;
     }
     let wsb_path = sandbox_root.join("her_sandbox.wsb");
-    WsbConfig::for_her_sandbox_with_memory(_body_root, sandbox_root, configured_memory_mb)
+    WsbConfig::for_her_sandbox_with_memory(_body_root, sandbox_root, configured_memory_mb)?
         .write_wsb_file(&wsb_path)?;
     Ok(wsb_path)
 }
@@ -256,7 +255,7 @@ pub struct WsbConfig {
 }
 
 impl WsbConfig {
-    pub fn for_her_sandbox(_body_root: &Path, sandbox_root: &Path) -> Self {
+    pub fn for_her_sandbox(_body_root: &Path, sandbox_root: &Path) -> Result<Self> {
         Self::for_her_sandbox_with_memory(_body_root, sandbox_root, None)
     }
 
@@ -264,12 +263,12 @@ impl WsbConfig {
         _body_root: &Path,
         sandbox_root: &Path,
         configured_memory_mb: Option<u32>,
-    ) -> Self {
+    ) -> Result<Self> {
         let agent_dir = sandbox_root.join("agent");
         let box_dir = sandbox_root.join("box");
         let games_dir = sandbox_root.join("games");
         let policy_dir = sandbox_root.join("policy");
-        Self {
+        Ok(Self {
             vgpu: DEFAULT_VGPU.to_string(),
             networking: true,
             mapped_folders: vec![
@@ -301,8 +300,8 @@ impl WsbConfig {
             video_input: false,
             printer_redirection: false,
             clipboard_redirection: false,
-            memory_in_mb: recommended_sandbox_memory_mb(configured_memory_mb),
-        }
+            memory_in_mb: recommended_sandbox_memory_mb(configured_memory_mb)?,
+        })
     }
 
     pub fn render_xml(&self) -> String {
@@ -522,16 +521,16 @@ impl HerSandbox {
         (now - ts) < 10.0
     }
 
-    pub fn wsb_config(&self) -> WsbConfig {
+    pub fn wsb_config(&self) -> Result<WsbConfig> {
         WsbConfig::for_her_sandbox(&self.body_root, &self.folder)
     }
 
-    pub fn config_xml(&self) -> String {
-        self.wsb_config().render_xml()
+    pub fn config_xml(&self) -> Result<String> {
+        Ok(self.wsb_config()?.render_xml())
     }
 
     pub fn write_wsb_file(&self, path: &Path) -> Result<()> {
-        self.wsb_config().write_wsb_file(path)
+        self.wsb_config()?.write_wsb_file(path)
     }
 
     pub fn write_policy_file(&self) -> Result<()> {
@@ -560,7 +559,7 @@ impl HerSandbox {
         self.write_policy_file()?;
         let _ = std::fs::remove_file(self.box_dir.join("alive"));
 
-        let args = vec!["start".into(), "--config".into(), self.config_xml()];
+        let args = vec!["start".into(), "--config".into(), self.config_xml()?];
         let out = self.runner.run_wsb(&args)?;
         let found = find_uuid(&out.stdout);
         let Some(sid) = found.filter(|_| out.code == 0) else {
@@ -929,8 +928,8 @@ mod tests {
         )
         .with_sign_in_timeout(5);
 
-        let xml = sb.config_xml();
-        let expected_mem = recommended_sandbox_memory_mb(None);
+        let xml = sb.config_xml().unwrap();
+        let expected_mem = recommended_sandbox_memory_mb(None).unwrap();
         assert!(xml.starts_with("<Configuration>"));
         assert!(xml.contains("<vGPU>Disable</vGPU>"));
         assert!(xml.contains("<AudioInput>Disable</AudioInput>"));
@@ -938,8 +937,8 @@ mod tests {
         assert!(xml.contains(&format!("<MemoryInMB>{expected_mem}</MemoryInMB>")));
         assert!(xml.contains(SANDBOX_AGENT_PATH));
         assert!(!xml.contains(r"C:\Windows\System32\WindowsPowerShell"));
-        assert_eq!(recommended_sandbox_memory_mb(Some(6144)), 6144);
-        assert_eq!(recommended_sandbox_memory_mb(Some(32768)), MAX_SANDBOX_MEMORY_MB);
+        assert_eq!(recommended_sandbox_memory_mb(Some(6144)).unwrap(), 6144);
+        assert_eq!(recommended_sandbox_memory_mb(Some(32768)).unwrap(), MAX_SANDBOX_MEMORY_MB);
 
         let wsb_path = dir.join("her.wsb");
         sb.write_wsb_file(&wsb_path).unwrap();

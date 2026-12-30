@@ -1,18 +1,14 @@
-//! Dual-track high-speed DMA & async prefetch pipelines (doc 03):
+//! High-speed DMA & async prefetch pipelines (doc 03):
 //!   - Pipeline 1: Layer-1 PLE read-only `mmap` + low-priority OS Page Cache warmup + 4-slot Pinned Staging Ring
-//!   - Pipeline 2: Game-mode cold expert dual-track (Mapped `MissDoorbell` + WDDM-Flushed `DmaFeeder` + UVA `uint4`)
-//!   - Pipeline 3: 4-thread NVMe interval-coalesced slab loader + atomic language hot-switch diff loader
+//!   - Pipeline 2: Unified 3-Tier ProMoE+HOBBIT clean Pinned-RAM async PCIe 4.0 DMA offload
+//!   - Pipeline 3: 4-thread NVMe interval-coalesced slab loader + diff loader
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-#[cfg(not(cpu_only))]
-use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-#[cfg(not(cpu_only))]
-use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -23,15 +19,14 @@ use crate::w4m::{align_up_u64, ActiveUnionPlan, UnionDiff, W4mFile, PAGE_ALIGN};
 
 #[cfg(not(cpu_only))]
 use crate::cuda_ffi::{
-    check_rt, cudaMemcpyAsync, cudaSetDevice, CudaEvent, CudaStream, DeviceBuffer,
-    PinnedMappedBuffer, Qwen4DmaDoneEntry, Qwen4MissDoorbellEntry, CUDA_MEMCPY_HOST_TO_DEVICE,
+    check_rt, cudaMemcpyAsync, CudaEvent, CudaStream, DeviceBuffer,
+    PinnedMappedBuffer, CUDA_MEMCPY_HOST_TO_DEVICE,
 };
 
 pub const PLE_RING_SLOTS: usize = 4;
 pub const PLE_DECODE_SLOT_BYTES: usize = 4 * 1024; // 4 KiB (16x128 Q8_0 = 2,176 B)
 pub const PLE_PREFILL_SLOT_BYTES: usize = 4 * 1024 * 1024; // 4 MiB (512-token batch)
 pub const DEFAULT_GAP_MERGE_BYTES: u64 = 64 * 1024;
-pub const DEFAULT_DMA_TIMEOUT_NS: u64 = 150_000_000; // 150 ms (far below WDDM 2s TDR!)
 
 /// Zero-copy GGUF v2/v3 header scanner locating `per_layer_token_embd.weight` or
 /// `blk.1.ple_embd.weight` (must be `ggml_type == 8` Q8_0). Returns `(data_start, byte_len)`.
@@ -556,337 +551,6 @@ impl PleStagingRing {
         self.total_h2d_bytes += nbytes as u64;
         self.total_submits += 1;
         Ok(&self.slots[slot][..nbytes])
-    }
-}
-
-// ===========================================================================
-// Pipeline 2: Game-Mode Dual-Track Cold Expert DMA + WDDM-Flushed DmaFeeder
-// ===========================================================================
-
-#[derive(Clone, Debug, Default)]
-pub struct DmaFeederStats {
-    pub promote_batches: u64,
-    pub promote_slabs: u64,
-    pub dma_bytes: u64,
-    pub wddm_flushes: u64,
-    pub max_pending: u64,
-}
-
-#[cfg(not(cpu_only))]
-#[derive(Default)]
-struct FeederActivity {
-    active: bool,
-    final_scan: bool,
-}
-
-#[cfg(not(cpu_only))]
-struct FeederShared {
-    activity: Mutex<FeederActivity>,
-    cv: Condvar,
-    stop: AtomicBool,
-    promote_batches: AtomicU64,
-    promote_slabs: AtomicU64,
-    dma_bytes: AtomicU64,
-    wddm_flushes: AtomicU64,
-    max_pending: AtomicU64,
-    failed: AtomicBool,
-}
-
-#[cfg(not(cpu_only))]
-struct PendingCopy {
-    layer: usize,
-    seq: u32,
-    slabs: u32,
-    expected: u32,
-    bytes: u64,
-}
-
-/// Per-layer metadata passed to the background `DmaFeeder` thread (immutable after creation).
-#[derive(Clone)]
-#[cfg(not(cpu_only))]
-pub struct FeederLayerBinding {
-    slots: usize,
-    gpu_lru_base: usize,           // CUdeviceptr / *mut u8 to start of K_lru contiguous slots
-    slot_stride_bytes: usize,      // 256B aligned layer_max_slab_bytes[l]
-    pinned_host_ptrs: Vec<usize>,  // [num_experts] host pointers inside PinnedMappedBuffer
-    slab_byte_lens: Vec<usize>,    // [num_experts] exact physical slab byte lengths
-    /// 256-bit bitmap of experts permitted for clean Pinned-RAM DMA (Tier-0 bits MUST be 0).
-    clean_offload_allowed: [u64; 4],
-}
-
-#[cfg(not(cpu_only))]
-impl FeederLayerBinding {
-    /// Restrict this layer's DMA feeder to only experts permitted by `clean_offload_allowed`
-    /// (enforces hard Tier-0 pruned-dead isolation even on the doorbell path).
-    pub fn with_clean_offload_mask(mut self, mask: [u64; 4]) -> Self {
-        self.clean_offload_allowed = mask;
-        self
-    }
-}
-
-/// Windows WDDM-safe Game-Mode cold expert dual-track pipeline:
-///   - `doorbells`: `cudaHostAllocMapped` 64B-aligned `MissDoorbell[num_layers]`
-///   - `done_flags`: `cudaHostAllocMapped` 64B-aligned `DmaDoneFlag[num_layers]`
-///   - `DmaFeeder` thread: parked at 0% CPU when idle; polls doorbells during Game Decode,
-///     submits H2D `cudaMemcpyAsync` + 4B `done_seq` + mandatory `cudaStreamQuery` WDDM flush!
-#[cfg(not(cpu_only))]
-pub struct DmaFeeder {
-    shared: Arc<FeederShared>,
-    doorbells: PinnedMappedBuffer<Qwen4MissDoorbellEntry>,
-    done_flags: PinnedMappedBuffer<Qwen4DmaDoneEntry>,
-    thread: Option<JoinHandle<()>>,
-}
-
-#[cfg(not(cpu_only))]
-impl DmaFeeder {
-    pub fn start(
-        device_ordinal: i32,
-        num_layers: usize,
-        bindings: Vec<FeederLayerBinding>,
-    ) -> Result<Self> {
-        if bindings.len() != num_layers {
-            bail!("DmaFeeder bindings len {} != num_layers {num_layers}", bindings.len());
-        }
-        let mut doorbells = PinnedMappedBuffer::<Qwen4MissDoorbellEntry>::alloc(num_layers)?;
-        let mut done_flags = PinnedMappedBuffer::<Qwen4DmaDoneEntry>::alloc(num_layers)?;
-        for d in doorbells.as_mut_slice() {
-            *d = Qwen4MissDoorbellEntry::default();
-        }
-        for f in done_flags.as_mut_slice() {
-            *f = Qwen4DmaDoneEntry::default();
-        }
-
-        let shared = Arc::new(FeederShared {
-            activity: Mutex::default(),
-            cv: Condvar::new(),
-            stop: AtomicBool::new(false),
-            promote_batches: AtomicU64::new(0),
-            promote_slabs: AtomicU64::new(0),
-            dma_bytes: AtomicU64::new(0),
-            wddm_flushes: AtomicU64::new(0),
-            max_pending: AtomicU64::new(0),
-            failed: AtomicBool::new(false),
-        });
-
-        let db_host_addr = doorbells.host_ptr() as usize;
-
-        let dn_host_addr = done_flags.host_ptr() as usize;
-        let sh = Arc::clone(&shared);
-
-        check_rt(unsafe { cudaSetDevice(device_ordinal) }, "DMA device")?;
-        let copy_stream = CudaStream::new_non_blocking()?;
-        let events = (0..num_layers).map(|_| CudaEvent::new_disable_timing()).collect::<Result<Vec<_>>>()?;
-        let thread = thread::Builder::new()
-            .name("wife-dma-feeder".to_string())
-            .spawn(move || {
-                let mut last_seen = vec![0u32; num_layers];
-                let mut busy = vec![false; num_layers];
-                let mut pending = std::collections::VecDeque::<PendingCopy>::with_capacity(num_layers);
-                let run = (|| -> Result<()> {
-                check_rt(unsafe { cudaSetDevice(device_ordinal) }, "DMA feeder device")?;
-                while !sh.stop.load(Ordering::Acquire) {
-                    // All copies share one stream. Publish in FIFO order only
-                    // once their individual completion events have passed.
-                    while let Some(batch) = pending.front() {
-                        let l = batch.layer;
-                        if !events[l].completed()? { break; }
-                        let done = (dn_host_addr + l * std::mem::size_of::<Qwen4DmaDoneEntry>())
-                            as *mut Qwen4DmaDoneEntry;
-                        unsafe {
-                            (*done).transferred = batch.slabs;
-                            (*done).status = u32::from(batch.slabs != batch.expected);
-                            AtomicU32::from_ptr(std::ptr::addr_of_mut!((*done).done_seq))
-                                .store(batch.seq, Ordering::Release);
-                        }
-                        sh.promote_slabs.fetch_add(batch.slabs as u64, Ordering::Relaxed);
-                        sh.dma_bytes.fetch_add(batch.bytes, Ordering::Relaxed);
-                        sh.promote_batches.fetch_add(1, Ordering::Release);
-                        busy[l] = false;
-                        pending.pop_front();
-                    }
-                    // Drain outstanding completions even after the caller has
-                    // gone idle. A later layer need not wait on an earlier DMA.
-                    let mut guard = sh.activity.lock().unwrap_or_else(|e| e.into_inner());
-                    while !guard.active && !guard.final_scan && pending.is_empty() && !sh.stop.load(Ordering::Acquire) {
-                        guard = sh.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                    }
-                    if sh.stop.load(Ordering::Acquire) { break; }
-                    if !guard.active && !guard.final_scan {
-                        drop(guard);
-                        std::hint::spin_loop();
-                        continue;
-                    }
-                    guard.final_scan = false;
-                    drop(guard);
-
-                    let mut did_work = false;
-                    for l in 0..num_layers {
-                        if busy[l] { continue; }
-                        let db_ptr = (db_host_addr
-                            + l * std::mem::size_of::<Qwen4MissDoorbellEntry>())
-                            as *const Qwen4MissDoorbellEntry;
-                        let seq_ptr = unsafe { &(*db_ptr).seq_no as *const u32 as *const AtomicU32 };
-                        let seq = unsafe { (*seq_ptr).load(Ordering::Acquire) };
-                        if seq == last_seen[l] {
-                            continue;
-                        }
-                        did_work = true;
-                        let entry = unsafe { std::ptr::read_volatile(db_ptr) };
-                        let count = entry.promote_count as usize;
-                        if count > 8 || entry.layer as usize != l { bail!("invalid DMA doorbell"); }
-                        let b = &bindings[l];
-                        let mut bytes_this = 0u64;
-                        let mut slabs_this = 0u64;
-
-                        for i in 0..count {
-                            let eid = entry.expert_ids[i];
-                            let slot = entry.lru_slots[i];
-                            if eid < 0 || slot < 0 {
-                                continue;
-                            }
-                            let e_idx = eid as usize;
-                            if e_idx >= b.pinned_host_ptrs.len() || e_idx >= b.slab_byte_lens.len() || slot as usize >= b.slots {
-                                continue;
-                            }
-                            let word = e_idx >> 6;
-                            if word >= 4 || ((b.clean_offload_allowed[word] >> (e_idx & 63)) & 1) == 0 {
-                                // Hard Tier-0 guard: never DMA pruned-dead or disallowed experts.
-                                continue;
-                            }
-                            let src = b.pinned_host_ptrs[e_idx] as *const std::ffi::c_void;
-                            let len = b.slab_byte_lens[e_idx];
-                            if src.is_null() || len == 0 || len > b.slot_stride_bytes {
-                                continue;
-                            }
-                            let dst = (b.gpu_lru_base + (slot as usize) * b.slot_stride_bytes)
-                                as *mut std::ffi::c_void;
-                            let rc = unsafe {
-                                cudaMemcpyAsync(
-                                    dst,
-                                    src,
-                                    len,
-                                    CUDA_MEMCPY_HOST_TO_DEVICE,
-                                    copy_stream.raw(),
-                                )
-                            };
-                            if rc == 0 {
-                                bytes_this += len as u64;
-                                slabs_this += 1;
-                            }
-                        }
-
-                        events[l].record(&copy_stream)?;
-                        let _ = copy_stream.query()?;
-                        sh.wddm_flushes.fetch_add(1, Ordering::Relaxed);
-                        pending.push_back(PendingCopy {
-                            layer: l, seq, slabs: slabs_this as u32, expected: count as u32, bytes: bytes_this,
-                        });
-                        sh.max_pending.fetch_max(pending.len() as u64, Ordering::Relaxed);
-                        busy[l] = true;
-                        last_seen[l] = seq;
-                    }
-
-                    if !did_work {
-                        std::hint::spin_loop();
-                    }
-                }
-                Ok(())
-                })();
-                // The owning buffers must outlive every submitted transfer on
-                // both the normal and error paths.
-                if run.and(copy_stream.sync()).is_err() {
-                    sh.failed.store(true, Ordering::Release);
-                }
-            })
-            .context("failed to spawn DmaFeeder thread")?;
-
-        Ok(Self {
-            shared,
-            doorbells,
-            done_flags,
-            thread: Some(thread),
-        })
-    }
-
-    pub fn check_running(&self) -> Result<()> {
-        anyhow::ensure!(!self.shared.failed.load(Ordering::Acquire)
-            && self.thread.as_ref().is_some_and(|t| !t.is_finished()), "expert DMA worker stopped");
-        Ok(())
-    }
-
-    pub fn set_active(&self, active: bool) {
-        let mut state = self.shared.activity.lock().unwrap_or_else(|e| e.into_inner());
-        // The graph is complete when the caller goes idle. Its last doorbell
-        // may be visible before this thread has ever run. Always consume it.
-        if !active && state.active { state.final_scan = true; }
-        state.active = active;
-        if active || state.final_scan { self.shared.cv.notify_one(); }
-    }
-
-    pub fn doorbell_dev_ptr(&self, layer: usize) -> *mut Qwen4MissDoorbellEntry {
-        assert!(layer < self.doorbells.len());
-        unsafe { (self.doorbells.device_ptr() as *mut Qwen4MissDoorbellEntry).add(layer) }
-    }
-
-    pub fn done_dev_ptr(&self, layer: usize) -> *const Qwen4DmaDoneEntry {
-        assert!(layer < self.done_flags.len());
-        unsafe { self.done_flags.device_ptr().add(layer) }
-    }
-
-    pub fn stats(&self) -> DmaFeederStats {
-        DmaFeederStats {
-            promote_batches: self.shared.promote_batches.load(Ordering::Relaxed),
-            promote_slabs: self.shared.promote_slabs.load(Ordering::Relaxed),
-            dma_bytes: self.shared.dma_bytes.load(Ordering::Relaxed),
-            wddm_flushes: self.shared.wddm_flushes.load(Ordering::Relaxed),
-            max_pending: self.shared.max_pending.load(Ordering::Relaxed),
-        }
-    }
-
-    pub fn wait_until_batches_at_least(&self, target: u64, timeout: Duration) -> bool {
-        let t0 = Instant::now();
-        while self.shared.promote_batches.load(Ordering::Acquire) < target {
-            if t0.elapsed() >= timeout {
-                return false;
-            }
-            std::hint::spin_loop();
-        }
-        true
-    }
-}
-
-#[cfg(not(cpu_only))]
-impl Drop for DmaFeeder {
-    fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
-        {
-            let _state = self.shared.activity.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.cv.notify_one();
-        }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-/// Complete single-layer binding constructor for `DmaFeeder`.
-#[cfg(not(cpu_only))]
-/// # Safety
-/// The LRU allocation and pinned slabs must remain valid until the feeder has joined.
-pub unsafe fn make_feeder_layer_binding(
-    slots: usize,
-    gpu_lru_base: usize,
-    slot_stride_bytes: usize,
-    pinned_host_ptrs: Vec<usize>,
-    slab_byte_lens: Vec<usize>,
-) -> FeederLayerBinding {
-    FeederLayerBinding {
-        slots,
-        gpu_lru_base,
-        slot_stride_bytes,
-        pinned_host_ptrs,
-        slab_byte_lens,
-        clean_offload_allowed: [u64::MAX; 4],
     }
 }
 
@@ -1524,319 +1188,12 @@ impl ProMoECleanOffloadEngine {
 #[cfg(all(test, not(cpu_only)))]
 mod gpu_tests {
     use super::*;
-    use crate::cuda_ffi::{
-        check_rt, init_cuda_device, qwen4_game_resolve_routes, qwen4_huff_q4_q5magsign_moe_fused,
-        qwen4_router_masked_top8, Qwen4GameCacheState,
-    };
-    use crate::w4m::HUFF_LUT_SIZE;
+    use crate::cuda_ffi::{check_rt, init_cuda_device, qwen4_any_codec_moe_fused_ws};
 
     fn lcg(seed: &mut u64) -> f32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let u = ((*seed >> 40) as f32) / ((1u32 << 24) as f32);
         (u - 0.5) * 0.6
-    }
-
-    #[test]
-    fn game_dual_track_doorbell_dma_and_uva_oneshot_match_vram_exact() {
-        let _g = crate::cuda_ffi::GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let tools_dir = match std::env::var("WIFE_BRAIN_TOOLS_DIR")
-            .ok()
-            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        {
-            Some(d) => d,
-            None => return,
-        };
-        let Some(py) = crate::w4m::find_python_with_imports(&["numpy"]) else {
-            return;
-        };
-        init_cuda_device(0).unwrap();
-        let stream = CudaStream::new_non_blocking().unwrap();
-
-        // Build 6 compressed experts (HuffQ4 & HuffQ5MagSign) via Python w4m_format.py
-        let script = r#"
-import os, sys, json, numpy as np
-sys.path.insert(0, os.environ['WIFE_BRAIN_TOOLS_DIR'])
-from qwen4_engine import w4m_format as wf
-rng = np.random.default_rng(314)
-hidden, inter, n_exp = 128, 128, 6
-slabs = []
-# Shared codebook for q4 and q5
-gu_list, dn_list = [], []
-for e in range(n_exp):
-    gu = rng.normal(0, 0.25, (2*inter, hidden)).astype(np.float32)
-    dn = rng.normal(0, 0.25, (hidden, inter)).astype(np.float32)
-    gu_list.append(gu); dn_list.append(dn)
-gq0, gs0 = wf._compute_group_scales(gu_list[0], 7)
-cb_q4 = wf.encode_huff_q4_from_quantized(gq0, gs0).codebook
-gq1, gs1 = wf._compute_group_scales(gu_list[1], 15)
-cb_q5 = wf.encode_huff_q5_magsign_from_quantized(gq1, gs1).codebook
-for e in range(n_exp):
-    if e < 4:
-        q, s = wf._compute_group_scales(gu_list[e], 7)
-        dq, ds = wf._compute_group_scales(dn_list[e], 7)
-        eg = wf.encode_huff_q4_from_quantized(q, s, codebook=cb_q4)
-        ed = wf.encode_huff_q4_from_quantized(dq, ds, codebook=cb_q4)
-        sl, _ = wf.pack_expert_slab(eg, ed, codebook_id=0)
-    else:
-        q, s = wf._compute_group_scales(gu_list[e], 15)
-        dq, ds = wf._compute_group_scales(dn_list[e], 15)
-        eg = wf.encode_huff_q5_magsign_from_quantized(q, s, codebook=cb_q5)
-        ed = wf.encode_huff_q5_magsign_from_quantized(dq, ds, codebook=cb_q5)
-        sl, _ = wf.pack_expert_slab(eg, ed, codebook_id=1)
-    slabs.append(sl.hex())
-print(json.dumps({"slabs": slabs, "luts": (cb_q4.lut + cb_q5.lut).hex()}))
-"#;
-        let out = std::process::Command::new(py)
-            .env("WIFE_BRAIN_TOOLS_DIR", &tools_dir)
-            .arg("-c")
-            .arg(script)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let unhex = |s: &str| -> Vec<u8> {
-            (0..s.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-                .collect()
-        };
-        let slabs: Vec<Vec<u8>> = v["slabs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|x| unhex(x.as_str().unwrap()))
-            .collect();
-        let luts = unhex(v["luts"].as_str().unwrap());
-        let (hidden, inter, n_exp, top_k) = (128usize, 128usize, 6usize, 4usize);
-        let max_slab = slabs.iter().map(|s| s.len()).max().unwrap();
-        let stride = ((max_slab + 255) / 256) * 256;
-
-        // Static hot = 2 experts (0, 1); Dynamic LRU = 2 slots; Cold = 4 experts (2, 3, 4, 5)
-        let static_hot = 2usize;
-        let k_lru = 2usize;
-
-        // Full-VRAM reference buffers
-        let d_full_slabs: Vec<DeviceBuffer<u8>> =
-            slabs.iter().map(|s| DeviceBuffer::from_slice(s).unwrap()).collect();
-        let d_full_ptrs = DeviceBuffer::from_slice(
-            &d_full_slabs.iter().map(|b| b.as_ptr() as u64).collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let d_luts = DeviceBuffer::from_slice(&luts).unwrap();
-
-        // Pinned Mapped UVA storage for ALL 6 experts (256B aligned)
-        let mut pinned_slabs: Vec<PinnedMappedBuffer<u8>> = slabs
-            .iter()
-            .map(|s| {
-                let mut pb = PinnedMappedBuffer::<u8>::alloc(stride).unwrap();
-                pb.as_mut_slice().fill(0);
-                pb.as_mut_slice()[..s.len()].copy_from_slice(s);
-                pb
-            })
-            .collect();
-        let d_uva_ptrs = DeviceBuffer::from_slice(
-            &pinned_slabs.iter().map(|b| b.device_ptr() as u64).collect::<Vec<_>>(),
-        )
-        .unwrap();
-
-        // Game VRAM pool: static_hot (0, 1) + k_lru empty slots
-        let d_vram_pool = DeviceBuffer::<u8>::alloc((static_hot + k_lru) * stride).unwrap();
-        for e in 0..static_hot {
-            check_rt(
-                unsafe {
-                    cudaMemcpyAsync(
-                        d_vram_pool.as_ptr().add(e * stride) as *mut std::ffi::c_void,
-                        pinned_slabs[e].host_ptr() as *const std::ffi::c_void,
-                        slabs[e].len(),
-                        CUDA_MEMCPY_HOST_TO_DEVICE,
-                        stream.raw(),
-                    )
-                },
-                "seed hot",
-            )
-            .unwrap();
-        }
-        stream.sync().unwrap();
-        let d_vram_slot_ptrs = DeviceBuffer::from_slice(
-            &(0..static_hot + k_lru)
-                .map(|s| unsafe { d_vram_pool.as_ptr().add(s * stride) } as u64)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-
-        let binding = unsafe { make_feeder_layer_binding(
-            k_lru, d_vram_pool.as_ptr().add(static_hot * stride) as usize,
-            stride,
-            pinned_slabs.iter_mut().map(|b| b.host_mut_ptr() as usize).collect(),
-            slabs.iter().map(|s| s.len()).collect(),
-        ) };
-        let mut feeder = DmaFeeder::start(0, 1, vec![binding.clone()]).unwrap();
-        feeder.set_active(true);
-
-        // Device LRU tracking buffers
-        let mut init_table = vec![-1i16; n_exp];
-        init_table[0] = 0;
-        init_table[1] = 1;
-        let d_est = DeviceBuffer::from_slice(&init_table).unwrap();
-        let d_owner = DeviceBuffer::from_slice(&[-1i16; 2]).unwrap();
-        let d_streak = DeviceBuffer::from_slice(&[0u8; 6]).unwrap();
-        let d_counters = DeviceBuffer::from_slice(&[0u32; 6]).unwrap();
-        let d_submitted = DeviceBuffer::from_slice(&[0u64; 1]).unwrap();
-        let d_timeout = DeviceBuffer::from_slice(&[0u32]).unwrap();
-        let resolved = DeviceBuffer::from_slice(&vec![0u64; n_exp]).unwrap();
-        let state = Qwen4GameCacheState {
-            table: d_est.as_ptr().cast_mut(),
-            owners: d_owner.as_ptr().cast_mut(),
-            streak: d_streak.as_ptr().cast_mut(),
-            counters: d_counters.as_ptr().cast_mut(),
-            submitted: d_submitted.as_ptr().cast_mut(),
-            timed_out: d_timeout.as_ptr().cast_mut(),
-        };
-
-        let mut seed = 888u64;
-        let x: Vec<f32> = (0..hidden).map(|_| lcg(&mut seed)).collect();
-        let gate_w: Vec<f32> = (0..n_exp * hidden).map(|_| lcg(&mut seed)).collect();
-        let mask: [u64; 4] = [0x3Fu64, 0, 0, 0];
-        let d_x = DeviceBuffer::from_slice(&x).unwrap();
-        let d_gw = DeviceBuffer::from_slice(&gate_w).unwrap();
-        let d_mask = DeviceBuffer::from_slice(&mask).unwrap();
-        let d_y_game = DeviceBuffer::<f32>::alloc(hidden).unwrap();
-        let d_y_ref = DeviceBuffer::<f32>::alloc(hidden).unwrap();
-        let d_ref_ids = DeviceBuffer::<i32>::alloc(top_k).unwrap();
-        let d_ref_slots = DeviceBuffer::<i16>::alloc(top_k).unwrap();
-        let d_ref_w = DeviceBuffer::<f32>::alloc(top_k).unwrap();
-        let d_g2s = DeviceBuffer::from_slice(&[0i16, 1, 2, 3, 4, 5]).unwrap();
-
-        let mut saw_oneshot = false;
-        let mut saw_promote = false;
-        let mut saw_hit = false;
-        let host = d_uva_ptrs.to_vec().unwrap();
-        let hot = d_vram_slot_ptrs.to_vec().unwrap();
-        for step in 0..6 {
-            if step == 2 {
-                assert!(feeder.wait_until_batches_at_least(1, Duration::from_secs(1)));
-            }
-            if step == 3 {
-                // A fresh, parked feeder has no in-flight poll that could race
-                // the deliberately withheld copy.
-                feeder.set_active(false);
-                drop(feeder);
-                feeder = DmaFeeder::start(0, 1, vec![binding.clone()]).unwrap();
-                d_est.copy_from_slice(&init_table).unwrap();
-                d_owner.copy_from_slice(&[-1i16; 2]).unwrap();
-                d_counters.copy_from_slice(&[0; 6]).unwrap();
-                d_submitted.copy_from_slice(&[0]).unwrap();
-                d_streak.copy_from_slice(&[1; 6]).unwrap();
-            }
-            if step == 5 {
-                feeder.set_active(true);
-                feeder.set_active(false);
-                assert!(feeder.wait_until_batches_at_least(1, Duration::from_secs(1)));
-            }
-            d_timeout.copy_from_slice(&[0]).unwrap();
-            // Reference full-VRAM execution
-            check_rt(
-                unsafe {
-                    qwen4_router_masked_top8(
-                        d_x.as_ptr(),
-                        d_gw.as_ptr(),
-                        d_mask.as_ptr(),
-                        d_g2s.as_ptr(),
-                        d_ref_ids.as_ptr() as *mut i32,
-                        d_ref_slots.as_ptr() as *mut i16,
-                        d_ref_w.as_ptr() as *mut f32,
-                        1,
-                        hidden as i32,
-                        n_exp as i32,
-                        top_k as i32,
-                        stream.raw(),
-                    )
-                },
-                "ref_router",
-            )
-            .unwrap();
-            check_rt(
-                unsafe {
-                    qwen4_huff_q4_q5magsign_moe_fused(
-                        d_x.as_ptr(),
-                        d_ref_ids.as_ptr(),
-                        d_ref_w.as_ptr(),
-                        d_full_ptrs.as_ptr() as *const *const u8,
-                        d_luts.as_ptr(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        d_y_ref.as_ptr() as *mut f32,
-                        1,
-                        hidden as i32,
-                        inter as i32,
-                        top_k as i32,
-                        stream.raw(),
-                    )
-                },
-                "ref_moe",
-            )
-            .unwrap();
-            stream.sync().unwrap();
-
-            check_rt(unsafe {
-                qwen4_game_resolve_routes(
-                    state, feeder.doorbell_dev_ptr(0), feeder.done_dev_ptr(0), d_ref_ids.as_ptr(),
-                    d_vram_slot_ptrs.as_ptr().cast(), d_uva_ptrs.as_ptr().cast(), resolved.as_ptr().cast_mut().cast(),
-                    0, n_exp as i32, static_hot as i32, k_lru as i32, 1, top_k as i32,
-                    if step == 4 { 0 } else { DEFAULT_DMA_TIMEOUT_NS }, stream.raw(),
-                )
-            }, "resolve cached experts").unwrap();
-            check_rt(unsafe {
-                qwen4_huff_q4_q5magsign_moe_fused(
-                    d_x.as_ptr(), d_ref_ids.as_ptr(), d_ref_w.as_ptr(), resolved.as_ptr().cast(),
-                    d_luts.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
-                    d_y_game.as_ptr().cast_mut(), 1, hidden as i32, inter as i32, top_k as i32, stream.raw(),
-                )
-            }, "cached expert reduction").unwrap();
-            stream.sync().unwrap();
-            assert_eq!(d_y_game.to_vec().unwrap(), d_y_ref.to_vec().unwrap(), "step {step}");
-
-            let addresses = resolved.to_vec().unwrap();
-            let table = d_est.to_vec().unwrap();
-            let counters = d_counters.to_vec().unwrap();
-            let sequence = counters[k_lru + 1];
-            let ids = d_ref_ids.to_vec().unwrap();
-            let mut hits = 0;
-            for &id in &ids {
-                let e = id as usize;
-                if table[e] < 0 {
-                    assert_eq!(addresses[e], host[e]);
-                    if step == 0 { saw_oneshot = true; }
-                } else {
-                    assert_eq!(addresses[e], hot[table[e] as usize]);
-                    if e >= static_hot { hits += 1; }
-                }
-            }
-            if step == 0 { assert_eq!(sequence, 0); }
-            if step == 1 { saw_promote = sequence == 1; }
-            if step == 2 || step == 5 {
-                assert!(hits > 0, "completed slots must be visible on step {step}");
-                saw_hit = true;
-            }
-            if step == 3 || step == 4 {
-                assert_eq!(table, init_table);
-                assert_eq!(sequence, 1, "pending request was overwritten");
-            }
-            if step == 4 { assert_eq!(d_timeout.to_vec().unwrap(), [1]); }
-        }
-        let tfb = d_counters.to_vec().unwrap()[k_lru + 2];
-        assert!(saw_hit);
-        let stats = feeder.stats();
-        feeder.set_active(false);
-        assert_eq!(tfb,1);
-        assert!(saw_oneshot && saw_promote, "expected cold miss traffic in test");
-        assert_eq!(luts.len(), 2 * HUFF_LUT_SIZE);
-        println!(
-            "[P2b DMA] saw_oneshot={saw_oneshot} saw_promote={saw_promote} batches={} slabs={} bytes={} wddm_flushes={} timeouts={}",
-            stats.promote_batches, stats.promote_slabs, stats.dma_bytes, stats.wddm_flushes, tfb
-        );
     }
 
     #[test]
@@ -2132,19 +1489,45 @@ print(json.dumps({"slabs": slabs, "luts": (cb_q4.lut + cb_q5.lut).hex()}))
         let d_ref_ptrs = DeviceBuffer::from_slice(&all_ref_ptrs).unwrap();
         let d_top_ids = DeviceBuffer::from_slice(&top_experts).unwrap();
         let mut d_y_ref = DeviceBuffer::<f32>::alloc(hidden).unwrap();
+        let d_h_act_ref = DeviceBuffer::<f32>::alloc(top_k * inter).unwrap();
+        let d_y_tmp_ref = DeviceBuffer::<f32>::alloc(top_k * hidden).unwrap();
+        let ref_ws = Qwen4MoeWorkspace {
+            h_act: d_h_act_ref.as_ptr().cast_mut(),
+            y_tmp: d_y_tmp_ref.as_ptr().cast_mut(),
+            sh_gate: std::ptr::null_mut(),
+            sh_up: std::ptr::null_mut(),
+            sh_scale: std::ptr::null_mut(),
+            staging_base: std::ptr::null_mut(),
+            staging_stride: 0,
+            all_slab_sizes: std::ptr::null(),
+            effective_ptrs: std::ptr::null_mut(),
+            host_base: 0,
+            host_end: 0,
+            num_experts: 5,
+            x_q8: std::ptr::null_mut(),
+            h_q8: std::ptr::null_mut(),
+            unpack_scratch: std::ptr::null_mut(),
+            unpack_stride: 0,
+            router_logits: std::ptr::null_mut(),
+        };
         check_rt(
             unsafe {
-                qwen4_huff_q4_q5magsign_moe_fused(
+                qwen4_any_codec_moe_fused_ws(
                     d_x.as_ptr(),
                     d_top_ids.as_ptr(),
                     d_w.as_ptr(),
                     d_ref_ptrs.as_ptr().cast(),
                     d_lut.as_ptr(),
                     std::ptr::null(),
+                    0,
                     std::ptr::null(),
+                    0,
                     std::ptr::null(),
+                    0,
                     std::ptr::null(),
                     d_y_ref.as_mut_ptr(),
+                    ref_ws,
+                    0,
                     1,
                     hidden as i32,
                     inter as i32,

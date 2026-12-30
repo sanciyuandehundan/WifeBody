@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::core_types::clock::now_secs;
 use crate::core_types::emotion_constants::canonical_emotion_name;
-use crate::core_types::sanitize::{clean_model_text, sanitize_untrusted_external_text};
+use crate::core_types::sanitize::sanitize_untrusted_external_text;
 use crate::core_types::spec::MindSpec;
 use crate::domain::lived_attitudes::{
     normalize_scope_key, update_surprise_momentum, SurpriseObservation, SurpriseUpdate,
@@ -479,7 +479,7 @@ impl Memory {
         let extra = &req.extra;
         let hints = &req.hints;
 
-        let sanitized_content = sanitize_untrusted_external_text(clean_model_text(content));
+        let sanitized_content = sanitize_untrusted_external_text(content.trim());
         let trimmed = sanitized_content.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -915,7 +915,7 @@ impl Memory {
         } else {
             0.0
         };
-        let sanitized = sanitize_untrusted_external_text(clean_model_text(req.content));
+        let sanitized = sanitize_untrusted_external_text(req.content.trim());
         let trimmed = sanitized.trim();
 
         let computed_vec = if obs.embedding.is_some() {
@@ -1198,7 +1198,7 @@ impl Memory {
         if !self.enabled {
             return false;
         }
-        let sanitized_content = sanitize_untrusted_external_text(clean_model_text(content));
+        let sanitized_content = sanitize_untrusted_external_text(content.trim());
         let trimmed = sanitized_content.trim();
         if trimmed.is_empty() {
             return false;
@@ -1270,7 +1270,7 @@ impl Memory {
         if !self.enabled {
             return None;
         }
-        let sanitized = sanitize_untrusted_external_text(clean_model_text(req.new_content));
+        let sanitized = sanitize_untrusted_external_text(req.new_content.trim());
         let trimmed = sanitized.trim();
         if trimmed.is_empty() {
             return None;

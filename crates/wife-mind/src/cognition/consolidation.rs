@@ -15,7 +15,7 @@ use crate::core_types::continuous::{
 };
 use crate::core_types::emotion_constants::canonical_emotion_name;
 use crate::core_types::protocol::{task_object, RUNAWAY_MAX_CHARS};
-use crate::core_types::sanitize::{clean_model_text, sanitize_untrusted_external_text};
+use crate::core_types::sanitize::sanitize_untrusted_external_text;
 use crate::core_types::spec::MindSpec;
 use crate::domain::daily_slices::{load_state, DailySlice};
 use crate::domain::lived_attitudes::{
@@ -423,10 +423,10 @@ pub fn apply_consolidation_output(req: &ConsolidationApplyRequest<'_>) -> Option
                 continue;
             }
             let theme = sanitize_untrusted_external_text(
-                clean_model_text(ep["theme"].as_str().unwrap_or("")),
+                ep["theme"].as_str().unwrap_or("").trim(),
             );
             let summary = sanitize_untrusted_external_text(
-                clean_model_text(ep["summary"].as_str().unwrap_or("")),
+                ep["summary"].as_str().unwrap_or("").trim(),
             );
             if theme.is_empty() || summary.is_empty() {
                 continue;
@@ -437,7 +437,7 @@ pub fn apply_consolidation_output(req: &ConsolidationApplyRequest<'_>) -> Option
                 .map(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
-                        .map(clean_model_text)
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string)
                         .collect()
@@ -446,7 +446,7 @@ pub fn apply_consolidation_output(req: &ConsolidationApplyRequest<'_>) -> Option
             let trigger_cues = ep
                 .get("trigger_cues")
                 .and_then(Value::as_str)
-                .map(clean_model_text)
+                .map(str::trim)
                 .unwrap_or("");
             let content = format!("[{} | {}] {}", req.plan.day_key, theme, summary);
             let primary_eid = eids.last().copied();
@@ -499,7 +499,7 @@ pub fn apply_consolidation_output(req: &ConsolidationApplyRequest<'_>) -> Option
                 continue;
             }
             let merged_content = sanitize_untrusted_external_text(
-                clean_model_text(m["merged_content"].as_str().unwrap_or("")),
+                m["merged_content"].as_str().unwrap_or("").trim(),
             );
             if merged_content.is_empty() {
                 continue;
@@ -511,7 +511,7 @@ pub fn apply_consolidation_output(req: &ConsolidationApplyRequest<'_>) -> Option
                 .map(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
-                        .map(clean_model_text)
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string)
                         .collect()
@@ -520,7 +520,7 @@ pub fn apply_consolidation_output(req: &ConsolidationApplyRequest<'_>) -> Option
             let trigger_cues = m
                 .get("trigger_cues")
                 .and_then(Value::as_str)
-                .map(clean_model_text)
+                .map(str::trim)
                 .unwrap_or("");
             if let Some(new_id) = req.memory.supersede_memory(&SupersedeRequest {
                 old_id: keep_id,

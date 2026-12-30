@@ -43,13 +43,16 @@ impl WifeBrainKernel {
 
         let mut generated: Vec<_> = living.stream.layers.iter().flatten()
             .skip(base.prompt_len).take(end - base.prompt_len).copied().collect();
-        let special = &living.tokenizer.special;
+        let Some(tokenizer) = living.tokenizer.as_ref().cloned() else {
+            return Ok(());
+        };
+        let special = &tokenizer.special;
         if generated.last().is_some_and(|&id| id == special.im_end || id == special.ple_eos) {
             generated.pop();
         }
-        if raw.is_empty() || living.tokenizer.published_prefix(&generated) != raw { return Ok(()); }
-        let wire = living.tokenizer.encode(&Part::Message("assistant", raw.trim()).render());
-        let header = living.tokenizer.encode(ASSISTANT_START);
+        if raw.is_empty() || tokenizer.published_prefix(&generated) != raw { return Ok(()); }
+        let wire = tokenizer.encode(&Part::Message("assistant", raw.trim()).render());
+        let header = tokenizer.encode(ASSISTANT_START);
         let Some(assistant) = wire.strip_prefix(header.as_slice()) else { return Ok(()) };
         let partial: Vec<_> = living.stream.layers.iter().flatten().skip(end).copied().collect();
         if cancelled() { return Ok(()); }

@@ -457,7 +457,6 @@
     ]
   },
   "formats": {
-    "foreign_fallback_lang": "外语",
     "foreign_raw": [
       "{desc}；中文大意：{gist}",
       "{desc}；中文大意：{gist}，氛围：{mood}",

@@ -297,7 +297,6 @@ fn arch8_live_qwen4_memory_inception_and_cvec_v2_coupling() {
         ple_path.as_deref().filter(|p| p.is_file()),
         &plan,
         None,
-        None,
         &[],
         4096,
         false,

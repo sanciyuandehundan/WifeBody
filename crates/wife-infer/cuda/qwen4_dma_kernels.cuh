@@ -91,16 +91,6 @@ int qwen4_ple_dequant_staged_q8_0_f32(
     cudaStream_t stream
 );
 
-// Fuse 16-dim emotion control vectors using scales inside fixed GPU StepParams*.
-int qwen4_fuse_steer_step_f16(
-    const __half* table,            // [num_layers, 16, hidden]
-    const Qwen4StepParams* sp,
-    float* out_deltas,              // [num_layers, hidden]
-    int num_layers,
-    int hidden,
-    cudaStream_t stream
-);
-
 // HC combine + optional steer driven by StepParams->steer_enabled (0 Graph recaptures!).
 int qwen4_hc_combine_steer_step_f32(
     float* res_hc,                  // [M, hc, D]
@@ -132,13 +122,12 @@ int qwen4_router_step_top8(
 );
 
 // Single-kernel fused FP16 Masked Top-K router reading task_mask_idx from StepParams*.
-// Supports optional FP16 per-task, per-layer router_bias [num_tasks, num_layers, num_experts].
+// Uses 82-scalar (tau_l, beta_l) calibration from StepParams.
 // `done_cnt` must be zero-initialized [M]; self-resets to 0 on every launch (CUDA-Graph-safe!).
 int qwen4_router_step_top8_ws(
     const float* hidden_states,
     const __half* gate_weight,
     const uint64_t* all_task_masks,
-    const __half* all_router_bias,
     const Qwen4StepParams* sp,
     float* router_logits_ws,        // [M, num_experts]
     int32_t* done_cnt,              // [M], zero-initialized, self-resetting

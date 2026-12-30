@@ -494,19 +494,17 @@ pub fn discover_zonos3_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
         .find(|p| complete(p))
 }
 
-/// Named controls are optional and must come from a real bundle manifest.
+/// Named controls are optional and must come from the canonical `studio_bundle.json` (or explicit env).
 pub fn discover_zonos3_studio_bundle(model: &Path) -> Option<PathBuf> {
-    std::env::var("ZONOS3_STUDIO_BUNDLE")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .map(|p| PathBuf::from(p.trim()))
-        .or_else(|| {
-            ["studio_bundle.json", "steering/studio_bundle.json", "studio_bundle/studio_bundle.json",
-             "studio_bundle_mect60k_x10.json", "steering/studio_bundle_mect60k_x10.json"]
-                .into_iter()
-                .map(|rel| model.join(rel))
-                .find(|p| p.is_file())
-        })
+    if let Ok(p) = std::env::var("ZONOS3_STUDIO_BUNDLE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            let pb = PathBuf::from(trimmed);
+            return pb.is_file().then_some(pb);
+        }
+    }
+    let canonical = model.join("studio_bundle.json");
+    canonical.is_file().then_some(canonical)
 }
 
 // -- Compact read-only `mmap` Safetensors reader -----------------------------
@@ -3650,7 +3648,13 @@ impl Zonos3Lm {
             let row_ids = &ids[t * width..(t + 1) * width];
             let dst = &mut x[t * d..(t + 1) * d];
             for cb in 0..width {
-                let tok = row_ids[cb].max(0) as usize;
+                if row_ids[cb] < 0 {
+                    bail!(
+                        "zonos3 negative token id {} at step {t} codebook {cb}",
+                        row_ids[cb]
+                    );
+                }
+                let tok = row_ids[cb] as usize;
                 let emb = self.embedders[cb].as_slice();
                 let emb_rows = emb.len() / d;
                 if cb == self.cfg.n_codebooks && tok >= emb_rows {
@@ -3667,19 +3671,19 @@ impl Zonos3Lm {
                         }
                         continue;
                     }
-                    let fallback = self.cfg.text_vocab as usize;
-                    if cb == 0 {
-                        bf16_row_into_f32(emb, d, fallback, dst);
-                    } else {
-                        bf16_row_add_into_f32(emb, d, fallback, dst);
-                    }
-                    continue;
+                    bail!(
+                        "zonos3 text token id {tok} out of bounds (emb_rows={emb_rows}, extra_rows={extra_n})"
+                    );
                 }
-                let safe_tok = tok.min(emb_rows.saturating_sub(1));
+                if tok >= emb_rows {
+                    bail!(
+                        "zonos3 token id {tok} out of bounds for codebook {cb} (emb_rows={emb_rows})"
+                    );
+                }
                 if cb == 0 {
-                    bf16_row_into_f32(emb, d, safe_tok, dst);
+                    bf16_row_into_f32(emb, d, tok, dst);
                 } else {
-                    bf16_row_add_into_f32(emb, d, safe_tok, dst);
+                    bf16_row_add_into_f32(emb, d, tok, dst);
                 }
             }
         }

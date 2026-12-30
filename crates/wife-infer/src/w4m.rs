@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 pub const W4M_MAGIC: [u8; 4] = *b"W4M\0";
 pub const W4LORA_MAGIC: [u8; 4] = *b"W4L\0";
 pub const W4CV_MAGIC: [u8; 4] = *b"W4C\0";
-pub const W4M_FORMAT_VERSION_V1: u32 = 1;
 pub const W4M_FORMAT_VERSION: u32 = 2;
 pub const ARCH_ID_QWEN4_35B_A3B: u32 = 1;
 
@@ -117,9 +116,6 @@ pub enum WeightCodec {
     Fp32 = 3,
     Q8_0 = 10,
     Q6K = 11,
-    // Reserved retired codec IDs; do not reuse.
-    MarlinW4 = 20,
-    MarlinW5 = 21,
     HuffQ4 = 30,
     HuffQ5MagSign = 31,
     HuffQ3 = 32,
@@ -148,8 +144,6 @@ impl WeightCodec {
             3 => Ok(Self::Fp32),
             10 => Ok(Self::Q8_0),
             11 => Ok(Self::Q6K),
-            20 => Ok(Self::MarlinW4),
-            21 => Ok(Self::MarlinW5),
             30 => Ok(Self::HuffQ4),
             31 => Ok(Self::HuffQ5MagSign),
             32 => Ok(Self::HuffQ3),
@@ -158,11 +152,6 @@ impl WeightCodec {
             42 => Ok(Self::FixedQ3),
             other => bail!("unknown WeightCodec id: {other}"),
         }
-    }
-
-    #[inline]
-    pub fn is_retired(self) -> bool {
-        matches!(self, Self::MarlinW4 | Self::MarlinW5)
     }
 
     #[inline]
@@ -404,23 +393,11 @@ impl ThreeTierExpertPlan {
                         if codecs[l][e] == WeightCodec::PrunedDead {
                             bail!("Tier-1 VRAM expert ({l}, {e}) cannot use PrunedDead codec");
                         }
-                        if codecs[l][e].is_retired() {
-                            bail!(
-                                "Tier-1 VRAM expert ({l}, {e}) uses unsupported retired codec {:?}",
-                                codecs[l][e]
-                            );
-                        }
                         set_bit(&mut vram_resident_masks[l], e);
                     }
                     ExpertTier::PinnedRamCleanOffload => {
                         if codecs[l][e] == WeightCodec::PrunedDead {
                             bail!("Tier-2 Pinned-RAM expert ({l}, {e}) cannot use PrunedDead codec");
-                        }
-                        if codecs[l][e].is_retired() {
-                            bail!(
-                                "Tier-2 Pinned-RAM expert ({l}, {e}) uses unsupported retired codec {:?}",
-                                codecs[l][e]
-                            );
                         }
                         set_bit(&mut pinned_ram_offload_masks[l], e);
                     }
@@ -691,101 +668,6 @@ impl W4LoraTargetDesc {
     }
 }
 
-/// Exact 128-byte `.w4cv` header (`<4s8IHHf32s5Q12s`).
-///
-/// NOTE: Python `struct.pack("<4s8IHHf32s5Q12s")` places the 5 `u64` fields at
-/// byte offset `76` (NOT 8-byte aligned!). We decode/encode with explicit
-/// little-endian byte helpers to guarantee 0 hidden padding and 0 UB.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct W4CvHeader {
-    pub magic: [u8; 4],
-    pub format_version: u32,
-    pub arch_id: u32,
-    pub flags: u32,
-    pub layer_start: u32,
-    pub layer_end_inclusive: u32,
-    pub num_layers: u32,
-    pub num_emotions: u32,
-    pub hidden_size: u32,
-    pub dtype: u16,
-    pub _pad0: u16,
-    pub default_total_l1_cap: f32,
-    pub base_model_blake3: [u8; 32],
-    pub names_offset: u64,
-    pub names_bytes: u64,
-    pub data_offset: u64,
-    pub data_bytes: u64,
-    pub total_file_bytes: u64,
-    pub _reserved: [u8; 12],
-}
-
-impl W4CvHeader {
-    pub const SIZE: usize = 128;
-
-    pub fn from_le_bytes(buf: &[u8]) -> Result<Self> {
-        if buf.len() < Self::SIZE {
-            bail!("W4CvHeader needs {} bytes, got {}", Self::SIZE, buf.len());
-        }
-        let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
-        let u16_at = |o: usize| u16::from_le_bytes(buf[o..o + 2].try_into().unwrap());
-        let u64_at = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
-        let f32_at = |o: usize| f32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
-
-        let magic: [u8; 4] = buf[0..4].try_into().unwrap();
-        if u32_at(4) != W4M_FORMAT_VERSION || u32_at(8) != ARCH_ID_QWEN4_35B_A3B { bail!("unsupported .w4cv version or architecture"); }
-        if magic != W4CV_MAGIC {
-            bail!("invalid W4CvHeader magic: {magic:?}");
-        }
-        let base_model_blake3: [u8; 32] = buf[44..76].try_into().unwrap();
-        let _reserved: [u8; 12] = buf[116..128].try_into().unwrap();
-        Ok(Self {
-            magic,
-            format_version: u32_at(4),
-            arch_id: u32_at(8),
-            flags: u32_at(12),
-            layer_start: u32_at(16),
-            layer_end_inclusive: u32_at(20),
-            num_layers: u32_at(24),
-            num_emotions: u32_at(28),
-            hidden_size: u32_at(32),
-            dtype: u16_at(36),
-            _pad0: u16_at(38),
-            default_total_l1_cap: f32_at(40),
-            base_model_blake3,
-            names_offset: u64_at(76),
-            names_bytes: u64_at(84),
-            data_offset: u64_at(92),
-            data_bytes: u64_at(100),
-            total_file_bytes: u64_at(108),
-            _reserved,
-        })
-    }
-
-    pub fn to_le_bytes(&self) -> [u8; Self::SIZE] {
-        let mut b = [0u8; Self::SIZE];
-        b[0..4].copy_from_slice(&self.magic);
-        b[4..8].copy_from_slice(&self.format_version.to_le_bytes());
-        b[8..12].copy_from_slice(&self.arch_id.to_le_bytes());
-        b[12..16].copy_from_slice(&self.flags.to_le_bytes());
-        b[16..20].copy_from_slice(&self.layer_start.to_le_bytes());
-        b[20..24].copy_from_slice(&self.layer_end_inclusive.to_le_bytes());
-        b[24..28].copy_from_slice(&self.num_layers.to_le_bytes());
-        b[28..32].copy_from_slice(&self.num_emotions.to_le_bytes());
-        b[32..36].copy_from_slice(&self.hidden_size.to_le_bytes());
-        b[36..38].copy_from_slice(&self.dtype.to_le_bytes());
-        b[38..40].copy_from_slice(&self._pad0.to_le_bytes());
-        b[40..44].copy_from_slice(&self.default_total_l1_cap.to_le_bytes());
-        b[44..76].copy_from_slice(&self.base_model_blake3);
-        b[76..84].copy_from_slice(&self.names_offset.to_le_bytes());
-        b[84..92].copy_from_slice(&self.names_bytes.to_le_bytes());
-        b[92..100].copy_from_slice(&self.data_offset.to_le_bytes());
-        b[100..108].copy_from_slice(&self.data_bytes.to_le_bytes());
-        b[108..116].copy_from_slice(&self.total_file_bytes.to_le_bytes());
-        b[116..128].copy_from_slice(&self._reserved);
-        b
-    }
-}
-
 // Compile-time binary layout parity assertions against w4m_format.py
 const _: () = assert!(std::mem::size_of::<W4mHeader>() == 512);
 const _: () = assert!(std::mem::size_of::<TensorDesc>() == 144);
@@ -793,7 +675,6 @@ const _: () = assert!(std::mem::size_of::<ExpertSlabEntry>() == 24);
 const _: () = assert!(std::mem::size_of::<ExpertSlabHeader>() == 64);
 const _: () = assert!(std::mem::size_of::<W4LoraHeader>() == 128);
 const _: () = assert!(std::mem::size_of::<W4LoraTargetDesc>() == 128);
-const _: () = assert!(W4CvHeader::SIZE == 128);
 
 // All fields are integer/byte arrays with zero hidden padding in #[repr(C)].
 unsafe impl Zeroable for W4mHeader {}
@@ -839,11 +720,9 @@ impl W4mFile {
         if header.magic != W4M_MAGIC {
             bail!("invalid .w4m magic: {:?}", header.magic);
         }
-        if header.format_version != W4M_FORMAT_VERSION_V1
-            && header.format_version != W4M_FORMAT_VERSION
-        {
+        if header.format_version != W4M_FORMAT_VERSION {
             bail!(
-                "unsupported .w4m format_version: {} (expected 1 or {})",
+                "unsupported .w4m format_version: {} (strictly requires v{})",
                 header.format_version,
                 W4M_FORMAT_VERSION
             );
@@ -959,12 +838,6 @@ impl W4mFile {
                 {
                     bail!("invalid Tier-0 PrunedDead expert entry {i}: must be zero-length");
                 }
-            } else if codec.is_retired() {
-                bail!(
-                    "unsupported retired codec {:?} (id={}) in expert index entry {i}",
-                    codec,
-                    entry.codec
-                );
             } else {
                 if entry.byte_len < 80
                     || entry.byte_len % 16 != 0
@@ -1372,7 +1245,34 @@ pub struct LayerMaskJson {
     pub expert_mass: Vec<f32>,
 }
 
+#[derive(Deserialize)]
+struct TaskMaskFileJsonWire {
+    schema_version: u32,
+    #[serde(default)]
+    base_model_blake3: String,
+    language: String,
+    task_id: String,
+    layers: Vec<LayerMaskJson>,
+    #[serde(default)]
+    router_bias: Option<serde_json::Value>,
+    #[serde(default)]
+    tier_map: Option<Vec<Vec<u8>>>,
+    #[serde(default)]
+    pruned_dead_mask: Option<Vec<Vec<u64>>>,
+    #[serde(default)]
+    vram_resident_mask: Option<Vec<Vec<u64>>>,
+    #[serde(default)]
+    pinned_ram_offload_mask: Option<Vec<Vec<u64>>>,
+    #[serde(default)]
+    expert_codecs: Option<Vec<Vec<u16>>>,
+    #[serde(default)]
+    layer_router_temp: Option<Vec<f32>>,
+    #[serde(default)]
+    layer_routed_scale: Option<Vec<f32>>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(try_from = "TaskMaskFileJsonWire")]
 pub struct TaskMaskFileJson {
     pub schema_version: u32,
     #[serde(default)]
@@ -1380,9 +1280,6 @@ pub struct TaskMaskFileJson {
     pub language: String,
     pub task_id: String,
     pub layers: Vec<LayerMaskJson>,
-    /// Optional KL-distilled per-layer router bias (40x256 or 41x256 FP32 -> stored as FP16 on GPU).
-    #[serde(default)]
-    pub router_bias: Option<Vec<Vec<f32>>>,
     /// Optional per-expert tier grid (`0=PrunedDead, 1=VramResident, 2=PinnedRamCleanOffload`).
     #[serde(default)]
     pub tier_map: Option<Vec<Vec<u8>>>,
@@ -1406,6 +1303,33 @@ pub struct TaskMaskFileJson {
     pub layer_routed_scale: Option<Vec<f32>>,
 }
 
+impl TryFrom<TaskMaskFileJsonWire> for TaskMaskFileJson {
+    type Error = String;
+
+    fn try_from(wire: TaskMaskFileJsonWire) -> std::result::Result<Self, Self::Error> {
+        if wire.router_bias.is_some() {
+            return Err(format!(
+                "mask '{}' contains retired 10,496-dim router_bias; use 82-scalar (layer_router_temp, layer_routed_scale)",
+                wire.task_id
+            ));
+        }
+        Ok(Self {
+            schema_version: wire.schema_version,
+            base_model_blake3: wire.base_model_blake3,
+            language: wire.language,
+            task_id: wire.task_id,
+            layers: wire.layers,
+            tier_map: wire.tier_map,
+            pruned_dead_mask: wire.pruned_dead_mask,
+            vram_resident_mask: wire.vram_resident_mask,
+            pinned_ram_offload_mask: wire.pinned_ram_offload_mask,
+            expert_codecs: wire.expert_codecs,
+            layer_router_temp: wire.layer_router_temp,
+            layer_routed_scale: wire.layer_routed_scale,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TaskMaskTable {
     pub language: String,
@@ -1414,7 +1338,6 @@ pub struct TaskMaskTable {
     pub num_experts: usize,
     pub bitmasks: Vec<[u64; 4]>,
     pub masses: Vec<Vec<(u16, f32)>>,
-    pub router_bias: Option<Vec<Vec<u16>>>,
     pub three_tier_plan: Option<ThreeTierExpertPlan>,
     pub layer_router_temp: Option<Vec<f32>>,
     pub layer_routed_scale: Option<Vec<f32>>,
@@ -1494,59 +1417,13 @@ impl TaskMaskTable {
                 masses[lm.layer].push((eid, mass));
             }
         }
-        let router_bias = if let Some(rows) = parsed.router_bias {
-            if rows.len() != num_trunk_layers && rows.len() != num_total_moe_layers {
-                bail!(
-                    "mask {} router_bias must have {} or {} layers, got {}",
-                    parsed.task_id,
-                    num_trunk_layers,
-                    num_total_moe_layers,
-                    rows.len()
-                );
-            }
-            let mut tbl = vec![vec![0u16; num_experts]; num_total_moe_layers];
-            for (l, row) in rows.iter().enumerate() {
-                if row.len() != num_experts {
-                    bail!(
-                        "mask {} router_bias layer {l} len {} != {}",
-                        parsed.task_id,
-                        row.len(),
-                        num_experts
-                    );
-                }
-                for (e, &v) in row.iter().enumerate() {
-                    if !v.is_finite() {
-                        bail!("mask {} router_bias non-finite value at ({l}, {e})", parsed.task_id);
-                    }
-                    let h = crate::codec::f32_to_f16(v);
-                    if (h & 0x7c00) == 0x7c00 {
-                        bail!(
-                            "mask {} router_bias overflows FP16 at layer {l} expert {e}: {v}",
-                            parsed.task_id
-                        );
-                    }
-                    tbl[l][e] = h;
-                }
-            }
-            Some(tbl)
-        } else {
-            None
-        };
         let three_tier_plan = if let Some(tier_map) = parsed.tier_map {
-            let codecs_u16 = parsed.expert_codecs.unwrap_or_else(|| {
-                tier_map
-                    .iter()
-                    .map(|row| {
-                        row.iter()
-                            .map(|&t| match t {
-                                TIER_PRUNED_DEAD => WeightCodec::PrunedDead as u16,
-                                TIER_PINNED_RAM_CLEAN_OFFLOAD => WeightCodec::HuffQ3 as u16,
-                                _ => WeightCodec::HuffQ4 as u16,
-                            })
-                            .collect()
-                    })
-                    .collect()
-            });
+            let codecs_u16 = parsed.expert_codecs.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "mask {} specifies tier_map without required expert_codecs",
+                    parsed.task_id
+                )
+            })?;
             let cfg = W4mThreeTierConfig {
                 schema_version: 2,
                 pruned_dead_mask: parsed.pruned_dead_mask.unwrap_or_default(),
@@ -1625,7 +1502,6 @@ impl TaskMaskTable {
             num_experts,
             bitmasks,
             masses,
-            router_bias,
             three_tier_plan,
             layer_router_temp,
             layer_routed_scale,
@@ -1669,7 +1545,6 @@ impl TaskMaskTable {
             num_experts,
             bitmasks,
             masses,
-            router_bias: None,
             three_tier_plan: None,
             layer_router_temp: None,
             layer_routed_scale: None,
@@ -1696,7 +1571,6 @@ pub struct ActiveUnionPlan {
     pub layer_union_experts: Vec<Vec<u16>>,
     pub global_to_pool_slot: Vec<Vec<i16>>,
     pub task_bitmasks: HashMap<TaskId, Vec<[u64; 4]>>,
-    pub task_router_bias: HashMap<TaskId, Vec<Vec<u16>>>,
     pub layer_weighted_mass: Vec<Vec<(u16, f32)>>,
     pub router_calibration: RouterCalibrationTable,
 }
@@ -1750,7 +1624,6 @@ impl ActiveUnionPlan {
         let mut layer_union_experts: Vec<Vec<u16>> = vec![Vec::new(); num_layers];
         let mut global_to_pool_slot = vec![vec![-1i16; num_experts]; num_layers];
         let mut task_bitmasks = HashMap::new();
-        let mut task_router_bias = HashMap::new();
         let mut layer_weighted_mass: Vec<Vec<(u16, f32)>> = vec![Vec::new(); num_layers];
 
         let mut score_acc = vec![vec![0.0f32; num_experts]; num_layers];
@@ -1758,9 +1631,6 @@ impl ActiveUnionPlan {
 
         for t in tables {
             task_bitmasks.insert(t.task_id.clone(), t.bitmasks.clone());
-            if let Some(ref bias) = t.router_bias {
-                task_router_bias.insert(t.task_id.clone(), bias.clone());
-            }
             let w = task_weights
                 .and_then(|m| m.get(&t.task_id).copied())
                 .unwrap_or_else(|| t.task_id.default_weight());
@@ -1794,7 +1664,6 @@ impl ActiveUnionPlan {
             layer_union_experts,
             global_to_pool_slot,
             task_bitmasks,
-            task_router_bias,
             layer_weighted_mass,
             router_calibration,
         })
@@ -1877,7 +1746,6 @@ impl ActiveUnionPlan {
             layer_union_experts,
             global_to_pool_slot,
             task_bitmasks,
-            task_router_bias: HashMap::new(),
             layer_weighted_mass,
             router_calibration: RouterCalibrationTable::default(),
         })
@@ -2498,36 +2366,6 @@ mod tests {
     }
 
     #[test]
-    fn w4cv_header_roundtrip_unaligned_u64_offset_76() {
-        let hdr = W4CvHeader {
-            magic: W4CV_MAGIC,
-            format_version: 2,
-            arch_id: ARCH_ID_QWEN4_35B_A3B,
-            flags: 3,
-            layer_start: 12,
-            layer_end_inclusive: 28,
-            num_layers: 17,
-            num_emotions: 16,
-            hidden_size: 2048,
-            dtype: WeightCodec::Fp16 as u16,
-            _pad0: 0,
-            default_total_l1_cap: DEFAULT_TOTAL_L1_CAP,
-            base_model_blake3: [0xAB; 32],
-            names_offset: 128,
-            names_bytes: 256,
-            data_offset: 4096,
-            data_bytes: 1_114_112,
-            total_file_bytes: 1_118_208,
-            _reserved: [0; 12],
-        };
-        let raw = hdr.to_le_bytes();
-        assert_eq!(raw.len(), 128);
-        assert_eq!(u64::from_le_bytes(raw[76..84].try_into().unwrap()), 128);
-        let back = W4CvHeader::from_le_bytes(&raw).unwrap();
-        assert_eq!(back, hdr);
-    }
-
-    #[test]
     fn ple_hash_eos_truncation_and_image_token_cross_python() {
         let mults = [0x1a2b_3c4d_5e6f_7081u64, 0x2233_4455_6677_8899u64, 0x0f1e_2d3c_4b5a_6978u64];
         let offs: Vec<u64> = (0..16).map(|i| i * 1000).collect();
@@ -2590,15 +2428,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_ple_ranges_and_cv_version() {
+    fn rejects_bad_ple_ranges() {
         let step = |t,off,size| compute_ple_ngram_rows_step(t,&[0],&[1,2],&[off],&[size],0,2,1);
         assert!(step(-1,0,1).is_err());
         assert!(step(0,u64::MAX,1).is_err());
         assert!(step(1,i64::MAX as u64,1).is_ok());
         assert!(step(1,i64::MAX as u64,2).is_err());
-        let mut cv = [0u8;128];
-        cv[..4].copy_from_slice(&W4CV_MAGIC);
-        assert!(W4CvHeader::from_le_bytes(&cv).is_err());
     }
 
     #[test]
@@ -2617,7 +2452,6 @@ mod tests {
                 language: lang.to_string(),
                 task_id: task.to_string(),
                 layers,
-                router_bias: None,
                 ..Default::default()
             })
             .unwrap()
@@ -2667,13 +2501,11 @@ hdr = wf.W4mHeader(
 td = wf.TensorDesc(name="model.test.w", file_offset=4096, byte_len=512, shape=(16, 32), codec=wf.WeightCodec.Q6_K, flags=1, crc32=0x12345678)
 es = wf.ExpertSlabEntry(layer=40, expert_id=7, codec=wf.WeightCodec.HUFF_Q5_MAG_SIGN, codebook_id=2, file_offset=8192, byte_len=4096, slab_crc32=0xDEADBEEF)
 sh = wf.ExpertSlabHeader(64, 128, 256, 512, 1024, 1280, 1536, 1792, 64, 32, 2, wf.WeightCodec.HUFF_Q5_MAG_SIGN)
-cv = wf.W4CvHeader(base_model_blake3=bytes([0x5A]*32), names_offset=128, names_bytes=64, data_offset=4096, data_bytes=8192, total_file_bytes=12288)
 print(json.dumps({
     "hdr": hdr.pack().hex(),
     "td": td.pack().hex(),
     "es": es.pack().hex(),
     "sh": sh.pack().hex(),
-    "cv": cv.pack().hex(),
 }))
 "#;
         let out = std::process::Command::new(py)
@@ -2719,13 +2551,6 @@ print(json.dumps({
         assert_eq!(sh.gate_up_scales_off, 64);
         assert_eq!(sh.down_sign_off, 1792);
         assert_eq!(sh.codec, WeightCodec::HuffQ5MagSign as u16);
-
-        let cv_b = unhex(v["cv"].as_str().unwrap());
-        let cv = W4CvHeader::from_le_bytes(&cv_b).unwrap();
-        assert_eq!(cv.names_offset, 128);
-        assert_eq!(cv.data_offset, 4096);
-        assert_eq!(cv.total_file_bytes, 12288);
-        assert_eq!(cv.base_model_blake3, [0x5A; 32]);
     }
 
     #[test]
@@ -2860,41 +2685,18 @@ with open(out, "wb") as f:
                 expert_mass: vec![0.125; 8],
             })
             .collect();
-        let ok40 = TaskMaskTable::from_json(TaskMaskFileJson {
-            schema_version: 2,
-            base_model_blake3: String::new(),
-            language: "ja".into(),
-            task_id: "think_ja_in_zh".into(),
-            layers: layers.clone(),
-            router_bias: Some(vec![vec![0.25f32; DEFAULT_NUM_EXPERTS]; NUM_TRUNK_LAYERS]),
-            ..Default::default()
-        })
-        .unwrap();
-        let b40 = ok40.router_bias.unwrap();
-        assert_eq!(b40[0][0], crate::codec::f32_to_f16(0.25));
-        assert_eq!(b40[40][0], 0u16);
-
-        let bad_len = TaskMaskTable::from_json(TaskMaskFileJson {
-            schema_version: 2,
-            base_model_blake3: String::new(),
-            language: "ja".into(),
-            task_id: "think_ja_in_zh".into(),
-            layers: layers.clone(),
-            router_bias: Some(vec![vec![0.0f32; 128]; NUM_TRUNK_LAYERS]),
-            ..Default::default()
+        let retired_bias_json = serde_json::json!({
+            "schema_version": 2,
+            "base_model_blake3": "",
+            "language": "ja",
+            "task_id": "think_ja_in_zh",
+            "layers": layers,
+            "router_bias": [[0.25]]
         });
-        assert!(bad_len.is_err());
-
-        let bad_nan = TaskMaskTable::from_json(TaskMaskFileJson {
-            schema_version: 2,
-            base_model_blake3: String::new(),
-            language: "ja".into(),
-            task_id: "think_ja_in_zh".into(),
-            layers,
-            router_bias: Some(vec![vec![f32::NAN; DEFAULT_NUM_EXPERTS]; NUM_TRUNK_LAYERS]),
-            ..Default::default()
-        });
-        assert!(bad_nan.is_err());
+        assert!(
+            serde_json::from_value::<TaskMaskFileJson>(retired_bias_json).is_err(),
+            "retired 10,496-dim router_bias MUST be rejected fail-closed"
+        );
     }
 
     #[test]
@@ -3084,18 +2886,17 @@ with open(out, "wb") as f:
     }
 
     #[test]
-    fn w4m_v1_compat_and_v2_mixed_precision_three_tier_isolation() {
+    fn w4m_rejects_v1_and_enforces_v2_mixed_precision_three_tier_isolation() {
         let tmp = std::env::temp_dir().join("wife_infer_w4m_v1_v2_mix_test");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
         let v1_path = tmp.join("legacy_v1.w4m");
-        std::fs::write(&v1_path, build_synthetic_w4m_bytes(W4M_FORMAT_VERSION_V1, false)).unwrap();
-        let v1 = W4mFile::open(&v1_path).unwrap();
-        v1.verify_header_blake3().unwrap();
-        assert_eq!(v1.header.format_version, 1);
-        assert!(v1.three_tier_plan().is_none());
-        assert!(!v1.is_expert_pruned_dead(0, 0));
+        std::fs::write(&v1_path, build_synthetic_w4m_bytes(1, false)).unwrap();
+        assert!(
+            W4mFile::open(&v1_path).is_err(),
+            "retired .w4m v1 container MUST be rejected fail-closed"
+        );
 
         let v2_path = tmp.join("mixed_v2.w4m");
         std::fs::write(&v2_path, build_synthetic_w4m_bytes(W4M_FORMAT_VERSION, true)).unwrap();

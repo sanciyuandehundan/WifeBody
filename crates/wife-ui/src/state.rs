@@ -751,7 +751,7 @@ impl WifeUiState {
         bus: Bus,
         autostart_backend: Option<&dyn AutoStartBackend>,
     ) -> Result<Self> {
-        let config = WifeConfig::load(&project_root, config_override);
+        let config = WifeConfig::load(&project_root, config_override)?;
         wife_i18n::global().set_his_lang(config.ui_language());
         let character = load_or_create_default_character(&config)?;
         let db = Arc::new(Database::open(character.db_path())?);
@@ -2619,7 +2619,7 @@ mod tests {
         assert_eq!(st.devices.discovered_addons[0].addon_id, "touhou-little-maid");
         st.config.values.insert("mobile_enabled".into(), json!(false));
         st.config.save().unwrap();
-        assert!(!WifeConfig::load(&root, None).get_bool("mobile_enabled", true));
+        assert!(!WifeConfig::load(&root, None).unwrap().get_bool("mobile_enabled", true));
     }
 
     fn fx(key: &str) -> &'static str {
@@ -2775,7 +2775,7 @@ mod tests {
             .create_and_switch_character(
                 fx("char_name_xiaoxue"),
                 fx("char_addr_dear"),
-                fx("lang_zh"),
+                "ja",
                 fx("profile_gentle_clingy"),
                 fx("scenario_winter_study"),
             )
@@ -2825,11 +2825,11 @@ mod tests {
         let workspace = wife_core::TestWorkspace::new("desktop_permissions");
         let root = workspace.path();
         let reg=MockAutoStart::default();
-        let mut cfg=WifeConfig::load(&root,None);
+        let mut cfg=WifeConfig::load(&root,None).unwrap();
         let exe=r"D:\test\app.exe";
         crate::settings::gpu(&mut cfg,&reg,exe,true).unwrap();
         assert_eq!(reg.query(exe).unwrap().as_deref(),Some("GpuPreference=1;"));
-        assert_eq!(WifeConfig::load(&root,None).get_string_list("igpu_offload_programs"),[exe]);
+        assert_eq!(WifeConfig::load(&root,None).unwrap().get_string_list("igpu_offload_programs"),[exe]);
         crate::settings::gpu(&mut cfg,&reg,exe,false).unwrap();
         assert!(reg.query(exe).unwrap().is_none());
         let db=Database::open(":memory:").unwrap();
@@ -2853,7 +2853,7 @@ mod tests {
         assert_eq!(cfg.privacy_mode(),PrivacyMode::NoPrivacy);
         cfg.values.insert("cognition_execution_mode".into(),json!("full_cloud"));
         cfg.save().unwrap();
-        let cfg=WifeConfig::load(&root,None);
+        let cfg=WifeConfig::load(&root,None).unwrap();
         db.configure_desktop(&cfg);
         let remote=PreferencePolicy::from_db(&db);
         assert!(remote.cloud_allowed);
@@ -2930,7 +2930,7 @@ mod tests {
             .create_and_switch_character(
                 fx("char_name_xiaoxue"),
                 fx("char_addr_dear"),
-                fx("lang_zh"),
+                "ja",
                 fx("profile_gentle"),
                 fx("scenario_study"),
             )
@@ -3186,7 +3186,7 @@ mod tests {
         assert!(st.spotlight.input_text.is_empty() && st.spotlight.failed_send.is_none());
         let next = send(&mut st, "NEW");
         assert_ne!(edited.msg_id, next.msg_id);
-        st.create_and_switch_character("SIMB", "B", fx("lang_zh"), "P2", "S2").unwrap();
+        st.create_and_switch_character("SIMB", "B", "ja", "P2", "S2").unwrap();
         st.desktop_send_failed(next, UiKey::MainStatusSendFailed);
         assert_ne!(first.recipient, st.character.id);
         assert!(st.spotlight.failed_send.is_none() && st.spotlight.input_text.is_empty());
@@ -3523,7 +3523,7 @@ mod tests {
         assert_eq!(wife_i18n::global().his().lang(), wife_i18n::Lang::Ja);
         assert_eq!(*seen.lock(), vec![wife_i18n::Lang::Ja]);
 
-        let disk_cfg = WifeConfig::load(&root, None);
+        let disk_cfg = WifeConfig::load(&root, None).unwrap();
         assert_eq!(disk_cfg.ui_language(), wife_i18n::Lang::Ja);
 
         wife_i18n::global().set_his_lang(prev_lang);

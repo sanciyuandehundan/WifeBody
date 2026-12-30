@@ -840,7 +840,7 @@ impl Drop for CancelOnDrop {
 
 pub fn is_japanese_lang(s: &str) -> bool {
     let l = s.trim().to_ascii_lowercase();
-    l == "ja" || l == "jp" || l == "japanese" || wife_i18n::Lang::from_alias(s) == wife_i18n::Lang::Ja
+    l == "ja" || l == "jp" || l == "japanese" || wife_i18n::Lang::try_from_alias(s) == Some(wife_i18n::Lang::Ja)
 }
 
 #[derive(PartialEq)]

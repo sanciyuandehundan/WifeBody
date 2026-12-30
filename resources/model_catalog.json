@@ -3,29 +3,29 @@
   "entries": [
     {
       "slot": "brain_primary",
-      "id": "wife-qwen4-v56-native",
+      "id": "wife-qwen4-native",
       "rel_dir": ".",
       "files": [
         {
-          "rel_path": "brains/wife-qwen4-v56-native.managed.json",
+          "rel_path": "brains/default/manifest.json",
           "expected_bytes": 4390,
           "sha256": "df45f8e7b29eb7531b09f8506f0c606bef2d1b6d8d4e59151124684f1f9f472c",
           "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/wife-qwen4-v56-native.managed.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/wife-qwen4-v56-native.managed.json"
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/default/manifest.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/default/manifest.json"
           ]
         },
         {
-          "rel_path": "ours/qwen4-v54/qwen4-wife-official.w4m",
+          "rel_path": "brains/default/model.w4m",
           "expected_bytes": 18629824512,
           "sha256": "caede457e57a4af2096d780c994a3523de30ebbc248d69a6149879581bb82ec0",
           "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v54/qwen4-wife-official.w4m",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v54/qwen4-wife-official.w4m"
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/default/model.w4m",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/default/model.w4m"
           ]
         },
         {
-          "rel_path": "base/ISTA-DASLab__Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+          "rel_path": "base/qwen4-35b-a3b/qwen4-35b-a3b-ngram-q8_0.gguf",
           "expected_bytes": 21760487616,
           "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
           "mirrors": [
@@ -34,151 +34,79 @@
           ]
         },
         {
-          "rel_path": "ours/qwen4-v56/adapters/think_ja_in_zh.w4lora",
+          "rel_path": "brains/default/adapters/think_ja_in_zh.w4lora",
           "expected_bytes": 38370816,
           "sha256": "df3e4f7ec8b98cf2971b34aded899aeb122fd0932c45fde89d336eb1b29e4768",
           "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/adapters/think_ja_in_zh.w4lora",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/adapters/think_ja_in_zh.w4lora"
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/default/adapters/think_ja_in_zh.w4lora",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/default/adapters/think_ja_in_zh.w4lora"
           ]
         },
         {
-          "rel_path": "ours/qwen4-v56/adapters/lpfchan_ja_rank64.w4lora",
+          "rel_path": "brains/default/adapters/lpfchan_ja_rank64.w4lora",
           "expected_bytes": 32047360,
           "sha256": "8756dc4a1a1a422eef2c4ba4f65baa12a6e68f0c8f5a67b5426d9a18191b8e34",
           "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/adapters/lpfchan_ja_rank64.w4lora",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/adapters/lpfchan_ja_rank64.w4lora"
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/default/adapters/lpfchan_ja_rank64.w4lora",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/default/adapters/lpfchan_ja_rank64.w4lora"
           ]
         },
         {
-          "rel_path": "ours/qwen4-v56/adapters/subtitle_ja_to_zh.w4lora",
+          "rel_path": "brains/default/adapters/subtitle_ja_to_zh.w4lora",
           "expected_bytes": 38370816,
           "sha256": "3561dc50d113cf59592900477aff351c987827aee738d6095af33865f8b1fbea",
           "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/adapters/subtitle_ja_to_zh.w4lora",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/adapters/subtitle_ja_to_zh.w4lora"
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/default/adapters/subtitle_ja_to_zh.w4lora",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/default/adapters/subtitle_ja_to_zh.w4lora"
           ]
         },
         {
-          "rel_path": "ours/qwen4-v56/adapters/listen_his_zh.w4lora",
+          "rel_path": "brains/default/adapters/listen_his_zh.w4lora",
           "expected_bytes": 38370816,
           "sha256": "2e4865b890752fa467a35b2fcf0809a5221cb1d65b2076947274af00715a5d4a",
           "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/adapters/listen_his_zh.w4lora",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/adapters/listen_his_zh.w4lora"
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/default/adapters/listen_his_zh.w4lora",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/default/adapters/listen_his_zh.w4lora"
           ]
         },
         {
-          "rel_path": "ours/qwen4-v56/adapters/think_zh_in_zh.w4lora",
-          "expected_bytes": 38370816,
-          "sha256": "5105b323405064c89cac27fbec7d216bc2bef8ec0f5b084bc2f68fe2b2b926e7",
-          "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/adapters/think_zh_in_zh.w4lora",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/adapters/think_zh_in_zh.w4lora"
-          ]
-        },
-        {
-          "rel_path": "ours/qwen4-v56/cvec_ja.w4cv",
+          "rel_path": "brains/default/cvec_ja.w4cv",
           "expected_bytes": 1118208,
           "sha256": "c9b4b6e41ca42e506c284d8ee53237ef9278238d8f95bd581382e7a4e8e7f5b5",
           "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/cvec_ja.w4cv",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/cvec_ja.w4cv"
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/default/cvec_ja.w4cv",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/default/cvec_ja.w4cv"
           ]
         },
         {
-          "rel_path": "ours/qwen4-v56/masks/masks_ja_daily/listen_his_zh.mask.json",
+          "rel_path": "brains/default/masks/listen_his_zh.mask.json",
           "expected_bytes": 135279,
           "sha256": "92a427a42317540356e8ea1d418804b76dfd0141be9fd85f7c8c715c98e53d7d",
           "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_daily/listen_his_zh.mask.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_daily/listen_his_zh.mask.json"
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/default/masks/listen_his_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/default/masks/listen_his_zh.mask.json"
           ]
         },
         {
-          "rel_path": "ours/qwen4-v56/masks/masks_ja_daily/subtitle_ja_to_zh.mask.json",
+          "rel_path": "brains/default/masks/subtitle_ja_to_zh.mask.json",
           "expected_bytes": 142572,
           "sha256": "d1df14ab683b6f89888111f8fb2963a4f25286248f6eb59b418266424404d87c",
           "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_daily/subtitle_ja_to_zh.mask.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_daily/subtitle_ja_to_zh.mask.json"
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/default/masks/subtitle_ja_to_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/default/masks/subtitle_ja_to_zh.mask.json"
           ]
         },
         {
-          "rel_path": "ours/qwen4-v56/masks/masks_ja_daily/think_ja_in_zh.mask.json",
+          "rel_path": "brains/default/masks/think_ja_in_zh.mask.json",
           "expected_bytes": 144924,
           "sha256": "28367bcf9114bc1c9db0de1b4e82d82557a72deefc35ad16f0e9caa11cc1e23d",
           "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_daily/think_ja_in_zh.mask.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_daily/think_ja_in_zh.mask.json"
-          ]
-        },
-        {
-          "rel_path": "ours/qwen4-v56/masks/masks_ja_game/listen_his_zh.mask.json",
-          "expected_bytes": 87491,
-          "sha256": "abc0df99c14599e82fe0f08d26e46cfe0c1009d29d2e4b0213fc17ad74894222",
-          "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_game/listen_his_zh.mask.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_game/listen_his_zh.mask.json"
-          ]
-        },
-        {
-          "rel_path": "ours/qwen4-v56/masks/masks_ja_game/subtitle_ja_to_zh.mask.json",
-          "expected_bytes": 95103,
-          "sha256": "4900782455c5615002bf18b3ef1a14fc5d281fead46ac38978954d6ee20d2622",
-          "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_game/subtitle_ja_to_zh.mask.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_game/subtitle_ja_to_zh.mask.json"
-          ]
-        },
-        {
-          "rel_path": "ours/qwen4-v56/masks/masks_ja_game/think_ja_in_zh.mask.json",
-          "expected_bytes": 95630,
-          "sha256": "df604b859dcdd3ed2c1c778ec0d11aa19326ed5cf8a18d78d4f887d817e05ed0",
-          "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_ja_game/think_ja_in_zh.mask.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_ja_game/think_ja_in_zh.mask.json"
-          ]
-        },
-        {
-          "rel_path": "ours/qwen4-v56/masks/masks_zh_daily/listen_his_zh.mask.json",
-          "expected_bytes": 135279,
-          "sha256": "112200e5d1a7f5beddb5847584675a5204eb956ae5746ad0b6a0f0b8d8984ac6",
-          "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_zh_daily/listen_his_zh.mask.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_zh_daily/listen_his_zh.mask.json"
-          ]
-        },
-        {
-          "rel_path": "ours/qwen4-v56/masks/masks_zh_daily/think_zh_in_zh.mask.json",
-          "expected_bytes": 144430,
-          "sha256": "af74caeaabb7fbb51ea6ab5f6c95daafec51008859bff699a1eb88d5a6050905",
-          "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_zh_daily/think_zh_in_zh.mask.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_zh_daily/think_zh_in_zh.mask.json"
-          ]
-        },
-        {
-          "rel_path": "ours/qwen4-v56/masks/masks_zh_game/listen_his_zh.mask.json",
-          "expected_bytes": 87491,
-          "sha256": "0be33c5cfb1f57fb20bc63bd065ee4c11c7c083d2f23a98fdb9e8f142efee967",
-          "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_zh_game/listen_his_zh.mask.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_zh_game/listen_his_zh.mask.json"
-          ]
-        },
-        {
-          "rel_path": "ours/qwen4-v56/masks/masks_zh_game/think_zh_in_zh.mask.json",
-          "expected_bytes": 94858,
-          "sha256": "f79a110388d773816fe86ac87e2fecd9326c31364bc68ad94c4fd0ec969c7670",
-          "mirrors": [
-            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/ours/qwen4-v56/masks/masks_zh_game/think_zh_in_zh.mask.json",
-            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/ours/qwen4-v56/masks/masks_zh_game/think_zh_in_zh.mask.json"
+            "https://www.modelscope.cn/models/sanciyuandehundan/wife-brain/resolve/master/brains/default/masks/think_ja_in_zh.mask.json",
+            "https://huggingface.co/sanciyuandehundan/wife-brain/resolve/main/brains/default/masks/think_ja_in_zh.mask.json"
           ]
         }
       ],
-      "managed_manifest": "brains/wife-qwen4-v56-native.managed.json"
+      "managed_manifest": "brains/default/manifest.json"
     },
     {
       "slot": "asr_vad",
@@ -422,7 +350,7 @@
       "slot": "asr_audio_frontend",
       "id": "gemma-4-e4b-audio-cpu",
       "rel_dir": "asr/gemma4-e4b-audio",
-      "managed_manifest": "asr-gemma4-e4b-audio-cpu.managed.json",
+      "managed_manifest": "asr/gemma4-e4b-audio/manifest.json",
       "files": [
         {
           "rel_path": "gemma-4-E4B_q4_0-it.gguf",
@@ -457,7 +385,7 @@
       "slot": "embedding",
       "id": "embeddinggemma-2-bf16",
       "rel_dir": "embedding/embeddinggemma-2-gguf",
-      "managed_manifest": "embedding-gemma-2-bf16.managed.json",
+      "managed_manifest": "embedding/gemma/manifest.json",
       "files": [
         {
           "rel_path": "embeddinggemma-2-BF16.gguf",
@@ -587,7 +515,7 @@
       "on_demand": true,
       "id": "siglip2-base-patch16-224-q4",
       "rel_dir": "vision_semantic/siglip2-base-patch16-224/ba1f3b0843f24bc5417d38e19c37b287d719b2f4/ONNX-Q4",
-      "managed_manifest": "wife-siglip2-semantic.manifest.json",
+      "managed_manifest": "vision/siglip2/manifest.json",
       "files": [
         {
           "rel_path": "model_q4.onnx",

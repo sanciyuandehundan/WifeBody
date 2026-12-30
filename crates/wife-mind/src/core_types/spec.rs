@@ -244,240 +244,259 @@ fn parse_flat_toml(raw: &str) -> HashMap<String, String> {
     map
 }
 
-fn get_usize(m: &HashMap<String, String>, key: &str, fallback: usize) -> usize {
-    m.get(key).and_then(|v| v.parse().ok()).unwrap_or(fallback)
+fn req_usize(m: &HashMap<String, String>, key: &str) -> Result<usize, String> {
+    let raw = m.get(key).ok_or_else(|| format!("missing runtime_spec.toml key: {key}"))?;
+    raw.parse::<usize>()
+        .map_err(|e| format!("invalid usize for {key} ({raw:?}): {e}"))
 }
 
-fn get_u32(m: &HashMap<String, String>, key: &str, fallback: u32) -> u32 {
-    m.get(key).and_then(|v| v.parse().ok()).unwrap_or(fallback)
+fn req_u32(m: &HashMap<String, String>, key: &str) -> Result<u32, String> {
+    let raw = m.get(key).ok_or_else(|| format!("missing runtime_spec.toml key: {key}"))?;
+    raw.parse::<u32>()
+        .map_err(|e| format!("invalid u32 for {key} ({raw:?}): {e}"))
 }
 
-fn get_i64(m: &HashMap<String, String>, key: &str, fallback: i64) -> i64 {
-    m.get(key).and_then(|v| v.parse().ok()).unwrap_or(fallback)
+fn req_i64(m: &HashMap<String, String>, key: &str) -> Result<i64, String> {
+    let raw = m.get(key).ok_or_else(|| format!("missing runtime_spec.toml key: {key}"))?;
+    raw.parse::<i64>()
+        .map_err(|e| format!("invalid i64 for {key} ({raw:?}): {e}"))
 }
 
-fn get_f64(m: &HashMap<String, String>, key: &str, fallback: f64) -> f64 {
-    m.get(key)
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(fallback)
+fn req_f64(m: &HashMap<String, String>, key: &str) -> Result<f64, String> {
+    let raw = m.get(key).ok_or_else(|| format!("missing runtime_spec.toml key: {key}"))?;
+    let val = raw
+        .parse::<f64>()
+        .map_err(|e| format!("invalid f64 for {key} ({raw:?}): {e}"))?;
+    if !val.is_finite() {
+        return Err(format!("non-finite f64 for {key} ({raw:?})"));
+    }
+    Ok(val)
 }
 
 impl MindSpec {
-    pub fn parse_toml(raw: &str) -> Self {
+    pub fn try_parse_toml(raw: &str) -> Result<Self, String> {
         let m = parse_flat_toml(raw);
-        Self {
+        Ok(Self {
             recall: RecallSpec {
-                max_recall_items: get_usize(&m, "recall.max_recall_items", 6),
-                max_lived_recall: get_usize(&m, "recall.max_lived_recall", 2),
-                max_web_recall: get_usize(&m, "recall.max_web_recall", 2),
-                max_own_recall: get_usize(&m, "recall.max_own_recall", 0),
-                own_expansion_cap: get_usize(&m, "recall.own_expansion_cap", 16),
-                web_expansion_cap: get_usize(&m, "recall.web_expansion_cap", 8),
-                about_him_floor: get_f64(&m, "recall.about_him_floor", 0.30),
-                sensory_at_most: get_usize(&m, "recall.sensory_at_most", 12),
-                link_threshold: get_f64(&m, "recall.link_threshold", 0.55),
-                links_at_most: get_usize(&m, "recall.links_at_most", 24),
-                silence_bm25_floor: get_f64(&m, "recall.silence_bm25_floor", 0.55),
-                silence_dense_floor: get_f64(&m, "recall.silence_dense_floor", 0.08),
-                primary_bm25_min: get_f64(&m, "recall.primary_bm25_min", 0.65),
-                primary_dense_min: get_f64(&m, "recall.primary_dense_min", 0.14),
-                cross_modal_text_to_image: get_f64(&m, "recall.cross_modal_text_to_image", 0.67),
-                cross_modal_text_to_audio: get_f64(&m, "recall.cross_modal_text_to_audio", 0.665),
-                cross_modal_image_to_image: get_f64(&m, "recall.cross_modal_image_to_image", 0.91),
-                cross_modal_audio_to_audio: get_f64(&m, "recall.cross_modal_audio_to_audio", 0.96),
-                cross_modal_media_to_text: get_f64(&m, "recall.cross_modal_media_to_text", 0.70),
-                temporal_link_window_secs: get_f64(&m, "recall.temporal_link_window_secs", 1800.0),
-                ppr_alpha: get_f64(&m, "recall.ppr_alpha", 0.38),
-                rrf_k: get_f64(&m, "recall.rrf_k", 20.0),
-                event_drilldown_default_radius: get_usize(
+                max_recall_items: req_usize(&m, "recall.max_recall_items")?,
+                max_lived_recall: req_usize(&m, "recall.max_lived_recall")?,
+                max_web_recall: req_usize(&m, "recall.max_web_recall")?,
+                max_own_recall: req_usize(&m, "recall.max_own_recall")?,
+                own_expansion_cap: req_usize(&m, "recall.own_expansion_cap")?,
+                web_expansion_cap: req_usize(&m, "recall.web_expansion_cap")?,
+                about_him_floor: req_f64(&m, "recall.about_him_floor")?,
+                sensory_at_most: req_usize(&m, "recall.sensory_at_most")?,
+                link_threshold: req_f64(&m, "recall.link_threshold")?,
+                links_at_most: req_usize(&m, "recall.links_at_most")?,
+                silence_bm25_floor: req_f64(&m, "recall.silence_bm25_floor")?,
+                silence_dense_floor: req_f64(&m, "recall.silence_dense_floor")?,
+                primary_bm25_min: req_f64(&m, "recall.primary_bm25_min")?,
+                primary_dense_min: req_f64(&m, "recall.primary_dense_min")?,
+                cross_modal_text_to_image: req_f64(&m, "recall.cross_modal_text_to_image")?,
+                cross_modal_text_to_audio: req_f64(&m, "recall.cross_modal_text_to_audio")?,
+                cross_modal_image_to_image: req_f64(&m, "recall.cross_modal_image_to_image")?,
+                cross_modal_audio_to_audio: req_f64(&m, "recall.cross_modal_audio_to_audio")?,
+                cross_modal_media_to_text: req_f64(&m, "recall.cross_modal_media_to_text")?,
+                temporal_link_window_secs: req_f64(&m, "recall.temporal_link_window_secs")?,
+                ppr_alpha: req_f64(&m, "recall.ppr_alpha")?,
+                rrf_k: req_f64(&m, "recall.rrf_k")?,
+                event_drilldown_default_radius: req_usize(
                     &m,
                     "recall.event_drilldown_default_radius",
-                    3,
-                ),
-                gemma_threshold_low: get_f64(&m, "recall.gemma_threshold_low", 0.52),
-                gemma_threshold_mid: get_f64(&m, "recall.gemma_threshold_mid", 0.56),
-                gemma_threshold_high: get_f64(&m, "recall.gemma_threshold_high", 0.58),
+                )?,
+                gemma_threshold_low: req_f64(&m, "recall.gemma_threshold_low")?,
+                gemma_threshold_mid: req_f64(&m, "recall.gemma_threshold_mid")?,
+                gemma_threshold_high: req_f64(&m, "recall.gemma_threshold_high")?,
             },
             memory_decay: MemoryDecaySpec {
-                half_life_days: get_f64(&m, "memory_decay.half_life_days", 30.0),
-                fade_days: get_f64(&m, "memory_decay.fade_days", 7.0),
-                faded_threshold: get_f64(&m, "memory_decay.faded_threshold", 0.1),
-                web_search_days: get_f64(&m, "memory_decay.web_search_days", 30.0),
-                felt_after_secs: get_f64(&m, "memory_decay.felt_after_secs", 3600.0),
-                reinforcement_step: get_f64(&m, "memory_decay.reinforcement_step", 0.25),
-                reinforcement_max: get_f64(&m, "memory_decay.reinforcement_max", 4.0),
-                reconsolidation_decay_rate: get_f64(
-                    &m,
-                    "memory_decay.reconsolidation_decay_rate",
-                    0.08,
-                ),
-                emotion_peak_decay_rate: get_f64(&m, "memory_decay.emotion_peak_decay_rate", 0.05),
+                half_life_days: req_f64(&m, "memory_decay.half_life_days")?,
+                fade_days: req_f64(&m, "memory_decay.fade_days")?,
+                faded_threshold: req_f64(&m, "memory_decay.faded_threshold")?,
+                web_search_days: req_f64(&m, "memory_decay.web_search_days")?,
+                felt_after_secs: req_f64(&m, "memory_decay.felt_after_secs")?,
+                reinforcement_step: req_f64(&m, "memory_decay.reinforcement_step")?,
+                reinforcement_max: req_f64(&m, "memory_decay.reinforcement_max")?,
+                reconsolidation_decay_rate: req_f64(&m, "memory_decay.reconsolidation_decay_rate")?,
+                emotion_peak_decay_rate: req_f64(&m, "memory_decay.emotion_peak_decay_rate")?,
             },
             habituation: HabituationSpec {
-                decay_k: get_f64(&m, "habituation.decay_k", 0.45),
-                min_arousal_floor: get_f64(&m, "habituation.min_arousal_floor", 0.08),
-                novelty_recovery: get_f64(&m, "habituation.novelty_recovery", 0.18),
-                recovery_half_life_secs: get_f64(
-                    &m,
-                    "habituation.recovery_half_life_secs",
-                    604800.0,
-                ),
-                valence_ema_alpha: get_f64(&m, "habituation.valence_ema_alpha", 0.35),
-                max_source_event_ids: get_usize(&m, "habituation.max_source_event_ids", 16),
-                max_active_attitudes: get_usize(&m, "habituation.max_active_attitudes", 6),
-                match_cosine_threshold: get_f64(&m, "habituation.match_cosine_threshold", 0.60),
+                decay_k: req_f64(&m, "habituation.decay_k")?,
+                min_arousal_floor: req_f64(&m, "habituation.min_arousal_floor")?,
+                novelty_recovery: req_f64(&m, "habituation.novelty_recovery")?,
+                recovery_half_life_secs: req_f64(&m, "habituation.recovery_half_life_secs")?,
+                valence_ema_alpha: req_f64(&m, "habituation.valence_ema_alpha")?,
+                max_source_event_ids: req_usize(&m, "habituation.max_source_event_ids")?,
+                max_active_attitudes: req_usize(&m, "habituation.max_active_attitudes")?,
+                match_cosine_threshold: req_f64(&m, "habituation.match_cosine_threshold")?,
             },
             reflection: ReflectionSpec {
-                gap_secs: get_f64(&m, "reflection.gap_secs", 3600.0),
-                min_user_turns: get_usize(&m, "reflection.min_user_turns", 3),
-                max_tries: get_i64(&m, "reflection.max_tries", 3),
-                part_char_budget: get_usize(&m, "reflection.part_char_budget", 12000),
-                known_recent_limit: get_usize(&m, "reflection.known_recent_limit", 32),
-                known_candidate_limit: get_usize(&m, "reflection.known_candidate_limit", 64),
-                understanding_max_confirmed: get_usize(
+                gap_secs: req_f64(&m, "reflection.gap_secs")?,
+                min_user_turns: req_usize(&m, "reflection.min_user_turns")?,
+                max_tries: req_i64(&m, "reflection.max_tries")?,
+                part_char_budget: req_usize(&m, "reflection.part_char_budget")?,
+                known_recent_limit: req_usize(&m, "reflection.known_recent_limit")?,
+                known_candidate_limit: req_usize(&m, "reflection.known_candidate_limit")?,
+                understanding_max_confirmed: req_usize(
                     &m,
                     "reflection.understanding_max_confirmed",
-                    48,
-                ),
-                understanding_max_per_facet: get_usize(
+                )?,
+                understanding_max_per_facet: req_usize(
                     &m,
                     "reflection.understanding_max_per_facet",
-                    16,
-                ),
-                understanding_max_total_chars: get_usize(
+                )?,
+                understanding_max_total_chars: req_usize(
                     &m,
                     "reflection.understanding_max_total_chars",
-                    2400,
-                ),
-                profile_consolidate_gap_secs: get_f64(
+                )?,
+                profile_consolidate_gap_secs: req_f64(
                     &m,
                     "reflection.profile_consolidate_gap_secs",
-                    21600.0,
-                ),
-                profile_consolidate_min_talks: get_usize(
+                )?,
+                profile_consolidate_min_talks: req_usize(
                     &m,
                     "reflection.profile_consolidate_min_talks",
-                    3,
-                ),
-                profile_events_limit: get_usize(&m, "reflection.profile_events_limit", 512),
-                profile_memories_limit: get_usize(&m, "reflection.profile_memories_limit", 192),
-                profile_char_budget: get_usize(&m, "reflection.profile_char_budget", 32000),
+                )?,
+                profile_events_limit: req_usize(&m, "reflection.profile_events_limit")?,
+                profile_memories_limit: req_usize(&m, "reflection.profile_memories_limit")?,
+                profile_char_budget: req_usize(&m, "reflection.profile_char_budget")?,
             },
             consolidation: ConsolidationSpec {
-                tentative_prune_days: get_f64(&m, "consolidation.tentative_prune_days", 14.0),
-                max_slices_per_theme: get_usize(&m, "consolidation.max_slices_per_theme", 16),
-                max_duplicate_candidates: get_usize(
-                    &m,
-                    "consolidation.max_duplicate_candidates",
-                    32,
-                ),
-                min_slices_for_theme: get_usize(&m, "consolidation.min_slices_for_theme", 2),
+                tentative_prune_days: req_f64(&m, "consolidation.tentative_prune_days")?,
+                max_slices_per_theme: req_usize(&m, "consolidation.max_slices_per_theme")?,
+                max_duplicate_candidates: req_usize(&m, "consolidation.max_duplicate_candidates")?,
+                min_slices_for_theme: req_usize(&m, "consolidation.min_slices_for_theme")?,
             },
             epoch: EpochSpec {
-                daily_soft_watermark: get_usize(&m, "epoch.daily_soft_watermark", 72000),
-                daily_hard_watermark: get_usize(&m, "epoch.daily_hard_watermark", 96000),
-                daily_keep_recent: get_usize(&m, "epoch.daily_keep_recent", 48000),
-                game_soft_watermark: get_usize(&m, "epoch.game_soft_watermark", 18000),
-                game_hard_watermark: get_usize(&m, "epoch.game_hard_watermark", 24000),
-                game_keep_recent: get_usize(&m, "epoch.game_keep_recent", 12000),
-                silence_gap_secs: get_f64(&m, "epoch.silence_gap_secs", 300.0),
-                max_episodic_bridge_chars: get_usize(&m, "epoch.max_episodic_bridge_chars", 2400),
-                max_episodic_bridge_segments: get_usize(
-                    &m,
-                    "epoch.max_episodic_bridge_segments",
-                    4,
-                ),
+                daily_soft_watermark: req_usize(&m, "epoch.daily_soft_watermark")?,
+                daily_hard_watermark: req_usize(&m, "epoch.daily_hard_watermark")?,
+                daily_keep_recent: req_usize(&m, "epoch.daily_keep_recent")?,
+                game_soft_watermark: req_usize(&m, "epoch.game_soft_watermark")?,
+                game_hard_watermark: req_usize(&m, "epoch.game_hard_watermark")?,
+                game_keep_recent: req_usize(&m, "epoch.game_keep_recent")?,
+                silence_gap_secs: req_f64(&m, "epoch.silence_gap_secs")?,
+                max_episodic_bridge_chars: req_usize(&m, "epoch.max_episodic_bridge_chars")?,
+                max_episodic_bridge_segments: req_usize(&m, "epoch.max_episodic_bridge_segments")?,
             },
             slots: SlotsSpec {
-                steps_small_band: get_u32(&m, "slots.steps_small_band", 500),
-                steps_large_band: get_u32(&m, "slots.steps_large_band", 1000),
-                steps_large_threshold: get_u32(&m, "slots.steps_large_threshold", 2000),
-                posture_bucket_1_secs: get_u32(&m, "slots.posture_bucket_1_secs", 60),
-                posture_bucket_2_secs: get_u32(&m, "slots.posture_bucket_2_secs", 300),
-                posture_bucket_3_secs: get_u32(&m, "slots.posture_bucket_3_secs", 900),
-                posture_bucket_4_secs: get_u32(&m, "slots.posture_bucket_4_secs", 1800),
-                posture_bucket_5_secs: get_u32(&m, "slots.posture_bucket_5_secs", 3600),
+                steps_small_band: req_u32(&m, "slots.steps_small_band")?,
+                steps_large_band: req_u32(&m, "slots.steps_large_band")?,
+                steps_large_threshold: req_u32(&m, "slots.steps_large_threshold")?,
+                posture_bucket_1_secs: req_u32(&m, "slots.posture_bucket_1_secs")?,
+                posture_bucket_2_secs: req_u32(&m, "slots.posture_bucket_2_secs")?,
+                posture_bucket_3_secs: req_u32(&m, "slots.posture_bucket_3_secs")?,
+                posture_bucket_4_secs: req_u32(&m, "slots.posture_bucket_4_secs")?,
+                posture_bucket_5_secs: req_u32(&m, "slots.posture_bucket_5_secs")?,
             },
             daily_slices: DailySlicesSpec {
-                max_slices: get_usize(&m, "daily_slices.max_slices", 48),
-                max_total_chars: get_usize(&m, "daily_slices.max_total_chars", 6000),
-                max_total_tokens: get_usize(&m, "daily_slices.max_total_tokens", 2048),
-                max_pinned_care: get_usize(&m, "daily_slices.max_pinned_care", 12),
+                max_slices: req_usize(&m, "daily_slices.max_slices")?,
+                max_total_chars: req_usize(&m, "daily_slices.max_total_chars")?,
+                max_total_tokens: req_usize(&m, "daily_slices.max_total_tokens")?,
+                max_pinned_care: req_usize(&m, "daily_slices.max_pinned_care")?,
             },
             emotions: EmotionsSpec {
-                afterglow_half_life_secs: get_f64(&m, "emotions.afterglow_half_life_secs", 720.0),
-                afterglow_render_min: get_f64(&m, "emotions.afterglow_render_min", 0.15),
-                inertia_peak_min: get_f64(&m, "emotions.inertia_peak_min", 0.55),
-                inertia_min_secs: get_f64(&m, "emotions.inertia_min_secs", 480.0),
-                inertia_max_secs: get_f64(&m, "emotions.inertia_max_secs", 1200.0),
-                sleepiness_render_min: get_f64(&m, "emotions.sleepiness_render_min", 0.25),
-                posture_hold_secs: get_f64(&m, "emotions.posture_hold_secs", 180.0),
+                afterglow_half_life_secs: req_f64(&m, "emotions.afterglow_half_life_secs")?,
+                afterglow_render_min: req_f64(&m, "emotions.afterglow_render_min")?,
+                inertia_peak_min: req_f64(&m, "emotions.inertia_peak_min")?,
+                inertia_min_secs: req_f64(&m, "emotions.inertia_min_secs")?,
+                inertia_max_secs: req_f64(&m, "emotions.inertia_max_secs")?,
+                sleepiness_render_min: req_f64(&m, "emotions.sleepiness_render_min")?,
+                posture_hold_secs: req_f64(&m, "emotions.posture_hold_secs")?,
             },
             thinking: ThinkingSpec {
-                here_secs: get_f64(&m, "thinking.here_secs", 120.0),
-                away_secs: get_f64(&m, "thinking.away_secs", 1800.0),
-                playing_hold_secs: get_f64(&m, "thinking.playing_hold_secs", 10800.0),
-                hush_secs: get_f64(&m, "thinking.hush_secs", 1800.0),
-                told_within_secs: get_f64(&m, "thinking.told_within_secs", 21600.0),
-                soon_secs: get_f64(&m, "thinking.soon_secs", 1800.0),
-                long_game_secs: get_f64(&m, "thinking.long_game_secs", 3600.0),
-                screen_fresh_secs: get_f64(&m, "thinking.screen_fresh_secs", 600.0),
-                seen_for_secs: get_f64(&m, "thinking.seen_for_secs", 3600.0),
-                go_on_max_added: get_usize(&m, "thinking.go_on_max_added", 2),
+                here_secs: req_f64(&m, "thinking.here_secs")?,
+                away_secs: req_f64(&m, "thinking.away_secs")?,
+                playing_hold_secs: req_f64(&m, "thinking.playing_hold_secs")?,
+                hush_secs: req_f64(&m, "thinking.hush_secs")?,
+                told_within_secs: req_f64(&m, "thinking.told_within_secs")?,
+                soon_secs: req_f64(&m, "thinking.soon_secs")?,
+                long_game_secs: req_f64(&m, "thinking.long_game_secs")?,
+                screen_fresh_secs: req_f64(&m, "thinking.screen_fresh_secs")?,
+                seen_for_secs: req_f64(&m, "thinking.seen_for_secs")?,
+                go_on_max_added: req_usize(&m, "thinking.go_on_max_added")?,
             },
             snapshot: SnapshotSpec {
-                history_lines: get_usize(&m, "snapshot.history_lines", 256),
-                answered_within_secs: get_f64(&m, "snapshot.answered_within_secs", 180.0),
-                thought_window_secs: get_f64(&m, "snapshot.thought_window_secs", 21600.0),
-                corrected_within_secs: get_f64(&m, "snapshot.corrected_within_secs", 180.0),
-                correction_shown_secs: get_f64(&m, "snapshot.correction_shown_secs", 7200.0),
-                earlier_gap_secs: get_f64(&m, "snapshot.earlier_gap_secs", 3600.0),
-                earlier_lines: get_usize(&m, "snapshot.earlier_lines", 32),
-                lived_shown_secs: get_f64(&m, "snapshot.lived_shown_secs", 172800.0),
-                lived_at_most: get_usize(&m, "snapshot.lived_at_most", 16),
-                came_back_secs: get_f64(&m, "snapshot.came_back_secs", 600.0),
-                told_away_min_secs: get_f64(&m, "snapshot.told_away_min_secs", 3600.0),
-                told_away_max_secs: get_f64(&m, "snapshot.told_away_max_secs", 43200.0),
-                perception_window_secs: get_f64(&m, "snapshot.perception_window_secs", 3600.0),
-                max_perceptions: get_usize(&m, "snapshot.max_perceptions", 48),
-                plays_on_secs: get_f64(&m, "snapshot.plays_on_secs", 3600.0),
-                known_earlier_chars: get_usize(&m, "snapshot.known_earlier_chars", 2048),
-                talking_secs: get_f64(&m, "snapshot.talking_secs", 600.0),
-                greet_after_secs: get_f64(&m, "snapshot.greet_after_secs", 21600.0),
-                scene_within_secs: get_f64(&m, "snapshot.scene_within_secs", 10800.0),
+                history_lines: req_usize(&m, "snapshot.history_lines")?,
+                answered_within_secs: req_f64(&m, "snapshot.answered_within_secs")?,
+                thought_window_secs: req_f64(&m, "snapshot.thought_window_secs")?,
+                corrected_within_secs: req_f64(&m, "snapshot.corrected_within_secs")?,
+                correction_shown_secs: req_f64(&m, "snapshot.correction_shown_secs")?,
+                earlier_gap_secs: req_f64(&m, "snapshot.earlier_gap_secs")?,
+                earlier_lines: req_usize(&m, "snapshot.earlier_lines")?,
+                lived_shown_secs: req_f64(&m, "snapshot.lived_shown_secs")?,
+                lived_at_most: req_usize(&m, "snapshot.lived_at_most")?,
+                came_back_secs: req_f64(&m, "snapshot.came_back_secs")?,
+                told_away_min_secs: req_f64(&m, "snapshot.told_away_min_secs")?,
+                told_away_max_secs: req_f64(&m, "snapshot.told_away_max_secs")?,
+                perception_window_secs: req_f64(&m, "snapshot.perception_window_secs")?,
+                max_perceptions: req_usize(&m, "snapshot.max_perceptions")?,
+                plays_on_secs: req_f64(&m, "snapshot.plays_on_secs")?,
+                known_earlier_chars: req_usize(&m, "snapshot.known_earlier_chars")?,
+                talking_secs: req_f64(&m, "snapshot.talking_secs")?,
+                greet_after_secs: req_f64(&m, "snapshot.greet_after_secs")?,
+                scene_within_secs: req_f64(&m, "snapshot.scene_within_secs")?,
             },
             living_memory: LivingMemorySpec {
-                assoc_step: get_f64(&m, "living_memory.assoc_step", 0.22),
-                assoc_max_weight: get_f64(&m, "living_memory.assoc_max_weight", 1.0),
-                assoc_half_life_secs: get_f64(&m, "living_memory.assoc_half_life_secs", 14.0 * 86400.0),
-                assoc_ppr_floor: get_f64(&m, "living_memory.assoc_ppr_floor", 0.18),
-                assoc_hop_boost_max: get_f64(&m, "living_memory.assoc_hop_boost_max", 0.35),
-                assoc_prune_min_weight: get_f64(&m, "living_memory.assoc_prune_min_weight", 0.02),
-                assoc_max_co_recall_ids: get_usize(&m, "living_memory.assoc_max_co_recall_ids", 12),
-                salience_step: get_f64(&m, "living_memory.salience_step", 0.12),
-                salience_max_boost: get_f64(&m, "living_memory.salience_max_boost", 0.60),
-                salience_half_life_secs: get_f64(&m, "living_memory.salience_half_life_secs", 7.0 * 86400.0),
-                surprise_eta: get_f64(&m, "living_memory.surprise_eta", 0.65),
-                surprise_ema_beta: get_f64(&m, "living_memory.surprise_ema_beta", 0.25),
-                surprise_momentum_half_life_secs: get_f64(&m, "living_memory.surprise_momentum_half_life_secs", 1800.0),
-                surprise_high_threshold: get_f64(&m, "living_memory.surprise_high_threshold", 0.55),
-                surprise_habituation_threshold: get_f64(&m, "living_memory.surprise_habituation_threshold", 0.22),
-                surprise_inflection_emotion_floor: get_f64(&m, "living_memory.surprise_inflection_emotion_floor", 0.70),
-                surprise_duplicate_cosine_floor: get_f64(&m, "living_memory.surprise_duplicate_cosine_floor", 0.90),
-                surprise_protected_retention_min: get_f64(&m, "living_memory.surprise_protected_retention_min", 1.5),
-                surprise_protected_retention_max: get_f64(&m, "living_memory.surprise_protected_retention_max", 3.5),
-                surprise_habituated_retention_min: get_f64(&m, "living_memory.surprise_habituated_retention_min", 0.25),
-                surprise_dishabituation_gain: get_f64(&m, "living_memory.surprise_dishabituation_gain", 0.42),
-                hot_index_max_threads: get_usize(&m, "living_memory.hot_index_max_threads", 12),
-                hot_index_max_episodes: get_usize(&m, "living_memory.hot_index_max_episodes", 24),
-                hot_index_max_anchors: get_usize(&m, "living_memory.hot_index_max_anchors", 16),
-                hot_index_max_attitudes: get_usize(&m, "living_memory.hot_index_max_attitudes", 12),
-                hot_index_max_profiles: get_usize(&m, "living_memory.hot_index_max_profiles", 16),
-                hot_index_default_limit: get_usize(&m, "living_memory.hot_index_default_limit", 6),
-                hot_index_max_anchor_neighbors: get_usize(&m, "living_memory.hot_index_max_anchor_neighbors", 4),
+                assoc_step: req_f64(&m, "living_memory.assoc_step")?,
+                assoc_max_weight: req_f64(&m, "living_memory.assoc_max_weight")?,
+                assoc_half_life_secs: req_f64(&m, "living_memory.assoc_half_life_secs")?,
+                assoc_ppr_floor: req_f64(&m, "living_memory.assoc_ppr_floor")?,
+                assoc_hop_boost_max: req_f64(&m, "living_memory.assoc_hop_boost_max")?,
+                assoc_prune_min_weight: req_f64(&m, "living_memory.assoc_prune_min_weight")?,
+                assoc_max_co_recall_ids: req_usize(&m, "living_memory.assoc_max_co_recall_ids")?,
+                salience_step: req_f64(&m, "living_memory.salience_step")?,
+                salience_max_boost: req_f64(&m, "living_memory.salience_max_boost")?,
+                salience_half_life_secs: req_f64(&m, "living_memory.salience_half_life_secs")?,
+                surprise_eta: req_f64(&m, "living_memory.surprise_eta")?,
+                surprise_ema_beta: req_f64(&m, "living_memory.surprise_ema_beta")?,
+                surprise_momentum_half_life_secs: req_f64(
+                    &m,
+                    "living_memory.surprise_momentum_half_life_secs",
+                )?,
+                surprise_high_threshold: req_f64(&m, "living_memory.surprise_high_threshold")?,
+                surprise_habituation_threshold: req_f64(
+                    &m,
+                    "living_memory.surprise_habituation_threshold",
+                )?,
+                surprise_inflection_emotion_floor: req_f64(
+                    &m,
+                    "living_memory.surprise_inflection_emotion_floor",
+                )?,
+                surprise_duplicate_cosine_floor: req_f64(
+                    &m,
+                    "living_memory.surprise_duplicate_cosine_floor",
+                )?,
+                surprise_protected_retention_min: req_f64(
+                    &m,
+                    "living_memory.surprise_protected_retention_min",
+                )?,
+                surprise_protected_retention_max: req_f64(
+                    &m,
+                    "living_memory.surprise_protected_retention_max",
+                )?,
+                surprise_habituated_retention_min: req_f64(
+                    &m,
+                    "living_memory.surprise_habituated_retention_min",
+                )?,
+                surprise_dishabituation_gain: req_f64(
+                    &m,
+                    "living_memory.surprise_dishabituation_gain",
+                )?,
+                hot_index_max_threads: req_usize(&m, "living_memory.hot_index_max_threads")?,
+                hot_index_max_episodes: req_usize(&m, "living_memory.hot_index_max_episodes")?,
+                hot_index_max_anchors: req_usize(&m, "living_memory.hot_index_max_anchors")?,
+                hot_index_max_attitudes: req_usize(&m, "living_memory.hot_index_max_attitudes")?,
+                hot_index_max_profiles: req_usize(&m, "living_memory.hot_index_max_profiles")?,
+                hot_index_default_limit: req_usize(&m, "living_memory.hot_index_default_limit")?,
+                hot_index_max_anchor_neighbors: req_usize(
+                    &m,
+                    "living_memory.hot_index_max_anchor_neighbors",
+                )?,
             },
-        }
+        })
+    }
+
+    pub fn parse_toml(raw: &str) -> Self {
+        Self::try_parse_toml(raw).unwrap_or_else(|e| panic!("invalid runtime_spec.toml: {e}"))
     }
 
     pub fn global() -> &'static Self {
@@ -509,43 +528,8 @@ mod tests {
     }
 
     #[test]
-    fn runtime_spec_toml_declares_all_living_memory_keys() {
-        let parsed = parse_flat_toml(DEFAULT_SPEC_TOML);
-        let required = [
-            "living_memory.assoc_step",
-            "living_memory.assoc_max_weight",
-            "living_memory.assoc_half_life_secs",
-            "living_memory.assoc_ppr_floor",
-            "living_memory.assoc_hop_boost_max",
-            "living_memory.assoc_prune_min_weight",
-            "living_memory.assoc_max_co_recall_ids",
-            "living_memory.salience_step",
-            "living_memory.salience_max_boost",
-            "living_memory.salience_half_life_secs",
-            "living_memory.surprise_eta",
-            "living_memory.surprise_ema_beta",
-            "living_memory.surprise_momentum_half_life_secs",
-            "living_memory.surprise_high_threshold",
-            "living_memory.surprise_habituation_threshold",
-            "living_memory.surprise_inflection_emotion_floor",
-            "living_memory.surprise_duplicate_cosine_floor",
-            "living_memory.surprise_protected_retention_min",
-            "living_memory.surprise_protected_retention_max",
-            "living_memory.surprise_habituated_retention_min",
-            "living_memory.surprise_dishabituation_gain",
-            "living_memory.hot_index_max_threads",
-            "living_memory.hot_index_max_episodes",
-            "living_memory.hot_index_max_anchors",
-            "living_memory.hot_index_max_attitudes",
-            "living_memory.hot_index_max_profiles",
-            "living_memory.hot_index_default_limit",
-            "living_memory.hot_index_max_anchor_neighbors",
-        ];
-        for key in required {
-            assert!(
-                parsed.contains_key(key),
-                "missing declarative key in resources/runtime_spec.toml: {key}"
-            );
-        }
+    fn runtime_spec_toml_fails_fast_on_missing_key() {
+        let err = MindSpec::try_parse_toml("[recall]\nmax_recall_items = 6\n").unwrap_err();
+        assert!(err.contains("missing runtime_spec.toml key"), "unexpected error: {err}");
     }
 }

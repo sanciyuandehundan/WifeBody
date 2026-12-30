@@ -102,7 +102,7 @@ fn build_uniform_fixed_q4_slab(hidden: usize, inter: usize, val: f32) -> Vec<u8>
 }
 
 #[test]
-fn test_h01_h02_tc_router_bias_and_weight_parity() {
+fn test_h01_h02_tc_router_mask_and_weight_parity() {
     let _g = wife_infer::cuda_ffi::GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     init_cuda_device(0).unwrap();
     let stream = CudaStream::new_non_blocking().unwrap();
@@ -116,17 +116,19 @@ fn test_h01_h02_tc_router_bias_and_weight_parity() {
     let d_x_f16 = DeviceBuffer::<u16>::alloc(hidden * 4).unwrap();
     let tc = empty_tc_ws(&cublas, &d_w_f16, &d_x_f16);
 
-    // Zero input + zero gate weight => zero raw logits for all experts!
-    let d_x = DeviceBuffer::from_slice(&vec![0.0f32; hidden]).unwrap();
-    let d_gate = DeviceBuffer::from_slice(&vec![0u16; num_experts * hidden]).unwrap();
-    // 2 tasks, all experts open
-    let d_masks = DeviceBuffer::from_slice(&vec![u64::MAX; 2 * num_layers * 4]).unwrap();
-    // Task 0 layer 0 gives expert 5 bias +2.0; Task 1 layer 0 gives expert 10 bias +2.0.
-    let mut bias = vec![0u16; 2 * num_layers * num_experts];
-    let b2 = f32_to_f16(2.0);
-    bias[0 * num_experts + 5] = b2;
-    bias[num_layers * num_experts + 10] = b2;
-    let d_bias = DeviceBuffer::from_slice(&bias).unwrap();
+    let mut x = vec![0.0f32; hidden];
+    x[0] = 1.0;
+    let d_x = DeviceBuffer::from_slice(&x).unwrap();
+    let mut gate = vec![0u16; num_experts * hidden];
+    // Expert 5 has logit +2.0 (only allowed in task 0); expert 10 has logit +1.5 (allowed in task 1).
+    gate[5 * hidden] = f32_to_f16(2.0);
+    gate[10 * hidden] = f32_to_f16(1.5);
+    let d_gate = DeviceBuffer::from_slice(&gate).unwrap();
+    // Task 0 enables experts 0..16; Task 1 enables experts 8..24.
+    let mut masks = vec![0u64; 2 * num_layers * 4];
+    masks[0] = 0xFFFFu64;
+    masks[num_layers * 4] = 0xFFFFu64 << 8;
+    let d_masks = DeviceBuffer::from_slice(&masks).unwrap();
     let d_logits = DeviceBuffer::<f32>::alloc(num_experts).unwrap();
     let d_done = DeviceBuffer::from_slice(&[0i32]).unwrap();
 
@@ -148,7 +150,6 @@ fn test_h01_h02_tc_router_bias_and_weight_parity() {
                     d_x.as_ptr(),
                     d_gate.as_ptr(),
                     d_masks.as_ptr(),
-                    d_bias.as_ptr(),
                     d_sp.as_ptr().cast(),
                     d_logits.as_ptr() as *mut f32,
                     0,
@@ -172,7 +173,6 @@ fn test_h01_h02_tc_router_bias_and_weight_parity() {
                     d_x.as_ptr(),
                     d_gate.as_ptr(),
                     d_masks.as_ptr(),
-                    d_bias.as_ptr(),
                     d_sp.as_ptr(),
                     d_logits.as_ptr() as *mut f32,
                     d_done.as_ptr() as *mut i32,
@@ -201,7 +201,7 @@ fn test_h01_h02_tc_router_bias_and_weight_parity() {
         assert_eq!(tc_ids, dec_ids, "H01 task {task_idx} expert IDs mismatch");
         let diff = (tc_w[0] - dec_w[0]).abs();
         assert!(
-            diff <= 1e-5 && tc_w[0] > 0.5,
+            diff <= 1e-5 && tc_w[0] > 0.3,
             "H02 task {task_idx} weight mismatch: tc={} dec={}",
             tc_w[0],
             dec_w[0]

@@ -121,11 +121,12 @@ pub enum VramModeSetting {
 }
 
 impl VramModeSetting {
-    pub fn from_config(cfg: &WifeConfig) -> Self {
-        match cfg.vram_mode() {
-            "low" => Self::Low,
-            "full" => Self::Full,
-            _ => Self::Auto,
+    pub fn from_config(cfg: &WifeConfig) -> anyhow::Result<Self> {
+        match cfg.vram_mode()? {
+            "low" => Ok(Self::Low),
+            "full" => Ok(Self::Full),
+            "auto" => Ok(Self::Auto),
+            other => anyhow::bail!("unsupported vram_mode '{other}'"),
         }
     }
 

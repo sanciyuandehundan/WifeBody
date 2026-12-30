@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::codec::{f16_to_f32, f32_to_f16};
 use crate::w4m::{
-    align_up_u64, ARCH_ID_QWEN4_35B_A3B, PAGE_ALIGN, W4CV_MAGIC, W4M_FORMAT_VERSION, WeightCodec,
+    align_up_u64, ARCH_ID_QWEN4_35B_A3B, PAGE_ALIGN, W4CV_MAGIC, WeightCodec,
 };
 #[cfg(not(cpu_only))]
 use crate::w4m::DEFAULT_TOTAL_L1_CAP;
@@ -50,7 +50,6 @@ pub const MEM_LAYER_ENTRY_SIZE: usize = 32;
 pub const MEM_PAYLOAD_ALIGN: u64 = 64;
 
 pub const W4CV_HEADER_SIZE: usize = 128;
-pub const W4CV_V1_CONTAINER_VERSION: u32 = W4M_FORMAT_VERSION; // 2
 pub const W4CV_V2_CONTAINER_VERSION: u32 = 3;
 pub const W4CV_V2_SCHEMA_VERSION: u16 = 2;
 
@@ -60,7 +59,6 @@ pub const W4CV_FLAG_HAS_JA_LOCK: u32 = 1 << 2;
 pub const W4CV_FLAG_HAS_ANTI_ASSISTANT: u32 = 1 << 3;
 pub const W4CV_FLAG_HAS_AXIS_META: u32 = 1 << 4;
 
-pub const STEERING_MODE_LINEAR: u16 = 0;
 pub const STEERING_MODE_ANGULAR_GCAD: u16 = 1;
 
 pub const GATE_MODE_ALWAYS: i32 = 0;
@@ -280,11 +278,6 @@ pub fn qsa_attention_l1_pin_pasta_cpu(input: &QsaPinPastaCpuInput<'_>) -> Result
 
 pub const JA_LOCK_AXIS: &str = "ja_lock";
 pub const ANTI_ASSISTANT_AXIS: &str = "anti_assistant_axis";
-
-const CANONICAL_EMOTIONS_16: [&str; 16] = [
-    "love", "longing", "happy", "shy", "excited", "relaxed", "aroused", "aggrieved",
-    "worried", "anxious", "scared", "sad", "frustrated", "sleepy", "puzzled", "angry",
-];
 
 #[inline]
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
@@ -1283,10 +1276,7 @@ pub struct W4CvV2Header {
 
 impl W4CvV2Header {
     pub fn from_le_bytes(buf: &[u8]) -> Result<Self> {
-        ensure!(
-            buf.len() >= W4CV_HEADER_SIZE,
-            "truncated .w4cv v1/v2 header"
-        );
+        ensure!(buf.len() >= W4CV_HEADER_SIZE, "truncated .w4cv v2 header");
         let magic: [u8; 4] = buf[0..4].try_into().unwrap();
         ensure!(magic == W4CV_MAGIC, "invalid .w4cv magic: {magic:?}");
         let format_version = read_u32_le(buf, 4);
@@ -1296,11 +1286,9 @@ impl W4CvV2Header {
             "unsupported .w4cv arch_id {arch_id}"
         );
         ensure!(
-            format_version == W4CV_V1_CONTAINER_VERSION
-                || format_version == W4CV_V2_CONTAINER_VERSION,
-            "unsupported .w4cv container version {format_version}"
+            format_version == W4CV_V2_CONTAINER_VERSION,
+            "unsupported .w4cv container version {format_version} (strictly requires v2 container version {W4CV_V2_CONTAINER_VERSION})"
         );
-        let is_v1 = format_version == W4CV_V1_CONTAINER_VERSION;
         let mut base_model_blake3 = [0u8; 32];
         base_model_blake3.copy_from_slice(&buf[44..76]);
         Ok(Self {
@@ -1322,18 +1310,10 @@ impl W4CvV2Header {
             data_offset: read_u64_le(buf, 92),
             data_bytes: read_u64_le(buf, 100),
             total_file_bytes: read_u64_le(buf, 108),
-            cvec_schema_version: if is_v1 { 1 } else { read_u16_le(buf, 116) },
-            steering_mode: if is_v1 {
-                STEERING_MODE_LINEAR
-            } else {
-                read_u16_le(buf, 118)
-            },
-            meta_bytes: if is_v1 { 0 } else { read_u32_le(buf, 120) },
-            max_angle_rad: if is_v1 {
-                DEFAULT_GCAD_MAX_ANGLE_RAD
-            } else {
-                read_f32_le(buf, 124)
-            },
+            cvec_schema_version: read_u16_le(buf, 116),
+            steering_mode: read_u16_le(buf, 118),
+            meta_bytes: read_u32_le(buf, 120),
+            max_angle_rad: read_f32_le(buf, 124),
         })
     }
 
@@ -1421,20 +1401,17 @@ pub fn parse_w4cv_v2_bytes(raw: &[u8]) -> Result<W4CvV2Bundle> {
             && header.hidden_size >= 1
             && header.default_total_l1_cap.is_finite()
             && header.default_total_l1_cap >= 0.0
-            && (header.steering_mode == STEERING_MODE_LINEAR
-                || header.steering_mode == STEERING_MODE_ANGULAR_GCAD)
+            && header.steering_mode == STEERING_MODE_ANGULAR_GCAD
             && header.max_angle_rad.is_finite()
             && header.max_angle_rad > 0.0
             && header.max_angle_rad <= std::f32::consts::PI + 1e-6,
-        "invalid .w4cv v1/v2 layout or steering metadata"
+        "invalid .w4cv v2 layout or steering metadata"
     );
-    if header.format_version == W4CV_V2_CONTAINER_VERSION {
-        ensure!(
-            header.cvec_schema_version == W4CV_V2_SCHEMA_VERSION,
-            "unsupported .w4cv v2 schema version {}",
-            header.cvec_schema_version
-        );
-    }
+    ensure!(
+        header.cvec_schema_version == W4CV_V2_SCHEMA_VERSION,
+        "unsupported .w4cv v2 schema version {}",
+        header.cvec_schema_version
+    );
 
     let names_start = header.names_offset as usize;
     let names_end = names_start + header.names_bytes as usize;
@@ -1449,15 +1426,6 @@ pub fn parse_w4cv_v2_bytes(raw: &[u8]) -> Result<W4CvV2Bundle> {
         uniq.len() == axis_names.len(),
         "duplicate axis names in .w4cv"
     );
-    if header.format_version == W4CV_V1_CONTAINER_VERSION {
-        ensure!(
-            axis_names.len() == CANONICAL_EMOTIONS_16.len()
-                && axis_names
-                    .iter()
-                    .all(|n| CANONICAL_EMOTIONS_16.contains(&n.as_str())),
-            "invalid v1 canonical emotion names"
-        );
-    }
 
     let mut axis_configs = BTreeMap::new();
     if header.meta_bytes > 0 {
@@ -2536,10 +2504,10 @@ ref = {
         let rs_cv_bits: Vec<u32> = cv2.vectors.iter().map(|v| v.to_bits()).collect();
         assert_eq!(rs_cv_bits, py_cv_bits, ".w4cv v2 tensor must match Python 0-bit exactly");
 
-        let cv1 = load_w4cv_v2(tmp.join("test_v1.w4cv")).unwrap();
-        assert_eq!(cv1.header.format_version, W4CV_V1_CONTAINER_VERSION);
-        assert_eq!(cv1.header.steering_mode, STEERING_MODE_LINEAR);
-        assert_eq!(cv1.axis_names.len(), 16);
+        assert!(
+            load_w4cv_v2(tmp.join("test_v1.w4cv")).is_err(),
+            "retired .w4cv v1 MUST be rejected fail-closed"
+        );
 
         // Verify exact Python <-> Rust numerical parity for multi-channel angular + GCAD steering
         let h_in: Vec<f32> = serde_json::from_value(ref_val["h_in"].clone()).unwrap();

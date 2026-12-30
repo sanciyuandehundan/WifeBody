@@ -363,7 +363,7 @@ fn render_aux_with_ctx(ctx: AuxRenderCtx<'_>) -> Result<RenderResponse> {
                             .collect()
                     })
                     .unwrap_or_else(|| vec![sandbox::calculate_tool_for_locale(&her_view)]);
-                let tools = acting::tools_from_locale(&her_view, &declared);
+                let tools = acting::tools_from_locale(&her_view, &declared)?;
                 let catalog = acting::format_tool_catalog(&her_view, &tools);
                 let sys = acting::who_she_is_for_profile(
                     &acting::system_prompt(&her_view, &catalog),
@@ -610,7 +610,7 @@ fn render_with_ctx(
     let her_lang = match raw_her_lang {
         None => Lang::Ja,
         Some(raw) => {
-            if Lang::from_alias(raw) != Lang::Ja {
+            if Lang::try_from_alias(raw) != Some(Lang::Ja) {
                 anyhow::bail!(
                     "unsupported her_lang {raw:?}: only Japanese (\"ja\") companion characters are supported"
                 );
@@ -618,11 +618,11 @@ fn render_with_ctx(
             Lang::Ja
         }
     };
-    let his_lang = req
-        .his_lang
-        .as_deref()
-        .map(Lang::from_alias)
-        .unwrap_or(Lang::Zh);
+    let his_lang = match req.his_lang.as_deref() {
+        None => Lang::Zh,
+        Some(raw) => Lang::try_from_alias(raw)
+            .ok_or_else(|| anyhow::anyhow!("unsupported his_lang {raw:?}"))?,
+    };
 
     if let Some(aux_kind) = req.aux_kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return render_aux_with_ctx(AuxRenderCtx {
@@ -684,7 +684,7 @@ fn render_with_ctx(
     }
 
     let tier = ContextTier::from_n_ctx(req.context_per_slot);
-    let mut epoch = ContextEpochState::new(tier, her_lang, dt.format("%Y-%m-%d").to_string());
+    let mut epoch = ContextEpochState::new(tier, dt.format("%Y-%m-%d").to_string());
     if let Some(bridge) = &req.episodic_bridge {
         epoch.episodic_bridge = bridge.clone();
     }
@@ -1416,7 +1416,7 @@ mod tests {
             }
         });
         let custom = json!({
-            "name": "custom_probe", "reads": true,
+            "name": "game_probe", "reads": true,
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}
         });
         let resp = render_with_ctx(
@@ -1433,7 +1433,21 @@ mod tests {
             .map(|v| &v["properties"]["args"]["properties"]["expression"])
             .expect("calculate variant");
         assert_eq!(expr["x-wire-format"], "arithmetic");
-        assert!(variants.iter().any(|v| v["properties"]["action"]["const"] == "custom_probe"));
+        assert!(variants.iter().any(|v| v["properties"]["action"]["const"] == "game_probe"));
+
+        // Unregistered tool without an i18n PromptKey fails closed.
+        let unregistered = json!({
+            "name": "custom_probe", "reads": true,
+            "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": false}
+        });
+        assert!(render_with_ctx(
+            &serde_json::from_value(json!({
+                "her_lang": "ja", "his_lang": "zh", "aux_kind": "act",
+                "aux_payload": {"tools": [unregistered], "request": fx("act_calc_req")}
+            }))?,
+            &ctx,
+        )
+        .is_err());
         Ok(())
     }
 

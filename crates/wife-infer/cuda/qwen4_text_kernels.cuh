@@ -83,18 +83,6 @@ int qwen4_hc_combine_steer_f16(
     cudaStream_t stream
 );
 
-// Fuse 16-dim emotion vector deltas for 17 layers (L12..=L28) in < 1.5 us:
-//   out[l, d] = sum_{k=0..15} scales[k] * table[l, k, d]
-int qwen4_fuse_steer_vectors_f16(
-    const __half* table,    // [num_layers, num_emotions, hidden]
-    const float* scales,    // [num_emotions]
-    float* out_deltas,      // [num_layers, hidden]
-    int num_layers,
-    int num_emotions,
-    int hidden,
-    cudaStream_t stream
-);
-
 // Layer-1 PLE full operator chain (including 9-step dilated causal depthwise conv1d k=4, d=3):
 //   key = key_proj(ple_emb), value = value_proj(ple_emb)
 //   k = gnorm(key, norm_key), q = gnorm(res_hc, norm_query)

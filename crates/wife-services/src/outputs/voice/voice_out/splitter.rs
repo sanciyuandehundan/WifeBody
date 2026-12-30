@@ -353,70 +353,9 @@ pub(super) fn join_beats(first: &str, second: &str) -> String {
     }
 }
 
-fn is_emoji_char(c: char) -> bool {
-    let cp = c as u32;
-    (0x1F000..=0x1FAFF).contains(&cp)
-        || (0x1F1E6..=0x1F1FF).contains(&cp)
-        || (0x2600..=0x27BF).contains(&cp)
-        || (0x2300..=0x23FF).contains(&cp)
-        || (0x2B00..=0x2BFF).contains(&cp)
-        || (0xFE00..=0xFE0F).contains(&cp)
-        || cp == 0x200D
-        || cp == 0x20E3
-        || matches!(cp, 0x203C | 0x2049 | 0x2139 | 0x2194..=0x21AA | 0x3030 | 0x303D | 0x3297 | 0x3299)
-}
-
-/// Optional external Japanese TTS pronunciation dictionary (loaded from `<AppHome>/data/tts_user_dict.json` when present).
-pub fn apply_ja_tts_pronunciation_from_root(
-    text: &str,
-    language: &str,
-    project_root: Option<&std::path::Path>,
-) -> String {
-    if wife_i18n::Lang::from_alias(language) != wife_i18n::Lang::Ja {
-        return text.to_string();
-    }
-    let Some(root) = project_root else {
-        return text.to_string();
-    };
-    let path = wife_core::home::AppHome::from_root(root)
-        .data_dir()
-        .join("tts_user_dict.json");
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return text.to_string();
-    };
-    let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(&raw) else {
-        return text.to_string();
-    };
-    let mut out = text.to_string();
-    for (src, kana) in pairs {
-        if out.contains(src.as_str()) {
-            out = out.replace(src.as_str(), kana.as_str());
-        }
-    }
-    out
-}
-
-pub fn apply_ja_tts_pronunciation(text: &str, language: &str) -> String {
-    apply_ja_tts_pronunciation_from_root(text, language, None)
-}
-
-/// Pre-TTS passthrough sanitizer: strips Markdown emphasis and emoji, trims trailing protocol noise once (e.g. `} {`),
-/// without regex rewriting or indiscriminately deleting parenthetical content.
+/// Pure pass-through trimmer for TTS input (zero downstream Markdown/emoji scrubbing or regex patching).
 pub fn clean_tts_text(text: &str) -> String {
-    let no_emoji: String = text
-        .replace("**", "")
-        .replace("__", "")
-        .replace('*', "")
-        .replace('`', "")
-        .chars()
-        .filter(|&c| !is_emoji_char(c))
-        .collect();
-    wife_mind::saying::clean_model_text(&no_emoji).to_string()
-}
-
-/// Companion TTS language is pinned strictly to Japanese (`"ja"`).
-pub fn normalize_tts_lang(_raw: &str) -> &'static str {
-    "ja"
+    text.trim().to_string()
 }
 
 pub(super) fn apply_per_clause_text_normalization(opts: &mut TtsOptions, enabled: bool) {
@@ -453,42 +392,26 @@ pub(super) fn char_needs_kana_guard(c: char) -> bool {
         )
 }
 
-/// Strips the already-streamed pure-kana prefix from `voice_kana` so previously dispatched clauses
-/// are never spoken twice when a later clause triggers `voice_kana`.
+/// Strips the exact already-streamed pure-kana prefix from `voice_kana` so previously dispatched
+/// clauses are never spoken twice when a later clause triggers `voice_kana`.
+/// Returns `None` if `kana` does not start with `streamed_prefix` (zero heuristic char-count guessing).
 pub(super) fn strip_streamed_prefix_from_kana<'a>(
     kana: &'a str,
     streamed_prefix: &str,
-    streamed_clauses: usize,
-) -> &'a str {
+) -> Option<&'a str> {
     if streamed_prefix.is_empty() {
-        return kana;
+        return Some(kana);
     }
     if let Some(rest) = kana.strip_prefix(streamed_prefix) {
-        return rest;
+        return Some(rest);
     }
     let trimmed_prefix = streamed_prefix.trim();
     if !trimmed_prefix.is_empty() {
         if let Some(rest) = kana.trim_start().strip_prefix(trimmed_prefix) {
-            return rest;
+            return Some(rest);
         }
     }
-    // Fallback if kana normalized punctuation slightly: skip `streamed_clauses` sentence ends.
-    if streamed_clauses > 0 {
-        let mut seen = 0usize;
-        for (idx, c) in kana.char_indices() {
-            if wife_core::text::is_hard_sentence_end(c) {
-                seen += 1;
-                if seen == streamed_clauses {
-                    return &kana[idx + c.len_utf8()..];
-                }
-            }
-        }
-    }
-    let skip_chars = streamed_prefix.chars().count();
-    match kana.char_indices().nth(skip_chars) {
-        Some((byte_idx, _)) => &kana[byte_idx..],
-        None => "",
-    }
+    None
 }
 
 /// Monotonically partitions `orig` across `synth_clauses` proportionally by cumulative char count

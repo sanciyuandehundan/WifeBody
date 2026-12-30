@@ -475,7 +475,6 @@
     },
     "whisper_tail": {
       "min_chars": 4,
-      "fallback_tail_fraction": 0.3,
       "delivery_whisper": 3.2,
       "mood_arousal": -1.5,
       "control_span_follow": "reading"

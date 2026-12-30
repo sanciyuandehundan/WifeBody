@@ -31,22 +31,24 @@ impl VisionSpecialTokens {
     }
 
     pub fn from_w4m(header: &crate::w4m::W4mHeader, config_json: &serde_json::Value) -> Self {
-        let tok = crate::tokenizer::Qwen4Tokenizer::from_w4m_config(config_json);
+        let tok_special = crate::tokenizer::Qwen4Tokenizer::from_w4m_config(config_json)
+            .map(|t| t.special)
+            .unwrap_or_default();
         let vision_start = config_json["vision_start_token_id"]
             .as_u64()
             .map(|v| v as u32)
-            .unwrap_or(tok.special.vision_start);
+            .unwrap_or(tok_special.vision_start);
         let vision_end = config_json["vision_end_token_id"]
             .as_u64()
             .map(|v| v as u32)
-            .unwrap_or(tok.special.vision_end);
+            .unwrap_or(tok_special.vision_end);
         let image_pad = if header.image_token_id > 0 {
             header.image_token_id
         } else {
             config_json["image_token_id"]
                 .as_u64()
                 .map(|v| v as u32)
-                .unwrap_or(tok.special.image_pad)
+                .unwrap_or(tok_special.image_pad)
         };
         Self {
             vision_start,
@@ -113,37 +115,57 @@ pub struct Qwen4VitConfig {
 }
 
 impl Qwen4VitConfig {
-    /// Resolve ViT architecture parameters dynamically from `.w4m` `config_json["vision_config"]`.
+    /// Resolve ViT architecture parameters strictly from `.w4m` `config_json["vision_config"]`.
     pub fn from_w4m_config(config_json: &serde_json::Value) -> Result<Self> {
         let vc = config_json
             .get("vision_config")
-            .unwrap_or(config_json);
-        let dflt = Self::qwen4_35b_default();
-        let u = |k: &str, fb: usize| vc[k].as_u64().map(|v| v as usize).unwrap_or(fb);
-        let num_pos = u("num_position_embeddings", dflt.num_pos_embed_side * dflt.num_pos_embed_side);
+            .ok_or_else(|| anyhow::anyhow!("missing vision_config in .w4m config_json"))?;
+        let req_u = |k: &str| -> Result<usize> {
+            vc.get(k)
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .ok_or_else(|| anyhow::anyhow!("missing required vision_config.{k}"))
+        };
+        let num_pos = req_u("num_position_embeddings")?;
         let num_pos_embed_side = (num_pos as f64).sqrt().round() as usize;
-        let out_hidden_size = vc["out_hidden_size"]
-            .as_u64()
-            .or_else(|| config_json.pointer("/text_config/hidden_size").and_then(|v| v.as_u64()))
-            .or_else(|| config_json["hidden_size"].as_u64())
+        anyhow::ensure!(
+            num_pos_embed_side > 0 && num_pos_embed_side * num_pos_embed_side == num_pos,
+            "vision_config.num_position_embeddings ({num_pos}) must be a positive square"
+        );
+        let out_hidden_size = vc
+            .get("out_hidden_size")
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                config_json
+                    .pointer("/text_config/hidden_size")
+                    .and_then(|v| v.as_u64())
+            })
             .map(|v| v as usize)
-            .unwrap_or(dflt.out_hidden_size);
+            .ok_or_else(|| {
+                anyhow::anyhow!("missing vision_config.out_hidden_size (or text_config.hidden_size)")
+            })?;
+        let rope_theta = vc
+            .get("rope_theta")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(10_000.0);
+        let norm_eps = vc
+            .get("layer_norm_eps")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(1e-6);
         let cfg = Self {
-            depth: u("depth", dflt.depth),
-            patch_size: u("patch_size", dflt.patch_size),
-            temporal_patch_size: u("temporal_patch_size", dflt.temporal_patch_size),
-            spatial_merge_size: u("spatial_merge_size", dflt.spatial_merge_size),
-            hidden_size: u("hidden_size", dflt.hidden_size),
-            num_heads: u("num_heads", dflt.num_heads),
-            intermediate_size: u("intermediate_size", dflt.intermediate_size),
-            num_pos_embed_side: num_pos_embed_side.max(1),
+            depth: req_u("depth")?,
+            patch_size: req_u("patch_size")?,
+            temporal_patch_size: req_u("temporal_patch_size")?,
+            spatial_merge_size: req_u("spatial_merge_size")?,
+            hidden_size: req_u("hidden_size")?,
+            num_heads: req_u("num_heads")?,
+            intermediate_size: req_u("intermediate_size")?,
+            num_pos_embed_side,
             out_hidden_size,
-            rope_theta: vc["rope_theta"].as_f64().map(|v| v as f32).unwrap_or(dflt.rope_theta),
-            norm_eps: vc["layer_norm_eps"]
-                .as_f64()
-                .or_else(|| vc["rms_norm_eps"].as_f64())
-                .map(|v| v as f32)
-                .unwrap_or(dflt.norm_eps),
+            rope_theta,
+            norm_eps,
         };
         anyhow::ensure!(
             cfg.num_heads > 0 && cfg.hidden_size % cfg.num_heads == 0,

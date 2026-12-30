@@ -14,12 +14,8 @@ const BUILTIN_CARD_KEYS: &[&str] = &[
     "backchannel_lines",
 ];
 
-pub fn parse_her_lang(_raw: &str) -> Lang {
-    Lang::Ja
-}
-
 pub fn default_address(lang: Lang) -> String {
-    wife_i18n::LocaleContext::new(lang, lang)
+    wife_i18n::LocaleContext::new(lang)
         .his()
         .text(wife_i18n::UiKey::ProfileDefaultAddress)
         .into_string()
@@ -111,10 +107,11 @@ pub fn builtin_profile(project_root: &Path) -> anyhow::Result<PathBuf> {
     let card: Map<String, Value> =
         serde_json::from_str(crate::embedded_assets::DEFAULT_WIFE_PROFILE_JSON)?;
     let stored: Map<String, Value> = if path.exists() {
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_else(|| card.clone())
+        let text = std::fs::read_to_string(&path)?;
+        let clean = text.trim_start_matches(crate::text::BOM);
+        serde_json::from_str(clean).map_err(|e| {
+            anyhow::anyhow!("corrupt character profile {}: {e}", path.display())
+        })?
     } else {
         card.clone()
     };
@@ -130,7 +127,7 @@ pub fn builtin_profile(project_root: &Path) -> anyhow::Result<PathBuf> {
         let formatted = serde_json::to_string_pretty(&Value::Object(profile))?;
         write_text_atomic(&path, &formatted)?;
     }
-    let _ = std::fs::create_dir_all(default_root.join("state"));
+    std::fs::create_dir_all(default_root.join("state"))?;
     Ok(path)
 }
 
@@ -150,25 +147,48 @@ pub fn avatar_picture(profile: &Path, project_root: &Path) -> Option<PathBuf> {
 }
 
 pub fn load_character(config: &WifeConfig) -> anyhow::Result<Character> {
-    let builtin = builtin_profile(&config.project_root)?;
     let selected = config.get_str("active_character_profile").trim();
-    let candidate = if selected.is_empty() {
-        builtin.clone()
+    let path = if selected.is_empty() {
+        builtin_profile(&config.project_root)?
     } else {
         let p = PathBuf::from(selected);
-        if p.is_absolute() {
+        let candidate = if p.is_absolute() {
             p
         } else {
             config.project_root.join(p)
+        };
+        let default_builtin = config
+            .project_root
+            .join("data")
+            .join("characters")
+            .join("Wife")
+            .join("character_profile.json");
+        if !candidate.exists() {
+            if candidate == default_builtin {
+                builtin_profile(&config.project_root)?
+            } else {
+                anyhow::bail!(
+                    "configured active_character_profile does not exist: {}",
+                    candidate.display()
+                );
+            }
+        } else if candidate == default_builtin {
+            builtin_profile(&config.project_root)?
+        } else {
+            candidate
         }
-    };
-    let path = if candidate.exists() {
-        candidate
-    } else {
-        builtin
     };
     let text = std::fs::read_to_string(&path)?;
     let profile: Value = serde_json::from_str(text.trim_start_matches(crate::text::BOM))?;
+    if let Some(hl) = profile.get("her_lang").and_then(Value::as_str) {
+        if wife_i18n::Lang::try_from_code(hl) != Some(Lang::Ja) {
+            anyhow::bail!(
+                "character profile {} has unsupported her_lang {:?} (strictly \"ja\" only)",
+                path.display(),
+                hl
+            );
+        }
+    }
     let runtime = profile.get("runtime_persona");
     let dir = path
         .parent()
@@ -240,7 +260,7 @@ mod tests {
     fn card_defaults_use_character_language() {
         let workspace = crate::TestWorkspace::new("character_language");
         let root = workspace.path();
-        let cfg = WifeConfig::load(&root, None);
+        let cfg = WifeConfig::load(&root, None).unwrap();
         let path = root.join("data/characters/Wife/character_profile.json");
         let profile = json!({"schema_version": 6, "her_lang": "ja", "runtime_persona": {}});
         write_text_atomic(&path, &format!("{}{profile}", crate::text::BOM)).unwrap();
@@ -248,6 +268,18 @@ mod tests {
         assert_eq!(ch.primary_language, "ja");
         assert_eq!(ch.address, default_address(Lang::Ja));
         assert_ne!(ch.address, default_address(Lang::Zh));
+
+        // Corrupt JSON fails closed instead of silently overwriting with default card.
+        std::fs::write(&path, "{ broken json").unwrap();
+        assert!(builtin_profile(&root).is_err());
+
+        // Missing configured non-default active_character_profile fails closed.
+        let mut missing_cfg = cfg.clone();
+        missing_cfg.values.insert(
+            "active_character_profile".into(),
+            json!("data/characters/Ghost/character_profile.json"),
+        );
+        assert!(load_character(&missing_cfg).is_err());
     }
 
     #[test]
@@ -275,7 +307,7 @@ mod tests {
 
         // Reload via builtin_profile & load_character: edits must NOT be overwritten
         builtin_profile(&root).unwrap();
-        let cfg = WifeConfig::load(&root, None);
+        let cfg = WifeConfig::load(&root, None).unwrap();
         let loaded = load_character(&cfg).unwrap();
 
         assert_eq!(loaded.name, edited["runtime_persona"]["character_name"].as_str().unwrap());

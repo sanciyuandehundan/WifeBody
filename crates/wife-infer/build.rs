@@ -164,14 +164,15 @@ fn main() {
         || env::var("WIFE_INFER_CPU_ONLY").as_deref() == Ok("1")
         || env::var("CUDA_VISIBLE_DEVICES").as_deref() == Ok("-1");
 
-    let cuda_path = if forced_cpu { None } else { find_cuda_path() };
-    // Propagate the actual compiler decision, including implicit CUDA discovery.
-    println!("cargo:cpu_only={}", cuda_path.is_none());
-    let Some(cuda_path) = cuda_path else {
+    if forced_cpu {
+        println!("cargo:cpu_only=true");
         println!("cargo:rustc-cfg=cpu_only");
-        if !forced_cpu { println!("cargo:warning=CUDA unavailable, building wife-infer in cpu_only mode"); }
         return;
-    };
+    }
+    let cuda_path = find_cuda_path().expect(
+        "CUDA toolkit (nvcc) not found; install CUDA or opt into CPU-only explicitly with --features cpu_only or WIFE_INFER_CPU_ONLY=1",
+    );
+    println!("cargo:cpu_only=false");
 
     let nvcc = cuda_path.join("bin").join("nvcc.exe");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));

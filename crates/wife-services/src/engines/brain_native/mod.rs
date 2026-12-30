@@ -47,7 +47,7 @@ use crate::engines::models_shelf::{brain_layout_error, BrainManifest};
 
 use arch7_controls::PendingCvecV2State;
 use assets::{
-    hash_task_mask, load_union_plan, resolve_cvec_path, resolve_daily_and_game_mask_dirs,
+    hash_task_mask, load_union_plan, resolve_cvec_path, resolve_mask_dir,
     resolve_mask_key,
 };
 pub use prompt_cache::flatten_messages;
@@ -263,25 +263,13 @@ impl WifeBrainKernel {
         let tokenizer=wife_infer::Qwen4Tokenizer::load(&w4m.config_json)?;
         // Pre-warm static vocab bytes + first-byte FSM inverted index once at load time.
         let _ = tokenizer.vocab_byte_index(w4m.header.vocab_size as usize);
-        let (union_plan, game_plan) = match mask_mode {
-            MaskLoadMode::UnmaskedCalibration => (
-                wife_infer::w4m::ActiveUnionPlan::unmasked_for_w4m(&w4m, lang_code, his_code)?,
-                None,
-            ),
+        let union_plan = match mask_mode {
+            MaskLoadMode::UnmaskedCalibration => {
+                wife_infer::w4m::ActiveUnionPlan::unmasked_for_w4m(&w4m, lang_code, his_code)?
+            }
             MaskLoadMode::ManifestMasks => {
-                let (mask_dir, game_mask_dir) =
-                    resolve_daily_and_game_mask_dirs(&manifest_dir, Some(&manifest), lang_code);
-                let up = load_union_plan(
-                    mask_dir.as_deref(),
-                    lang_code,
-                    his_code,
-                    Some(&w4m.header),
-                )?;
-                let gp = game_mask_dir
-                    .as_deref()
-                    .map(|gd| load_union_plan(Some(gd), lang_code, his_code, Some(&w4m.header)))
-                    .transpose()?;
-                (up, gp)
+                let mask_dir = resolve_mask_dir(&manifest_dir, Some(&manifest), lang_code);
+                load_union_plan(mask_dir.as_deref(), lang_code, his_code, Some(&w4m.header))?
             }
         };
         let l1_cap = manifest
@@ -307,7 +295,6 @@ impl WifeBrainKernel {
             w4m,
             ple_path.as_deref(),
             &living.union_plan,
-            game_plan.as_ref(),
             cvec_path.as_deref(),
             &lora_refs,
             max_seq_len,
@@ -342,7 +329,6 @@ impl WifeBrainKernel {
         let derived_vram_sizing = runner.current_vram_sizing();
         living.set_tokenizer(tokenizer);
         living.attach_gpu_runner(runner);
-        living.install_game_plan(game_plan);
         let active_ctx = if mode == VramMode::Game {
             GAME_SLOT_CTX.min(daily_slot_ctx)
         } else {
@@ -401,7 +387,7 @@ impl WifeBrainKernel {
     ) -> Self {
         let emotions = living.emotions.clone();
         let mode = living.cfg.vram_mode;
-        let lang = Lang::from_code(&living.cfg.language);
+        let lang = Lang::try_from_code(&living.cfg.language).unwrap_or(Lang::Ja);
         let his_lang_val = wife_i18n::his().lang();
         let active_ctx = if mode == VramMode::Game {
             GAME_SLOT_CTX.min(daily_slot_ctx)
@@ -579,7 +565,12 @@ impl WifeBrainKernel {
     }
 
     pub fn count_text_tokens(&self, text: &str) -> usize {
-        self.brain.lock().tokenizer.encode(text).len()
+        self.brain
+            .lock()
+            .tokenizer
+            .as_ref()
+            .map(|t| t.encode(text).len())
+            .unwrap_or(0)
     }
 
     pub fn count_messages_tokens(&self, messages: &[(String, String)]) -> usize {

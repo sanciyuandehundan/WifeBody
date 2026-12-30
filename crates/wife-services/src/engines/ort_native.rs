@@ -104,8 +104,8 @@ impl OrtRuntime {
 
     /// Reports whether the detected host CPU topology is hybrid P-core + E-core.
     #[inline]
-    pub fn topology_is_hybrid(&self) -> bool {
-        CpuTopology::detect().is_hybrid
+    pub fn topology_is_hybrid(&self) -> Result<bool> {
+        Ok(CpuTopology::detect()?.is_hybrid)
     }
 
     pub fn create_session(
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(single_rt.worker_count(), 1);
         assert_eq!(single_bg.lane(), CpuLane::Background);
         assert_eq!(single_bg.worker_count(), 1);
-        assert_eq!(rt.topology_is_hybrid(), CpuTopology::detect().is_hybrid);
+        assert_eq!(rt.topology_is_hybrid().unwrap(), CpuTopology::detect().unwrap().is_hybrid);
 
         let missing = rt.create_session_for_lane(
             Path::new("nonexistent_wife_ort_model_file.onnx"),

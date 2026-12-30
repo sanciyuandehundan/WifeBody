@@ -562,7 +562,13 @@ impl ContinuousMind {
         let motion = {
             let mut st = self.state.lock();
             st.presence.doll_carrier = body_limits.doll_carrier;
-            st.presence.apply_plan(&plan_in, first_body)
+            match st.presence.apply_plan(&plan_in, first_body) {
+                Ok(m) => m,
+                Err(err) => {
+                    tracing::error!(error = %err, "rejected invalid body plan enum");
+                    return;
+                }
+            }
         };
         let has_sfx = motion.oral != "none"
             || motion.hand_action != "none"
@@ -1341,7 +1347,7 @@ impl ContinuousMind {
             voice_text,
             voiced,
         } = *job;
-        let locale_ctx = LocaleContext::new(her_lang, his_lang);
+        let locale_ctx = LocaleContext::new(his_lang);
         let sub_req = Self::build_subtitle_request_with_locale(&SubtitleRequestInput {
             locale_ctx: &locale_ctx,
             her_lang,

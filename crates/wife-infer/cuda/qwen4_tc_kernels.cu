@@ -216,7 +216,6 @@ __global__ void router_scale_dot_kernel(
 __global__ void router_masked_top8_batch_kernel(
     const float* __restrict__ all_logits, // [m, num_experts]
     const uint64_t* __restrict__ all_task_masks,
-    const __half* __restrict__ all_router_bias,
     const Qwen4StepParams* __restrict__ sp,
     int layer_idx,
     int num_layers,
@@ -231,7 +230,6 @@ __global__ void router_masked_top8_batch_kernel(
     if (task_idx < 0) task_idx = 0;
     const size_t row_off = static_cast<size_t>(task_idx) * num_layers + layer_idx;
     const uint64_t* mask = all_task_masks + row_off * 4;
-    const __half* bias = all_router_bias ? (all_router_bias + row_off * num_experts) : nullptr;
     const float* all_temp = (sp != nullptr && sp->router_temp_ptr != 0ull)
         ? reinterpret_cast<const float*>(static_cast<uintptr_t>(sp->router_temp_ptr))
         : nullptr;
@@ -257,7 +255,7 @@ __global__ void router_masked_top8_batch_kernel(
         active = ((mask[tid >> 6] >> (tid & 63)) & 1ull) != 0ull;
         if (active) {
             val = logits[tid];
-            bval = (bias ? (val + __half2float(__ldg(&bias[tid]))) : val) * inv_tau;
+            bval = val * inv_tau;
         }
         s_raw[tid] = val;
         s_biased[tid] = bval;
@@ -1684,7 +1682,6 @@ int qwen4_tc_router_top8(
     const float* x,
     const __half* gate_w_f16,
     const uint64_t* all_task_masks,
-    const __half* all_router_bias,
     const void* step_params,
     float* logits_buf,
     int layer_idx,
@@ -1704,7 +1701,7 @@ int qwen4_tc_router_top8(
     );
     if (rc) return rc;
     router_masked_top8_batch_kernel<<<m, 256, 0, stream>>>(
-        logits_buf, all_task_masks, all_router_bias,
+        logits_buf, all_task_masks,
         static_cast<const Qwen4StepParams*>(step_params),
         layer_idx, num_layers, out_ids, out_weights, num_experts, top_k
     );

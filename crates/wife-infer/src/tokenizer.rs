@@ -146,7 +146,6 @@ pub struct Qwen4Tokenizer {
     byte_to_unicode: [char; 256],
     unicode_to_byte: HashMap<char, u8>,
     pub special: SpecialTokens,
-    byte_fallback_only: bool,
     cached_vocab:std::sync::OnceLock<Vec<Vec<u8>>>,
     cached_vocab_index: std::sync::OnceLock<crate::grammar::VocabByteIndex>,
     ranks: HashMap<Vec<u8>,u32>,
@@ -380,7 +379,6 @@ impl Qwen4Tokenizer {
             byte_to_unicode,
             unicode_to_byte,
             special,
-            byte_fallback_only: false,
             cached_vocab: Default::default(),
             cached_vocab_index: Default::default(),
             ranks: HashMap::new(),
@@ -389,9 +387,18 @@ impl Qwen4Tokenizer {
         })
     }
 
-    /// Parse tokenizer directly from `.w4m`'s `config_json`. Falls back to clean byte-level
-    /// mode (preserving exact Qwen4 special token IDs) for compact synthetic `.w4m` fixtures.
-    pub fn from_w4m_config(config_json: &Value) -> Self {
+    /// Parse tokenizer directly from `.w4m`'s `config_json` (`tokenizer_files["tokenizer.json"]` or `tokenizer`).
+    /// Fails closed if no valid vocabulary is present.
+    pub fn from_w4m_config(config_json: &Value) -> anyhow::Result<Self> {
+        let mut tok = Self::parse_w4m_config_inner(config_json, true)?;
+        anyhow::ensure!(!tok.vocab.is_empty(), "missing embedded Qwen4 tokenizer vocabulary");
+        tok.special_by_str
+            .sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        tok.special_index = SpecialIndex::build(&tok.special_by_str);
+        Ok(tok)
+    }
+
+    fn parse_w4m_config_inner(config_json: &Value, require_vocab: bool) -> anyhow::Result<Self> {
         let (byte_to_unicode, unicode_to_byte) = build_byte_to_unicode();
         let mut vocab: HashMap<String, u32> = HashMap::new();
         let mut id_to_token: HashMap<u32, String> = HashMap::new();
@@ -412,10 +419,10 @@ impl Qwen4Tokenizer {
             .get("tokenizer_files")
             .and_then(|tf| tf.get("tokenizer.json"))
             .and_then(|v| v.as_str())
-            .and_then(|s| serde_json::from_str(s).ok())
+            .map(serde_json::from_str::<Value>)
+            .transpose()?
             .or_else(|| config_json.get("tokenizer").cloned());
 
-        let byte_fallback_only = tok_json_opt.as_ref().is_none_or(|tj| tj["model"]["vocab"].as_object().is_none_or(|v|v.is_empty()));
         let split = tok_json_opt.as_ref().is_some_and(has_qwen_split_pretokenizer);
         if let Some(tj) = tok_json_opt {
             if let Some(vobj) = tj
@@ -500,8 +507,10 @@ impl Qwen4Tokenizer {
         // Longest special token first for greedy match
         special_by_str.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
-
-        Self {
+        if require_vocab {
+            anyhow::ensure!(!vocab.is_empty(), "missing embedded Qwen4 tokenizer vocabulary");
+        }
+        Ok(Self {
             vocab,
             id_to_token,
             merges,
@@ -511,40 +520,58 @@ impl Qwen4Tokenizer {
             byte_to_unicode,
             unicode_to_byte,
             special,
-            byte_fallback_only,
-            cached_vocab:Default::default(),
+            cached_vocab: Default::default(),
             cached_vocab_index: Default::default(),
-            ranks:HashMap::new(),rank_bytes:Vec::new(),split,
-        }
+            ranks: HashMap::new(),
+            rank_bytes: Vec::new(),
+            split,
+        })
     }
 
-    pub fn load(config:&Value) -> anyhow::Result<Self> {
+    pub fn load(config: &Value) -> anyhow::Result<Self> {
         use base64::Engine;
-        use anyhow::{ensure,Context};
-        let files=&config["tokenizer_files"];
-        let mut tok=Self::from_w4m_config(config);
-        let Some(model)=files["tiktoken.model"].as_str() else {
-            ensure!(!tok.byte_fallback_only,"missing embedded Qwen4 tokenizer");
-            return Ok(tok);
+        use anyhow::{ensure, Context};
+        let files = &config["tokenizer_files"];
+        let Some(model) = files["tiktoken.model"].as_str() else {
+            return Self::from_w4m_config(config);
         };
-        let cfg:Value=serde_json::from_str(files["tokenizer_config.json"].as_str().context("missing tokenizer config")?)?;
+        let mut tok = Self::parse_w4m_config_inner(config, false)?;
+        let cfg: Value = serde_json::from_str(
+            files["tokenizer_config.json"]
+                .as_str()
+                .context("missing tokenizer config")?,
+        )?;
         tok.split = true;
         for line in model.lines() {
-            let (raw,id)=line.trim().split_once(' ').context("bad tiktoken row")?;
-            let id=id.parse::<u32>()?;
-            let bytes=base64::engine::general_purpose::STANDARD.decode(raw)?;
-            ensure!(id as usize==tok.rank_bytes.len() && !bytes.is_empty() && tok.ranks.insert(bytes.clone(),id).is_none(),"invalid merge rank {id}");
+            let (raw, id) = line.trim().split_once(' ').context("bad tiktoken row")?;
+            let id = id.parse::<u32>()?;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(raw)?;
+            ensure!(
+                id as usize == tok.rank_bytes.len()
+                    && !bytes.is_empty()
+                    && tok.ranks.insert(bytes.clone(), id).is_none(),
+                "invalid merge rank {id}"
+            );
             tok.rank_bytes.push(bytes);
         }
-        ensure!((0..=255u8).all(|b|tok.ranks.contains_key(&[b][..])),"missing byte ranks");
-        for (id,entry) in cfg["added_tokens_decoder"].as_object().context("missing added tokens")? {
-            let id=id.parse::<u32>()?;
-            let text=entry["content"].as_str().context("invalid added token")?;
-            ensure!(!text.is_empty() && id as usize>=tok.rank_bytes.len(),"bad added token");
-            tok.special_by_str.retain(|(s,n)| s!=text && *n!=id);
-            tok.special_by_str.push((text.to_owned(),id));
+        ensure!(
+            (0..=255u8).all(|b| tok.ranks.contains_key(&[b][..])),
+            "missing byte ranks"
+        );
+        for (id, entry) in cfg["added_tokens_decoder"]
+            .as_object()
+            .context("missing added tokens")?
+        {
+            let id = id.parse::<u32>()?;
+            let text = entry["content"].as_str().context("invalid added token")?;
+            ensure!(
+                !text.is_empty() && id as usize >= tok.rank_bytes.len(),
+                "bad added token"
+            );
+            tok.special_by_str.retain(|(s, n)| s != text && *n != id);
+            tok.special_by_str.push((text.to_owned(), id));
             tok.added_token_ids.insert(id);
-            tok.id_to_token.insert(id,text.to_owned());
+            tok.id_to_token.insert(id, text.to_owned());
             match text {
                 "<|im_start|>" => tok.special.im_start = id,
                 "<|im_end|>" => tok.special.im_end = id,
@@ -557,9 +584,9 @@ impl Qwen4Tokenizer {
                 _ => {}
             }
         }
-        tok.special_by_str.sort_by_key(|(s,_)|std::cmp::Reverse(s.len()));
+        tok.special_by_str
+            .sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
         tok.special_index = SpecialIndex::build(&tok.special_by_str);
-        tok.byte_fallback_only=false;
         Ok(tok)
     }
 
@@ -593,10 +620,6 @@ impl Qwen4Tokenizer {
         }
     }
 
-    pub fn byte_level_fallback() -> Self {
-        Self::from_w4m_config(&Value::Object(Default::default()))
-    }
-
     /// Encode text into Qwen4 token IDs (handling special tokens verbatim).
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
@@ -612,12 +635,6 @@ impl Qwen4Tokenizer {
     }
 
     fn encode_plain_chunk(&self, chunk: &str, out: &mut Vec<u32>, scratch: &mut RankScratch) {
-        if self.byte_fallback_only {
-            for &b in chunk.as_bytes() {
-                out.push(b as u32);
-            }
-            return;
-        }
         if !self.ranks.is_empty() {
             if self.split {
                 for seg in split_qwen_pretokenize(chunk) {
@@ -697,28 +714,22 @@ impl Qwen4Tokenizer {
             {
                 return tok_str.as_bytes().to_vec();
             }
-            if !self.byte_fallback_only {
-                let mut bytes = Vec::with_capacity(tok_str.len());
-                let mut all_mapped = true;
-                for ch in tok_str.chars() {
-                    if let Some(&b) = self.unicode_to_byte.get(&ch) {
-                        bytes.push(b);
-                    } else {
-                        all_mapped = false;
-                        break;
-                    }
+            let mut bytes = Vec::with_capacity(tok_str.len());
+            let mut all_mapped = true;
+            for ch in tok_str.chars() {
+                if let Some(&b) = self.unicode_to_byte.get(&ch) {
+                    bytes.push(b);
+                } else {
+                    all_mapped = false;
+                    break;
                 }
-                if all_mapped {
-                    return bytes;
-                }
-                return tok_str.as_bytes().to_vec();
             }
+            if all_mapped {
+                return bytes;
+            }
+            return tok_str.as_bytes().to_vec();
         }
-        if token_id < 256 {
-            vec![token_id as u8]
-        } else {
-            Vec::new()
-        }
+        Vec::new()
     }
 
     pub fn decode(&self, tokens: &[u32]) -> String {
@@ -913,9 +924,31 @@ mod tests {
         }
     }
 
+    fn test_byte_vocab_tokenizer() -> Qwen4Tokenizer {
+        let (b2u, _) = build_byte_to_unicode();
+        let mut vocab = serde_json::Map::new();
+        for b in 0..=255u8 {
+            vocab.insert(b2u[b as usize].to_string(), json!(b as u64));
+        }
+        let tj = json!({
+            "model": { "vocab": vocab, "merges": [] },
+            "added_tokens": [
+                { "id": DEFAULT_IM_START, "content": "<|im_start|>", "special": true },
+                { "id": DEFAULT_IM_END, "content": "<|im_end|>", "special": true },
+                { "id": TOKEN_VISION_START, "content": "<|vision_start|>", "special": true },
+                { "id": TOKEN_VISION_END, "content": "<|vision_end|>", "special": true },
+                { "id": TOKEN_IMAGE_PAD, "content": "<|image_pad|>", "special": true },
+                { "id": TOKEN_PLE_EOS, "content": "<|endoftext|>", "special": true },
+                { "id": TOKEN_THINK_START, "content": "<think>", "special": true },
+                { "id": TOKEN_THINK_END, "content": "</think>", "special": true }
+            ]
+        });
+        Qwen4Tokenizer::from_tokenizer_json_value(&tj).unwrap()
+    }
+
     #[test]
     fn streaming_utf8_decoder_never_splits_cjk_or_japanese() {
-        let tok = Qwen4Tokenizer::byte_level_fallback();
+        let tok = test_byte_vocab_tokenizer();
         let mut partial = tok.new_stream_decoder();
         assert_eq!(partial.push_bytes(&[0xff,b'a',0xe4]),"a");
         assert_eq!(partial.flush(),"");
@@ -936,7 +969,7 @@ mod tests {
 
     #[test]
     fn published_prefix_does_not_invent_a_partial_scalar() {
-        let tokenizer = Qwen4Tokenizer::byte_level_fallback();
+        let tokenizer = test_byte_vocab_tokenizer();
         let bytes = [65, 0xf0, 0x9f, 0x98, 0x80];
         for end in 1..bytes.len() {
             assert_eq!(tokenizer.published_prefix(&bytes[..end]), "A");
@@ -980,7 +1013,7 @@ mod tests {
                 "tokenizer.json": serde_json::to_string(&tj).unwrap()
             }
         });
-        let tok = Qwen4Tokenizer::from_w4m_config(&cfg);
+        let tok = Qwen4Tokenizer::from_w4m_config(&cfg).unwrap();
         assert_eq!(tok.encode("<|im_start|>abc<|im_end|>"), vec![248045, 3, 4, 248046]);
         assert_eq!(tok.decode(&[3, 4]), "ab c".replace(' ', ""));
         assert_eq!(tok.special.image_pad, TOKEN_IMAGE_PAD);
@@ -989,7 +1022,7 @@ mod tests {
 
     #[test]
     fn encodes_qwen4_think_and_im_end_as_atomic_special_tokens() {
-        let tok = Qwen4Tokenizer::byte_level_fallback();
+        let tok = test_byte_vocab_tokenizer();
         let prompt = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>assistant\n<think></think>";
         let ids = tok.encode(prompt);
         assert!(ids.contains(&TOKEN_THINK_START));
@@ -1079,7 +1112,7 @@ mod tests {
 
     #[test]
     fn dry_seq_breakers_and_foreign_script_bitmap_are_deterministic() {
-        let tok = Qwen4Tokenizer::byte_level_fallback();
+        let tok = test_byte_vocab_tokenizer();
         let breakers = tok.build_dry_seq_breaker_ids(256);
         assert!(breakers.contains(&(b'"' as u32)));
         assert!(breakers.contains(&(b',' as u32)));
@@ -1101,7 +1134,7 @@ mod tests {
             "added_tokens": []
         });
         let cfg = json!({ "tokenizer_files": { "tokenizer.json": serde_json::to_string(&tj).unwrap() } });
-        let custom = Qwen4Tokenizer::from_w4m_config(&cfg);
+        let custom = Qwen4Tokenizer::from_w4m_config(&cfg).unwrap();
         let bits = custom.build_foreign_script_bitmap(8);
         assert_eq!((bits[0] >> 0) & 1, 0, "quote must not be flagged foreign");
         assert_eq!((bits[0] >> 1) & 1, 1, "pure multi-letter Latin word must be flagged foreign");

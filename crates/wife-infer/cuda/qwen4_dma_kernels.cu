@@ -83,31 +83,6 @@ __global__ void ple_dequant_staged_q8_0_kernel(
     ple_emb_out[idx] = dequant_q8_0_elem(bp, off);
 }
 
-__global__ void fuse_steer_step_kernel(
-    const __half* __restrict__ table,
-    const Qwen4StepParams* __restrict__ sp,
-    float* __restrict__ out_deltas,
-    int num_layers,
-    int hidden
-) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = num_layers * hidden;
-    if (idx >= total) return;
-    int l = idx / hidden;
-    int d = idx % hidden;
-    if (!sp->steer_enabled) {
-        out_deltas[idx] = 0.0f;
-        return;
-    }
-    float acc = 0.0f;
-    const __half* base = table + static_cast<size_t>(l) * 16 * hidden + d;
-#pragma unroll
-    for (int k = 0; k < 16; ++k) {
-        acc = fmaf(sp->cvec_scales[k], __half2float(base[k * hidden]), acc);
-    }
-    out_deltas[idx] = acc;
-}
-
 __global__ void hc_combine_steer_step_kernel(
     float* __restrict__ res_hc,
     const float* __restrict__ block_out,
@@ -136,7 +111,6 @@ __global__ void hc_combine_steer_step_kernel(
 __global__ void router_step_select_from_logits_kernel(
     const float* __restrict__ logits,
     const uint64_t* __restrict__ all_task_masks,
-    const __half* __restrict__ all_router_bias,
     const Qwen4StepParams* __restrict__ sp,
     int layer_idx,
     int num_layers,
@@ -145,7 +119,7 @@ __global__ void router_step_select_from_logits_kernel(
     int num_experts,
     int top_k
 ) {
-    // Warp-parallel 32-lane masked softmax + bias + deterministic Top-K!
+    // Warp-parallel 32-lane masked softmax + 82-scalar (tau_l, beta_l) + deterministic Top-K!
     // For num_experts == 256: 8 experts per lane in registers, ZERO SMEM, ZERO __syncthreads()!
     const int ti = blockIdx.x;
     const int lane = threadIdx.x & 31;
@@ -153,7 +127,6 @@ __global__ void router_step_select_from_logits_kernel(
     if (task_idx < 0) task_idx = 0;
     const size_t row_off = static_cast<size_t>(task_idx) * num_layers + layer_idx;
     const uint64_t* mask_u64x4 = all_task_masks + row_off * 4;
-    const __half* bias = all_router_bias ? (all_router_bias + row_off * num_experts) : nullptr;
     const float* all_temp = (sp != nullptr && sp->router_temp_ptr != 0ull)
         ? reinterpret_cast<const float*>(static_cast<uintptr_t>(sp->router_temp_ptr))
         : nullptr;
@@ -180,7 +153,7 @@ __global__ void router_step_select_from_logits_kernel(
                 int bit = e & 63;
                 bool active = (word < 4) && (((mask_u64x4[word] >> bit) & 1ULL) != 0ULL);
                 if (active) {
-                    float v = (__ldg(&lr[e]) + (bias ? __half2float(__ldg(&bias[e])) : 0.0f)) * inv_tau;
+                    float v = __ldg(&lr[e]) * inv_tau;
                     vals[i] = v;
                     if (v > local_max) local_max = v;
                 } else {
@@ -2297,22 +2270,6 @@ int qwen4_ple_dequant_staged_q8_0_f32(
     return check_cuda(cudaGetLastError());
 }
 
-int qwen4_fuse_steer_step_f16(
-    const __half* table,
-    const Qwen4StepParams* sp,
-    float* out_deltas,
-    int num_layers,
-    int hidden,
-    cudaStream_t stream
-) {
-    int total = num_layers * hidden;
-    if (total <= 0) return 0;
-    fuse_steer_step_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        table, sp, out_deltas, num_layers, hidden
-    );
-    return check_cuda(cudaGetLastError());
-}
-
 int qwen4_hc_combine_steer_step_f32(
     float* res_hc,
     const float* block_out,
@@ -2332,13 +2289,12 @@ int qwen4_hc_combine_steer_step_f32(
     return check_cuda(cudaGetLastError());
 }
 
-// Single-kernel fused FP16 router GEMV + masked bias softmax + register Top-K!
+// Single-kernel fused FP16 router GEMV + masked 82-scalar softmax + register Top-K!
 // Eliminates 40 sequential kernel launches per token (100% CUDA-Graph-safe self-resetting counter).
 __global__ void router_f16_fused_top8_kernel(
     const float* __restrict__ hidden_states,
     const __half* __restrict__ gate_weight,
     const uint64_t* __restrict__ all_task_masks,
-    const __half* __restrict__ all_router_bias,
     const Qwen4StepParams* __restrict__ sp,
     float* __restrict__ logits,
     int32_t* __restrict__ done_cnt,
@@ -2417,7 +2373,6 @@ __global__ void router_f16_fused_top8_kernel(
     if (task_idx < 0) task_idx = 0;
     const size_t row_off = static_cast<size_t>(task_idx) * num_layers + layer_idx;
     const uint64_t* mask_u64x4 = all_task_masks + row_off * 4;
-    const __half* bias = all_router_bias ? (all_router_bias + row_off * num_experts) : nullptr;
     const float* all_temp = (sp->router_temp_ptr != 0ull)
         ? reinterpret_cast<const float*>(static_cast<uintptr_t>(sp->router_temp_ptr))
         : nullptr;
@@ -2443,7 +2398,7 @@ __global__ void router_f16_fused_top8_kernel(
             int bit = ei & 63;
             bool active = (word < 4) && (((mask_u64x4[word] >> bit) & 1ULL) != 0ULL);
             if (active) {
-                float v = (__ldcg(&lr[ei]) + (bias ? __half2float(__ldg(&bias[ei])) : 0.0f)) * inv_tau;
+                float v = __ldcg(&lr[ei]) * inv_tau;
                 vals[i] = v;
                 if (v > local_max) local_max = v;
             } else {
@@ -2512,13 +2467,12 @@ __global__ void router_f16_fused_top8_kernel(
     }
 }
 
-// True M=2 dual-row fused FP16 router GEMV + masked bias softmax + register Top-K!
+// True M=2 dual-row fused FP16 router GEMV + masked 82-scalar softmax + register Top-K!
 // Loads gate_weight ONCE from HBM; last CTA's warp 0 & warp 1 select row 0 & row 1 in parallel!
 __global__ void router_f16_fused_top8_m2_kernel(
     const float* __restrict__ hidden_states,
     const __half* __restrict__ gate_weight,
     const uint64_t* __restrict__ all_task_masks,
-    const __half* __restrict__ all_router_bias,
     const Qwen4StepParams* __restrict__ sp,
     float* __restrict__ logits,
     int32_t* __restrict__ done_cnt,
@@ -2597,7 +2551,6 @@ __global__ void router_f16_fused_top8_m2_kernel(
     if (task_idx < 0) task_idx = 0;
     const size_t row_off = static_cast<size_t>(task_idx) * num_layers + layer_idx;
     const uint64_t* mask_u64x4 = all_task_masks + row_off * 4;
-    const __half* bias = all_router_bias ? (all_router_bias + row_off * num_experts) : nullptr;
     const float* all_temp = (sp->router_temp_ptr != 0ull)
         ? reinterpret_cast<const float*>(static_cast<uintptr_t>(sp->router_temp_ptr))
         : nullptr;
@@ -2623,7 +2576,7 @@ __global__ void router_f16_fused_top8_m2_kernel(
             int bit = ei & 63;
             bool active = (word < 4) && (((mask_u64x4[word] >> bit) & 1ULL) != 0ULL);
             if (active) {
-                float v = (__ldcg(&lr[ei]) + (bias ? __half2float(__ldg(&bias[ei])) : 0.0f)) * inv_tau;
+                float v = __ldcg(&lr[ei]) * inv_tau;
                 vals[i] = v;
                 if (v > local_max) local_max = v;
             } else {
@@ -2696,7 +2649,6 @@ int qwen4_router_step_top8_ws(
     const float* hidden_states,
     const __half* gate_weight,
     const uint64_t* all_task_masks,
-    const __half* all_router_bias,
     const Qwen4StepParams* sp,
     float* router_logits_ws,
     int32_t* done_cnt,
@@ -2716,14 +2668,14 @@ int qwen4_router_step_top8_ws(
         if (m == 2) {
             dim3 grid((num_experts + warps - 1) / warps, 1);
             router_f16_fused_top8_m2_kernel<<<grid, warps * 32, 0, stream>>>(
-                hidden_states, gate_weight, all_task_masks, all_router_bias, sp,
+                hidden_states, gate_weight, all_task_masks, sp,
                 router_logits_ws, done_cnt, layer_idx, num_layers,
                 out_expert_ids, out_weights, hidden, num_experts, top_k
             );
         } else {
             dim3 grid((num_experts + warps - 1) / warps, m);
             router_f16_fused_top8_kernel<<<grid, warps * 32, 0, stream>>>(
-                hidden_states, gate_weight, all_task_masks, all_router_bias, sp,
+                hidden_states, gate_weight, all_task_masks, sp,
                 router_logits_ws, done_cnt, layer_idx, num_layers,
                 out_expert_ids, out_weights, hidden, num_experts, top_k
             );
@@ -2734,7 +2686,7 @@ int qwen4_router_step_top8_ws(
     if (rc) return rc;
     int threads = (num_experts <= 256 && top_k <= 16) ? 32 : 128;
     router_step_select_from_logits_kernel<<<m, threads, 0, stream>>>(
-        router_logits_ws, all_task_masks, all_router_bias, sp, layer_idx, num_layers,
+        router_logits_ws, all_task_masks, sp, layer_idx, num_layers,
         out_expert_ids, out_weights, num_experts, top_k
     );
     return check_cuda(cudaGetLastError());

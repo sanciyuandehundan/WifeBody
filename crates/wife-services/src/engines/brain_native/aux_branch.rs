@@ -2,7 +2,6 @@
 //! branches, non-preemptible Route B subtitle branches, and ViT image observations.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use serde_json::json;
 use wife_infer::engine::VramMode;
@@ -47,7 +46,11 @@ impl WifeBrainKernel {
         if cancelled() { return Err("preempted by foreground turn".into()); }
         let mut living = self.brain.lock();
         if cancelled() { return Err("preempted by foreground turn".into()); }
-        let (wire, position) = image_prompt(&living.tokenizer, &[("user".into(), prompt.into())])?;
+        let tokenizer = living
+            .tokenizer
+            .as_ref()
+            .ok_or_else(|| "brain tokenizer not loaded".to_string())?;
+        let (wire, position) = image_prompt(tokenizer, &[("user".into(), prompt.into())])?;
         let task = resolve_mask_key(&living.union_plan, "vision",
             self.current_language().code(), self.his_language().code());
         let lora = self.lora_scales_for_task("vision", "vision");
@@ -183,7 +186,11 @@ impl WifeBrainKernel {
         let her = self.current_language().code();
         let his = self.his_language().code();
         let mask_key = resolve_mask_key(&living.union_plan, &logical_task, her, his);
-        let tokenizer = Arc::clone(&living.tokenizer);
+        let tokenizer = living
+            .tokenizer
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "brain tokenizer not loaded".to_string())?;
         let mut decoder = tokenizer.new_stream_decoder();
         let zero_cvec = [0.0f32; wife_infer::engine::NUM_EMOTION_DIMS];
         let live_shared = if !is_subtitle && req.images.is_empty() {

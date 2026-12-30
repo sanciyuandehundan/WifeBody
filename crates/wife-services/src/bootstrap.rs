@@ -137,28 +137,50 @@ where
     }
 }
 
-/// Resolve the default active brain manifest under `<AppHome>/models/brains` and configured
-/// `model_search_dirs` overlays (explicit config first, deterministic single-candidate shelf fallback).
-pub fn default_manifest_path(home: &AppHome) -> Option<PathBuf> {
-    let cfg = WifeConfig::load(home.root(), None);
-    let active = cfg.get_str("active_brain_manifest").trim().to_string();
+/// Resolve the active brain folder manifest (`<shelf>/<folder>/manifest.json`) across
+/// `<AppHome>/models/brains` and configured `model_search_dirs` overlays.
+/// - If `active_brain` is configured (relative folder name, no `.managed.json`), resolves strictly
+///   to that folder or fails closed.
+/// - If unset, requires **exactly 1** valid offered brain folder across configured shelves;
+///   0 or >1 fails closed with an explicit error.
+pub fn default_manifest_path(home: &AppHome) -> Result<PathBuf> {
+    let cfg = WifeConfig::load(home.root(), None)?;
+    let active = cfg.get_str("active_brain").trim().to_string();
+    let shelves = models_shelf::brain_search_dirs(home.root(), Some(&cfg));
     if !active.is_empty() {
-        let p = home.models_dir().join("brains").join(&active);
-        if p.is_file() {
-            return Some(p);
+        let mut last_err: Option<anyhow::Error> = None;
+        for shelf in &shelves {
+            match models_shelf::resolve_active_brain(shelf, &active, home.root()) {
+                Ok(Some(item)) => return Ok(item.manifest_path),
+                Ok(None) => {}
+                Err(e) => last_err = Some(e),
+            }
         }
-        let direct = PathBuf::from(&active);
-        if direct.is_file() {
-            return Some(direct);
+        return Err(last_err.unwrap_or_else(|| {
+            anyhow::anyhow!("configured active_brain '{active}' not found under models/brains/*/")
+        }));
+    }
+
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for shelf in &shelves {
+        for item in models_shelf::offered_brains(shelf)? {
+            let canon = std::fs::canonicalize(&item.manifest_path)
+                .unwrap_or_else(|_| item.manifest_path.clone());
+            if seen_canon.insert(canon) {
+                found.push(item.manifest_path);
+            }
         }
     }
-    let configured = cfg.get_str("local_cognition_managed_manifest_path");
-    for shelf in models_shelf::brain_search_dirs(home.root(), Some(&cfg)) {
-        if let Ok(Some(item)) = models_shelf::resolve_active_brain(&shelf, configured, home.root()) {
-            return Some(item.manifest_path);
-        }
+    match found.len() {
+        1 => Ok(found.into_iter().next().unwrap()),
+        0 => anyhow::bail!(
+            "no valid brain folder found under models/brains/*/manifest.json"
+        ),
+        n => anyhow::bail!(
+            "found {n} brain folders under models/brains/*/; configure active_brain explicitly"
+        ),
     }
-    None
 }
 
 /// Resolve a character ID or relative/absolute profile path to the canonical `character_profile.json` path.
@@ -193,31 +215,12 @@ pub fn resolve_active_voice_dir(voice_dir: &Path, character_id: &str) -> PathBuf
 }
 
 fn resolve_ref_audio_in_dir(voice_dir: &Path) -> String {
-    if !voice_dir.is_dir() {
-        return String::new();
+    let cand = voice_dir.join("ref.wav");
+    if cand.is_file() {
+        cand.to_string_lossy().to_string()
+    } else {
+        String::new()
     }
-    for name in ["ref.wav", "general.wav", "reference.wav", "neutral.wav"] {
-        let cand = voice_dir.join(name);
-        if cand.is_file() {
-            return cand.to_string_lossy().to_string();
-        }
-    }
-    if let Ok(rd) = std::fs::read_dir(voice_dir) {
-        let mut wavs: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
-            })
-            .collect();
-        wavs.sort();
-        if let Some(first) = wavs.first() {
-            return first.to_string_lossy().to_string();
-        }
-    }
-    voice_dir.to_string_lossy().to_string()
 }
 
 /// Runtime startup configuration passed from `wife-app`.
@@ -1304,7 +1307,7 @@ impl WifeRuntime {
     ) -> Result<Arc<Self>> {
         let _spec = ServicesSpec::global();
         let home = AppHome::from_root(&cfg.project_root);
-        let wife_cfg = WifeConfig::load(home.root(), None);
+        let wife_cfg = WifeConfig::load(home.root(), None)?;
         let bus = cfg.bus.clone().unwrap_or_else(Bus::new);
 
         // 1. LiveWorld (38/38 slots + explicit CapabilityHealth registry)
@@ -1365,7 +1368,7 @@ impl WifeRuntime {
 
         // P0-8 + P1-4: Probe initial game/VRAM tier BEFORE loading local WifeBrainKernel,
         // and branch cleanly on `cognition_execution_mode == "full_cloud"`.
-        let vram_setting = VramModeSetting::from_config(&wife_cfg);
+        let vram_setting = VramModeSetting::from_config(&wife_cfg)?;
         let initial_low_vram =
             VramAutoSwitcher::initial_low_vram(vram_setting, sample_vram_and_game());
         let is_full_cloud = wife_cfg.get_str("cognition_execution_mode") == "full_cloud";
@@ -1399,16 +1402,16 @@ impl WifeRuntime {
                 total_l1_cap: None,
             }
         } else {
-            let manifest_path = cfg
-                .brain_manifest
-                .clone()
-                .or_else(|| default_manifest_path(&home))
-                .ok_or_else(|| anyhow::anyhow!("no active brain manifest configured"))?;
+            let manifest_path = match cfg.brain_manifest.clone() {
+                Some(p) if p.is_dir() => p.join(models_shelf::BRAIN_MANIFEST_FILENAME),
+                Some(p) => p,
+                None => default_manifest_path(&home)?,
+            };
             let mut manifest = models_shelf::read_manifest(&manifest_path)?;
             manifest.game_coexist_mode = Some(initial_low_vram);
             let control_vectors = manifest.control_vectors.clone();
             let total_l1_cap = manifest.total_l1_cap;
-            let her_lang = wife_core::character::parse_her_lang(&character.primary_language);
+            let her_lang = character.her_lang();
             let kernel = native::open(
                 &manifest_path,
                 manifest,
@@ -2130,19 +2133,22 @@ impl WifeRuntime {
         }
     }
 
-    pub fn set_ui_language(&self, lang: wife_i18n::Lang) {
+    pub fn set_ui_language(&self, lang: wife_i18n::Lang) -> Result<()> {
         wife_i18n::global().set_his_lang(lang);
         self.coordinator.set_his_lang(lang);
         if let Some(ref kernel) = self.brain_kernel {
-            kernel.set_his_language(lang);
+            kernel
+                .set_his_language(lang)
+                .map_err(|e| anyhow::anyhow!("brain set_his_language failed: {e}"))?;
         }
         self.addon.set_ui_lang(lang);
+        Ok(())
     }
 
     pub fn reload_policy(&self) -> Result<()> {
         let active = self.coordinator.active_mind();
-        let wife_cfg = WifeConfig::load(self.home.root(), None);
-        self.set_ui_language(wife_cfg.ui_language());
+        let wife_cfg = WifeConfig::load(self.home.root(), None)?;
+        self.set_ui_language(wife_cfg.ui_language())?;
         active.db.configure_desktop(&wife_cfg);
         let next = PreferencePolicy::from_db(&active.db);
         let live_caps = self.coordinator.derive_live_capabilities(&next, unix_now());
@@ -2163,7 +2169,7 @@ impl WifeRuntime {
     /// language pair, refreshing `VoiceOutPipeline` `voice_dir`/`ref_audio_path`, and clearing stale
     /// character-scoped slots in `LiveWorld` + `PcAudioSense`.
     pub fn switch_character(&self, char_id: &str) -> Result<Character> {
-        let mut wife_cfg = WifeConfig::load(self.home.root(), None);
+        let mut wife_cfg = WifeConfig::load(self.home.root(), None)?;
         let resolved_profile = resolve_character_profile_value(&self.home, char_id);
         wife_cfg
             .values
@@ -2193,13 +2199,13 @@ impl WifeRuntime {
             tz,
         });
 
+        let mut brain_switch_err: Option<String> = None;
         self.coordinator.replace_mind(new_mind, || {
-            // Hot-switch brain language pair & cloud DB handle.
-            let new_her_lang = wife_core::character::parse_her_lang(&character.primary_language);
+            // Reset brain state for new character & sync cloud DB handle.
             let his_lang = wife_i18n::global().his().lang();
             if let Some(ref kernel) = self.brain_kernel {
-                if let Err(e) = kernel.switch_language_pair(new_her_lang, his_lang) {
-                    tracing::warn!(char_id, "brain switch_language_pair failed: {e}");
+                if let Err(e) = kernel.set_his_language(his_lang) {
+                    brain_switch_err = Some(e);
                 }
             }
             if let Some(ref cc) = self.cloud_client {
@@ -2237,6 +2243,9 @@ impl WifeRuntime {
             self.world.set_source_enabled(FrameSource::Screen, next.sees_screen);
             *self.policy.write() = next;
         });
+        if let Some(err) = brain_switch_err {
+            anyhow::bail!("brain switch failed for character {char_id}: {err}");
+        }
         self.reload_policy()?;
         self.coordinator.spawn_card_compile_if_needed();
         let active_after = self.coordinator.active_mind();
@@ -2376,7 +2385,7 @@ mod e4b_bootstrap_tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let home = AppHome::from_root(&root);
-        let mut cfg = WifeConfig::load(&root, None);
+        let mut cfg = WifeConfig::load(&root, None).unwrap();
 
         // Default: enabled, DEFAULT_E4B_MANIFEST_REL, 8 threads.
         let (path, threads) = resolve_e4b_audio_config(&home, &cfg).expect("enabled by default");
@@ -2387,10 +2396,10 @@ mod e4b_bootstrap_tests {
         cfg.values.insert("e4b_audio_threads".into(), json!(12));
         cfg.values.insert(
             "e4b_manifest_path".into(),
-            json!("models/custom-e4b.managed.json"),
+            json!("models/asr/custom-e4b/manifest.json"),
         );
         let (path2, threads2) = resolve_e4b_audio_config(&home, &cfg).unwrap();
-        assert_eq!(path2, root.join("models/custom-e4b.managed.json"));
+        assert_eq!(path2, root.join("models/asr/custom-e4b/manifest.json"));
         assert_eq!(threads2, 12);
 
         // Disabled via e4b_audio_frontend = false.

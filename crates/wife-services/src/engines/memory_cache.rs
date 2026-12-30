@@ -262,7 +262,7 @@ impl EmbeddingCache {
         Ok(Self::from_native(emb, capacity))
     }
 
-    /// Resolve the main `.gguf` and companion `mmproj*.gguf` paths from `models/embedding-*.managed.json`
+    /// Resolve the main `.gguf` and companion `mmproj*.gguf` paths from `models/embedding/gemma/manifest.json`
     /// and load both in-process (0 VRAM, 0 external subprocesses, dynamic context length from GGUF/manifest).
     pub fn from_gemma_manifest(
         manifest_path: impl AsRef<Path>,

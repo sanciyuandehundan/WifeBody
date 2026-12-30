@@ -19,7 +19,7 @@ use wife_infer::w4m::RouterStatsDumpBuilder;
 use wife_mind::brain::{production_max_tokens, SamplingParams, TurnRequest};
 use wife_mind::protocol::{BeatMode, BodyLimits, SpeechContract, SpeechContractOptions};
 use wife_services::native;
-use wife_services::models_shelf::read_manifest;
+use wife_services::models_shelf::{read_manifest, BRAIN_MANIFEST_FILENAME};
 
 const DEFAULT_SEED: u64 = 20261224;
 
@@ -62,9 +62,8 @@ struct ProbeRow {
 
 fn print_usage() {
     eprintln!(
-        "Usage: wife-eval --manifest <path> --input <path> --output <path> [options]\n\
+        "Usage: wife-eval --manifest <path_or_brain_dir> --input <path> --output <path> [options]\n\
          Options:\n\
-           --her-lang <ja>            (default: ja; only ja is supported)\n\
            --his-lang <ja|zh|en>      (default: zh)\n\
            --mode <daily|game>        (default: daily)\n\
            --use-schema-for-aux       (default: on; also accepts =true|=false)\n\
@@ -77,13 +76,6 @@ fn print_usage() {
            --dump-router-stats <path> write aggregated per-layer [256] router stats JSON\n\
            --seed <u64>               (default: 20261224)"
     );
-}
-
-fn parse_her_lang(raw: &str, flag: &str) -> Result<Lang> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "ja" => Ok(Lang::Ja),
-        other => bail!("invalid {flag}: {other} (only ja is supported for companion characters)"),
-    }
 }
 
 fn parse_his_lang(raw: &str, flag: &str) -> Result<Lang> {
@@ -110,7 +102,6 @@ fn next_value<I: Iterator<Item = String>>(iter: &mut I, flag: &str) -> Result<St
 
 fn parse_args() -> Result<CliArgs> {
     let mut manifest: Option<PathBuf> = None;
-    let mut her_lang = Lang::Ja;
     let mut his_lang = Lang::Zh;
     let mut mode = "daily".to_string();
     let mut input: Option<PathBuf> = None;
@@ -140,7 +131,6 @@ fn parse_args() -> Result<CliArgs> {
         };
         match flag {
             "--manifest" => manifest = Some(PathBuf::from(take_val(&mut args, inline_val, flag)?)),
-            "--her-lang" => her_lang = parse_her_lang(&take_val(&mut args, inline_val, flag)?, flag)?,
             "--his-lang" => his_lang = parse_his_lang(&take_val(&mut args, inline_val, flag)?, flag)?,
             "--mode" => {
                 let v = take_val(&mut args, inline_val, flag)?.trim().to_ascii_lowercase();
@@ -201,7 +191,7 @@ fn parse_args() -> Result<CliArgs> {
 
     Ok(CliArgs {
         manifest,
-        her_lang,
+        her_lang: Lang::Ja,
         his_lang,
         use_schema_for_aux,
         mode,
@@ -420,22 +410,26 @@ fn main() -> Result<()> {
         .with_context(|| format!("failed to create {}", args.output.display()))?;
     let mut writer = BufWriter::new(out_file);
 
-    // Must set global languages before loading the kernel so manifest/plan selection matches host behavior.
-    wife_i18n::global().set_her_lang(args.her_lang);
+    // Must set global his_lang before loading the kernel so manifest/plan selection matches host behavior.
     wife_i18n::global().set_his_lang(args.his_lang);
 
+    let manifest_path = if args.manifest.is_dir() {
+        args.manifest.join(BRAIN_MANIFEST_FILENAME)
+    } else {
+        args.manifest.clone()
+    };
     let load_t0 = Instant::now();
-    let manifest = read_manifest(&args.manifest)?;
+    let manifest = read_manifest(&manifest_path)?;
     let kernel = if args.unmasked {
         native::open_unmasked(
-            &args.manifest,
+            &manifest_path,
             manifest,
             args.her_lang,
             args.mode == "game",
         )?
     } else {
         native::open(
-            &args.manifest,
+            &manifest_path,
             manifest,
             args.her_lang,
             args.mode == "game",
@@ -449,18 +443,16 @@ fn main() -> Result<()> {
     }
     let telem_summary = match kernel.vram_telemetry() {
         Ok(Some(t)) => format!(
-            "is_game_mode={} nested_game_resident={} vram_resident_experts={} router_bias_bytes={}",
+            "is_game_mode={} vram_resident_experts={}",
             t.is_game_mode,
-            t.nested_game_resident,
             t.vram_resident_experts,
-            t.router_bias_bytes,
         ),
         Ok(None) => "telemetry=none".to_string(),
         Err(err) => format!("telemetry_err={err}"),
     };
     eprintln!(
         "[wife-eval] loaded manifest={} her={} his={} mode={} unmasked={} load={:.0}ms probes={} use_schema_for_aux={} use_schema_for_speech={} seed={} dump_router_stats={} {}",
-        args.manifest.display(),
+        manifest_path.display(),
         args.her_lang.code(),
         args.his_lang.code(),
         args.mode,

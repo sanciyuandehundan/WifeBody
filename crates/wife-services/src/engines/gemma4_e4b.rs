@@ -17,7 +17,7 @@ pub use crate::engines::traits::{
     AudioUnderstander, MicEventScope, VocalEventKind,
 };
 
-pub const DEFAULT_E4B_MANIFEST_REL: &str = "models/asr-gemma4-e4b-audio-cpu.managed.json";
+pub const DEFAULT_E4B_MANIFEST_REL: &str = "models/asr/gemma4-e4b-audio/manifest.json";
 pub const E4B_MODEL_ALIAS: &str = "gemma4-e4b-audio-cpu";
 pub const EVENT_CODES: &[&str] = &["A", "B", "C", "D", "E", "F"];
 /// Default generous character budget for computer system audio transcripts before E4B summarization.
@@ -98,7 +98,6 @@ struct ContractConfirmPrompt {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ContractFormats {
-    foreign_fallback_lang: String,
     tone_prefix_parts: [String; 2],
     detail_mood_sep: String,
     music_tpl: [String; 2],
@@ -108,7 +107,6 @@ struct ContractFormats {
     foreign_mood_sep: String,
     foreign_outer_tpl: [String; 3],
     confirm_hints: Vec<String>,
-    trim_chars: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -370,14 +368,6 @@ pub fn computer_voice_summary_schema() -> &'static E4bSchema {
     })
 }
 
-fn clean_text(s: &str) -> String {
-    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trim_chars = &contract().formats.trim_chars;
-    collapsed
-        .trim_matches(|c: char| trim_chars.iter().any(|t| t.starts_with(c) && t.len() == c.len_utf8()))
-        .to_string()
-}
-
 /// Format computer audio summary, appending translated gist for foreign speech when available.
 pub fn format_non_speech_event_with_zh_gist(
     audio_kind: &str,
@@ -386,17 +376,19 @@ pub fn format_non_speech_event_with_zh_gist(
     foreign_lang: Option<&str>,
     zh_gist: Option<&str>,
 ) -> String {
-    let desc = clean_text(audio_summary);
+    let desc = audio_summary.trim();
     if desc.is_empty() {
         return String::new();
     }
-    let gist = zh_gist.map(clean_text).unwrap_or_default();
+    let gist = zh_gist.map(str::trim).unwrap_or("");
+    let Some(lang) = foreign_lang.map(str::trim).filter(|s| !s.is_empty()) else {
+        return format_non_speech_event(audio_kind, audio_summary, audio_mood);
+    };
     if gist.is_empty() {
         return format_non_speech_event(audio_kind, audio_summary, audio_mood);
     }
     let f = &contract().formats;
-    let mood = clean_text(audio_mood);
-    let lang = foreign_lang.unwrap_or(f.foreign_fallback_lang.as_str());
+    let mood = audio_mood.trim();
     let detail = if mood.is_empty() {
         format!("{desc}{}{gist}", f.foreign_gist_sep)
     } else {
@@ -410,15 +402,15 @@ pub fn format_non_speech_event_with_zh_gist(
 
 /// Format computer non-speech audio summary for timeline context.
 pub fn format_non_speech_event(audio_kind: &str, audio_summary: &str, audio_mood: &str) -> String {
-    let desc = clean_text(audio_summary);
+    let desc = audio_summary.trim();
     if desc.is_empty() {
         return String::new();
     }
     let c = contract();
     let f = &c.formats;
-    let mood = clean_text(audio_mood);
+    let mood = audio_mood.trim();
     let detail = if mood.is_empty() {
-        desc
+        desc.to_string()
     } else {
         format!("{desc}{}{mood}", f.detail_mood_sep)
     };
@@ -433,9 +425,9 @@ pub fn format_non_speech_event(audio_kind: &str, audio_summary: &str, audio_mood
 
 /// Format a non-neutral vocal mood prefix.
 pub fn format_user_tone_prefix(audio_mood: &str) -> String {
-    let mood = clean_text(audio_mood);
+    let mood = audio_mood.trim();
     let c = contract();
-    if mood.is_empty() || c.neutral_moods.iter().any(|m| m == &mood) {
+    if mood.is_empty() || c.neutral_moods.iter().any(|m| m == mood) {
         String::new()
     } else {
         format!("{}{mood}{}", c.formats.tone_prefix_parts[0], c.formats.tone_prefix_parts[1])
@@ -609,7 +601,7 @@ pub fn parse_computer_voice_summary(raw_content: &str) -> Option<String> {
     let obj = wife_mind::protocol::sensor_object(raw_content)?;
     let sanitized = sanitize_sensor_output(obj[&contract().schema_keys.summary].as_str()?)?;
 
-    let cleaned = clean_text(&sanitized);
+    let cleaned = sanitized.trim().to_string();
     if cleaned.is_empty() || has_char_repeat_loop(&cleaned) {
         return None;
     }
@@ -1097,7 +1089,7 @@ pub struct E4bAudioFrontend {
 }
 
 impl E4bAudioFrontend {
-    /// Construct an in-process pure-CPU frontend from `models/asr-gemma4-e4b-audio-cpu.managed.json`.
+    /// Construct an in-process pure-CPU frontend from `models/asr/gemma4-e4b-audio/manifest.json`.
     pub fn from_manifest(manifest_path: impl AsRef<Path>, threads: usize) -> Result<Self> {
         let p = manifest_path.as_ref().to_path_buf();
         anyhow::ensure!(p.is_file(), "E4B manifest not found: {}", p.display());
@@ -1548,7 +1540,7 @@ mod tests {
     #[ignore = "local CPU audio model, zero samples only"]
     fn in_memory_sensor_contract() -> Result<()> {
         let manifest = std::env::var_os("WIFE_TEST_MODEL_ROOT")
-            .map(|root| PathBuf::from(root).join("asr-gemma4-e4b-audio-cpu.managed.json"))
+            .map(|root| PathBuf::from(root).join("asr").join("gemma4-e4b-audio").join("manifest.json"))
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(DEFAULT_E4B_MANIFEST_REL));
         let model = E4bAudioFrontend::from_manifest(manifest, 6)?;
         let wav = test_encode_wav_pcm16_mono(&vec![0i16; 32000], 16000);
@@ -1612,7 +1604,7 @@ mod tests {
     #[test]
     fn test_formatters_and_loopback_guard() {
         assert_eq!(
-            format_non_speech_event(fx("kind_music"), fx("summary_piano_period"), fx("mood_calm")),
+            format_non_speech_event(fx("kind_music"), fx("summary_piano"), fx("mood_calm")),
             fx("fmt_music_out")
         );
         assert_eq!(
@@ -1773,7 +1765,7 @@ mod tests {
         .is_some());
 
         // Localized mic event description renders cleanly in Japanese (her_lang=ja ONLY).
-        let ja_ctx = wife_i18n::LocaleContext::new(wife_i18n::Lang::Ja, wife_i18n::Lang::Zh);
+        let ja_ctx = wife_i18n::LocaleContext::new(wife_i18n::Lang::Zh);
         let ja_sigh = format_mic_non_speech_event_for(&ja_ctx.her(), fx("label_sigh"));
         assert!(!ja_sigh.is_empty());
         assert_eq!(ja_sigh, VocalEventKind::Sigh.description_for(&ja_ctx.her()));

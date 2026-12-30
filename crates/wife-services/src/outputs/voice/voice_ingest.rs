@@ -3,17 +3,15 @@
 //!
 //! Replaces the retired external Python preprocessing workflow cleanly in-process using the
 //! local ONNX models already shipped with `WifeBody`:
-//! 1. Native WAV decoding (plus system `ffmpeg` pipe for FLAC/MP3/OGG when installed) +
-//!    DSP cleanup (DC removal, 70 Hz 2nd-order Butterworth high-pass filter, gentle adaptive
-//!    noise-gate cleanup, lossless leading/trailing silence trim, `-18 dBFS` RMS / `-1 dBFS`
-//!    ceiling loudness normalization).
-//! 2. Automatic speech slicing into clean `3.0-12.0 s` utterance clips via `FireRedVAD`
-//!    (with deterministic energy-VAD fallback in weightless environments/tests).
+//! 1. Native WAV decoding + DSP cleanup (DC removal, 70 Hz 2nd-order Butterworth high-pass
+//!    filter, gentle adaptive noise-gate cleanup, lossless leading/trailing silence trim,
+//!    `-18 dBFS` RMS / `-1 dBFS` ceiling loudness normalization).
+//! 2. Automatic speech slicing into clean `3.0-12.0 s` utterance clips via `FireRedVAD`.
 //! 3. Pure-DSP clip audio health diagnostics (`ClipHealthReport`, SNR, clipping, silence bounds,
 //!    sample-rate adequacy, quality score).
 //! 4. Speaker consistency filtering via `WeSpeaker CAM++` (dominant speaker medoid/centroid
 //!    clustering, rejecting NPC/background speaker outliers).
-//! 5. Automatic Japanese reference transcription via `SenseVoiceSmall` / `Qwen3-ASR`.
+//! 5. Automatic Japanese reference transcription via `SenseVoiceSmall`.
 //! 6. Real emotion classification & acoustic prosody mapping via `emotion2vec+ Large` +
 //!    whisper/breathiness/energy/pitch features into the 16 canonical Wife emotion slots.
 //!
@@ -22,7 +20,6 @@
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -515,55 +512,16 @@ pub fn decode_audio_native_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
         }
     }
 
-    if let Ok(mono) = load_wav_mono(path, VOICE_INGEST_STORAGE_SR) {
-        return Ok((
-            mono.into_iter().map(|v| v as f32).collect(),
-            VOICE_INGEST_STORAGE_SR,
-        ));
-    }
-
-    // Fallback for compressed formats (FLAC/MP3/OGG/M4A) via standard `ffmpeg` if on PATH.
-    let mut cmd = Command::new("ffmpeg");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let output = cmd
-        .args([
-            "-v",
-            "error",
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-ac",
-            "1",
-            "-ar",
-            "44100",
-            "-f",
-            "f32le",
-            "pipe:1",
-        ])
-        .output()
-        .with_context(|| {
-            format!(
-                "unsupported non-WAV audio format and ffmpeg not available for {}",
-                path.display()
-            )
-        })?;
-    if !output.status.success() || output.stdout.len() < 4 {
-        bail!(
-            "failed to decode audio file {} via ffmpeg",
+    let mono = load_wav_mono(path, VOICE_INGEST_STORAGE_SR).with_context(|| {
+        format!(
+            "unsupported or unreadable non-WAV audio format: {}",
             path.display()
-        );
-    }
-    let samples: Vec<f32> = output
-        .stdout
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
-    Ok((samples, VOICE_INGEST_STORAGE_SR))
+        )
+    })?;
+    Ok((
+        mono.into_iter().map(|v| v as f32).collect(),
+        VOICE_INGEST_STORAGE_SR,
+    ))
 }
 
 /// Runs pure-DSP audio health inspection on a voice reference audio file.
@@ -841,58 +799,30 @@ pub struct SpeechSliceSpan {
     pub end_sample: usize,
 }
 
-/// Computes per-frame (32 ms @ 16 kHz = 512 samples) speech probabilities using `FireRedVAD`
-/// when available, or deterministic energy-vs-noise-floor probability when no ONNX VAD is loaded.
-fn compute_vad_probs_16k(samples_16k: &[f32], vad: Option<&mut (dyn VadEngine + '_)>) -> Vec<f32> {
+/// Computes per-frame (32 ms @ 16 kHz = 512 samples) speech probabilities using `FireRedVAD`.
+fn compute_vad_probs_16k(samples_16k: &[f32], vad: &mut dyn VadEngine) -> Result<Vec<f32>> {
     const FRAME_512: usize = 512; // 32 ms @ 16 kHz
     if samples_16k.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let n_frames = samples_16k.len().div_ceil(FRAME_512);
-    if let Some(v) = vad {
-        v.reset_state();
-        let mut probs = Vec::with_capacity(n_frames);
-        let mut pad = [0.0f32; FRAME_512];
-        for chunk in samples_16k.chunks(FRAME_512) {
-            let p = if chunk.len() == FRAME_512 {
-                v.speech_probability(chunk).unwrap_or(0.0)
-            } else {
-                pad.fill(0.0);
-                pad[..chunk.len()].copy_from_slice(chunk);
-                v.speech_probability(&pad).unwrap_or(0.0)
-            };
-            probs.push(p.clamp(0.0, 1.0));
-        }
-        v.reset_state();
-        return probs;
-    }
-
-    // Deterministic pure-DSP energy-VAD fallback for weightless environments & unit tests.
-    let mut frame_db = Vec::with_capacity(n_frames);
+    vad.reset_state();
+    let mut probs = Vec::with_capacity(n_frames);
+    let mut pad = [0.0f32; FRAME_512];
     for chunk in samples_16k.chunks(FRAME_512) {
-        let sq = chunk
-            .iter()
-            .map(|&x| (x as f64) * (x as f64))
-            .sum::<f64>()
-            / chunk.len() as f64;
-        frame_db.push(rms_to_dbfs(sq.sqrt()));
+        let p = if chunk.len() == FRAME_512 {
+            vad.speech_probability(chunk)
+                .context("VAD frame inference failed")?
+        } else {
+            pad.fill(0.0);
+            pad[..chunk.len()].copy_from_slice(chunk);
+            vad.speech_probability(&pad)
+                .context("VAD padded frame inference failed")?
+        };
+        probs.push(p.clamp(0.0, 1.0));
     }
-    let mut sorted = frame_db.clone();
-    sorted.sort_by(f32::total_cmp);
-    let p10 = percentile_f32(&sorted, 0.10);
-    let p90 = percentile_f32(&sorted, 0.90);
-    let thresh = if (p90 - p10) >= 8.0 {
-        (p10 + 8.0).max(-48.0).min(p90 - 3.0)
-    } else {
-        -46.0
-    };
-    frame_db
-        .into_iter()
-        .map(|db| {
-            // Smooth logistic mapping around threshold so speech frames are ~0.9 and silence ~0.05.
-            1.0 / (1.0 + (-((db - thresh) * 0.45)).exp())
-        })
-        .collect()
+    vad.reset_state();
+    Ok(probs)
 }
 
 /// Slices a mono audio buffer into clean `3.0-12.0 s` speech spans on natural VAD pause boundaries.
@@ -900,17 +830,17 @@ fn compute_vad_probs_16k(samples_16k: &[f32], vad: Option<&mut (dyn VadEngine + 
 pub fn slice_speech_spans(
     samples_native: &[f32],
     native_sr: u32,
-    vad: Option<&mut (dyn VadEngine + '_)>,
+    vad: &mut dyn VadEngine,
     cfg: SpeechSliceConfig,
-) -> Vec<SpeechSliceSpan> {
+) -> Result<Vec<SpeechSliceSpan>> {
     if samples_native.is_empty() || native_sr == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let total_secs = samples_native.len() as f32 / native_sr as f32;
     let samples_16k = resample_f32_mono(samples_native, native_sr, VOICE_INGEST_MODEL_SR);
-    let probs = compute_vad_probs_16k(&samples_16k, vad);
+    let probs = compute_vad_probs_16k(&samples_16k, vad)?;
     if probs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     const FRAME_MS: f32 = 32.0;
@@ -946,7 +876,7 @@ pub fn slice_speech_spans(
         islands.push((st, last_voiced + 1));
     }
     if islands.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // 2. Merge adjacent short islands into `min_clip_secs..=hard_max_secs` clips, and split
@@ -1020,7 +950,7 @@ pub fn slice_speech_spans(
             });
         }
     }
-    spans
+    Ok(spans)
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,10 +1255,10 @@ pub struct EmotionSlotClassification {
     pub heard_tag: String,
 }
 
-/// Maps `emotion2vec+ Large` 9-class posteriors + pure-DSP acoustic prosody into one of the
-/// 16 canonical Wife emotion slots (zero round-robin `idx % 16` assignment!).
+/// Maps `emotion2vec+ Large` 9-class posteriors + acoustic prosody into one of the
+/// 16 canonical Wife emotion slots (requires real SER posteriors; zero DSP fallback).
 pub fn classify_emotion_slot(
-    ser: Option<&VocalEmotionScore>,
+    score: &VocalEmotionScore,
     prosody: &ClipAcousticProsody,
 ) -> EmotionSlotClassification {
     // Soft breathy whisper with low voicing periodicity maps directly to `asmr` unless strong anger/fear dominates.
@@ -1336,145 +1266,110 @@ pub fn classify_emotion_slot(
         && prosody.voicing_periodicity < 0.48
         && prosody.hf_breathiness_ratio >= 0.30;
 
-    if let Some(score) = ser {
-        // Indices in EMOTION2VEC_LABELS:
-        // 0: angry, 1: disgusted, 2: fearful, 3: happy, 4: neutral, 5: other, 6: sad, 7: surprised, 8: unk
-        let p_angry = score.scores[0];
-        let p_disgust = score.scores[1];
-        let p_fear = score.scores[2];
-        let p_happy = score.scores[3];
-        let p_neutral = score.scores[4];
-        let p_other = score.scores[5];
-        let p_sad = score.scores[6];
-        let p_surprised = score.scores[7];
+    // Indices in EMOTION2VEC_LABELS:
+    // 0: angry, 1: disgusted, 2: fearful, 3: happy, 4: neutral, 5: other, 6: sad, 7: surprised, 8: unk
+    let p_angry = score.scores[0];
+    let p_disgust = score.scores[1];
+    let p_fear = score.scores[2];
+    let p_happy = score.scores[3];
+    let p_neutral = score.scores[4];
+    let p_other = score.scores[5];
+    let p_sad = score.scores[6];
+    let p_surprised = score.scores[7];
 
-        if is_whisper_asmr && p_angry < 0.35 && p_fear < 0.35 {
-            let conf = (0.55 + 0.35 * (p_neutral + p_other).min(1.0)).clamp(0.0, 1.0);
-            return EmotionSlotClassification {
-                slot: "asmr",
-                confidence: conf,
-                heard_tag: format!("whisper/{}", score.label),
-            };
-        }
-
-        let loud = prosody.active_rms_dbfs >= -17.0;
-        let soft = prosody.active_rms_dbfs <= -24.0;
-        let dynamic = prosody.dynamic_range_db >= 10.0;
-        let steady = prosody.dynamic_range_db <= 6.5;
-        let hesitant = prosody.pause_ratio >= 0.25;
-        let high_pitch = prosody.pitch_hz.is_some_and(|f| f >= 265.0);
-
-        let mut candidates: [(&'static str, f32); 16] = [
-            ("general", p_neutral * 0.90 + p_other * 0.25),
-            (
-                "languid",
-                (p_neutral * 0.55 + p_sad * 0.30)
-                    + if soft && steady { 0.32 } else { 0.0 },
-            ),
-            ("happy", p_happy * 0.95 + if !loud { 0.05 } else { 0.0 }),
-            (
-                "excited",
-                (p_happy * 0.72 + p_surprised * 0.52)
-                    + if loud && dynamic { 0.28 } else { 0.0 },
-            ),
-            (
-                "shy",
-                (p_neutral * 0.35 + p_fear * 0.30 + p_happy * 0.25)
-                    + if soft && hesitant { 0.38 } else { 0.0 },
-            ),
-            (
-                "affectionate",
-                (p_happy * 0.55 + p_neutral * 0.40)
-                    + if !loud && prosody.voicing_periodicity >= 0.65 && !hesitant {
-                        0.12
-                    } else {
-                        0.0
-                    },
-            ),
-            (
-                "worried",
-                (p_fear * 0.55 + p_sad * 0.50) + if hesitant { 0.16 } else { 0.0 },
-            ),
-            (
-                "puzzled",
-                p_surprised * 0.92 + if !loud { 0.10 } else { 0.0 },
-            ),
-            ("aggrieved", p_sad * 0.60 + p_disgust * 0.55),
-            ("sad", p_sad * 0.95 + if soft { 0.08 } else { 0.0 }),
-            (
-                "frustrated",
-                p_disgust * 0.85 + p_angry * 0.45 + if !loud { 0.06 } else { 0.0 },
-            ),
-            (
-                "scared",
-                p_fear * 0.95 + if high_pitch || dynamic { 0.12 } else { 0.0 },
-            ),
-            ("angry", p_angry * 0.96 + if loud { 0.12 } else { 0.0 }),
-            (
-                "determined",
-                (p_neutral * 0.45 + p_angry * 0.35)
-                    + if loud && !hesitant && steady { 0.30 } else { 0.0 },
-            ),
-            (
-                "asmr",
-                if is_whisper_asmr {
-                    0.85
-                } else if soft && prosody.hf_breathiness_ratio >= 0.36 {
-                    0.40 + p_neutral * 0.25
-                } else {
-                    0.0
-                },
-            ),
-            (
-                "aroused",
-                if prosody.hf_breathiness_ratio >= 0.40 && dynamic && p_other >= 0.45 {
-                    0.65
-                } else {
-                    0.0
-                },
-            ),
-        ];
-
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let (slot, raw_score) = candidates[0];
+    if is_whisper_asmr && p_angry < 0.35 && p_fear < 0.35 {
+        let conf = (0.55 + 0.35 * (p_neutral + p_other).min(1.0)).clamp(0.0, 1.0);
         return EmotionSlotClassification {
-            slot,
-            confidence: raw_score.clamp(0.0, 1.0),
-            heard_tag: score.label.to_string(),
+            slot: "asmr",
+            confidence: conf,
+            heard_tag: format!("whisper/{}", score.label),
         };
     }
 
-    // Weightless pure-DSP acoustic prosody fallback (zero round-robin `idx % 16`).
-    if is_whisper_asmr {
-        EmotionSlotClassification {
-            slot: "asmr",
-            confidence: 0.72,
-            heard_tag: "acoustic_whisper".into(),
-        }
-    } else if prosody.active_rms_dbfs >= -15.5 && prosody.dynamic_range_db >= 10.0 {
-        EmotionSlotClassification {
-            slot: "excited",
-            confidence: 0.62,
-            heard_tag: "acoustic_energetic".into(),
-        }
-    } else if prosody.active_rms_dbfs <= -25.0 && prosody.pause_ratio >= 0.25 {
-        EmotionSlotClassification {
-            slot: "shy",
-            confidence: 0.58,
-            heard_tag: "acoustic_soft_hesitant".into(),
-        }
-    } else if prosody.active_rms_dbfs <= -24.5 && prosody.dynamic_range_db <= 6.0 {
-        EmotionSlotClassification {
-            slot: "languid",
-            confidence: 0.58,
-            heard_tag: "acoustic_soft_steady".into(),
-        }
-    } else {
-        EmotionSlotClassification {
-            slot: "general",
-            confidence: 0.65,
-            heard_tag: "acoustic_neutral".into(),
-        }
+    let loud = prosody.active_rms_dbfs >= -17.0;
+    let soft = prosody.active_rms_dbfs <= -24.0;
+    let dynamic = prosody.dynamic_range_db >= 10.0;
+    let steady = prosody.dynamic_range_db <= 6.5;
+    let hesitant = prosody.pause_ratio >= 0.25;
+    let high_pitch = prosody.pitch_hz.is_some_and(|f| f >= 265.0);
+
+    let mut candidates: [(&'static str, f32); 16] = [
+        ("general", p_neutral * 0.90 + p_other * 0.25),
+        (
+            "languid",
+            (p_neutral * 0.55 + p_sad * 0.30)
+                + if soft && steady { 0.32 } else { 0.0 },
+        ),
+        ("happy", p_happy * 0.95 + if !loud { 0.05 } else { 0.0 }),
+        (
+            "excited",
+            (p_happy * 0.72 + p_surprised * 0.52)
+                + if loud && dynamic { 0.28 } else { 0.0 },
+        ),
+        (
+            "shy",
+            (p_neutral * 0.35 + p_fear * 0.30 + p_happy * 0.25)
+                + if soft && hesitant { 0.38 } else { 0.0 },
+        ),
+        (
+            "affectionate",
+            (p_happy * 0.55 + p_neutral * 0.40)
+                + if !loud && prosody.voicing_periodicity >= 0.65 && !hesitant {
+                    0.12
+                } else {
+                    0.0
+                },
+        ),
+        (
+            "worried",
+            (p_fear * 0.55 + p_sad * 0.50) + if hesitant { 0.16 } else { 0.0 },
+        ),
+        (
+            "puzzled",
+            p_surprised * 0.92 + if !loud { 0.10 } else { 0.0 },
+        ),
+        ("aggrieved", p_sad * 0.60 + p_disgust * 0.55),
+        ("sad", p_sad * 0.95 + if soft { 0.08 } else { 0.0 }),
+        (
+            "frustrated",
+            p_disgust * 0.85 + p_angry * 0.45 + if !loud { 0.06 } else { 0.0 },
+        ),
+        (
+            "scared",
+            p_fear * 0.95 + if high_pitch || dynamic { 0.12 } else { 0.0 },
+        ),
+        ("angry", p_angry * 0.96 + if loud { 0.12 } else { 0.0 }),
+        (
+            "determined",
+            (p_neutral * 0.45 + p_angry * 0.35)
+                + if loud && !hesitant && steady { 0.30 } else { 0.0 },
+        ),
+        (
+            "asmr",
+            if is_whisper_asmr {
+                0.85
+            } else if soft && prosody.hf_breathiness_ratio >= 0.36 {
+                0.40 + p_neutral * 0.25
+            } else {
+                0.0
+            },
+        ),
+        (
+            "aroused",
+            if prosody.hf_breathiness_ratio >= 0.40 && dynamic && p_other >= 0.45 {
+                0.65
+            } else {
+                0.0
+            },
+        ),
+    ];
+
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let (slot, raw_score) = candidates[0];
+    EmotionSlotClassification {
+        slot,
+        confidence: raw_score.clamp(0.0, 1.0),
+        heard_tag: score.label.to_string(),
     }
 }
 
@@ -1482,7 +1377,8 @@ pub fn classify_emotion_slot(
 // 6. Full In-Process Voice Reference Ingest Pipeline
 // ---------------------------------------------------------------------------
 
-/// Optional Japanese-capable ASR backend for reference transcription.
+/// Japanese ASR backend for reference transcription (`SenseVoiceSmall` in production,
+/// `Generic` trait object for unit tests).
 pub enum IngestAsrBackend {
     SenseVoice(Arc<SenseVoiceOrt>),
     Generic(Arc<dyn AsrEngine>),
@@ -1497,46 +1393,42 @@ impl IngestAsrBackend {
     }
 }
 
-/// Optional local ONNX engines used by [`run_voice_ingest`].
-/// Missing engines degrade gracefully to deterministic DSP fallbacks without crashing.
-#[derive(Default)]
+/// Required local ONNX engines used by [`run_voice_ingest`] (zero silent DSP/model fallbacks).
 pub struct VoiceIngestEngines {
-    pub vad: Option<Mutex<Box<dyn VadEngine>>>,
-    pub speaker: Option<Arc<dyn SpeakerEmbedder>>,
-    pub asr: Option<IngestAsrBackend>,
-    pub ser: Option<Arc<dyn SpeechEmotionRecognizer>>,
+    pub vad: Mutex<Box<dyn VadEngine>>,
+    pub speaker: Arc<dyn SpeakerEmbedder>,
+    pub asr: IngestAsrBackend,
+    pub ser: Arc<dyn SpeechEmotionRecognizer>,
 }
 
 impl VoiceIngestEngines {
-    /// Opportunistically loads locally installed ONNX speech/SER models under `AppHome` / `project_root`.
-    pub fn load_from_root(root: &Path) -> Self {
+    /// Loads all required locally installed ONNX speech/SER models under `AppHome` / `project_root`.
+    /// Fails closed if any required ONNX model (FireRedVAD, CAM++, SenseVoice, emotion2vec+) is absent.
+    pub fn load_from_root(root: &Path) -> Result<Self> {
         let models = SpeechModels::default();
         let paths = NativeAsrPaths::from_env_or_base(root);
-        let vad = models
-            .vad_instance(&paths)
-            .ok()
-            .map(|v| Mutex::new(Box::new(v) as Box<dyn VadEngine>));
+        let vad = Mutex::new(Box::new(
+            models
+                .vad_instance(&paths)
+                .context("voice ingest requires FireRedVAD ONNX model")?,
+        ) as Box<dyn VadEngine>);
         let speaker = models
             .speaker(&paths)
-            .ok()
-            .map(|s| s as Arc<dyn SpeakerEmbedder>);
-        let asr = if let Ok(sv) = models.sensevoice(&paths) {
-            Some(IngestAsrBackend::SenseVoice(sv))
-        } else if let Ok(q3) = models.qwen3_asr(&paths) {
-            Some(IngestAsrBackend::Generic(q3 as Arc<dyn AsrEngine>))
-        } else {
-            None
-        };
+            .context("voice ingest requires WeSpeaker CAM++ ONNX model")?
+            as Arc<dyn SpeakerEmbedder>;
+        let sv = models
+            .sensevoice(&paths)
+            .context("voice ingest requires SenseVoice ONNX model")?;
         let ser = models
             .emotion2vec(&paths)
-            .ok()
-            .map(|s| s as Arc<dyn SpeechEmotionRecognizer>);
-        Self {
+            .context("voice ingest requires emotion2vec+ ONNX model")?
+            as Arc<dyn SpeechEmotionRecognizer>;
+        Ok(Self {
             vad,
             speaker,
-            asr,
+            asr: IngestAsrBackend::SenseVoice(sv),
             ser,
-        }
+        })
     }
 }
 
@@ -1661,9 +1553,7 @@ where
         if !on_progress((file_idx as f32 / total_inputs as f32) * 0.78) {
             bail!("voice ingest cancelled");
         }
-        let Ok((native_samples, native_sr)) = decode_audio_native_mono(path) else {
-            continue;
-        };
+        let (native_samples, native_sr) = decode_audio_native_mono(path)?;
         if native_samples.is_empty() || native_sr == 0 {
             continue;
         }
@@ -1672,12 +1562,9 @@ where
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| format!("clip_{file_idx}.wav"));
 
-        let spans = match &engines.vad {
-            Some(m) => {
-                let mut vad_guard = m.lock();
-                slice_speech_spans(&native_samples, native_sr, Some(vad_guard.as_mut()), cfg.slicing)
-            }
-            None => slice_speech_spans(&native_samples, native_sr, None, cfg.slicing),
+        let spans = {
+            let mut vad_guard = engines.vad.lock();
+            slice_speech_spans(&native_samples, native_sr, vad_guard.as_mut(), cfg.slicing)?
         };
         let effective_spans = if spans.is_empty() {
             // Preserve short or quiet user file so health diagnostics can explicitly inspect & flag it.
@@ -1744,21 +1631,22 @@ where
 
             let pcm_16k = resample_f32_mono(&final_samples, final_sr, VOICE_INGEST_MODEL_SR);
             let seconds = final_samples.len() as f32 / final_sr as f32;
-            let embedding = engines
-                .speaker
-                .as_ref()
-                .and_then(|spk| spk.embed_speaker(&pcm_16k).ok());
+            let embedding = Some(
+                engines
+                    .speaker
+                    .embed_speaker(&pcm_16k)
+                    .context("speaker embedding failed during voice ingest")?,
+            );
             let text = engines
                 .asr
-                .as_ref()
-                .and_then(|asr| asr.transcribe_ja(&pcm_16k).ok())
-                .unwrap_or_default();
+                .transcribe_ja(&pcm_16k)
+                .context("ASR transcription failed during voice ingest")?;
             let ser_score = engines
                 .ser
-                .as_ref()
-                .and_then(|ser| ser.recognize_emotion_pcm16k(&pcm_16k).ok());
+                .recognize_emotion_pcm16k(&pcm_16k)
+                .context("SER emotion recognition failed during voice ingest")?;
             let prosody = extract_clip_acoustic_prosody(&pcm_16k);
-            let classification = classify_emotion_slot(ser_score.as_ref(), &prosody);
+            let classification = classify_emotion_slot(&ser_score, &prosody);
 
             let label_src = if multi_slice {
                 format!("{source_name}#{}", seg_idx + 1)
@@ -1879,10 +1767,10 @@ where
         candidates: final_candidates,
         total_slices_inspected,
         speaker_outliers_rejected: spk_consistency.rejected_count,
-        used_vad: engines.vad.is_some(),
-        used_speaker_filter: engines.speaker.is_some(),
-        used_asr: engines.asr.is_some(),
-        used_ser: engines.ser.is_some(),
+        used_vad: true,
+        used_speaker_filter: true,
+        used_asr: true,
+        used_ser: true,
     })
 }
 
@@ -1955,6 +1843,53 @@ mod tests {
         assert!(rep.leading_silence_ms <= 260, "{rep:?}");
     }
 
+    struct MockEnergyVad;
+    impl VadEngine for MockEnergyVad {
+        fn speech_probability(&mut self, frame_512: &[f32]) -> Result<f32> {
+            let rms = (frame_512.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+                / frame_512.len().max(1) as f64)
+                .sqrt();
+            Ok(if rms >= 0.02 { 0.95 } else { 0.05 })
+        }
+        fn reset_state(&mut self) {}
+    }
+
+    struct MockNeutralEmbedder;
+    impl SpeakerEmbedder for MockNeutralEmbedder {
+        fn embed_speaker(&self, _samples_16k: &[f32]) -> Result<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0, 0.0])
+        }
+    }
+
+    struct MockSimpleAsr;
+    impl AsrEngine for MockSimpleAsr {
+        fn transcribe_pcm16k(&self, _samples: &[f32]) -> Result<String> {
+            Ok("ohayou".into())
+        }
+    }
+
+    struct MockNeutralSer;
+    impl SpeechEmotionRecognizer for MockNeutralSer {
+        fn recognize_emotion_pcm16k(&self, _samples_16k: &[f32]) -> Result<VocalEmotionScore> {
+            let mut scores = [0.0f32; 9];
+            scores[4] = 0.90;
+            Ok(VocalEmotionScore {
+                label: "neutral",
+                confidence: 0.90,
+                scores,
+            })
+        }
+    }
+
+    fn mock_engines() -> VoiceIngestEngines {
+        VoiceIngestEngines {
+            vad: Mutex::new(Box::new(MockEnergyVad)),
+            speaker: Arc::new(MockNeutralEmbedder),
+            asr: IngestAsrBackend::Generic(Arc::new(MockSimpleAsr)),
+            ser: Arc::new(MockNeutralSer),
+        }
+    }
+
     #[test]
     fn long_recording_slices_into_clean_3_to_12s_clips_on_pause_boundaries() {
         let sr = 16_000u32;
@@ -1964,7 +1899,8 @@ mod tests {
             let seg = synth_voiced_clip(sr, 0, 4_200, 700, 0.25, 220.0 + k as f32 * 25.0, 0.0002);
             long_audio.extend(seg);
         }
-        let spans = slice_speech_spans(&long_audio, sr, None, SpeechSliceConfig::default());
+        let mut vad = MockEnergyVad;
+        let spans = slice_speech_spans(&long_audio, sr, &mut vad, SpeechSliceConfig::default()).unwrap();
         assert_eq!(spans.len(), 4, "expected 4 cleanly sliced clips, got {:?}", spans);
         for sp in &spans {
             let secs = (sp.end_sample - sp.start_sample) as f32 / sr as f32;
@@ -2071,10 +2007,10 @@ mod tests {
         }
 
         let engines = VoiceIngestEngines {
-            vad: None,
-            speaker: Some(Arc::new(MockEmbedder)),
-            asr: Some(IngestAsrBackend::Generic(Arc::new(MockAsr))),
-            ser: Some(Arc::new(MockSer)),
+            vad: Mutex::new(Box::new(MockEnergyVad)),
+            speaker: Arc::new(MockEmbedder),
+            asr: IngestAsrBackend::Generic(Arc::new(MockAsr)),
+            ser: Arc::new(MockSer),
         };
         let report = run_voice_ingest(&inputs, &work, &VoiceIngestConfig::default(), &engines, |_| true)
             .expect("voice ingest succeeds");
@@ -2134,7 +2070,7 @@ mod tests {
             &[src_wav.clone()],
             &work,
             &cfg,
-            &VoiceIngestEngines::default(),
+            &mock_engines(),
             |_| true,
         )
         .expect("single trimmed clip succeeds");
@@ -2166,7 +2102,7 @@ mod tests {
             &[long_wav],
             &work,
             &VoiceIngestConfig::default(),
-            &VoiceIngestEngines::default(),
+            &mock_engines(),
             |_| {
                 progress_calls += 1;
                 progress_calls < 3 // abort on slice #2 inside single file!

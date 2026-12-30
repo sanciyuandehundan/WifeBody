@@ -145,19 +145,10 @@ impl FeelingId {
     }
 
     /// Resolves canonical ASCII IDs or localized feeling labels via `wife-i18n` (zero hardcoded CJK).
-    /// Also strips accidental legacy degree prefixes (e.g. `"quiteworried"` -> `FeelingId::Worried`).
     pub fn from_card_or_ascii(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if let Some(id) = Self::from_ascii_id(trimmed) {
             return Some(id);
-        }
-        let low = trimmed.to_ascii_lowercase();
-        for prefix in ["extreme", "very", "quite", "slight"] {
-            if let Some(rest) = low.strip_prefix(prefix) {
-                if let Some(id) = Self::from_ascii_id(rest) {
-                    return Some(id);
-                }
-            }
         }
         let ctx = wife_i18n::global();
         for lang in wife_i18n::Lang::ALL {

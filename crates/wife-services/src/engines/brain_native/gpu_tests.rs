@@ -303,9 +303,9 @@ with open(r"{}", "wb") as f:
     lb_cfg.gdn_conv_elems = 6;
     lb_cfg.ple_hist_elems = 9;
     let mut living = LivingBrain::new(lb_cfg, plan, emo.clone());
-    living.set_tokenizer(wife_infer::Qwen4Tokenizer::from_w4m_config(&json!({"tokenizer":{"added_tokens":[
+    living.set_tokenizer(wife_infer::Qwen4Tokenizer::from_w4m_config(&json!({"tokenizer":{"model":{"vocab":{"a":1},"merges":[]},"added_tokens":[
         {"content":"<think>","id":248},{"content":"</think>","id":249},
-        {"content":"<|im_start|>","id":250},{"content":"<|im_end|>","id":251}]}})));
+        {"content":"<|im_start|>","id":250},{"content":"<|im_end|>","id":251}]}})).unwrap());
     let runner = Qwen4GpuRunner::load_from_w4m(
         &w4m_path,
         Some(&ple_path),
@@ -565,7 +565,7 @@ with open(r"{}", "wb") as f:
     }
 
     // 6. Hot his_lang switch (ja, zh) -> (ja, en) -> (ja, zh) keeps subtitle in union plan
-    kernel.switch_language_pair(Lang::Ja, Lang::En).unwrap();
+    kernel.set_his_language(Lang::En).unwrap();
     assert_eq!(kernel.current_language(), Lang::Ja);
     assert_eq!(kernel.his_language(), Lang::En);
     assert!(kernel
@@ -574,7 +574,7 @@ with open(r"{}", "wb") as f:
         .union_plan
         .task_bitmasks
         .contains_key(&TaskId("subtitle".into())));
-    kernel.switch_language_pair(Lang::Ja, Lang::Zh).unwrap();
+    kernel.set_his_language(Lang::Zh).unwrap();
     assert_eq!(kernel.his_language(), Lang::Zh);
 
     // 7. VRAM mode switch Daily -> Game -> Daily with VMM release + PDH check
@@ -605,25 +605,20 @@ with open(r"{}", "wb") as f:
 }
 
 #[test]
-fn character_change_preserves_both_mask_tiers_and_discards_prefix() {
+fn character_change_preserves_unified_mask_plan_and_discards_prefix() {
     let mut cfg = LivingBrainConfig::qwen4_35b_daily("ja");
     cfg.num_gdn_layers = 0;
     let daily = load_union_plan(None, "ja", "zh", None).unwrap();
-    let mut game = daily.clone();
     let id = TaskId("speech_ja".into());
-    game.task_bitmasks.get_mut(&id).unwrap()[0][0] = 255;
-    let mut living = LivingBrain::new(cfg, daily, EmotionStateLink::new(7.5));
-    living.install_game_plan(Some(game));
+    let living = LivingBrain::new(cfg, daily, EmotionStateLink::new(7.5));
     let kernel = WifeBrainKernel::from_living_brain(living, DAILY_SLOT_CTX, None, vec![]);
     kernel.set_vram_mode(true).unwrap();
     let his = kernel.his_language();
-    kernel.switch_language_pair(Lang::Ja, his).unwrap();
-    assert_eq!(kernel.brain.lock().union_plan.task_bitmasks[&id][0][0], 255);
+    kernel.set_his_language(his).unwrap();
+    assert_eq!(kernel.brain.lock().union_plan.task_bitmasks[&id][0][0], u64::MAX);
     assert!(kernel.last_prefix_key.lock().is_none());
     kernel.set_vram_mode(false).unwrap();
     assert_eq!(kernel.brain.lock().union_plan.task_bitmasks[&id][0][0], u64::MAX);
-    kernel.set_vram_mode(true).unwrap();
-    assert_eq!(kernel.brain.lock().union_plan.task_bitmasks[&id][0][0], 255);
 }
 
 #[test]
@@ -640,7 +635,6 @@ fn codex_part1_h06_h14_m09_task_and_cache_key_fixes() {
         layer_union_experts: vec![Vec::new(); 41],
         global_to_pool_slot: vec![vec![-1i16; 256]; 41],
         task_bitmasks: bitmasks,
-        task_router_bias: std::collections::HashMap::new(),
         router_calibration: Default::default(),
         layer_weighted_mass: vec![Vec::new(); 41],
     };
@@ -702,7 +696,10 @@ fn codex_part1_h06_h14_m09_task_and_cache_key_fixes() {
     steered.cvec_bits[0] = 0.5f32.to_bits();
     assert_ne!(k1, steered);
     let mut changed = plan.clone();
-    changed.task_router_bias.insert(TaskId("subtitle_ja_to_zh".into()), vec![vec![1; 256]; 41]);
+    changed
+        .router_calibration
+        .task_router_temp
+        .insert(TaskId("subtitle_ja_to_zh".into()), vec![1.25; 41]);
     assert_ne!(h1, hash_task_mask(&changed, "subtitle_ja_to_zh"));
 }
 
@@ -758,7 +755,7 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
     let _g = P4_GPU_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let kernel = shelf_kernel().expect("explicit shelf fixture");
     let cache = kernel.speech_prefix_cache().unwrap();
-    let system = wife_i18n::LocaleContext::new(Lang::Ja, Lang::Zh).her()
+    let system = wife_i18n::LocaleContext::new(Lang::Zh).her()
         .text(wife_i18n::PromptKey::CoreJsonContract).into_string();
     let req = TurnRequest {
         cloud_scope: None,
@@ -800,7 +797,7 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
         let count = living.asr_prefill_base_len().unwrap();
         assert_eq!(count, living.gpu_runner.as_ref().unwrap().seq_pos);
         let draft: Vec<_> = living.stream.layers.iter().flatten().skip(count).copied().collect();
-        assert_eq!(draft, living.tokenizer.encode("Draft"));
+        assert_eq!(draft, living.tokenizer.as_ref().unwrap().encode("Draft"));
         count
     };
     kernel.speculative_prefill_asr("");
@@ -818,12 +815,12 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
     };
     let warm = continue_turn();
     assert_eq!(kernel.reused_prompt_tokens.load(Ordering::Relaxed), committed);
-    kernel.switch_language_pair(Lang::Ja, Lang::Zh).unwrap();
+    kernel.set_his_language(Lang::Zh).unwrap();
     assert!(continue_turn() == warm, "staged history changed the follow-up");
 
     let mut matched_tokens = 0;
     for mode in ["match", "tokens", "epoch", "owner", "steering"] {
-        kernel.switch_language_pair(Lang::Ja, Lang::Zh).unwrap();
+        kernel.set_his_language(Lang::Zh).unwrap();
         kernel.speculative_prefill_asr("Partial");
         assert!(cache.needs_prefix());
         let count = kernel.exact_token_count();
@@ -850,7 +847,7 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
         assert_eq!(kernel.emotions.snapshot_capped_scales(), before);
         assert_eq!(kernel.exact_token_count(), count);
         assert_eq!(kernel.brain.lock().gpu_runner.as_ref().unwrap().seq_pos, 0);
-        if mode == "owner" { kernel.switch_language_pair(Lang::Ja, Lang::Zh).unwrap(); }
+        if mode == "owner" { kernel.set_his_language(Lang::Zh).unwrap(); }
         let result = render();
         let used = kernel.reused_prompt_tokens.load(Ordering::Relaxed);
         if mode == "match" {
@@ -864,7 +861,7 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
     {
         let lora = kernel.lora_scales_for_task("speech", "speech_ja");
         let mut living = kernel.brain.lock();
-        let ids = living.tokenizer.encode(&system);
+        let ids = living.tokenizer.as_ref().unwrap().encode(&system);
         let task = resolve_mask_key(&living.union_plan, "speech_ja", "ja", "zh");
         let runner = living.gpu_runner.as_mut().unwrap();
         let cv = [0.0; 16];
@@ -893,11 +890,10 @@ fn real_shelf_direct_game_start() {
     let run = |game: bool| -> Vec<f32> {
         let lora = kernel.lora_scales_for_task("speech", "speech_ja");
         let mut brain = kernel.brain.lock();
-        let ids = brain.tokenizer.encode("17 * 38 =");
+        let ids = brain.tokenizer.as_ref().unwrap().encode("17 * 38 =");
         let task = resolve_mask_key(&brain.union_plan, "speech_ja", "ja", "zh");
         let r = brain.gpu_runner.as_mut().unwrap();
         assert_eq!(r.is_game_mode(), game);
-        assert!(!r.uses_nested_game_masks());
         assert_eq!(r.has_mtp(), !game);
         r.reset_state().unwrap();
         r.prefill_tokens_noread(&ids, &task, true, &[0.05; 16], &lora).unwrap();
@@ -925,7 +921,7 @@ fn real_shelf_visual_wire() {
     let _g = P4_GPU_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let kernel = shelf_kernel().expect("explicit shelf fixture");
     let pixels: Vec<u8> = (0..96 * 64 * 3).map(|i| ((i * 13 + i / 7) % 256) as u8).collect();
-    let prompt = wife_i18n::LocaleContext::new(Lang::Ja, Lang::Zh)
+    let prompt = wife_i18n::LocaleContext::new(Lang::Zh)
         .her()
         .text(wife_i18n::PromptKey::VisionCueCameraFmt)
         .into_string();
@@ -949,7 +945,7 @@ fn real_shelf_visual_wire() {
     assert!(wife_infer::grammar::validate_against_schema(&camera, &cam_schema));
     kernel.set_vram_mode(true).unwrap();
     for his_lang in [Lang::Zh, Lang::Ja, Lang::En] {
-        let prompt = wife_i18n::LocaleContext::new(Lang::Ja, his_lang)
+        let prompt = wife_i18n::LocaleContext::new(his_lang)
             .her()
             .text(wife_i18n::PromptKey::AuxVlmScreen)
             .into_string();
@@ -1039,8 +1035,9 @@ fn real_shelf_stochastic_mtp_parity() {
         ("system".into(), fx["ja_daily_system"].as_str().unwrap().into()),
         ("user".into(), fx["ja_daily_user"].as_str().unwrap().into()),
     ]);
-    let ids = living.tokenizer.encode(&prompt);
-    let stops = [living.tokenizer.special.im_end, living.tokenizer.special.ple_eos];
+    let tok = living.tokenizer.as_ref().unwrap();
+    let ids = tok.encode(&prompt);
+    let stops = [tok.special.im_end, tok.special.ple_eos];
     let task = resolve_mask_key(&living.union_plan, "speech_ja", "ja", "zh");
     let mut cv = [0.0; 16];
     cv[steering::emotion_dim_index("happy").unwrap()] = 0.25;
@@ -1224,7 +1221,7 @@ fn real_shelf_e2e() {
             ("system".into(), fx["ja_daily_system"].as_str().unwrap().into()),
             ("user".into(), fx["ja_daily_user"].as_str().unwrap().into()),
         ]);
-        let toks = lb.tokenizer.encode(&prompt);
+        let toks = lb.tokenizer.as_ref().unwrap().encode(&prompt);
         let task = resolve_mask_key(&lb.union_plan, "speech_ja", "ja", "zh");
         let r = lb.gpu_runner.as_mut().unwrap();
         let cv = [0.0f32; 16];
@@ -1315,7 +1312,7 @@ fn real_shelf_e2e() {
     continued.messages.push(("user".into(), fx["ja_game_user"].as_str().unwrap().into()));
     {
         let living = kernel.brain.lock();
-        let ids = living.tokenizer.encode(&flatten_messages(&continued.messages));
+        let ids = living.tokenizer.as_ref().unwrap().encode(&flatten_messages(&continued.messages));
         let actual = living.stream.flattened_tokens();
         let common = ids.iter().zip(&actual).take_while(|(a, b)| a == b).count();
         let cursor = living.gpu_runner.as_ref().unwrap().seq_pos;
@@ -1340,7 +1337,7 @@ fn real_shelf_e2e() {
     let reused = kernel.reused_prompt_tokens.load(Ordering::Relaxed);
     assert!(reused > 0);
     assert_eq!(reused, expected);
-    kernel.switch_language_pair(Lang::Ja, Lang::Zh).unwrap();
+    kernel.set_his_language(Lang::Zh).unwrap();
     assert!(kernel.last_prefix_key.lock().is_none());
     let mut cold = String::new();
     let start = Instant::now();
@@ -1418,12 +1415,12 @@ fn real_shelf_e2e() {
         assemble_5layer_messages, Assemble5LayerRequest, BeatMode, CharacterCardV6View,
         CurrentTurnInput,
     };
-    let locale = wife_i18n::LocaleContext::new(Lang::Ja, Lang::Zh);
+    let locale = wife_i18n::LocaleContext::new(Lang::Zh);
     let caps = CapabilitySet::new(
         [false; 19],
         BodyCapabilityGate::from_flags(BodyGateFlags::default()),
     );
-    let epoch = ContextEpochState::new(ContextTier::Game32K, Lang::Ja, "2026-12-23".into());
+    let epoch = ContextEpochState::new(ContextTier::Game32K, "2026-12-23".into());
     let game = assemble_5layer_messages(&Assemble5LayerRequest {
         her: &locale.her(),
         his_lang: Lang::Zh,
@@ -1478,18 +1475,16 @@ fn real_shelf_e2e() {
         hash_task_mask(&living.union_plan, &mask_key)
     };
     let game_hash = current_hash(&kernel);
-    kernel.switch_language_pair(Lang::Ja, Lang::Zh).unwrap();
+    kernel.set_his_language(Lang::Zh).unwrap();
     assert_eq!(current_hash(&kernel), game_hash);
     assert_eq!(kernel.current_vram_mode(), VramMode::Game);
     assert!(kernel.last_prefix_key.lock().is_none());
-    assert!(!kernel.living_brain().lock().gpu_runner.as_ref().unwrap().uses_nested_game_masks());
 
     let t_to_daily = Instant::now();
     kernel.set_vram_mode(false).expect("set_vram_mode(false) failed");
     let to_daily_ms = t_to_daily.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(kernel.current_vram_mode(), VramMode::Daily);
     assert_eq!(current_hash(&kernel), game_hash);
-    assert!(!kernel.living_brain().lock().gpu_runner.as_ref().unwrap().uses_nested_game_masks());
     println!("[SHELF-E2E] (c) Game -> Daily switch: {:.2} ms", to_daily_ms);
 
     // (d) Route B subtitle_call (JA -> ZH, JSON Schema {"text": string})
@@ -1575,9 +1570,9 @@ fn real_shelf_e2e() {
         "listen output failed schema: {listen_out}"
     );
 
-    // (f) Atomic switch_language_pair(Ja, Ja) + his_lang switch back to (Ja, Zh)
+    // (f) Atomic set_his_language(Ja) + switch back to Zh
     let t_sw = Instant::now();
-    kernel.switch_language_pair(Lang::Ja, Lang::Ja).expect("switch_language_pair(Ja, Ja) failed");
+    kernel.set_his_language(Lang::Ja).expect("set_his_language(Ja) failed");
     let sw_ms = t_sw.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(kernel.current_language(), Lang::Ja);
     assert_eq!(kernel.his_language(), Lang::Ja);
@@ -1587,8 +1582,8 @@ fn real_shelf_e2e() {
     assert_eq!(kernel.lora_scales_for_task("speech", "speech_ja"), gates("ja", "ja", &[Think, SpeechPersona]));
     assert_eq!(kernel.lora_scales_for_task("listen", "listen"), gates("ja", "ja", &[ListenHis]));
     assert_eq!(kernel.lora_scales_for_task("subtitle", "subtitle"), [0.0; 4]);
-    println!("[SHELF-E2E] (f) switch_language_pair(Ja, Ja) in {:.1} ms | cvec={} | gates PASS", sw_ms, cvec_ja.file_name().unwrap().to_string_lossy());
-    kernel.switch_language_pair(Lang::Ja, Lang::Zh).expect("switch_language_pair(Ja, Zh) failed");
+    println!("[SHELF-E2E] (f) set_his_language(Ja) in {:.1} ms | cvec={} | gates PASS", sw_ms, cvec_ja.file_name().unwrap().to_string_lossy());
+    kernel.set_his_language(Lang::Zh).expect("set_his_language(Zh) failed");
     assert_eq!(kernel.current_language(), Lang::Ja);
     assert_eq!(kernel.his_language(), Lang::Zh);
     println!("[SHELF-E2E] ALL CHECKS PASSED");
@@ -1654,7 +1649,16 @@ fn v59_p0_4_delivered_body_handles_truncated_ja_single_and_double_with_voice_kan
 
 #[test]
 fn aux_prompt_cache_matches_flatten_messages_across_alternating_tasks() {
-    let tokenizer = wife_infer::Qwen4Tokenizer::byte_level_fallback();
+    let tokenizer = wife_infer::Qwen4Tokenizer::from_w4m_config(&json!({
+        "tokenizer": {
+            "model": { "vocab": { "a": 1, "b": 2 }, "merges": [] },
+            "added_tokens": [
+                {"id": 250, "special": true, "content": "<|im_start|>"},
+                {"id": 251, "special": true, "content": "<|im_end|>"}
+            ]
+        }
+    }))
+    .unwrap();
     let mut cache = AuxPromptCache::default();
     let prompts = [
         vec![
@@ -1762,7 +1766,7 @@ fn arch7_passthrough_and_lockfree_gdn_surprise_drift_work_without_gpu_contention
 
     // Switching character/language MUST bump epoch and purge pending cvec_v2 weights.
     kernel
-        .switch_language_pair(Lang::Ja, kernel.his_language())
+        .set_his_language(kernel.his_language())
         .expect("same-pair character switch");
     {
         let st = kernel.pending_cvec_v2.lock();

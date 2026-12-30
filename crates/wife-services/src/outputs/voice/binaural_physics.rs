@@ -2235,11 +2235,12 @@ pub fn foley_candidate_dirs(
 pub fn resolve_foley_dir_for_home(
     home: &wife_core::home::AppHome,
 ) -> Option<std::path::PathBuf> {
-    let cfg = wife_core::config::WifeConfig::load(home.root(), None);
     let mut extra_dirs = home.extra_model_dirs().to_vec();
-    for dir in cfg.model_search_dirs() {
-        if !extra_dirs.contains(&dir) {
-            extra_dirs.push(dir);
+    if let Ok(cfg) = wife_core::config::WifeConfig::load(home.root(), None) {
+        for dir in cfg.model_search_dirs() {
+            if !extra_dirs.contains(&dir) {
+                extra_dirs.push(dir);
+            }
         }
     }
     foley_candidate_dirs(home.root(), &extra_dirs)
