@@ -911,17 +911,29 @@ async fn existing_file_is_valid(dst: &Path, spec: &ModelFileSpec) -> Option<u64>
     Some(meta.len())
 }
 
-async fn ensure_single_spec_downloaded(
-    client: &reqwest::Client,
-    target_dir: &Path,
-    entry: &ModelCatalogEntry,
-    file: &ModelFileSpec,
-    mirror_override: Option<&str>,
+struct SpecDownloadRequest<'a> {
+    target_dir: &'a Path,
+    entry: &'a ModelCatalogEntry,
+    file: &'a ModelFileSpec,
+    mirror_override: Option<&'a str>,
     completed_before: u64,
     bundle_total_bytes: u64,
+}
+
+async fn ensure_single_spec_downloaded(
+    client: &reqwest::Client,
+    spec_req: &SpecDownloadRequest<'_>,
     bus: Option<&OutputBus>,
     cancel: &AtomicBool,
 ) -> Result<u64> {
+    let SpecDownloadRequest {
+        target_dir,
+        entry,
+        file,
+        mirror_override,
+        completed_before,
+        bundle_total_bytes,
+    } = *spec_req;
     if cancel.load(Ordering::Relaxed) {
         bail!("download paused");
     }
@@ -1017,12 +1029,14 @@ pub async fn download_entry_cancellable(
             .fold(0u64, u64::saturating_add);
         ensure_single_spec_downloaded(
             &client,
-            &target_dir,
-            entry,
-            &manifest_spec,
-            mirror_override.as_deref(),
-            0,
-            initial_total,
+            &SpecDownloadRequest {
+                target_dir: &target_dir,
+                entry,
+                file: &manifest_spec,
+                mirror_override: mirror_override.as_deref(),
+                completed_before: 0,
+                bundle_total_bytes: initial_total,
+            },
             bus,
             cancel,
         )
@@ -1042,12 +1056,14 @@ pub async fn download_entry_cancellable(
     for file in &files_to_download {
         let actual_len = ensure_single_spec_downloaded(
             &client,
-            &target_dir,
-            entry,
-            file,
-            mirror_override.as_deref(),
-            completed_bytes,
-            bundle_total_bytes,
+            &SpecDownloadRequest {
+                target_dir: &target_dir,
+                entry,
+                file,
+                mirror_override: mirror_override.as_deref(),
+                completed_before: completed_bytes,
+                bundle_total_bytes,
+            },
             bus,
             cancel,
         )

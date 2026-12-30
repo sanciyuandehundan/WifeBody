@@ -2018,15 +2018,16 @@ impl VoiceOutPipeline {
     }
 
     fn begin_from_output_event(&self, turn_id: i64, control: &TurnOutputControl) {
-        if !control.voiced {
+        let already_active = {
+            let cur = self.current.lock();
+            cur.as_ref()
+                .is_some_and(|u| u.turn_id == turn_id && !u.stream_ended)
+        };
+        if already_active {
             return;
         }
-        if self
-            .current
-            .lock()
-            .as_ref()
-            .is_some_and(|cur| cur.turn_id == turn_id && !cur.stream_ended)
-        {
+        if !control.voiced {
+            self.interrupt();
             return;
         }
         let mut turn = Turn::new(if control.proactive { "auto" } else { "user" }, "");

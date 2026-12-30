@@ -2852,3 +2852,87 @@ fn voice_out_inline_output_bus_subscriber_querying_state_never_deadlocks() {
         "inline subscriber must observe events cleanly without deadlocking"
     );
 }
+
+#[test]
+fn non_voiced_turn_started_interrupts_prior_voiced_turn_and_resets_duck() {
+    struct BlockingSink(mpsc::Sender<()>);
+    impl AudioSink for BlockingSink {
+        fn play_chunk(&self, _: &AudioChunk, cancel: &AtomicBool) -> anyhow::Result<bool> {
+            let _ = self.0.send(());
+            while !cancel.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(false)
+        }
+        fn stop(&self) {}
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let bus = OutputBus::new();
+    let (playing_tx, playing_rx) = mpsc::channel();
+    let tts = TTSClient::with_mock(Arc::new(|_, _, send| {
+        send(AudioChunk {
+            pcm: vec![0; 4096],
+            sample_rate: 44100,
+            channels: 2,
+            spatial: None,
+            scene: None,
+        })
+    }));
+    let pipe = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: Some(tts),
+        sink: Arc::new(BlockingSink(playing_tx)),
+        ref_audio_path: String::new(),
+        speak_enabled: Arc::new(AtomicBool::new(true)),
+        rt_handle: rt.handle().clone(),
+    }));
+    bus.register_sink(Arc::clone(&pipe) as Arc<dyn wife_core::output_bus::OutputSink>);
+
+    // Turn 1 starts voiced and actively speaks while backchannel_duck is engaged.
+    bus.emit(&OutputEvent::TurnStarted {
+        turn_id: 1,
+        control: wife_core::output_bus::TurnOutputControl {
+            emotion: "warm".into(),
+            route: wife_core::output_bus::OutputRoute::new("desktop", "desktop"),
+            voiced: true,
+            proactive: false,
+            input_is_text: false,
+        },
+    });
+    bus.emit(&OutputEvent::VoiceDelta {
+        turn_id: 1,
+        text: "first turn still speaking.".into(),
+        kana: Some("first turn still speaking.".into()),
+        follow_beat: false,
+    });
+    playing_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("Turn 1 audio playback should start");
+    pipe.set_backchannel_duck(true);
+    assert!(pipe.is_speaking(), "Turn 1 should be actively speaking");
+    assert!(
+        pipe.is_backchannel_ducked(),
+        "duck flag should be armed before Turn 2"
+    );
+
+    // Turn 2 starts non-voiced (silent/text-only): MUST interrupt Turn 1 and reset duck!
+    bus.emit(&OutputEvent::TurnStarted {
+        turn_id: 2,
+        control: wife_core::output_bus::TurnOutputControl {
+            emotion: "calm".into(),
+            route: wife_core::output_bus::OutputRoute::new("desktop", "desktop"),
+            voiced: false,
+            proactive: false,
+            input_is_text: true,
+        },
+    });
+    assert!(
+        !pipe.is_speaking(),
+        "non-voiced TurnStarted must interrupt prior active voiced turn"
+    );
+    assert!(
+        !pipe.is_backchannel_ducked(),
+        "non-voiced TurnStarted must reset backchannel_duck flag"
+    );
+}
