@@ -4,7 +4,41 @@ use crate::relay_wire::MAX_RECORD;
 use anyhow::{anyhow, bail, Result};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::sync::watch;
+
+/// Separates level-triggered closed signaling (`watch`) from one-shot resource teardown (`AtomicBool`).
+struct CloseGate {
+    closed_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
+    resources_closed: AtomicBool,
+}
+
+impl CloseGate {
+    fn new() -> Self {
+        let (closed_tx, closed_rx) = watch::channel(false);
+        Self {
+            closed_tx,
+            closed_rx,
+            resources_closed: AtomicBool::new(false),
+        }
+    }
+
+    fn signal_closed(&self) {
+        let _ = self.closed_tx.send_replace(true);
+    }
+
+    fn is_closed(&self) -> bool {
+        *self.closed_rx.borrow()
+    }
+
+    /// Always signals closed; returns `true` exactly once for the caller that must release resources.
+    fn begin_teardown(&self) -> bool {
+        self.signal_closed();
+        !self.resources_closed.swap(true, Ordering::AcqRel)
+    }
+}
 
 pub const SERVICE_UUID_STR: &str = "7b5c9f10-3e4a-4b2c-9d61-57494645424c";
 pub const CTRL_RX_UUID_STR: &str = "7b5c9f11-3e4a-4b2c-9d61-57494645424c";
@@ -72,7 +106,7 @@ mod winrt_impl {
     use parking_lot::Mutex;
     use std::collections::HashSet;
     use std::time::Duration;
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::mpsc;
     use windows::core::{GUID, Ref};
     use windows::Devices::Bluetooth::Advertisement::{
         BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
@@ -152,8 +186,7 @@ mod winrt_impl {
         ctrl_tx: GattCharacteristic,
         audio_rx: GattCharacteristic,
         max_audio: usize,
-        closed_tx: watch::Sender<bool>,
-        closed_rx: watch::Receiver<bool>,
+        gate: CloseGate,
         notify_token: Mutex<Option<i64>>,
         services_token: Mutex<Option<i64>>,
         rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
@@ -210,11 +243,11 @@ mod winrt_impl {
             );
 
             let (tx, rx) = mpsc::channel::<Vec<u8>>(512);
-            let (closed_tx, closed_rx) = watch::channel(false);
+            let gate = CloseGate::new();
             let frame_buf = Arc::new(Mutex::new(FrameBuffer::default()));
 
-            let closed_n = closed_tx.clone();
-            let closed_rx_n = closed_rx.clone();
+            let closed_n = gate.closed_tx.clone();
+            let closed_rx_n = gate.closed_rx.clone();
             let tx_n = tx.clone();
             let fb_n = Arc::clone(&frame_buf);
             let value_handler = TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(
@@ -257,7 +290,7 @@ mod winrt_impl {
             }
 
             // Watch GattServicesChanged so stale cached handles trigger immediate clean reconnect.
-            let closed_s = closed_tx.clone();
+            let closed_s = gate.closed_tx.clone();
             let svc_handler = TypedEventHandler::<BluetoothLEDevice, windows::core::IInspectable>::new(
                 move |_sender, _args| {
                     let _ = closed_s.send_replace(true);
@@ -273,8 +306,7 @@ mod winrt_impl {
                 ctrl_tx,
                 audio_rx,
                 max_audio,
-                closed_tx,
-                closed_rx,
+                gate,
                 notify_token: Mutex::new(Some(notify_token)),
                 services_token: Mutex::new(services_token),
                 rx: tokio::sync::Mutex::new(rx),
@@ -303,15 +335,15 @@ mod winrt_impl {
         }
 
         fn is_closed(&self) -> bool {
-            *self.closed_rx.borrow()
+            self.gate.is_closed()
         }
 
         fn write_ctrl<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<()>> {
             let payload = data.to_vec();
             let step = self.max_audio.min(MAX_CTRL_CHUNK).max(DEFAULT_CHUNK);
             let ch = self.ctrl_rx.clone();
-            let closed_tx = self.closed_tx.clone();
-            let closed_rx = self.closed_rx.clone();
+            let closed_tx = self.gate.closed_tx.clone();
+            let closed_rx = self.gate.closed_rx.clone();
             Box::pin(async move {
                 if *closed_rx.borrow() {
                     bail!("BLE connection closed");
@@ -339,8 +371,8 @@ mod winrt_impl {
         fn write_audio<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, Result<()>> {
             let payload = data.to_vec();
             let ch = self.audio_rx.clone();
-            let closed_tx = self.closed_tx.clone();
-            let closed_rx = self.closed_rx.clone();
+            let closed_tx = self.gate.closed_tx.clone();
+            let closed_rx = self.gate.closed_rx.clone();
             Box::pin(async move {
                 if *closed_rx.borrow() {
                     bail!("BLE connection closed");
@@ -363,7 +395,7 @@ mod winrt_impl {
         }
 
         fn read_frame<'a>(&'a self) -> BoxFuture<'a, Result<Vec<u8>>> {
-            let mut closed_rx = self.closed_rx.clone();
+            let mut closed_rx = self.gate.closed_rx.clone();
             Box::pin(async move {
                 if *closed_rx.borrow() {
                     bail!("BLE connection closed");
@@ -378,7 +410,7 @@ mod winrt_impl {
         }
 
         fn close(&self) {
-            if self.closed_tx.send_replace(true) {
+            if !self.gate.begin_teardown() {
                 return;
             }
             *self.tx_drop.lock() = None;
@@ -390,6 +422,12 @@ mod winrt_impl {
             }
             let _ = self.service.Close();
             let _ = self.device.Close();
+        }
+    }
+
+    impl Drop for WinRtBleConnection {
+        fn drop(&mut self) {
+            self.close();
         }
     }
 
@@ -459,5 +497,21 @@ mod tests {
         let mut fb = FrameBuffer::new(16);
         assert!(fb.feed(&0u32.to_be_bytes()).is_err());
         assert!(fb.feed(&32u32.to_be_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn close_gate_runs_teardown_once_even_after_prior_fault_signal() {
+        let gate = CloseGate::new();
+        let mut rx = gate.closed_rx.clone();
+        assert!(!gate.is_closed());
+
+        // Simulate a fault handler (e.g. GattServicesChanged or write timeout) signaling closed first.
+        gate.signal_closed();
+        assert!(gate.is_closed());
+        assert!(rx.wait_for(|&c| c).await.is_ok());
+
+        // Resource teardown MUST still execute on the first close(), then become a no-op.
+        assert!(gate.begin_teardown());
+        assert!(!gate.begin_teardown());
     }
 }

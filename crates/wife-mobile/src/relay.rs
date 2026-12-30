@@ -382,11 +382,11 @@ impl Relay {
             .map(|p| p.lock().wire.device().dev)
     }
 
-    fn add_path(&self, wire: PathWire, kind: PathKind, chat: bool) -> Arc<Mutex<RelayPath>> {
+    fn add_path(&self, wire: PathWire, kind: PathKind, chat: bool) -> Result<Arc<Mutex<RelayPath>>> {
+        let rand8 = random_bytes::<8>()?;
         let mut inner = self.inner.lock();
         let id = inner.next_path_id;
         inner.next_path_id += 1;
-        let rand8 = random_bytes::<8>().unwrap_or([1; 8]);
         let route = u64::from_be_bytes(rand8) & ((1u64 << 52) - 1);
         let path = Arc::new(Mutex::new(RelayPath {
             id,
@@ -402,7 +402,7 @@ impl Relay {
             loss_rate: 0.0,
         }));
         inner.paths.push(Arc::clone(&path));
-        path
+        Ok(path)
     }
 
     fn remove_path(&self, path_id: u64) {
@@ -456,7 +456,7 @@ impl Relay {
             if !wire.wireless_allowed(allow_remote) {
                 return;
             }
-            Some(self.add_path(wire, PathKind::Wireless, false))
+            self.add_path(wire, PathKind::Wireless, false).ok()
         };
         if let Some(p) = path {
             p.lock()
@@ -788,7 +788,10 @@ impl Relay {
                         continue;
                     };
                     let chat = wire.session_messages;
-                    let path = self.add_path(PathWire::Usb(Arc::clone(&wire)), PathKind::Usb, chat);
+                    let Ok(path) = self.add_path(PathWire::Usb(Arc::clone(&wire)), PathKind::Usb, chat) else {
+                        wire.close();
+                        continue;
+                    };
                     let path_id = path.lock().id;
                     let offer = if chat {
                         json!({"action": "offer", "messages": true})
@@ -847,11 +850,14 @@ impl Relay {
             return;
         };
         let chat = wire.session_messages;
-        let path = self.add_path(
+        let Ok(path) = self.add_path(
             PathWire::Bluetooth(Arc::clone(&wire)),
             PathKind::Bluetooth,
             chat,
-        );
+        ) else {
+            wire.close();
+            return;
+        };
         let path_id = path.lock().id;
         path.lock()
             .send_control(0, 0, json!({"action": "offer", "messages": chat}), true);
@@ -1440,14 +1446,16 @@ mod tests {
             SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18766)),
             SessionCallbacks::default(),
         );
-        let path = relay.add_path(
-            PathWire::Wireless {
-                device: dev,
-                session: sess,
-            },
-            PathKind::Wireless,
-            false,
-        );
+        let path = relay
+            .add_path(
+                PathWire::Wireless {
+                    device: dev,
+                    session: sess,
+                },
+                PathKind::Wireless,
+                false,
+            )
+            .unwrap();
         let path_id = path.lock().id;
 
         // Build 480 frames of 48kHz stereo where L = +1000, R = -1000, and feed in odd byte slices.
@@ -1552,7 +1560,9 @@ mod tests {
             None,
             Arc::clone(&spy) as Arc<dyn RelayHostCallbacks>,
         );
-        relay.add_path(PathWire::Usb(Arc::clone(&usb)), PathKind::Usb, true);
+        relay
+            .add_path(PathWire::Usb(Arc::clone(&usb)), PathKind::Usb, true)
+            .unwrap();
         assert_eq!(relay.inner.lock().paths.len(), 1);
         assert!(!usb.is_closed());
 
