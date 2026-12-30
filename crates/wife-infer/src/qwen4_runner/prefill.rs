@@ -2,7 +2,7 @@
 //! adapter projections require different representations and reduction
 //! orders. Neither view is referenced by the static decode graphs.
 
-use super::{residency_limit, GpuAttnLayer, Matrix, Projection, Qwen4GpuRunner, VmmPool};
+use super::{daily_residency, GpuAttnLayer, Matrix, Projection, Qwen4GpuRunner, VmmPool};
 use crate::codec::{Q6_K_BLOCK_BYTES, Q6_K_BLOCK_SIZE};
 use crate::cuda_ffi::{
     check_rt, qwen4_pack_projection, qwen4_projection_panel_bytes, qwen4_tc_unpack_matrices,
@@ -38,7 +38,7 @@ impl PrefillWeights {
 
 pub(super) fn available() -> Result<usize> {
     let (free, _) = VmmPool::query_vram_info()?;
-    Ok(residency_limit(free, 0, crate::vram_guard::query_dxgi_video_memory_info()))
+    Ok(daily_residency(free, 0, crate::vram_guard::query_dxgi_video_memory_info()))
 }
 
 impl Qwen4GpuRunner {

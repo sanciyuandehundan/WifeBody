@@ -714,7 +714,8 @@ pub(crate) fn read_vision_layers(
 
 #[cfg(not(cpu_only))]
 use crate::cuda_ffi::{
-    check_rt, qwen4_any_codec_moe_fused_ws, qwen4_argmax_rows_f32, qwen4_cvec_v2_angular_steer_f32,
+    check_rt, qwen4_add_inplace_f32, qwen4_any_codec_moe_fused_ws, qwen4_argmax_rows_f32,
+    qwen4_cvec_v2_angular_steer_f32,
     qwen4_deltanet_step_f32state_ws, qwen4_embed_broadcast_hc_step_f32, qwen4_embed_lookup_f32,
     qwen4_fixed_moe_fused_m2_union_ws, qwen4_fixed_slab_bytes,
     qwen4_gdn_accum_drift_f32, qwen4_gdn_core_d128_q8, qwen4_gdn_core_d128_q8_m2_snap,
@@ -845,7 +846,10 @@ struct TieredExpertLayout {
 #[cfg(not(cpu_only))]
 impl TieredExpertLayout {
     fn populate(
-        &self, pool: &mut VmmPool, target: usize,
+        &self,
+        pool: &mut VmmPool,
+        target: usize,
+        vram_reserve_bytes: usize,
         mut upload: impl FnMut(u64, usize, usize) -> Result<()>,
     ) -> Result<usize> {
         // On a partial placement, Windows can revise the local budget during
@@ -865,7 +869,7 @@ impl TieredExpertLayout {
             if flexible {
                 let (free, _) = VmmPool::query_vram_info()?;
                 let local = crate::vram_guard::query_dxgi_video_memory_info();
-                let bytes = daily_residency(free, 0, local);
+                let bytes = daily_residency(free, 0, local).saturating_sub(vram_reserve_bytes);
                 end = end.min(start.saturating_add(bytes / gran * gran));
                 if profile { eprintln!("[TIER] start={start} end={end} free={free} local={local:?}"); }
                 if end <= start { break; }
@@ -923,6 +927,70 @@ pub(crate) fn promoe_staging_budget_bytes(top_k: usize, strides: &[u32], has_off
     let max_stride = strides.iter().copied().max().unwrap_or(256) as usize;
     let aligned = crate::w4m::align_up_usize(max_stride.max(256), 256);
     2usize.saturating_mul(top_k).saturating_mul(aligned)
+}
+
+/// Total Scheme-Alpha unpacked VRAM bytes needed to keep every active non-Tier-2 union expert
+/// resident across all MoE layers (including blk.40 MTP when present).
+#[cfg(any(not(cpu_only), test))]
+pub(crate) fn total_active_union_unpacked_bytes(
+    file: &W4mFile,
+    plan: &ActiveUnionPlan,
+    static_three_tier: &crate::w4m::ThreeTierExpertPlan,
+) -> Result<usize> {
+    let n = file.header.num_experts as usize;
+    let total_layers = file.header.num_total_moe_layers as usize;
+    let hidden = file.header.hidden_size as usize;
+    let inter = file.header.moe_intermediate as usize;
+    let fixed_q4 = crate::vram_guard::fixed_expert_slab_bytes(WeightCodec::FixedQ4, hidden, inter);
+    let fixed_q5 = crate::vram_guard::fixed_expert_slab_bytes(WeightCodec::FixedQ5, hidden, inter);
+    let fixed_q3 = crate::vram_guard::fixed_expert_slab_bytes(WeightCodec::FixedQ3, hidden, inter);
+    let mut total = 0usize;
+    for l in 0..total_layers {
+        let Some(row) = plan.layer_weighted_mass.get(l) else {
+            continue;
+        };
+        for &(id, _) in row.iter().filter(|(e, _)| (*e as usize) < n) {
+            let e = id as usize;
+            if file.is_expert_pruned_dead(l, e)
+                || static_three_tier
+                    .tier_of(l, e)
+                    .is_some_and(crate::w4m::ExpertTier::is_pinned_ram_offload)
+            {
+                continue;
+            }
+            let entry = file.expert_entry(l, e).context("missing expert")?;
+            let flen = match entry.codec {
+                30 => fixed_q4,
+                31 => fixed_q5,
+                32 => fixed_q3,
+                0 => bail!("Tier-0 pruned dead expert ({l}, {e}) cannot be loaded"),
+                other => bail!("unsupported expert codec {other} at ({l}, {e})"),
+            };
+            total = total.saturating_add(flen);
+        }
+    }
+    Ok(total)
+}
+
+/// Compute Daily-mode expert VRAM budget and whether ProMoE staging must be reserved.
+/// Reserves `promoe_staging_bytes` whenever static `.w4m` Tier-2 masks exist OR total active
+/// union unpacked bytes exceed the unreserved Daily expert budget (runtime Tier-2 overflow).
+#[cfg(any(not(cpu_only), test))]
+pub(crate) fn compute_daily_expert_budget(
+    daily_headroom_bytes: usize,
+    daily_init_kv_bytes: usize,
+    total_union_unpacked_bytes: usize,
+    has_static_tier2: bool,
+    promoe_staging_bytes: usize,
+) -> (usize, bool) {
+    let raw_budget = daily_headroom_bytes.saturating_sub(daily_init_kv_bytes);
+    let needs_promoe = has_static_tier2 || total_union_unpacked_bytes > raw_budget;
+    let budget = if needs_promoe {
+        raw_budget.saturating_sub(promoe_staging_bytes)
+    } else {
+        raw_budget
+    };
+    (budget, needs_promoe)
 }
 
 /// Edge-layer priority weight protecting input/output layers (`L0..L3` and `L34..L39` in 40L trunk)
@@ -1760,6 +1828,7 @@ pub struct Qwen4GpuRunner {
     d_sh_gate: DeviceBuffer<f32>,
     d_sh_up: DeviceBuffer<f32>,
     d_sh_down: DeviceBuffer<f32>,
+    d_sh_out: DeviceBuffer<f32>,
     d_sh_scale: DeviceBuffer<f32>,
     d_router_logits: DeviceBuffer<f32>,
     d_router_done: DeviceBuffer<i32>,
@@ -2442,6 +2511,7 @@ impl Qwen4GpuRunner {
         let d_sh_gate = DeviceBuffer::alloc(max_m * cfg.moe_intermediate)?;
         let d_sh_up = DeviceBuffer::alloc(max_m * cfg.moe_intermediate)?;
         let d_sh_down = DeviceBuffer::alloc(max_m * cfg.hidden_size)?;
+        let d_sh_out = DeviceBuffer::alloc(cfg.hidden_size)?;
         let d_sh_scale = DeviceBuffer::alloc(max_m)?;
         let d_router_logits = DeviceBuffer::alloc(max_m * cfg.num_experts)?;
         let d_router_done = DeviceBuffer::from_slice(&vec![0i32; max_m])?;
@@ -2490,20 +2560,33 @@ impl Qwen4GpuRunner {
             .pinned_ram_offload_masks
             .iter()
             .any(|m| *m != [0u64; 4]);
-        let promoe_staging_bytes = promoe_staging_budget_bytes(
+        let total_moe_layers = (w4m.header.num_total_moe_layers as usize)
+            .min(w4m.layer_max_slab_bytes.len());
+        let daily_promoe_staging_bytes = promoe_staging_budget_bytes(
+            cfg.top_k,
+            &w4m.layer_max_slab_bytes[..total_moe_layers],
+            true,
+        );
+        let game_promoe_staging_bytes = promoe_staging_budget_bytes(
             cfg.top_k,
             &w4m.layer_max_slab_bytes[..cfg.num_layers],
             true,
         );
+        let total_union_unpacked_bytes =
+            total_active_union_unpacked_bytes(w4m, union_plan, &static_three_tier)?;
         let (free_after_dense, total_vram) = VmmPool::query_vram_info()?;
         let local = crate::vram_guard::query_dxgi_video_memory_info();
-        let daily_expert_budget = daily_residency(free_after_dense, 0, local)
-            .saturating_sub(daily_init_kv_bytes)
-            .saturating_sub(if has_three_tier_offload { promoe_staging_bytes } else { 0 });
+        let (daily_expert_budget, daily_needs_promoe) = compute_daily_expert_budget(
+            daily_residency(free_after_dense, 0, local),
+            daily_init_kv_bytes,
+            total_union_unpacked_bytes,
+            has_three_tier_offload,
+            daily_promoe_staging_bytes,
+        );
         let game_min_free = game_min_free_bytes(total_vram);
         let game_expert_budget = free_after_dense
             .saturating_sub(game_init_kv_bytes)
-            .saturating_sub(promoe_staging_bytes)
+            .saturating_sub(game_promoe_staging_bytes)
             .saturating_sub(game_min_free);
         let mut layout =
             Self::expert_layout_tiered(w4m, union_plan, daily_expert_budget, game_expert_budget)?;
@@ -2527,15 +2610,29 @@ impl Qwen4GpuRunner {
         let (free, _) = VmmPool::query_vram_info()?;
         let staged = crate::vram_guard::query_dxgi_video_memory_info();
         let remaining = daily_residency(free, 0, staged);
+        let (remaining_daily_budget, remaining_needs_promoe) = compute_daily_expert_budget(
+            remaining,
+            daily_init_kv_bytes.saturating_sub(initial_kv),
+            total_union_unpacked_bytes,
+            has_three_tier_offload,
+            daily_promoe_staging_bytes,
+        );
         let (daily_mapped, game_mapped_init) = layout.plan_mapping(
             &mut memory.expert_pool,
-            daily_expert_budget.min(remaining.saturating_sub(daily_init_kv_bytes.saturating_sub(initial_kv))),
+            daily_expert_budget.min(remaining_daily_budget),
             game_expert_budget,
         )?;
         // Map and unpack the selected tier once. Preserve the complete compressed
         // mirror so a later switch to Daily can populate the remaining slabs.
         let desired = if initial_game { game_mapped_init } else { daily_mapped };
-        let initial_hot = layout.populate(&mut memory.expert_pool, desired, |base, start, end| {
+        let populate_reserve = if initial_game {
+            0
+        } else if daily_needs_promoe || remaining_needs_promoe {
+            daily_promoe_staging_bytes
+        } else {
+            0
+        };
+        let initial_hot = layout.populate(&mut memory.expert_pool, desired, populate_reserve, |base, start, end| {
             Self::upload_fixed_experts_from_mirror(
                 &layout.offsets,
                 &layout.mirror_offsets,
@@ -2722,6 +2819,7 @@ impl Qwen4GpuRunner {
             d_sh_gate,
             d_sh_up,
             d_sh_down,
+            d_sh_out,
             d_sh_scale,
             d_router_logits,
             d_router_done,
@@ -2756,6 +2854,7 @@ impl Qwen4GpuRunner {
         } else {
             runner.refresh_tables()?;
             runner.sync_runtime_three_tier_and_promoe()?;
+            runner.enforce_daily_vram_headroom()?;
             // The complete hot set is resident. Queue unpack on the same
             // stream while the host finishes the independent vision load.
             if runner.supports_tc_prefill() {
@@ -3409,16 +3508,35 @@ impl Qwen4GpuRunner {
         let exp_mapped = self.memory.expert_pool.mapped_bytes();
         let reclaim = exp_mapped;
         let free_no_exp = free_now.saturating_add(reclaim);
-        let daily_budget = daily_residency(
-            free_now,
-            reclaim,
-            crate::vram_guard::query_dxgi_video_memory_info(),
-        );
         let static_three_tier = resolve_static_three_tier_plan(file, plan)?;
-        let promoe_bytes = promoe_staging_budget_bytes(
+        let has_three_tier_offload = static_three_tier
+            .pinned_ram_offload_masks
+            .iter()
+            .any(|m| *m != [0u64; 4]);
+        let total_moe_layers = (file.header.num_total_moe_layers as usize)
+            .min(self.strides.len());
+        let daily_promoe_bytes = promoe_staging_budget_bytes(
+            self.cfg.top_k,
+            &self.strides[..total_moe_layers],
+            true,
+        );
+        let game_promoe_bytes = promoe_staging_budget_bytes(
             self.cfg.top_k,
             &self.strides[..self.cfg.num_layers],
             true,
+        );
+        let total_union_unpacked_bytes =
+            total_active_union_unpacked_bytes(file, plan, &static_three_tier)?;
+        let (daily_budget, daily_needs_promoe) = compute_daily_expert_budget(
+            daily_residency(
+                free_now,
+                reclaim,
+                crate::vram_guard::query_dxgi_video_memory_info(),
+            ),
+            0,
+            total_union_unpacked_bytes,
+            has_three_tier_offload,
+            daily_promoe_bytes,
         );
         let game_init_kv_bytes = crate::vmm::align_up_chunk(
             self.cfg.max_seq_len.min(GAME_INITIAL_KV_TOKENS) * self.row_bytes,
@@ -3429,7 +3547,7 @@ impl Qwen4GpuRunner {
         let game_budget = free_no_exp
             .saturating_add(kv_mapped)
             .saturating_sub(game_init_kv_bytes)
-            .saturating_sub(promoe_bytes)
+            .saturating_sub(game_promoe_bytes)
             .saturating_sub(game_min_free);
         let mut layout = Self::expert_layout_tiered(file, plan, daily_budget, game_budget)?;
         let (daily_temp, daily_scale) =
@@ -3511,7 +3629,12 @@ impl Qwen4GpuRunner {
             }
             return Err(err);
         }
-        let populate = layout.populate(&mut next.expert_pool, target_mapped, |base, start, end| {
+        let populate_reserve = if was_game || !daily_needs_promoe {
+            0
+        } else {
+            daily_promoe_bytes
+        };
+        let populate = layout.populate(&mut next.expert_pool, target_mapped, populate_reserve, |base, start, end| {
             Self::upload_fixed_experts_from_mirror(
                 &layout.offsets,
                 &layout.mirror_offsets,
@@ -3583,6 +3706,9 @@ impl Qwen4GpuRunner {
         self.d_router_temp = daily_temp;
         self.d_routed_scale = daily_scale;
         self.sync_runtime_three_tier_and_promoe()?;
+        if !self.game {
+            self.enforce_daily_vram_headroom()?;
+        }
         self.adapters = adapters;
         self.lora_ranks = ranks;
         self.aux_prefix_cache.clear();
@@ -3613,13 +3739,23 @@ impl Qwen4GpuRunner {
             .promoe_offload
             .as_ref()
             .map_or(0, crate::dma_pipeline::ProMoECleanOffloadEngine::staging_vram_bytes);
+        let total_layers = (self.blocks.len() + usize::from(self.mtp_block.is_some()))
+            .min(self.strides.len());
         let daily_has_offload = self
             .three_tier_plan
             .as_ref()
-            .is_some_and(|p| p.pinned_ram_offload_masks.iter().any(|m| *m != [0u64; 4]));
+            .is_some_and(|p| p.pinned_ram_offload_masks.iter().any(|m| *m != [0u64; 4]))
+            || !all_assigned_experts_resident(
+                self.blocks
+                    .iter()
+                    .chain(&self.mtp_block)
+                    .map(|b| b.moe.offsets.as_slice()),
+                &self.aligned_lens,
+                self.daily_hot_bytes,
+            );
         let daily_promoe = promoe_staging_budget_bytes(
             self.cfg.top_k,
-            &self.strides[..self.cfg.num_layers],
+            &self.strides[..total_layers],
             daily_has_offload,
         );
         let game_promoe = promoe_staging_budget_bytes(
@@ -3709,6 +3845,9 @@ impl Qwen4GpuRunner {
             self.sync_runtime_three_tier_and_promoe()?;
         } else {
             self.promoe_offload = None;
+            // Allocate Daily-mode MTP Ping-Pong shadow buffers before querying live free VRAM
+            // so their footprint is deducted from Daily expert residency instead of the 1 GiB reserve.
+            self.ensure_snap_buffers()?;
             let prev_hot = self.active_hot_bytes;
             let (free_now, total_vram) = VmmPool::query_vram_info()?;
             let cur_exp = self.memory.expert_pool.mapped_bytes();
@@ -3718,9 +3857,47 @@ impl Qwen4GpuRunner {
                 cur_exp.saturating_add(cur_kv),
                 crate::vram_guard::query_dxgi_video_memory_info(),
             );
-            let max_daily = available
+            let total_layers = (self.blocks.len() + usize::from(self.mtp_block.is_some()))
+                .min(self.strides.len());
+            let promoe_bytes = promoe_staging_budget_bytes(
+                self.cfg.top_k,
+                &self.strides[..total_layers],
+                true,
+            );
+            let has_static_tier2 = self
+                .three_tier_plan
+                .as_ref()
+                .is_some_and(|p| p.pinned_ram_offload_masks.iter().any(|m| *m != [0u64; 4]));
+            let total_union_unpacked: usize = self
+                .aligned_lens
+                .iter()
+                .take(total_layers)
+                .flat_map(|row| row.iter().copied())
+                .sum();
+            let raw_daily_cap = available
                 .min(daily_vram_budget_bytes(total_vram))
                 .saturating_sub(daily_kv_bytes);
+            let (budget_from_union, needs_promoe_from_union) = compute_daily_expert_budget(
+                available.min(daily_vram_budget_bytes(total_vram)),
+                daily_kv_bytes,
+                total_union_unpacked,
+                has_static_tier2,
+                promoe_bytes,
+            );
+            let needs_promoe = needs_promoe_from_union
+                || !all_assigned_experts_resident(
+                    self.blocks
+                        .iter()
+                        .chain(&self.mtp_block)
+                        .map(|b| b.moe.offsets.as_slice()),
+                    &self.aligned_lens,
+                    self.daily_hot_bytes.min(raw_daily_cap),
+                );
+            let max_daily = if needs_promoe {
+                budget_from_union.min(raw_daily_cap.saturating_sub(promoe_bytes))
+            } else {
+                budget_from_union
+            };
             let target_hot = ((max_daily.min(self.daily_hot_bytes)) / exp_gran) * exp_gran;
 
             if self.memory.layout_mode() == crate::vram_guard::VramLayoutMode::Game {
@@ -3740,8 +3917,52 @@ impl Qwen4GpuRunner {
             self.upload_hot_range(prev_hot, target_hot)?;
             self.active_hot_bytes = target_hot;
             self.game = false;
-            self.ensure_snap_buffers()?;
             self.refresh_tables()?;
+            self.sync_runtime_three_tier_and_promoe()?;
+            self.enforce_daily_vram_headroom()?;
+        }
+        Ok(())
+    }
+
+    /// Closed-loop Daily VRAM headroom guard guaranteeing `cudaMemGetInfo` free VRAM stays
+    /// `>= DAILY_FREE_BYTES` (1024 MiB) after `ProMoECleanOffloadEngine` staging and driver
+    /// overhead settle. Trims only the lowest-priority 2 MiB tail chunks when a deficit exists.
+    fn enforce_daily_vram_headroom(&mut self) -> Result<()> {
+        if self.game {
+            return Ok(());
+        }
+        let exp_gran = self.memory.expert_pool.granularity();
+        let total_layers = (self.blocks.len() + usize::from(self.mtp_block.is_some()))
+            .min(self.strides.len());
+        let promoe_bytes = promoe_staging_budget_bytes(
+            self.cfg.top_k,
+            &self.strides[..total_layers],
+            true,
+        );
+        for _ in 0..3 {
+            let (free_chk, _total_chk) = VmmPool::query_vram_info()?;
+            if free_chk >= crate::vram_guard::DAILY_FREE_BYTES {
+                break;
+            }
+            if self.prefill_weights.is_resident() {
+                self.stream.sync()?;
+                self.prefill_weights = prefill::PrefillWeights::default();
+                continue;
+            }
+            if self.active_hot_bytes == 0 || !self.memory.expert_pool.independently_trimmable() {
+                break;
+            }
+            // If ProMoE is not yet active, trimming any expert may activate ProMoE staging on resync.
+            let extra_promoe = if self.promoe_offload.is_none() { promoe_bytes } else { 0 };
+            let deficit = (crate::vram_guard::DAILY_FREE_BYTES - free_chk)
+                .saturating_add(extra_promoe);
+            let trim = crate::vmm::align_up_chunk(deficit, exp_gran);
+            let next_hot = self.active_hot_bytes.saturating_sub(trim);
+            self.stream.sync()?;
+            self.active_hot_bytes = self.memory.expert_pool.resize_mapped(next_hot).inspect_err(|e| {
+                self.poisoned = Some(format!("daily headroom trim failed: {e:#}"));
+            })?;
+            self.publish_tables()?;
             self.sync_runtime_three_tier_and_promoe()?;
         }
         Ok(())
@@ -3787,7 +4008,9 @@ impl Qwen4GpuRunner {
         let mut promoe_bindings = Vec::with_capacity(total_layers);
         let mut max_stride = 256usize;
         for l in 0..total_layers {
-            max_stride = max_stride.max(self.strides[l] as usize);
+            if l < active_layers {
+                max_stride = max_stride.max(self.strides[l] as usize);
+            }
             let mut pinned = vec![0usize; n];
             let mut clean_offload_allowed = [0u64; 4];
             if l < active_layers {
@@ -3814,15 +4037,15 @@ impl Qwen4GpuRunner {
             });
         }
         self.promoe_planner.clear_banks();
-        self.promoe_offload = if has_tier2 {
-            Some(crate::dma_pipeline::ProMoECleanOffloadEngine::new(
+        // Release any previous staging banks before allocating replacements to avoid a 2x peak.
+        self.promoe_offload = None;
+        if has_tier2 {
+            self.promoe_offload = Some(crate::dma_pipeline::ProMoECleanOffloadEngine::new(
                 self.cfg.top_k,
                 max_stride,
                 promoe_bindings,
-            )?)
-        } else {
-            None
-        };
+            )?);
+        }
         self.runtime_three_tier_plan = Some(rt_plan);
         Ok(())
     }
@@ -5977,6 +6200,9 @@ impl Qwen4GpuRunner {
         };
 
         // Phase 2: Immediately run Tier-1 VRAM experts + Shared Expert on compute stream while DMA runs!
+        // When Tier-2 offload slots are active, compute shared_expert into `d_sh_out` so `y_shared`
+        // is added ONLY AFTER `(sum_Tier1 + sum_Tier2)` finishes in Phase 3 (FP32 order parity).
+        let defer_shared = !sched.wait_banks.is_empty() && sched.offload_slot_mask != 0;
         if sched.vram_slot_mask != 0 {
             check_rt(
                 unsafe {
@@ -5997,10 +6223,16 @@ impl Qwen4GpuRunner {
                 },
                 "promoe_phase2_tier1",
             )?;
-        } else {
+        } else if !defer_shared {
             self.d_block_out.zero_async(&self.stream)?;
         }
 
+        let sh_out_ptr = if defer_shared {
+            self.d_sh_out.zero_async(&self.stream)?;
+            self.d_sh_out.as_mut_ptr()
+        } else {
+            self.d_block_out.as_mut_ptr()
+        };
         let sh_lora = self.shared_expert_lora_projections(&self.blocks[l].moe);
         if let Some((sh_g, sh_u, sh_d)) = sh_lora {
             check_rt(
@@ -6013,7 +6245,7 @@ impl Qwen4GpuRunner {
                         self.d_sh_up.as_ptr() as *mut f32,
                         self.d_sh_down.as_ptr() as *mut f32,
                         self.d_sh_scale.as_ptr() as *mut f32,
-                        self.d_block_out.as_ptr() as *mut f32,
+                        sh_out_ptr,
                         self.d_step_params.as_ptr(),
                         1, d, inter, self.stream.raw(),
                     )
@@ -6030,7 +6262,7 @@ impl Qwen4GpuRunner {
                         self.d_mixed.as_ptr(),
                         sg_p, sg_q6, su_p, su_q6, sd_p, sd_q6,
                         self.blocks[l].moe.sh_gate_inp.as_ptr(),
-                        self.d_block_out.as_ptr() as *mut f32,
+                        sh_out_ptr,
                         mws, 1, d, inter, self.stream.raw(),
                     )
                 },
@@ -6038,7 +6270,9 @@ impl Qwen4GpuRunner {
             )?;
         }
 
-        // Phase 3: Wait on ALL staging banks referenced by prefetched hits or new DMAs, then accumulate Tier-2.
+        // Phase 3: Wait on ALL staging banks referenced by prefetched hits or new DMAs, accumulate
+        // Tier-2 routed experts into `d_block_out`, then add deferred `d_sh_out` last so
+        // `(sum_Tier1 + sum_Tier2) + y_shared` preserves non-ProMoE FP32 accumulation order.
         if !sched.wait_banks.is_empty() {
             if let Some(ref offload) = self.promoe_offload {
                 for &bank in &sched.wait_banks {
@@ -6054,7 +6288,7 @@ impl Qwen4GpuRunner {
                             crate::cuda_ffi::Qwen4ProMoESubsetParams {
                                 slot_mask: sched.offload_slot_mask,
                                 unpack_first: 1,
-                                overwrite: 0,
+                                overwrite: i32::from(sched.vram_slot_mask == 0),
                                 quantize_x: 0,
                                 hidden: d,
                                 inter,
@@ -6071,6 +6305,19 @@ impl Qwen4GpuRunner {
                     offload.record_bank_consumed(bank, &self.stream)?;
                 }
             }
+        }
+        if defer_shared {
+            check_rt(
+                unsafe {
+                    qwen4_add_inplace_f32(
+                        self.d_block_out.as_mut_ptr(),
+                        self.d_sh_out.as_ptr(),
+                        d,
+                        self.stream.raw(),
+                    )
+                },
+                "promoe_phase3_add_shared",
+            )?;
         }
         Ok(())
     }
@@ -11190,6 +11437,129 @@ mod arch56_r2_cpu_tests {
         planner.clear_banks();
         assert_eq!(planner.enqueue_mtp_lookahead(0, &[2, 3], &rt).unwrap().len(), 2);
     }
+
+    #[test]
+    fn daily_expert_budget_reserves_promoe_staging_on_runtime_overflow_without_static_tier2() {
+        let headroom = 11 * (1 << 30);
+        let init_kv = 352 * (1 << 20);
+        let raw_budget = headroom - init_kv;
+        let promoe_bytes = promoe_staging_budget_bytes(8, &[900 * 1024, 920 * 1024], true);
+        assert!(promoe_bytes > 14 * (1 << 20), "expected ~14 MiB double-buffered staging");
+
+        // 1. Empty static Tier-2 masks + runtime overflow (9999 unpacked experts > Daily VRAM):
+        // MUST subtract promoe_staging_bytes so the 1 GiB Daily reserve is never breached!
+        let overflow_union = raw_budget + 5 * (1 << 30);
+        let (budget_overflow, needs_overflow) = compute_daily_expert_budget(
+            headroom,
+            init_kv,
+            overflow_union,
+            false,
+            promoe_bytes,
+        );
+        assert!(needs_overflow, "runtime overflow with empty static Tier-2 MUST trigger ProMoE reserve");
+        assert_eq!(budget_overflow, raw_budget - promoe_bytes);
+
+        // 2. Empty static Tier-2 masks + entire union fits in Daily VRAM:
+        // MUST NOT waste promoe_staging_bytes.
+        let fitting_union = raw_budget - (64 << 20);
+        let (budget_fit, needs_fit) = compute_daily_expert_budget(
+            headroom,
+            init_kv,
+            fitting_union,
+            false,
+            promoe_bytes,
+        );
+        assert!(!needs_fit, "fully resident union without static Tier-2 should not reserve ProMoE");
+        assert_eq!(budget_fit, raw_budget);
+
+        // 3. Static Tier-2 masks present even when Tier-1 union fits: MUST reserve promoe_staging_bytes.
+        let (budget_static, needs_static) = compute_daily_expert_budget(
+            headroom,
+            init_kv,
+            fitting_union,
+            true,
+            promoe_bytes,
+        );
+        assert!(needs_static, "static Tier-2 offload MUST reserve ProMoE staging");
+        assert_eq!(budget_static, raw_budget - promoe_bytes);
+
+        // 4. End-to-end check on a synthetic W4M with empty static Tier-2 masks:
+        let bytes = crate::w4m::build_synthetic_three_tier_w4m_bytes().unwrap();
+        let tmp = std::env::temp_dir().join("wife_test_daily_budget_runtime_overflow.w4m");
+        std::fs::write(&tmp, &bytes).unwrap();
+        let w4m = W4mFile::open(&tmp).unwrap();
+        let tbl = crate::w4m::TaskMaskTable::from_json_with_shape(
+            crate::w4m::TaskMaskFileJson {
+                schema_version: 2,
+                language: "ja".into(),
+                task_id: "speech_ja".into(),
+                layers: vec![
+                    crate::w4m::LayerMaskJson {
+                        layer: 0,
+                        keep_experts: vec![1, 2],
+                        expert_mass: vec![0.6, 0.4],
+                    },
+                    crate::w4m::LayerMaskJson {
+                        layer: 1,
+                        keep_experts: vec![1, 2],
+                        expert_mass: vec![0.6, 0.4],
+                    },
+                ],
+                ..Default::default()
+            },
+            1,
+            2,
+            4,
+        )
+        .unwrap();
+        let plan = ActiveUnionPlan::build(&[tbl], None).unwrap();
+        // Force an empty static Tier-2 plan (all active experts marked VramResident).
+        let no_static_tier2 = crate::w4m::ThreeTierExpertPlan::from_grids(
+            vec![
+                vec![
+                    crate::w4m::ExpertTier::PrunedDead,
+                    crate::w4m::ExpertTier::VramResident,
+                    crate::w4m::ExpertTier::VramResident,
+                    crate::w4m::ExpertTier::PrunedDead,
+                ];
+                2
+            ],
+            vec![
+                vec![
+                    WeightCodec::PrunedDead,
+                    WeightCodec::HuffQ5MagSign,
+                    WeightCodec::HuffQ4,
+                    WeightCodec::PrunedDead,
+                ];
+                2
+            ],
+        )
+        .unwrap();
+        assert!(no_static_tier2
+            .pinned_ram_offload_masks
+            .iter()
+            .all(|m| *m == [0u64; 4]));
+        let total_unpacked =
+            total_active_union_unpacked_bytes(&w4m, &plan, &no_static_tier2).unwrap();
+        let hidden = w4m.header.hidden_size as usize;
+        let inter = w4m.header.moe_intermediate as usize;
+        let expected_unpacked = 2
+            * (crate::vram_guard::fixed_expert_slab_bytes(WeightCodec::FixedQ5, hidden, inter)
+                + crate::vram_guard::fixed_expert_slab_bytes(WeightCodec::FixedQ4, hidden, inter));
+        assert_eq!(total_unpacked, expected_unpacked);
+        // Tight Daily headroom below total_unpacked triggers runtime overflow reservation:
+        let tight_headroom = total_unpacked.saturating_sub(1);
+        let (tight_budget, tight_needs) = compute_daily_expert_budget(
+            tight_headroom,
+            0,
+            total_unpacked,
+            false,
+            promoe_bytes,
+        );
+        assert!(tight_needs);
+        assert_eq!(tight_budget, tight_headroom.saturating_sub(promoe_bytes));
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 #[cfg(all(test, not(cpu_only)))]
@@ -11724,6 +12094,341 @@ mod arch56_r2_gpu_tests {
         assert!(
             rel_err < 0.02,
             "all-Tier-2 (vram_slot_mask==0) + shared_expert diverged: max_diff={max_diff}, rel_err={rel_err}"
+        );
+    }
+
+    #[test]
+    fn cuda_promoe_routed_then_shared_accumulation_order_parity() {
+        use crate::codec::{fixed_uniform_huff_q3_lut, pack_huff_q3_expert_slab, HuffQ3SlabMeta};
+        use crate::cuda_ffi::{
+            qwen4_add_inplace_f32, qwen4_fixed_slab_bytes, qwen4_promoe_compute_subset_ws,
+            qwen4_quantize_q8_1, qwen4_shared_expert_add_ws, qwen4_unpack_huff_to_fixed_single,
+            PinnedMappedBuffer, Qwen4MoeWorkspace, Qwen4ProMoESubsetIo, Qwen4ProMoESubsetParams,
+        };
+        use crate::dma_pipeline::{
+            ProMoECleanOffloadEngine, ProMoEDoubleBufferPlanner, ProMoELayerOffloadBinding,
+        };
+        use crate::w4m::{
+            ExpertTier, ThreeTierExpertPlan, GROUP_SIZE, TIER_PINNED_RAM_CLEAN_OFFLOAD,
+            TIER_VRAM_RESIDENT,
+        };
+
+        let _g = crate::cuda_ffi::GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _dev = init_cuda_device(0).expect("CUDA device 0");
+        let stream = CudaStream::new_non_blocking().unwrap();
+
+        let (hidden, inter, top_k) = (256usize, 256usize, 4usize);
+        let lut = fixed_uniform_huff_q3_lut();
+        let d_lut = DeviceBuffer::from_slice(&lut).unwrap();
+        let make_slab = |val: i8, base_scale: f32, tier: u8| -> Vec<u8> {
+            let gu_q = vec![val; 2 * inter * hidden];
+            let dn_q = vec![val; hidden * inter];
+            let gu_sc: Vec<u16> = (0..2 * inter * (hidden / GROUP_SIZE))
+                .map(|i| f32_to_f16(base_scale * (0.7 + ((i * 13 + 5) % 17) as f32 * 0.05)))
+                .collect();
+            let dn_sc: Vec<u16> = (0..hidden * (inter / GROUP_SIZE))
+                .map(|i| f32_to_f16(base_scale * (0.7 + ((i * 11 + 3) % 19) as f32 * 0.05)))
+                .collect();
+            pack_huff_q3_expert_slab(
+                &gu_q,
+                &gu_sc,
+                &dn_q,
+                &dn_sc,
+                HuffQ3SlabMeta {
+                    hidden,
+                    inter,
+                    codebook_id: 0,
+                    residence_tier: tier,
+                },
+            )
+            .unwrap()
+        };
+        // 4 distinct routed experts with varied per-row scales, paired with a larger shared expert
+        // output so inserting shared_expert between Tier-1 and Tier-2 induces real FP32 rounding
+        // drift (the exact mechanism that flipped greedy argmax across Daily vs Game).
+        let slabs = [
+            make_slab(1, 0.031, TIER_VRAM_RESIDENT),
+            make_slab(2, 0.023, TIER_VRAM_RESIDENT),
+            make_slab(-1, 0.029, TIER_PINNED_RAM_CLEAN_OFFLOAD),
+            make_slab(2, 0.019, TIER_PINNED_RAM_CLEAN_OFFLOAD),
+        ];
+        let fixed_q3_bytes = unsafe { qwen4_fixed_slab_bytes(42, hidden as i32, inter as i32) };
+        let mut d_fixed_slabs = Vec::with_capacity(top_k);
+        for s in &slabs {
+            let d_huff = DeviceBuffer::from_slice(s).unwrap();
+            let mut d_fixed = DeviceBuffer::<u8>::alloc(fixed_q3_bytes).unwrap();
+            check_rt(
+                unsafe {
+                    qwen4_unpack_huff_to_fixed_single(
+                        d_huff.as_ptr(),
+                        d_fixed.as_mut_ptr(),
+                        d_lut.as_ptr(),
+                        hidden as i32,
+                        inter as i32,
+                        stream.raw(),
+                    )
+                },
+                "unpack fixed q3 test slab",
+            )
+            .unwrap();
+            d_fixed_slabs.push(d_fixed);
+        }
+        stream.sync().unwrap();
+
+        let stride = crate::w4m::align_up_usize(
+            slabs.iter().map(Vec::len).max().unwrap_or(256),
+            256,
+        );
+        let mut pinned = PinnedMappedBuffer::<u8>::alloc(top_k * stride).unwrap();
+        for (i, s) in slabs.iter().enumerate() {
+            pinned.as_mut_slice()[i * stride..i * stride + s.len()].copy_from_slice(s);
+        }
+        let host_base = pinned.host_ptr() as usize;
+
+        let x_host: Vec<f32> = (0..hidden)
+            .map(|i| 0.35 + (((i * 7 + 3) % 19) as f32) * 0.03)
+            .collect();
+        let weights = [0.37f32, 0.29, 0.19, 0.15];
+        let d_x = DeviceBuffer::from_slice(&x_host).unwrap();
+        let d_w = DeviceBuffer::from_slice(&weights).unwrap();
+
+        // Large-magnitude Q6_K shared expert (|y_shared| >> |y_routed|).
+        let make_q6k = |rows: usize, cols: usize, scale_f32: f32| -> Vec<u8> {
+            let n_blocks = rows * (cols / 256);
+            let mut raw = vec![0u8; n_blocks * 210];
+            let d_bits = f32_to_f16(scale_f32).to_le_bytes();
+            for b in 0..n_blocks {
+                let blk = &mut raw[b * 210..(b + 1) * 210];
+                blk[..128].fill(0x22);
+                blk[128..192].fill(0xAA);
+                blk[192..208].fill(2u8);
+                blk[208] = d_bits[0];
+                blk[209] = d_bits[1];
+            }
+            raw
+        };
+        let d_sh_g_q6 = DeviceBuffer::from_slice(&make_q6k(inter, hidden, 0.025)).unwrap();
+        let d_sh_u_q6 = DeviceBuffer::from_slice(&make_q6k(inter, hidden, 0.025)).unwrap();
+        let d_sh_d_q6 = DeviceBuffer::from_slice(&make_q6k(hidden, inter, 0.025)).unwrap();
+        let d_sh_inp = DeviceBuffer::from_slice(&vec![0.5f32; hidden]).unwrap();
+
+        let d_x_q8 = DeviceBuffer::<u8>::alloc((hidden / 32) * 40).unwrap();
+        let d_h_q8 = DeviceBuffer::<u8>::alloc(top_k * (inter / 32) * 40).unwrap();
+        let d_unpack = DeviceBuffer::<u8>::alloc(top_k * fixed_q3_bytes).unwrap();
+        let d_sh_gate = DeviceBuffer::<f32>::alloc(inter).unwrap();
+        let d_sh_up = DeviceBuffer::<f32>::alloc(inter).unwrap();
+        let d_sh_scale = DeviceBuffer::<f32>::alloc(1).unwrap();
+        let ws = Qwen4MoeWorkspace {
+            h_act: std::ptr::null_mut(),
+            y_tmp: std::ptr::null_mut(),
+            sh_gate: d_sh_gate.as_ptr() as *mut f32,
+            sh_up: d_sh_up.as_ptr() as *mut f32,
+            sh_scale: d_sh_scale.as_ptr() as *mut f32,
+            router_logits: std::ptr::null_mut(),
+            staging_base: std::ptr::null_mut(),
+            staging_stride: 0,
+            host_base: 0,
+            host_end: 0,
+            all_slab_sizes: std::ptr::null(),
+            effective_ptrs: std::ptr::null_mut(),
+            num_experts: top_k as i32,
+            x_q8: d_x_q8.as_ptr() as *mut std::ffi::c_void,
+            h_q8: d_h_q8.as_ptr() as *mut std::ffi::c_void,
+            unpack_scratch: d_unpack.as_ptr() as *mut u8,
+            unpack_stride: fixed_q3_bytes,
+        };
+        check_rt(
+            unsafe {
+                qwen4_quantize_q8_1(
+                    d_x.as_ptr(),
+                    d_x_q8.as_ptr() as *mut std::ffi::c_void,
+                    (hidden >> 5) as i32,
+                    1,
+                    stream.raw(),
+                )
+            },
+            "parity quantize_q8_1",
+        )
+        .unwrap();
+
+        let run_case = |tiers: [ExpertTier; 4], defer_shared: bool| -> Vec<f32> {
+            let plan = ThreeTierExpertPlan::from_grids(
+                vec![tiers.to_vec()],
+                vec![vec![WeightCodec::HuffQ3; top_k]],
+            )
+            .unwrap();
+            let mut offload = ProMoECleanOffloadEngine::new(
+                top_k,
+                stride,
+                vec![ProMoELayerOffloadBinding {
+                    pinned_host_ptrs: (0..top_k).map(|i| host_base + i * stride).collect(),
+                    slab_byte_lens: slabs.iter().map(Vec::len).collect(),
+                    clean_offload_allowed: plan.pinned_ram_offload_masks[0],
+                }],
+            )
+            .unwrap();
+            let mut planner = ProMoEDoubleBufferPlanner::new(top_k);
+            let top_ids = [0i32, 1, 2, 3];
+            let sched = planner.plan_layer_overlap(0, &top_ids, &plan, stride).unwrap();
+            let dma_pairs: Vec<(usize, u16)> = sched
+                .pinned_dma_slots
+                .iter()
+                .map(|t| (t.staging_slot, t.expert_id))
+                .collect();
+            if !dma_pairs.is_empty() {
+                let _ = offload.submit_tier2_async_h2d(0, sched.bank, &dma_pairs).unwrap();
+            }
+            let mut eff_ptrs = vec![0u64; top_k];
+            for &(slot, eid) in &sched.vram_resident_slots {
+                eff_ptrs[slot] = d_fixed_slabs[eid as usize].as_ptr() as u64;
+            }
+            for t in sched.prefetched_hit_slots.iter().chain(&sched.pinned_dma_slots) {
+                eff_ptrs[t.topk_slot] = offload.staged_slot_ptr(t.bank, t.staging_slot).unwrap() as u64;
+            }
+            let d_eff_ptrs = DeviceBuffer::from_slice(&eff_ptrs).unwrap();
+            let mut d_y = DeviceBuffer::<f32>::alloc(hidden).unwrap();
+            let mut d_sh_out = DeviceBuffer::<f32>::alloc(hidden).unwrap();
+            let io = Qwen4ProMoESubsetIo {
+                x: d_x.as_ptr(),
+                top_weights: d_w.as_ptr(),
+                eff_ptrs: d_eff_ptrs.as_ptr().cast(),
+                codebooks_lut: d_lut.as_ptr(),
+                y_out: d_y.as_mut_ptr(),
+            };
+            let do_defer = defer_shared && !sched.wait_banks.is_empty() && sched.offload_slot_mask != 0;
+            if sched.vram_slot_mask != 0 {
+                check_rt(
+                    unsafe {
+                        qwen4_promoe_compute_subset_ws(
+                            io,
+                            ws,
+                            Qwen4ProMoESubsetParams {
+                                slot_mask: sched.vram_slot_mask,
+                                unpack_first: 0,
+                                overwrite: 1,
+                                quantize_x: 0,
+                                hidden: hidden as i32,
+                                inter: inter as i32,
+                                top_k: top_k as i32,
+                            },
+                            stream.raw(),
+                        )
+                    },
+                    "parity phase2 tier1",
+                )
+                .unwrap();
+            } else if !do_defer {
+                d_y.zero_async(&stream).unwrap();
+            }
+            let sh_ptr = if do_defer {
+                d_sh_out.zero_async(&stream).unwrap();
+                d_sh_out.as_mut_ptr()
+            } else {
+                d_y.as_mut_ptr()
+            };
+            check_rt(
+                unsafe {
+                    qwen4_shared_expert_add_ws(
+                        d_x.as_ptr(),
+                        d_sh_g_q6.as_ptr().cast(), 1,
+                        d_sh_u_q6.as_ptr().cast(), 1,
+                        d_sh_d_q6.as_ptr().cast(), 1,
+                        d_sh_inp.as_ptr(),
+                        sh_ptr,
+                        ws, 1, hidden as i32, inter as i32, stream.raw(),
+                    )
+                },
+                "parity shared",
+            )
+            .unwrap();
+            if !sched.wait_banks.is_empty() {
+                for &bank in &sched.wait_banks {
+                    offload.wait_bank_on_compute(bank, &stream).unwrap();
+                }
+                check_rt(
+                    unsafe {
+                        qwen4_promoe_compute_subset_ws(
+                            io,
+                            ws,
+                            Qwen4ProMoESubsetParams {
+                                slot_mask: sched.offload_slot_mask,
+                                unpack_first: 1,
+                                overwrite: i32::from(do_defer && sched.vram_slot_mask == 0),
+                                quantize_x: 0,
+                                hidden: hidden as i32,
+                                inter: inter as i32,
+                                top_k: top_k as i32,
+                            },
+                            stream.raw(),
+                        )
+                    },
+                    "parity phase3 tier2",
+                )
+                .unwrap();
+                for &bank in &sched.wait_banks {
+                    offload.record_bank_consumed(bank, &stream).unwrap();
+                }
+            }
+            if do_defer {
+                check_rt(
+                    unsafe {
+                        qwen4_add_inplace_f32(
+                            d_y.as_mut_ptr(),
+                            d_sh_out.as_ptr(),
+                            hidden as i32,
+                            stream.raw(),
+                        )
+                    },
+                    "parity add shared last",
+                )
+                .unwrap();
+            }
+            stream.sync().unwrap();
+            d_y.to_vec().unwrap()
+        };
+
+        let y_all_t1 = run_case([ExpertTier::VramResident; 4], true);
+        let y_all_t2 = run_case([ExpertTier::PinnedRamCleanOffload; 4], true);
+        let y_split_new = run_case(
+            [
+                ExpertTier::VramResident,
+                ExpertTier::VramResident,
+                ExpertTier::PinnedRamCleanOffload,
+                ExpertTier::PinnedRamCleanOffload,
+            ],
+            true,
+        );
+        let y_split_old = run_case(
+            [
+                ExpertTier::VramResident,
+                ExpertTier::VramResident,
+                ExpertTier::PinnedRamCleanOffload,
+                ExpertTier::PinnedRamCleanOffload,
+            ],
+            false,
+        );
+
+        // 1. All-Tier-2 with deferred shared MUST be bit-exact to All-Tier-1!
+        assert_eq!(
+            y_all_t2, y_all_t1,
+            "All-Tier-2 with deferred shared_expert MUST match All-Tier-1 bit-for-bit"
+        );
+        // 2. Split (Tier-1 + Tier-2) + Shared MUST eliminate the large-shared-expert FP32 drift!
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let diff_new = max_diff(&y_split_new, &y_all_t1);
+        let diff_old = max_diff(&y_split_old, &y_all_t1);
+        assert!(
+            diff_new <= 1e-4,
+            "deferred (Tier-1 + Tier-2) + Shared diverged from All-Tier-1: diff_new={diff_new}"
+        );
+        assert!(
+            diff_old > diff_new,
+            "regression guard: legacy (Tier-1 + Shared) + Tier-2 order should show strictly larger FP32 drift than deferred order (diff_new={diff_new} diff_old={diff_old})"
         );
     }
 
