@@ -45,6 +45,17 @@ pub struct ToolDescriptor {
 }
 
 impl ToolDescriptor {
+    /// Returns true if this tool controls the user's host PC or foreground game input
+    /// (`his_pc_control` privilege boundary).
+    pub fn requires_his_pc_control(&self) -> bool {
+        Self::name_requires_his_pc_control(&self.name)
+    }
+
+    /// Name-level check matching `requires_his_pc_control` for parsed `ActingCall::action`.
+    pub fn name_requires_his_pc_control(name: &str) -> bool {
+        name.starts_with("pc_") || name.starts_with("game_")
+    }
+
     pub fn to_declared_json(&self, her: &HerLocale<'_>) -> Value {
         json!({
             "name": self.name,
@@ -1118,5 +1129,34 @@ mod plan_tests {
             &descriptors,
         )
         .is_none());
+    }
+
+    #[test]
+    fn tool_descriptor_requires_his_pc_control_covers_pc_and_game_prefixes() {
+        let make = |name: &str| ToolDescriptor {
+            name: name.into(),
+            description: ToolDescription::Summary(name.into()),
+            parameters: json!({"type": "object", "properties": {}}),
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+        };
+        for blocked in [
+            "pc_volume",
+            "pc_media",
+            "pc_list_windows",
+            "pc_focus_window",
+            "pc_press_key",
+            "game_key",
+            "game_mouse",
+            "game_stop_input",
+            "game_exit",
+        ] {
+            assert!(make(blocked).requires_his_pc_control(), "{blocked} must require his_pc_control");
+            assert!(ToolDescriptor::name_requires_his_pc_control(blocked));
+        }
+        for allowed in ["calculate", "weather", "look_up", "her_pc_open", "her_box_start", "her_world_status"] {
+            assert!(!make(allowed).requires_his_pc_control(), "{allowed} must not require his_pc_control");
+            assert!(!ToolDescriptor::name_requires_his_pc_control(allowed));
+        }
     }
 }

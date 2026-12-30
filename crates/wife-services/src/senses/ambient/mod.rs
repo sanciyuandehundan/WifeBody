@@ -494,6 +494,7 @@ impl VocalEventWindowAggregator {
 
 
 use parking_lot::{Mutex, RwLock};
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority};
 use wife_mind::slots::{AmbientSoundKind, SenseSlotId, SlotValue, VocalKind};
 
 use crate::drivers::wasapi_in::{BreathingEnvelopeTracker, BreathingState};
@@ -598,15 +599,49 @@ fn map_vocal_kind(k: VocalEventKind) -> VocalKind {
 struct AmbientCore {
     world: Arc<LiveWorld>,
     tagger: Option<AmbientTaggerBackend>,
+    policy: RwLock<Option<Arc<PolicyAuthority>>>,
+    policy_enabled: AtomicBool,
     vocal_agg: Mutex<VocalEventWindowAggregator>,
     breathing: Mutex<BreathingEnvelopeTracker>,
+    latest_breathing: RwLock<Option<(BreathingState, f64)>>,
     diarizer: Mutex<OnlineSpeakerDiarizer>,
     running: AtomicBool,
     health: RwLock<CapabilityHealth>,
 }
 
 impl AmbientCore {
+    fn ambient_allowed(&self) -> bool {
+        if let Some(ref auth) = *self.policy.read() {
+            auth.snapshot().preferences.ambient_audio_enabled
+        } else {
+            self.policy_enabled.load(Ordering::Acquire)
+        }
+    }
+
+    fn clear_ambient_state(&self) {
+        self.vocal_agg.lock().clear();
+        self.world.clear_sense_slot(SenseSlotId::AmbientSound);
+        self.world.clear_sense_slot(SenseSlotId::VocalEvent);
+        self.world.clear_sense_slot(SenseSlotId::AmbientTrend);
+        self.world.spatiotemporal().clear_domain(SenseDomain::Ambient);
+    }
+
+    fn on_policy_update(&self, eff: &EffectivePolicy) {
+        let allowed = eff.preferences.ambient_audio_enabled;
+        self.policy_enabled.store(allowed, Ordering::Release);
+        if !allowed {
+            self.clear_ambient_state();
+        }
+        if !eff.preferences.mic_enabled {
+            *self.latest_breathing.write() = None;
+        }
+    }
+
     fn observe_vocal_event(&self, kind: VocalEventKind, at: f64) -> Option<String> {
+        if !self.ambient_allowed() {
+            self.clear_ambient_state();
+            return None;
+        }
         let desc = self.vocal_agg.lock().record_kind(kind, at)?;
         self.world.set_sense_value(
             SenseSlotId::VocalEvent,
@@ -622,6 +657,10 @@ impl AmbientCore {
     }
 
     fn observe_ced_pcm16k(&self, samples: &[f32], at: f64) -> anyhow::Result<()> {
+        if !self.ambient_allowed() {
+            self.clear_ambient_state();
+            return Ok(());
+        }
         let Some(ref tagger) = self.tagger else {
             let reason = "ambient CED-Mini tagger unavailable";
             *self.health.write() = CapabilityHealth::unavailable(reason);
@@ -711,6 +750,7 @@ impl AmbientCore {
             .breathing
             .lock()
             .push_pcm_chunk(pcm_i16, sample_rate_hz, speech_active);
+        *self.latest_breathing.write() = Some((reading.state, at));
         reading.state
     }
 
@@ -854,8 +894,11 @@ impl AmbientSense {
         let core = Arc::new(AmbientCore {
             world,
             tagger,
+            policy: RwLock::new(None),
+            policy_enabled: AtomicBool::new(true),
             vocal_agg: Mutex::new(VocalEventWindowAggregator::new()),
             breathing: Mutex::new(BreathingEnvelopeTracker::new(cfg.breathing_enabled)),
+            latest_breathing: RwLock::new(None),
             diarizer: Mutex::new(OnlineSpeakerDiarizer::new(
                 cfg.diarization,
                 cfg.master_templates,
@@ -868,6 +911,29 @@ impl AmbientSense {
             queue: Arc::new(AmbientQueue::new()),
             worker: Mutex::new(None),
         }
+    }
+
+    /// Attach `PolicyAuthority` at construction time so `AmbientSense` enforces live
+    /// `ambient_audio_enabled` policy revocation without post-init setter hacks.
+    pub fn with_policy(self, policy: Arc<PolicyAuthority>) -> Self {
+        let allowed = policy.snapshot().preferences.ambient_audio_enabled;
+        self.core.policy_enabled.store(allowed, Ordering::Release);
+        *self.core.policy.write() = Some(policy);
+        if !allowed {
+            self.core.clear_ambient_state();
+        }
+        self
+    }
+
+    /// Active revocation handler invoked whenever `PolicyAuthority` publishes a new policy.
+    pub fn on_policy_update(&self, eff: &EffectivePolicy) {
+        self.core.on_policy_update(eff);
+    }
+
+    /// Read-only snapshot of the latest breathing envelope state and timestamp for `BedtimeStateMachine`
+    /// without ever mutating `SenseSlotId::SleepCompanion`.
+    pub fn latest_breathing_state(&self) -> Option<(BreathingState, f64)> {
+        *self.core.latest_breathing.read()
     }
 
     /// Returns a clonable inbound frame sender so `bootstrap.rs` can wire audio frames
@@ -969,11 +1035,8 @@ impl SenseSocket for AmbientSense {
         if let Some(h) = self.worker.lock().take() {
             let _ = h.join();
         }
-        self.core.vocal_agg.lock().clear();
-        self.core.world.clear_sense_slot(SenseSlotId::AmbientSound);
-        self.core.world.clear_sense_slot(SenseSlotId::VocalEvent);
-        self.core.world.clear_sense_slot(SenseSlotId::AmbientTrend);
-        self.core.world.spatiotemporal().clear_domain(SenseDomain::Ambient);
+        self.core.clear_ambient_state();
+        *self.core.latest_breathing.write() = None;
         *self.core.health.write() = CapabilityHealth::DisabledByUser;
         self.core
             .world
@@ -1125,5 +1188,45 @@ mod tests {
         assert!(world.third_person_present(102.0));
         sense.stop();
         assert_eq!(sense.health(), CapabilityHealth::DisabledByUser);
+    }
+
+    #[test]
+    fn ambient_policy_revocation_clears_slots_and_exposes_breathing_read_only() {
+        use wife_mind::policy::HardwareMasterPolicy;
+
+        struct MockRainTagger;
+        impl AudioTagger for MockRainTagger {
+            fn tag_pcm16k(&self, _samples: &[f32]) -> anyhow::Result<Vec<(String, f32)>> {
+                Ok(vec![("Rain".into(), 0.90), ("Cough".into(), 0.80)])
+            }
+        }
+
+        let world = Arc::new(LiveWorld::new());
+        let auth = Arc::new(PolicyAuthority::default());
+        let sense = AmbientSense::with_audio_tagger(Arc::clone(&world), Arc::new(MockRainTagger))
+            .with_policy(Arc::clone(&auth));
+
+        // Permitted: CED populates AmbientSound and VocalEvent.
+        sense.observe_ced_pcm16k(&vec![0.1; 1600], 100.0).unwrap();
+        assert!(world.get_sense_value(SenseSlotId::AmbientSound, 100.5).is_some());
+        assert!(world.get_sense_value(SenseSlotId::VocalEvent, 100.5).is_some());
+
+        // Breathing updates latest_breathing_state() WITHOUT touching SleepCompanion.
+        let state = sense.observe_breathing_frame(&vec![200i16; 1600], 16_000, 101.0);
+        assert_eq!(sense.latest_breathing_state(), Some((state, 101.0)));
+        assert!(world.get_sense_value(SenseSlotId::SleepCompanion, 101.0).is_none());
+
+        // Revoking system/ambient audio immediately clears slots and blocks future CED/vocal writes.
+        let mut hw = HardwareMasterPolicy::default();
+        hw.system_audio_enabled = false;
+        let eff_off = auth.update_hardware(hw);
+        sense.on_policy_update(&eff_off);
+        assert!(world.get_sense_value(SenseSlotId::AmbientSound, 102.0).is_none());
+        assert!(world.get_sense_value(SenseSlotId::VocalEvent, 102.0).is_none());
+
+        sense.observe_ced_pcm16k(&vec![0.1; 1600], 103.0).unwrap();
+        assert!(sense.observe_vocal_event(VocalEventKind::Sigh, 103.0).is_none());
+        assert!(world.get_sense_value(SenseSlotId::AmbientSound, 103.5).is_none());
+        assert!(world.get_sense_value(SenseSlotId::VocalEvent, 103.5).is_none());
     }
 }

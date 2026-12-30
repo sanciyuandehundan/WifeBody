@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wife_mind::policy::{EffectivePolicy, PolicyAuthority, PreferencePolicy};
-use wife_mind::slots::{ExpressionKind, SenseSlotId, SlotValue};
+use wife_mind::slots::{ExpressionKind, SenseSlotId, SlotPowerState, SlotValue};
 
 use crate::models::rgb_frame::RgbFrame;
 use crate::models::traits::{is_dark_image_bytes, CapabilityHealth, ImageSemantic, ServicesSpec};
@@ -352,6 +352,8 @@ impl CameraCore {
             return Ok(None);
         }
         if !desc.is_empty() {
+            self.world
+                .set_sense_power(SenseSlotId::CameraScene, SlotPowerState::On);
             self.world.set_sense_value(
                 SenseSlotId::CameraScene,
                 SlotValue::CameraScene {
@@ -373,6 +375,8 @@ impl CameraCore {
                     MicroExpressionKind::Frown => ExpressionKind::Frown,
                     MicroExpressionKind::SilentSigh => ExpressionKind::SilentSigh,
                 };
+                self.world
+                    .set_sense_power(SenseSlotId::MicroExpr, SlotPowerState::On);
                 self.world
                     .set_sense_value(SenseSlotId::MicroExpr, SlotValue::MicroExpr(kind), input.at);
             }
@@ -426,9 +430,11 @@ impl CameraCore {
             third_person_detected: third_person,
             at: input.at,
         });
-        *self.health.write() = CapabilityHealth::Active;
-        self.world
-            .set_health("sense.camera", CapabilityHealth::Active);
+        if self.frame_source.is_some() {
+            *self.health.write() = CapabilityHealth::Active;
+            self.world
+                .set_health("sense.camera", CapabilityHealth::Active);
+        }
         Ok(obs)
     }
 
@@ -490,7 +496,11 @@ impl CameraSense {
             min_confidence: spec.micro_expr_min_confidence as f32,
             ..Default::default()
         };
-        let health = CapabilityHealth::unavailable("camera ImageSemantic VLM unavailable");
+        let health = match (&vlm, &config.frame_source) {
+            (None, _) => CapabilityHealth::unavailable("no vision model loaded"),
+            (Some(_), None) => CapabilityHealth::unavailable("no camera source attached"),
+            (Some(_), Some(_)) => CapabilityHealth::Active,
+        };
         world.set_health("sense.camera", health.clone());
         let core = Arc::new(CameraCore {
             world,
@@ -597,7 +607,7 @@ impl SenseSocket for CameraSense {
 
     fn start(&self) -> Result<()> {
         if self.core.vlm.is_none() {
-            let reason = "camera cannot start without ImageSemantic VLM";
+            let reason = "no vision model loaded";
             *self.core.health.write() = CapabilityHealth::unavailable(reason);
             self.core
                 .world
@@ -648,10 +658,13 @@ impl SenseSocket for CameraSense {
                 }
             })?;
         *guard = Some(handle);
-        *self.core.health.write() = CapabilityHealth::Active;
-        self.core
-            .world
-            .set_health("sense.camera", CapabilityHealth::Active);
+        let health = if self.core.vlm.is_some() && self.core.frame_source.is_some() {
+            CapabilityHealth::Active
+        } else {
+            CapabilityHealth::unavailable("no camera source attached")
+        };
+        *self.core.health.write() = health.clone();
+        self.core.world.set_health("sense.camera", health);
         Ok(())
     }
 
@@ -846,5 +859,68 @@ mod tests {
                 "raw JSON must never leak into CameraScene description: {description}"
             );
         }
+    }
+
+    #[test]
+    fn camera_health_active_only_when_vlm_and_frame_source_attached() {
+        // 1. VLM present, no local camera source -> Unavailable both at init and after start().
+        let world_no_src = Arc::new(LiveWorld::new());
+        let sense_no_src = CameraSense::with_config(
+            Arc::clone(&world_no_src),
+            Some(Arc::new(FakeCamVlm)),
+            CameraSenseConfig {
+                frame_source: None,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            sense_no_src.health(),
+            CapabilityHealth::unavailable("no camera source attached")
+        );
+        assert_eq!(
+            world_no_src.health_of("sense.camera"),
+            Some(CapabilityHealth::unavailable("no camera source attached"))
+        );
+        sense_no_src.start().expect("worker starts for inbound mobile frames");
+        assert_eq!(
+            sense_no_src.health(),
+            CapabilityHealth::unavailable("no camera source attached"),
+            "start() must NEVER mark sense.camera Active without a local frame_source"
+        );
+        sense_no_src.stop();
+
+        // 2. No VLM -> Unavailable("no vision model loaded") and start() fails closed.
+        let world_no_vlm = Arc::new(LiveWorld::new());
+        let bright = Arc::new(RgbFrame::from_solid(16, 16, [120, 120, 120]));
+        let sense_no_vlm = CameraSense::with_config(
+            Arc::clone(&world_no_vlm),
+            None,
+            CameraSenseConfig {
+                frame_source: Some(Arc::new(FakeCamSource {
+                    frame: Arc::clone(&bright),
+                })),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            sense_no_vlm.health(),
+            CapabilityHealth::unavailable("no vision model loaded")
+        );
+        assert!(sense_no_vlm.start().is_err());
+
+        // 3. Both VLM and local frame_source -> Active at init and after start().
+        let world_ok = Arc::new(LiveWorld::new());
+        let sense_ok = CameraSense::with_config(
+            Arc::clone(&world_ok),
+            Some(Arc::new(FakeCamVlm)),
+            CameraSenseConfig {
+                frame_source: Some(Arc::new(FakeCamSource { frame: bright })),
+                ..Default::default()
+            },
+        );
+        assert_eq!(sense_ok.health(), CapabilityHealth::Active);
+        sense_ok.start().unwrap();
+        assert_eq!(sense_ok.health(), CapabilityHealth::Active);
+        sense_ok.stop();
     }
 }

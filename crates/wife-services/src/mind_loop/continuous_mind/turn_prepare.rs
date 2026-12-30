@@ -245,32 +245,55 @@ impl ContinuousMind {
         let camera_connected = is_active("sense.camera")
             || self.world.get_sense_value(SenseSlotId::CameraScene, now).is_some()
             || self.world.live_frame(FrameSource::Camera, now).is_some();
-        let mobile_active = is_active("sense.mobile");
-        let heart_rate_connected = self.world.get_sense_value(SenseSlotId::Hr, now).is_some()
-            || (mobile_active && policy.heart_rate_enabled);
-        let health_sleep_available = self
-            .world
-            .get_sense_value(SenseSlotId::SleepRest, now)
-            .is_some()
-            || (mobile_active && policy.health_sleep_enabled);
-        let motion_head_available = self
-            .world
-            .get_sense_value(SenseSlotId::Motion, now)
-            .is_some()
-            || self
+        let heart_rate_connected = policy.heart_rate_enabled
+            && self.world.get_sense_value(SenseSlotId::Hr, now).is_some();
+        let health_sleep_available = policy.health_sleep_enabled
+            && (self.world.get_sense_value(SenseSlotId::SleepRest, now).is_some()
+                || self.world.get_sense_value(SenseSlotId::Steps, now).is_some()
+                || self.world.get_sense_value(SenseSlotId::Workout, now).is_some()
+                || self
+                    .world
+                    .get_sense_value(SenseSlotId::AudioExposureLoud, now)
+                    .is_some());
+        let motion_head_available = policy.motion_activity_enabled
+            && (self.world.get_sense_value(SenseSlotId::Motion, now).is_some()
+                || self
+                    .world
+                    .get_sense_value(SenseSlotId::HeadPosture, now)
+                    .is_some()
+                || self
+                    .world
+                    .get_sense_value(SenseSlotId::HeadGesture, now)
+                    .is_some()
+                || self
+                    .world
+                    .get_sense_value(SenseSlotId::HeadTurn, now)
+                    .is_some()
+                || self
+                    .world
+                    .get_sense_value(SenseSlotId::HeadMicro, now)
+                    .is_some()
+                || self
+                    .world
+                    .get_sense_value(SenseSlotId::MovingAway, now)
+                    .is_some()
+                || self
+                    .world
+                    .get_sense_value(SenseSlotId::StairsClimbed, now)
+                    .is_some());
+        let device_state_available = policy.device_state_enabled
+            && (self
                 .world
-                .get_sense_value(SenseSlotId::HeadPosture, now)
+                .get_sense_value(SenseSlotId::PhonePowerFocus, now)
                 .is_some()
-            || (mobile_active && policy.motion_activity_enabled);
-        let device_state_available = self
-            .world
-            .get_sense_value(SenseSlotId::PhonePowerFocus, now)
-            .is_some()
-            || self
-                .world
-                .get_sense_value(SenseSlotId::Earbud, now)
-                .is_some()
-            || (mobile_active && policy.device_state_enabled);
+                || self
+                    .world
+                    .get_sense_value(SenseSlotId::Earbud, now)
+                    .is_some()
+                || self
+                    .world
+                    .get_sense_value(SenseSlotId::PhoneNight, now)
+                    .is_some());
         let audio_intimate_active = self
             .world
             .get_sense_payload(SenseSlotId::IntimatePhase, now)
@@ -350,7 +373,7 @@ impl ContinuousMind {
             .tool_registry
             .active_descriptors(&eff, Some(ToolMode::SyncQuery));
         if !allow_his_pc_control {
-            descriptors.retain(|d| !d.name.starts_with("pc_"));
+            descriptors.retain(|d| !d.requires_his_pc_control());
         }
         if descriptors.is_empty() {
             return None;
@@ -400,7 +423,9 @@ impl ContinuousMind {
             if cancel.load(Ordering::Acquire) {
                 break;
             }
-            if !allow_his_pc_control && call.action.starts_with("pc_") {
+            if !allow_his_pc_control
+                && wife_mind::acting::ToolDescriptor::name_requires_his_pc_control(&call.action)
+            {
                 tracing::warn!(
                     turn_id,
                     tool = call.action.as_str(),
@@ -894,7 +919,12 @@ impl ContinuousMind {
                 snap.epoch = spec_payload.epoch_after;
                 let epoch_id = snap.epoch.epoch_id.max(1);
                 self.epoch_counter.store(epoch_id, Ordering::Release);
-                spec_payload.assembled
+                let eff = self.policy.snapshot();
+                self.affective
+                    .sync_from_mind(&mind, eff.preferences.relationship_stage_override, now);
+                let mut assembled = spec_payload.assembled;
+                assembled.req.control_vectors = self.affective.published_control_vectors();
+                assembled
             } else {
                 self.assemble_turn_request(
                     &mut snap,

@@ -416,7 +416,10 @@ impl ToolDispatcher {
         let Some(sb) = self.ctx.read().her_sandbox.clone() else {
             bail!("her_sandbox capability unavailable");
         };
-        if !req.policy.her_life_enabled || !req.policy.her_pc_enabled {
+        if !req.policy.her_life_enabled
+            || !req.policy.her_pc_enabled
+            || !req.policy.her_sandbox_enabled
+        {
             bail!("her_sandbox denied by PreferencePolicy");
         }
         match sub {
@@ -986,6 +989,9 @@ impl ToolDispatcher {
         let wid = req.args["window_id"].as_str().unwrap_or("her_pc");
         match wid {
             "her_box" => {
+                if !req.policy.her_sandbox_enabled {
+                    bail!("her_sandbox denied by PreferencePolicy::her_sandbox_enabled");
+                }
                 let Some(sb) = self.ctx.read().her_sandbox.clone() else {
                     bail!("her_sandbox capability unavailable");
                 };
@@ -1314,12 +1320,33 @@ mod tests {
         assert!(pc_status.ok);
         assert_eq!(pc_status.payload["running"], false);
 
-        let sb_status = disp
+        // With default her_sandbox_enabled == false, her_box_* and show_her_window("her_box") are denied.
+        assert!(disp
             .execute(&ToolInvocation {
                 tool_name: "her_box_status".into(),
                 args: json!({}),
                 turn_id: 3,
-                policy,
+                policy: policy.clone(),
+            })
+            .is_err());
+        assert!(disp
+            .execute(&ToolInvocation {
+                tool_name: "show_her_window".into(),
+                args: json!({ "window_id": "her_box" }),
+                turn_id: 4,
+                policy: policy.clone(),
+            })
+            .is_err());
+
+        // When her_sandbox_enabled == true, real status queries succeed honestly.
+        let mut sb_policy = policy;
+        sb_policy.her_sandbox_enabled = true;
+        let sb_status = disp
+            .execute(&ToolInvocation {
+                tool_name: "her_box_status".into(),
+                args: json!({}),
+                turn_id: 5,
+                policy: sb_policy,
             })
             .unwrap();
         assert!(sb_status.ok);

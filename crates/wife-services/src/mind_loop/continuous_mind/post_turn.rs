@@ -816,7 +816,7 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) -> Option<ActingLoopOutcome> {
     } = *input;
     let mut descriptors = tool_registry.active_descriptors(effective, mode_filter);
     if !allow_his_pc_control {
-        descriptors.retain(|d| !d.name.starts_with("pc_"));
+        descriptors.retain(|d| !d.requires_his_pc_control());
     }
     if descriptors.is_empty() {
         return None;
@@ -886,7 +886,9 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) -> Option<ActingLoopOutcome> {
                 blocked = true;
                 break;
             }
-            if !allow_his_pc_control && call.action.starts_with("pc_") {
+            if !allow_his_pc_control
+                && wife_mind::acting::ToolDescriptor::name_requires_his_pc_control(&call.action)
+            {
                 tracing::warn!(
                     turn_id,
                     tool = call.action.as_str(),

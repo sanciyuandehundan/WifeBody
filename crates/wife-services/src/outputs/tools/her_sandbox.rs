@@ -447,6 +447,7 @@ pub struct HerSandbox {
     runner: Box<dyn SandboxRunner>,
     lifecycle: Mutex<()>,
     id: Mutex<String>,
+    configured_memory_mb: Mutex<Option<u32>>,
     seq: AtomicU64,
     sign_in_timeout_secs: u64,
 }
@@ -472,9 +473,23 @@ impl HerSandbox {
             runner,
             lifecycle: Mutex::new(()),
             id: Mutex::new(String::new()),
+            configured_memory_mb: Mutex::new(None),
             seq: AtomicU64::new(0),
             sign_in_timeout_secs: SIGN_IN_TIMEOUT_SECS,
         }
+    }
+
+    pub fn with_memory_mb(self, mb: Option<u32>) -> Self {
+        *self.configured_memory_mb.lock() = mb;
+        self
+    }
+
+    pub fn set_memory_mb(&self, mb: Option<u32>) {
+        *self.configured_memory_mb.lock() = mb;
+    }
+
+    pub fn configured_memory_mb(&self) -> Option<u32> {
+        *self.configured_memory_mb.lock()
     }
 
     pub fn with_sign_in_timeout(mut self, secs: u64) -> Self {
@@ -484,7 +499,10 @@ impl HerSandbox {
 
     pub fn on_policy_update(&self, effective: &EffectivePolicy) {
         let _ = self.write_policy_file();
-        if !effective.preferences.her_life_enabled || !effective.preferences.her_pc_enabled {
+        if !effective.preferences.her_life_enabled
+            || !effective.preferences.her_pc_enabled
+            || !effective.preferences.her_sandbox_enabled
+        {
             let _ = self.stop();
         }
     }
@@ -519,7 +537,8 @@ impl HerSandbox {
     }
 
     pub fn wsb_config(&self) -> Result<WsbConfig> {
-        WsbConfig::for_her_sandbox(&self.body_root, &self.folder)
+        let mem = *self.configured_memory_mb.lock();
+        WsbConfig::for_her_sandbox_with_memory(&self.body_root, &self.folder, mem)
     }
 
     pub fn config_xml(&self) -> Result<String> {
@@ -540,7 +559,7 @@ impl HerSandbox {
         {
             let eff = self.policy.snapshot();
             let pol = &eff.preferences;
-            if !pol.her_life_enabled || !pol.her_pc_enabled {
+            if !pol.her_life_enabled || !pol.her_pc_enabled || !pol.her_sandbox_enabled {
                 bail!("{}", wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcSandboxLifeOff));
             }
         }
@@ -847,6 +866,12 @@ impl HerSandbox {
     /// Read-only query checking whether current policy allows raising background windows (does not launch the sandbox).
     pub fn can_wake_background_window(&self, req: &BackgroundWindowWakeRequest) -> WindowWakeDecision {
         let eff = self.policy.snapshot();
+        if !eff.preferences.her_sandbox_enabled {
+            return WindowWakeDecision {
+                allowed: false,
+                reason: "her_sandbox_disabled",
+            };
+        }
         evaluate_background_window_wake(&eff.preferences, req)
     }
 }
@@ -940,11 +965,23 @@ mod tests {
         assert_eq!(recommended_sandbox_memory_mb(Some(6144)).unwrap(), 6144);
         assert_eq!(recommended_sandbox_memory_mb(Some(32768)).unwrap(), MAX_SANDBOX_MEMORY_MB);
 
+        // set_memory_mb updates the generated .wsb XML MemoryInMB cleanly.
+        sb.set_memory_mb(Some(6144));
+        assert!(sb.config_xml().unwrap().contains("<MemoryInMB>6144</MemoryInMB>"));
+        sb.set_memory_mb(None);
+
         let wsb_path = dir.join("her.wsb");
         sb.write_wsb_file(&wsb_path).unwrap();
         assert_eq!(std::fs::read_to_string(&wsb_path).unwrap(), xml);
 
-        // Start succeeds and writes policy/install = "1" by default (open policy)
+        // Default policy keeps her_sandbox_enabled == false -> start() fails closed.
+        assert!(sb.start().is_err());
+
+        // Enabling her_sandbox_enabled in HardwareMasterPolicy allows start and writes policy/install = "1".
+        let mut enabled_hw = HardwareMasterPolicy::default();
+        enabled_hw.her_sandbox_enabled = true;
+        auth.update_hardware(enabled_hw.clone());
+
         let sid = sb.start().unwrap();
         assert_eq!(sid, "12345678-1234-1234-1234-123456789abc");
         assert!(sb.running());
@@ -955,7 +992,7 @@ mod tests {
         assert_eq!(moved.lock().first().copied(), Some((777, OFF_SCREEN_POS, OFF_SCREEN_POS)));
 
         // Hard gate blocks "install" when her_sandbox_install_allowed == false
-        let mut deny_hw = HardwareMasterPolicy::default();
+        let mut deny_hw = enabled_hw.clone();
         deny_hw.her_sandbox_install = false;
         let eff_deny = auth.update_hardware(deny_hw);
         sb.on_policy_update(&eff_deny);
@@ -972,7 +1009,7 @@ mod tests {
         );
 
         // Allow install via policy -> policy file flips to "1" and mailbox request goes through
-        let eff_allow = auth.update_hardware(HardwareMasterPolicy::default());
+        let eff_allow = auth.update_hardware(enabled_hw);
         sb.on_policy_update(&eff_allow);
         assert_eq!(
             std::fs::read_to_string(sb.policy_dir.join("install")).unwrap(),
@@ -988,7 +1025,9 @@ mod tests {
         let res = sb.ask("install", Map::new(), 1.0).unwrap();
         assert_eq!(res, Value::String("installed".into()));
 
-        sb.stop().unwrap();
+        // Revoking her_sandbox_enabled at runtime immediately stops the running sandbox.
+        let eff_revoke = auth.update_hardware(HardwareMasterPolicy::default());
+        sb.on_policy_update(&eff_revoke);
         assert!(!sb.running());
         let _ = std::fs::remove_dir_all(&dir);
     }

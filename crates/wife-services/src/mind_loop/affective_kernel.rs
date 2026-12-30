@@ -37,6 +37,9 @@ pub const DIM_LOVE: usize = 0;
 pub const DIM_SHY: usize = 3;
 pub const DIM_AROUSED: usize = 6;
 pub const DIM_ANXIOUS: usize = 9;
+/// Exponential half-life (seconds) for transient subconscious impulses when no turn clears them.
+pub const SUBCONSCIOUS_HALF_LIFE_SECS: f64 = 120.0;
+const SUBCONSCIOUS_PRUNE_EPS: f32 = 1e-4;
 
 /// Map any canonical or localized emotion name to its 0..15 index in `CANONICAL_EMOTIONS_16`
 /// (identical to `wife_infer::qwen4_runner::W4CV_ORDER`).
@@ -73,7 +76,7 @@ fn intensity_to_degree(val: f32) -> Degree {
 #[derive(Debug, Clone)]
 struct AffectiveState {
     baseline: [f32; NUM_AFFECTIVE_DIMS],
-    subconscious: [f32; NUM_AFFECTIVE_DIMS],
+    subconscious: [(f32, f64); NUM_AFFECTIVE_DIMS],
     cerebellum: [f32; NUM_AFFECTIVE_DIMS],
     cerebellum_active: bool,
     published: [f32; NUM_AFFECTIVE_DIMS],
@@ -88,7 +91,7 @@ impl Default for AffectiveState {
     fn default() -> Self {
         Self {
             baseline: [0.0; NUM_AFFECTIVE_DIMS],
-            subconscious: [0.0; NUM_AFFECTIVE_DIMS],
+            subconscious: [(0.0, f64::NEG_INFINITY); NUM_AFFECTIVE_DIMS],
             cerebellum: [0.0; NUM_AFFECTIVE_DIMS],
             cerebellum_active: false,
             published: [0.0; NUM_AFFECTIVE_DIMS],
@@ -171,7 +174,7 @@ impl AffectiveKernel {
     pub fn sync_post_turn_from_mind(&self, mind: &Mind, stage_override: Option<u8>, at: f64) {
         let feelings = Self::collect_mind_feelings(mind, stage_override, at);
         let mut st = self.state.lock();
-        st.subconscious = [0.0; NUM_AFFECTIVE_DIMS];
+        st.subconscious = [(0.0, f64::NEG_INFINITY); NUM_AFFECTIVE_DIMS];
         Self::write_baseline_map(&mut st, &feelings);
         self.recompute_and_publish(&mut st, at);
     }
@@ -216,7 +219,7 @@ impl AffectiveKernel {
             return;
         };
         let mut st = self.state.lock();
-        st.subconscious[dim] = value.clamp(0.0, 1.0);
+        st.subconscious[dim] = (value.clamp(0.0, 1.0), at);
         self.recompute_and_publish(&mut st, at);
     }
 
@@ -226,7 +229,7 @@ impl AffectiveKernel {
         let mut changed = false;
         for &(feeling, value) in updates {
             if let Some(dim) = affective_dim_index(feeling) {
-                st.subconscious[dim] = value.clamp(0.0, 1.0);
+                st.subconscious[dim] = (value.clamp(0.0, 1.0), at);
                 changed = true;
             }
         }
@@ -267,7 +270,7 @@ impl AffectiveKernel {
             st.third_person_privacy_until = until;
         }
         st.baseline[DIM_AROUSED] = 0.0;
-        st.subconscious[DIM_AROUSED] = 0.0;
+        st.subconscious[DIM_AROUSED] = (0.0, f64::NEG_INFINITY);
         self.recompute_and_publish(&mut st, at);
     }
 
@@ -278,9 +281,9 @@ impl AffectiveKernel {
         st.stop_lock_active = active;
         if active {
             st.baseline[DIM_AROUSED] = 0.0;
-            st.subconscious[DIM_AROUSED] = 0.0;
+            st.subconscious[DIM_AROUSED] = (0.0, f64::NEG_INFINITY);
             st.baseline[DIM_LOVE] = 0.0;
-            st.subconscious[DIM_LOVE] = 0.0;
+            st.subconscious[DIM_LOVE] = (0.0, f64::NEG_INFINITY);
         }
         self.recompute_and_publish(&mut st, at);
     }
@@ -358,7 +361,25 @@ impl AffectiveKernel {
     fn recompute_and_publish(&self, st: &mut AffectiveState, at: f64) {
         let mut fused = [0.0f32; NUM_AFFECTIVE_DIMS];
         for i in 0..NUM_AFFECTIVE_DIMS {
-            let b = st.baseline[i].max(st.subconscious[i]);
+            let (raw_sub, recorded_at) = st.subconscious[i];
+            let decayed_sub = if raw_sub > 0.0 && raw_sub.is_finite() {
+                if at.is_finite() && recorded_at.is_finite() && at > recorded_at {
+                    let dt = at - recorded_at;
+                    let factor = 0.5_f64.powf(dt / SUBCONSCIOUS_HALF_LIFE_SECS) as f32;
+                    let val = (raw_sub * factor).clamp(0.0, 1.0);
+                    if val < SUBCONSCIOUS_PRUNE_EPS {
+                        st.subconscious[i] = (0.0, f64::NEG_INFINITY);
+                        0.0
+                    } else {
+                        val
+                    }
+                } else {
+                    raw_sub.clamp(0.0, 1.0)
+                }
+            } else {
+                0.0
+            };
+            let b = st.baseline[i].max(decayed_sub);
             fused[i] = if st.cerebellum_active {
                 let blended = 0.60 * b + 0.40 * st.cerebellum[i];
                 blended.max(b * 0.85).clamp(0.0, 1.0)
@@ -624,5 +645,37 @@ mod tests {
             }
             other => panic!("expected aggregated HerMood, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn subconscious_impulses_decay_smoothly_with_120s_half_life_without_turns() {
+        let world = Arc::new(LiveWorld::new());
+        let brain = Arc::new(SpyBrain::new());
+        let kernel =
+            AffectiveKernel::new(Arc::clone(&world), Arc::clone(&brain) as Arc<dyn BrainClient>);
+
+        kernel.apply_subconscious_impulse("shy", 0.80, 100.0);
+        assert!((kernel.snapshot()[DIM_SHY] - 0.80).abs() < 1e-4);
+
+        // 120s later (1 half-life) with no turn running, recompute decays shy smoothly to 0.40.
+        kernel.sync_baseline_emotions(&[], 220.0);
+        assert!(
+            (kernel.snapshot()[DIM_SHY] - 0.40).abs() < 1e-3,
+            "expected ~0.40 after 1 half-life, got {}",
+            kernel.snapshot()[DIM_SHY]
+        );
+
+        // Another 120s later (2 half-lives total from t=100s), decays cleanly to 0.20 without drift.
+        kernel.sync_baseline_emotions(&[], 340.0);
+        assert!(
+            (kernel.snapshot()[DIM_SHY] - 0.20).abs() < 1e-3,
+            "expected ~0.20 after 2 half-lives, got {}",
+            kernel.snapshot()[DIM_SHY]
+        );
+
+        // After 30 minutes (15 half-lives), stale spike prunes completely to 0.0.
+        kernel.sync_baseline_emotions(&[], 1900.0);
+        assert_eq!(kernel.snapshot()[DIM_SHY], 0.0);
+        assert_eq!(brain.read_raw_dim(DIM_SHY), 0.0);
     }
 }

@@ -615,7 +615,10 @@ impl CapabilitySet {
         set(CapabilityId::HerLifeWeb, policy.her_life_enabled);
         set(CapabilityId::HisPcControl, policy.his_pc_control_allowed);
         set(CapabilityId::HerPc, policy.her_pc_enabled);
-        set(CapabilityId::HerSandbox, policy.her_sandbox_install_allowed);
+        set(
+            CapabilityId::HerSandbox,
+            policy.her_life_enabled && policy.her_pc_enabled && policy.her_sandbox_enabled,
+        );
         set(CapabilityId::NotebookPlans, true);
         set(CapabilityId::PhoneMessages, policy.phone_messages_enabled);
         set(
@@ -1002,5 +1005,18 @@ mod tests {
             .map(|t| t.into_string())
             .collect();
         assert_eq!(block.first().map(String::as_str), Some(legend.as_str()));
+    }
+
+    #[test]
+    fn her_sandbox_capability_requires_her_sandbox_enabled() {
+        let mut policy = PreferencePolicy::default();
+        let hw = RuntimeHardwareState::default();
+        assert!(!CapabilitySet::from_policy(&policy, &hw).is_enabled(CapabilityId::HerSandbox));
+
+        policy.her_sandbox_enabled = true;
+        assert!(CapabilitySet::from_policy(&policy, &hw).is_enabled(CapabilityId::HerSandbox));
+
+        policy.her_pc_enabled = false;
+        assert!(!CapabilitySet::from_policy(&policy, &hw).is_enabled(CapabilityId::HerSandbox));
     }
 }

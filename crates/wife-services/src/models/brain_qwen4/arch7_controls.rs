@@ -10,6 +10,12 @@ use wife_infer::qwen4_runner::Qwen4GpuRunner;
 
 use super::{Anchors, AuxPromptCache, PromptCache, WifeBrainKernel};
 
+/// Sentinel stored in `WifeBrainKernel::qsa_pin_override` indicating automatic L1 prefix pinning
+/// (`system_end.min(limit).min(QSA_AUTO_PIN_MAX_TOKENS)`).
+pub(super) const QSA_PIN_AUTO_SENTINEL: usize = usize::MAX;
+/// Qwen4 QSA sparse attention window (128 blocks * 16 tokens/block = 2,048 tokens).
+pub(super) const QSA_AUTO_PIN_MAX_TOKENS: usize = 2048;
+
 #[derive(Default)]
 pub(super) struct PendingCvecV2State {
     pub(super) epoch: u64,
@@ -82,30 +88,58 @@ impl WifeBrainKernel {
         Ok(())
     }
 
-    /// Opt-in Arch-7 pass-through: pin the first `tokens` L1 prefix tokens in QSA sparse selection.
-    /// Default is disabled (`0` tokens, `pasta_alpha = 0.0`).
-    /// `tokens > 0` explicitly enables L1 prefix pinning; `tokens == 0` disables pinning cleanly.
-    pub fn set_qsa_pin_prefix_tokens(&self, tokens: usize) -> Result<(), String> {
+    /// Configure QSA L1 prefix pinning mode:
+    /// - `None`: Auto mode (default; pins `system_end.min(limit).min(2048)` on dialogue turns).
+    /// - `Some(0)`: Explicitly disable L1 prefix pinning.
+    /// - `Some(n)`: Explicitly pin the first `n` tokens (requires an attached GPU runner).
+    pub fn set_qsa_pin_override(&self, tokens: Option<usize>) -> Result<(), String> {
         let mut living = self.brain.lock();
         let Some(runner) = living.gpu_runner.as_mut() else {
-            if tokens == 0 {
-                self.qsa_pin_override.store(0, Ordering::Release);
-                self.invalidate_prefix_caches_for_arch7();
-                return Ok(());
+            match tokens {
+                None => {
+                    self.qsa_pin_override
+                        .store(QSA_PIN_AUTO_SENTINEL, Ordering::Release);
+                    self.invalidate_prefix_caches_for_arch7();
+                    return Ok(());
+                }
+                Some(0) => {
+                    self.qsa_pin_override.store(0, Ordering::Release);
+                    self.invalidate_prefix_caches_for_arch7();
+                    return Ok(());
+                }
+                Some(_) => return Err("native GPU runner is not attached".into()),
             }
-            return Err("native GPU runner is not attached".into());
         };
         if runner.is_branch_in_use() {
             return Err("cannot change QSA pin prefix tokens inside an active branch".into());
         }
-        self.qsa_pin_override.store(tokens, Ordering::Release);
-        runner.set_qsa_pin_prefix_tokens(tokens);
+        match tokens {
+            None => {
+                self.qsa_pin_override
+                    .store(QSA_PIN_AUTO_SENTINEL, Ordering::Release);
+            }
+            Some(n) => {
+                let stored = n.min(QSA_PIN_AUTO_SENTINEL - 1);
+                self.qsa_pin_override.store(stored, Ordering::Release);
+                runner.set_qsa_pin_prefix_tokens(stored);
+            }
+        }
         self.invalidate_prefix_caches_for_arch7();
         Ok(())
     }
 
-    pub(super) fn resolve_dialogue_l1_pin_tokens(&self, _system_end: usize, limit: usize) -> usize {
-        self.qsa_pin_override.load(Ordering::Acquire).min(limit)
+    /// Opt-in Arch-7 pass-through: explicitly set QSA L1 prefix pin token count.
+    /// Default on kernel creation is Auto (`system_end.min(limit).min(2048)`);
+    /// `tokens == 0` disables pinning cleanly; `tokens > 0` pins `tokens` explicitly.
+    pub fn set_qsa_pin_prefix_tokens(&self, tokens: usize) -> Result<(), String> {
+        self.set_qsa_pin_override(Some(tokens))
+    }
+
+    pub(super) fn resolve_dialogue_l1_pin_tokens(&self, system_end: usize, limit: usize) -> usize {
+        match self.qsa_pin_override.load(Ordering::Acquire) {
+            QSA_PIN_AUTO_SENTINEL => system_end.min(limit).min(QSA_AUTO_PIN_MAX_TOKENS),
+            explicit => explicit.min(limit),
+        }
     }
 
     /// Opt-in Arch-7 pass-through: enable or disable 30L GDN 64K DeltaS/DASC surprise prior.
@@ -240,5 +274,45 @@ impl WifeBrainKernel {
             map.insert(k.clone(), v);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::brain_qwen4::{BrainCore, DAILY_SLOT_CTX};
+    use wife_infer::types::{EmotionStateLink, VramMode};
+    use wife_infer::w4m::{ActiveUnionPlan, TaskMaskTable};
+
+    fn make_test_kernel() -> WifeBrainKernel {
+        let plan =
+            ActiveUnionPlan::build(&[TaskMaskTable::full_identity("ja", "speech_ja")], None)
+                .unwrap();
+        let core = BrainCore::new("ja", VramMode::Daily, plan, EmotionStateLink::new(7.5));
+        WifeBrainKernel::from_core(core, DAILY_SLOT_CTX, None, Vec::new())
+    }
+
+    #[test]
+    fn qsa_l1_pin_defaults_to_auto_capped_at_2048_and_honors_explicit_disable() {
+        let kernel = make_test_kernel();
+
+        // Default Auto mode pins system_end clamped by limit and Qwen4's 2048-token QSA window.
+        assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(964, 4096), 964);
+        assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(1500, 1024), 1024);
+        assert_eq!(
+            kernel.resolve_dialogue_l1_pin_tokens(3200, 8192),
+            QSA_AUTO_PIN_MAX_TOKENS
+        );
+
+        // Explicit Some(0) cleanly disables pinning.
+        kernel.set_qsa_pin_override(Some(0)).unwrap();
+        assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(964, 4096), 0);
+
+        // Restoring None re-enables Auto L1 prefix pinning.
+        kernel.set_qsa_pin_override(None).unwrap();
+        assert_eq!(kernel.resolve_dialogue_l1_pin_tokens(964, 4096), 964);
+
+        // Explicit non-zero override fails closed without an attached GPU runner.
+        assert!(kernel.set_qsa_pin_override(Some(512)).is_err());
     }
 }

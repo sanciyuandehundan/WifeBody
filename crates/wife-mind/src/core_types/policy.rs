@@ -116,6 +116,8 @@ pub struct PreferencePolicy {
     pub her_life_enabled: bool,
     pub her_pc_enabled: bool,
     pub his_pc_control_allowed: bool,
+    #[serde(default)]
+    pub her_sandbox_enabled: bool,
     pub her_sandbox_install_allowed: bool,
     pub phone_messages_enabled: bool,
     pub addons_acting_allowed: bool,
@@ -184,10 +186,11 @@ impl Default for PreferencePolicy {
             quiet_modes: QuietMask::default(),
             dnd_range: None,
             wake_hour: None,
-            // Her life and tool permissions (enabled by default)
+            // Her life and tool permissions (enabled by default; Windows Sandbox opt-in disabled)
             her_life_enabled: true,
             her_pc_enabled: true,
             his_pc_control_allowed: true,
+            her_sandbox_enabled: false,
             her_sandbox_install_allowed: true,
             phone_messages_enabled: true,
             addons_acting_allowed: true,
@@ -852,6 +855,7 @@ pub struct HardwareMasterPolicy {
     pub her_life_enabled: bool,
     pub her_pc: bool,
     pub his_pc_control: bool,
+    pub her_sandbox_enabled: bool,
     pub her_sandbox_install: bool,
     pub addons_acting_allowed: bool,
     pub phone_messages_enabled: bool,
@@ -888,6 +892,7 @@ impl Default for HardwareMasterPolicy {
             her_life_enabled: true,
             her_pc: true,
             his_pc_control: true,
+            her_sandbox_enabled: false,
             her_sandbox_install: true,
             addons_acting_allowed: true,
             phone_messages_enabled: true,
@@ -932,6 +937,7 @@ impl HardwareMasterPolicy {
             her_life_enabled: cfg.get_bool("her_life_enabled", true),
             her_pc: cfg.get_bool("her_pc", true),
             his_pc_control: cfg.get_bool("his_pc_control", true),
+            her_sandbox_enabled: cfg.get_bool("her_sandbox_enabled", false),
             her_sandbox_install: cfg.get_bool("her_sandbox_install", true),
             addons_acting_allowed: cfg.get_bool("addons_acting_allowed", true),
             phone_messages_enabled: cfg.get_bool("phone_messages_enabled", true),
@@ -1028,14 +1034,16 @@ impl EffectivePolicy {
         p.system_audio_focus_only = p.system_audio_focus_only || hardware.system_audio_focus_only;
         p.voiceprint_check = p.voiceprint_check || hardware.voiceprint_check;
 
-        // Hardware ceiling semantics for doll carrier: turning it OFF in hardware Settings
-        // always disables it, and turning it OFF in confirmed owner preferences keeps it disabled.
+        // Hardware ceiling semantics for opt-in hardware flags (doll carrier & Windows Sandbox):
+        // turning OFF in hardware Settings always disables it, and turning OFF in confirmed owner
+        // preferences keeps it disabled.
         let mut active_rows: Vec<&PreferenceRow> =
             overrides.rows.iter().filter(|row| row.active).collect();
         let applied_at = |row: &PreferenceRow| row.settings_at.unwrap_or(row.created_at);
         active_rows
             .sort_by(|a, b| applied_at(a).total_cmp(&applied_at(b)).then_with(|| a.id.cmp(&b.id)));
         let mut overrides_allow_doll_carrier = true;
+        let mut overrides_allow_her_sandbox = true;
         for row in active_rows {
             if let Some(b) = row
                 .settings
@@ -1045,8 +1053,20 @@ impl EffectivePolicy {
             {
                 overrides_allow_doll_carrier = b;
             }
+            if let Some(b) = row
+                .settings
+                .as_ref()
+                .and_then(|s| s.as_json().get("her_sandbox_enabled"))
+                .and_then(|v| v.as_bool())
+            {
+                overrides_allow_her_sandbox = b;
+            }
         }
         p.doll_carrier = hardware.doll_carrier && overrides_allow_doll_carrier;
+        p.her_sandbox_enabled = hardware.her_sandbox_enabled
+            && overrides_allow_her_sandbox
+            && p.her_life_enabled
+            && p.her_pc_enabled;
 
         // ASR language: preference override wins if non-"auto", else hardware default.
         if p.asr_language == "auto" && hardware.asr_language != "auto" {
@@ -1115,6 +1135,7 @@ impl EffectivePolicy {
         gates.insert("heart_rate".to_string(), p.heart_rate_enabled);
         gates.insert("her_life".to_string(), p.her_life_enabled);
         gates.insert("her_pc".to_string(), p.her_pc_enabled);
+        gates.insert("her_sandbox_enabled".to_string(), p.her_sandbox_enabled);
         gates.insert("her_sandbox_install".to_string(), p.her_sandbox_install_allowed);
         gates.insert("his_pc_control".to_string(), p.his_pc_control_allowed);
         gates.insert("location".to_string(), p.location_enabled);
@@ -1347,6 +1368,7 @@ mod tests {
         assert!(p.her_life_enabled);
         assert!(p.her_pc_enabled);
         assert!(p.his_pc_control_allowed);
+        assert!(!p.her_sandbox_enabled);
         assert!(p.her_sandbox_install_allowed);
         assert!(p.phone_messages_enabled);
         assert!(p.addons_acting_allowed);
@@ -1518,5 +1540,45 @@ mod tests {
             .filter(|s| s.eq_ignore_ascii_case("banktag"))
             .count();
         assert_eq!(bank_count, 1);
+    }
+
+    #[test]
+    fn her_sandbox_enabled_enforces_hardware_ceiling_and_config_default() {
+        // Default HardwareMasterPolicy and EffectivePolicy keep her_sandbox_enabled OFF.
+        let default_hw = HardwareMasterPolicy::default();
+        assert!(!default_hw.her_sandbox_enabled);
+        let default_eff = EffectivePolicy::default();
+        assert!(!default_eff.preferences.her_sandbox_enabled);
+        assert_eq!(
+            default_eff.to_sensory_gates_json()["her_sandbox_enabled"],
+            false
+        );
+
+        // WifeConfig::load + HardwareMasterPolicy::from_config reads "her_sandbox_enabled" directly (default false).
+        let ws = wife_core::TestWorkspace::new("policy_her_sandbox_cfg");
+        let mut cfg = WifeConfig::load(&ws.path(), None).unwrap();
+        assert!(!HardwareMasterPolicy::from_config(&cfg).her_sandbox_enabled);
+        cfg.values
+            .insert("her_sandbox_enabled".into(), json!(true));
+        assert!(HardwareMasterPolicy::from_config(&cfg).her_sandbox_enabled);
+
+        // Hardware ON enables her_sandbox_enabled when her_life and her_pc are ON.
+        let mut hw_on = HardwareMasterPolicy::default();
+        hw_on.her_sandbox_enabled = true;
+        let eff_on = EffectivePolicy::fold(2, hw_on.clone(), &CharacterPolicyOverrides::default());
+        assert!(eff_on.preferences.her_sandbox_enabled);
+        assert_eq!(eff_on.to_sensory_gates_json()["her_sandbox_enabled"], true);
+
+        // Character preference disabling her_pc_enabled or her_life_enabled also caps her_sandbox_enabled.
+        let pref_no_pc =
+            CharacterPolicyOverrides::from_rows(vec![row(1, json!({"her_pc_enabled": false}))]);
+        let eff_no_pc = EffectivePolicy::fold(3, hw_on.clone(), &pref_no_pc);
+        assert!(!eff_no_pc.preferences.her_sandbox_enabled);
+
+        // Hardware OFF strictly overrides everything (strict hardware ceiling).
+        let mut hw_off = hw_on;
+        hw_off.her_sandbox_enabled = false;
+        let eff_off = EffectivePolicy::fold(4, hw_off, &CharacterPolicyOverrides::default());
+        assert!(!eff_off.preferences.her_sandbox_enabled);
     }
 }

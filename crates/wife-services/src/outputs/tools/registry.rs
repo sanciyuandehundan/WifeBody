@@ -56,10 +56,14 @@ fn gate_her_pc(p: &EffectivePolicy) -> bool {
     p.preferences.her_life_enabled && p.preferences.her_pc_enabled
 }
 
-fn gate_her_sandbox_install(p: &EffectivePolicy) -> bool {
+fn gate_her_sandbox(p: &EffectivePolicy) -> bool {
     p.preferences.her_life_enabled
         && p.preferences.her_pc_enabled
-        && p.preferences.her_sandbox_install_allowed
+        && p.preferences.her_sandbox_enabled
+}
+
+fn gate_her_sandbox_install(p: &EffectivePolicy) -> bool {
+    gate_her_sandbox(p) && p.preferences.her_sandbox_install_allowed
 }
 
 fn gate_his_pc(p: &EffectivePolicy) -> bool {
@@ -356,7 +360,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             name: "her_box_start",
             description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
             parameters: empty_params(),
-            policy_gate: gate_her_pc,
+            policy_gate: gate_her_sandbox,
             context_gate: ctx_her_sandbox,
             mode: ToolMode::AsyncErrand,
             mutates: true,
@@ -366,7 +370,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             name: "her_box_stop",
             description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
             parameters: empty_params(),
-            policy_gate: gate_her_pc,
+            policy_gate: gate_her_sandbox,
             context_gate: ctx_her_sandbox,
             mode: ToolMode::AsyncErrand,
             mutates: true,
@@ -376,7 +380,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             name: "her_box_park",
             description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
             parameters: empty_params(),
-            policy_gate: gate_her_pc,
+            policy_gate: gate_her_sandbox,
             context_gate: ctx_her_sandbox,
             mode: ToolMode::AsyncErrand,
             mutates: true,
@@ -386,7 +390,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             name: "her_box_show",
             description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
             parameters: empty_params(),
-            policy_gate: gate_her_pc,
+            policy_gate: gate_her_sandbox,
             context_gate: ctx_her_sandbox,
             mode: ToolMode::AsyncErrand,
             mutates: true,
@@ -396,7 +400,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             name: "her_box_describe",
             description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
             parameters: empty_params(),
-            policy_gate: gate_her_pc,
+            policy_gate: gate_her_sandbox,
             context_gate: ctx_her_sandbox,
             mode: ToolMode::AsyncErrand,
             mutates: false,
@@ -406,7 +410,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             name: "her_box_screenshot",
             description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
             parameters: empty_params(),
-            policy_gate: gate_her_pc,
+            policy_gate: gate_her_sandbox,
             context_gate: ctx_her_sandbox,
             mode: ToolMode::AsyncErrand,
             mutates: false,
@@ -416,7 +420,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
             name: "her_box_status",
             description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
             parameters: empty_params(),
-            policy_gate: gate_her_pc,
+            policy_gate: gate_her_sandbox,
             context_gate: ctx_her_sandbox,
             mode: ToolMode::AsyncErrand,
             mutates: false,
@@ -430,7 +434,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
                 "properties": { "app": { "type": "string" } },
                 "additionalProperties": false
             }),
-            policy_gate: gate_her_pc,
+            policy_gate: gate_her_sandbox,
             context_gate: ctx_her_sandbox,
             mode: ToolMode::AsyncErrand,
             mutates: true,
@@ -459,7 +463,7 @@ pub fn builtin_tools() -> Vec<RegisteredTool> {
                 "properties": { "key": { "type": "string", "minLength": 1 } },
                 "additionalProperties": false
             }),
-            policy_gate: gate_her_pc,
+            policy_gate: gate_her_sandbox,
             context_gate: ctx_her_sandbox,
             mode: ToolMode::AsyncErrand,
             mutates: true,
@@ -901,6 +905,62 @@ mod tests {
             let en_text = tool.description.render(&en);
             assert!(!ja_text.is_empty() && !ja_text.is_ascii(), "{name} ja={ja_text}");
             assert_ne!(ja_text, en_text, "{name} ja description must differ from en");
+        }
+    }
+
+    #[test]
+    fn all_ten_her_box_tools_are_gated_by_her_sandbox_enabled_and_his_pc_parity_holds() {
+        let tools = builtin_tools();
+        let her_box_tools: Vec<&RegisteredTool> = tools
+            .iter()
+            .filter(|t| t.name.starts_with("her_box_"))
+            .collect();
+        assert_eq!(her_box_tools.len(), 10, "expected all 10 her_box_* tools");
+
+        let eff_off = EffectivePolicy::default();
+        assert!(!eff_off.preferences.her_sandbox_enabled);
+        for t in &her_box_tools {
+            assert!(
+                !(t.policy_gate)(&eff_off),
+                "{} must be blocked when her_sandbox_enabled == false",
+                t.name
+            );
+        }
+
+        let mut hw_on = HardwareMasterPolicy::default();
+        hw_on.her_sandbox_enabled = true;
+        let eff_on = EffectivePolicy::fold(2, hw_on.clone(), &Default::default());
+        for t in &her_box_tools {
+            assert!(
+                (t.policy_gate)(&eff_on),
+                "{} must be enabled when her_sandbox_enabled == true",
+                t.name
+            );
+        }
+
+        hw_on.her_sandbox_install = false;
+        let eff_no_install = EffectivePolicy::fold(3, hw_on.clone(), &Default::default());
+        for t in &her_box_tools {
+            if t.name == "her_box_install" {
+                assert!(!(t.policy_gate)(&eff_no_install));
+            } else {
+                assert!((t.policy_gate)(&eff_no_install));
+            }
+        }
+
+        // Verify ToolDescriptor::requires_his_pc_control matches gate_his_pc 1:1 across every built-in tool.
+        let mut hw_no_his_pc = HardwareMasterPolicy::default();
+        hw_no_his_pc.her_sandbox_enabled = true;
+        hw_no_his_pc.his_pc_control = false;
+        let eff_no_his_pc = EffectivePolicy::fold(4, hw_no_his_pc, &Default::default());
+        for t in &tools {
+            let gated_by_his_pc = (t.policy_gate)(&eff_on) && !(t.policy_gate)(&eff_no_his_pc);
+            assert_eq!(
+                t.descriptor().requires_his_pc_control(),
+                gated_by_his_pc,
+                "requires_his_pc_control drift on tool '{}'",
+                t.name
+            );
         }
     }
 }

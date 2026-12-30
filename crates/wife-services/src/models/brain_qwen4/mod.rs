@@ -483,7 +483,7 @@ impl WifeBrainKernel {
             last_logit_telemetry: RwLock::new(None),
             speech:Mutex::new(()),delivery:Mutex::new(None),last_prefix_key:Mutex::new(None),prompt_cache: Mutex::default(), aux_prompt_cache: Mutex::default(), anchors: Mutex::default(),
             owner: AtomicUsize::new(0), queued: AtomicUsize::new(0),
-            qsa_pin_override: AtomicUsize::new(0),
+            qsa_pin_override: AtomicUsize::new(arch7_controls::QSA_PIN_AUTO_SENTINEL),
             on_spill: Mutex::new(None),
             #[cfg(test)]
             reused_prompt_tokens: std::sync::atomic::AtomicUsize::new(0),
@@ -557,7 +557,7 @@ impl WifeBrainKernel {
             last_logit_telemetry: RwLock::new(None),
             speech:Mutex::new(()),delivery:Mutex::new(None),last_prefix_key:Mutex::new(None),prompt_cache: Mutex::default(), aux_prompt_cache: Mutex::default(), anchors: Mutex::default(),
             owner: AtomicUsize::new(0), queued: AtomicUsize::new(0),
-            qsa_pin_override: AtomicUsize::new(0),
+            qsa_pin_override: AtomicUsize::new(arch7_controls::QSA_PIN_AUTO_SENTINEL),
             on_spill: Mutex::new(None),
             #[cfg(test)]
             reused_prompt_tokens: std::sync::atomic::AtomicUsize::new(0),

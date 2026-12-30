@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use parking_lot::{Mutex, RwLock};
-use wife_mind::policy::PolicyAuthority;
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority};
 use wife_mind::slots::{AudioKind, SenseSlotId, SlotValue};
 
 use crate::drivers::wasapi_endpoint::{HotSwapBackoff, HotSwapBackoffConfig};
@@ -298,6 +298,13 @@ impl PcAudioCore {
         if self.generation.load(Ordering::Acquire) != gen {
             return Ok(None);
         }
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|p| !p.snapshot().preferences.ambient_audio_enabled)
+        {
+            return Ok(None);
+        }
         {
             let mut st = self.state.lock();
             st.gist = bounded.clone();
@@ -571,6 +578,25 @@ impl PcAudioSense {
     /// Reset rolling context (e.g., when switching media/window or character).
     pub fn reset_stream(&self) {
         self.core.reset_stream();
+    }
+
+    /// Active revocation handler invoked whenever `PolicyAuthority` publishes a new policy.
+    /// When system/ambient audio is revoked, immediately resets the stream and clears `PcAudio`.
+    pub fn on_policy_update(&self, eff: &EffectivePolicy) {
+        if !eff.hardware.system_audio_enabled || !eff.preferences.ambient_audio_enabled {
+            self.reset_stream();
+            self.core
+                .aec_ring
+                .read()
+                .clear_source(AecRefSource::SystemLoopback);
+            self.core.world.clear_sense_slot(SenseSlotId::PcAudio);
+            self.core.world.clear_sense_slot(SenseSlotId::PcAudioTrend);
+            self.core
+                .world
+                .spatiotemporal()
+                .clear_domain(SenseDomain::PcAudio);
+            self.wake.1.notify_all();
+        }
     }
 
     /// Gate raw 16 kHz loopback PCM via `AudioTagger` (CED-Mini) to classify loopback audio
@@ -1133,5 +1159,42 @@ mod tests {
             0.0,
             flush_secs,
         ));
+    }
+
+    #[test]
+    fn pc_audio_on_policy_update_revokes_stream_and_clears_slot() {
+        let world = Arc::new(LiveWorld::new());
+        let auth = Arc::new(PolicyAuthority::default());
+        let sense = PcAudioSense::with_config(
+            Arc::clone(&world),
+            Some(Arc::new(FakeCondenser)),
+            None,
+            PcAudioConfig {
+                policy: Some(Arc::clone(&auth)),
+                ..Default::default()
+            },
+        );
+        let cancel = AtomicBool::new(false);
+        let gist = sense
+            .ingest_transcript_line("hello stream", AudioKind::Speech, 100.0, &cancel)
+            .unwrap();
+        assert!(gist.is_some());
+        assert!(world.get_sense_value(SenseSlotId::PcAudio, 100.5).is_some());
+        let gen_before = sense.generation();
+
+        let mut hw = wife_mind::policy::HardwareMasterPolicy::default();
+        hw.system_audio_enabled = false;
+        let eff_off = auth.update_hardware(hw);
+        sense.on_policy_update(&eff_off);
+
+        assert!(sense.generation() > gen_before);
+        assert!(sense.current_gist().is_empty());
+        assert!(world.get_sense_value(SenseSlotId::PcAudio, 101.0).is_none());
+        // Further transcript lines are dropped while revoked.
+        let skipped = sense
+            .ingest_transcript_line("should be dropped", AudioKind::Speech, 102.0, &cancel)
+            .unwrap();
+        assert!(skipped.is_none());
+        assert!(world.get_sense_value(SenseSlotId::PcAudio, 102.5).is_none());
     }
 }

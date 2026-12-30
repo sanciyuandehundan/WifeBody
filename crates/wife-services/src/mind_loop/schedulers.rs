@@ -482,9 +482,14 @@ fn absorb_and_maybe_wake(
         let reason = format!("vocal: {description}");
         let should_replan = cm.apply_continuous_directive(directive, &reason);
         if should_replan && owned.owner.is_current() {
+            let post_interrupt_now = unix_now();
+            let has_interrupted_unsaid = cm
+                .world()
+                .get_sense_value(wife_mind::slots::SenseSlotId::InterruptedUnsaid, post_interrupt_now)
+                .is_some();
             let beat_mode = if snap.privacy_guarded {
                 BeatMode::Silent
-            } else if directive.should_interrupt_audio {
+            } else if directive.should_interrupt_audio && has_interrupted_unsaid {
                 BeatMode::Continue
             } else {
                 BeatMode::Proactive
