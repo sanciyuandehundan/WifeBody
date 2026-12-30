@@ -8,7 +8,7 @@ use super::splitter::{
     apply_per_clause_text_normalization, clean_tts_text, is_meaningful_char,
     partition_heard_labels, StreamingSplitter,
 };
-use super::{UtteranceHandle, VoiceOutPipeline};
+use super::{AtomicUtterancePhase, UtteranceHandle, VoiceOutPipeline};
 use crate::drivers::wasapi_endpoint::classify_audio_error;
 use crate::drivers::wasapi_in::{aec_monotonic_us, AecRefSource};
 use crate::drivers::waveout_sink::Delivery;
@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use wife_core::output_bus::OutputEvent;
-use wife_mind::db::Database;
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::db::{Database, EventDeliveryUpdate};
+use wife_mind::policy::PreferencePolicy;
 use wife_mind::protocol::is_valid_voice_for_language;
 
 pub(super) enum SynthClause {
@@ -70,11 +70,11 @@ pub(super) enum PlayItem {
     },
 }
 
-pub(super) struct AudioDoneGuard(pub(super) Arc<AtomicBool>);
+pub(super) struct AudioDoneGuard(pub(super) Arc<AtomicUtterancePhase>);
 
 impl Drop for AudioDoneGuard {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.mark_completed_if_active();
     }
 }
 
@@ -260,16 +260,15 @@ impl Playback {
         };
         let text = if partial { self.delivered_tail.as_deref() } else { text };
         let kind = if matches!(status, "full" | "text") { "self" } else { "output" };
-        let shown = if self.chat_text || status == "text" { "true" } else { "false" };
-        // Delivery state update for an existing event; UI refreshes on reply and audio-done events.
-        // Do not call Database::execute here; it reloads device policy synchronously and re-enters the output lock.
-        let updated = db.with_conn(|conn| conn.execute(
-            "UPDATE events SET kind=?, text=coalesce(?,text),
-             meta=json_set(meta,'$.played',?,'$.audio_status',?,'$.text_delivered',json(?))
-             WHERE id=? AND kind IN ('output','self')",
-            (kind, text, status, audio, shown, id),
-        ));
-        if let Err(e) = updated {
+        let shown = self.chat_text || status == "text";
+        if let Err(e) = db.update_event_delivery_state(EventDeliveryUpdate {
+            id,
+            kind,
+            text,
+            played_status: status,
+            audio_status: audio,
+            text_delivered: shown,
+        }) {
             tracing::warn!("voice state writeback failed: {e}");
         }
     }
@@ -441,7 +440,7 @@ pub(super) struct WorkerSpawnArgs {
     pub(super) tts_opts: Arc<Mutex<TtsOptions>>,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) heard: Arc<Mutex<Vec<String>>>,
-    pub(super) audio_done: Arc<AtomicBool>,
+    pub(super) phase: Arc<AtomicUtterancePhase>,
     pub(super) bilingual_sync: Arc<BilingualDisplaySync>,
 }
 
@@ -579,7 +578,7 @@ impl VoiceOutPipeline {
             tts_opts,
             cancel,
             heard,
-            audio_done,
+            phase,
             bilingual_sync,
         } = args;
         let (sent_tx, sent_rx) = mpsc::channel::<Option<SynthClause>>();
@@ -752,17 +751,17 @@ impl VoiceOutPipeline {
         let sidechain_play = Arc::clone(&self.voice_sidechain);
         let aec_ring_play = self.aec_ring.lock().clone();
         let on_done_play = self.on_done.lock().clone();
-        let audio_done_play = Arc::clone(&audio_done);
+        let phase_play = Arc::clone(&phase);
         let receipt = playback.clone();
         let last_heard_play = Arc::clone(&self.last_heard);
         let turn_cache = Arc::clone(&self.turn_audio_cache);
         let bilingual_sync_play = Arc::clone(&bilingual_sync);
         let emit_bus_replies_play = Arc::clone(&self.emit_bus_replies);
-        let backchannel_duck_play = Arc::clone(&self.backchannel_duck);
+        let backchannel_duck_play = Arc::clone(&self.backchannel_duck_count);
         let tts_rt_play = self.tts.as_ref().and_then(|t| t.runtime().cloned());
         let play_spawned = std::thread::Builder::new().name("tts-play".into()).spawn(move || {
             let _lease = play_lease;
-            let done_guard = AudioDoneGuard(audio_done_play);
+            let done_guard = AudioDoneGuard(phase_play);
             let mut speech_guard = None;
             let duplex_spec = VoiceDuplexSpec::global();
             let spl_lock = HeadsetSplLock { limit_spl_db: 0.0, ..HeadsetSplLock::default() };
@@ -1167,7 +1166,7 @@ impl VoiceOutPipeline {
                             f[1] *= g;
                         }
                     }
-                    let duck_active = backchannel_duck_play.load(Ordering::Acquire);
+                    let duck_active = backchannel_duck_play.load(Ordering::Acquire) > 0;
                     let env = match duck_env {
                         Some((prev_sr, ref mut e)) if prev_sr == sr => e,
                         _ => {
@@ -1186,7 +1185,7 @@ impl VoiceOutPipeline {
                     chunk
                 } else if chunk.channels == 1 && chunk.pcm.len() >= 2 {
                     let sr = chunk.sample_rate.max(8000);
-                    let duck_active = backchannel_duck_play.load(Ordering::Acquire);
+                    let duck_active = backchannel_duck_play.load(Ordering::Acquire) > 0;
                     let env = match duck_env {
                         Some((prev_sr, ref mut e)) if prev_sr == sr => e,
                         _ => {
@@ -1334,7 +1333,6 @@ impl VoiceOutPipeline {
             };
             notify.dispatch();
             crate::models::timing::mark(meta.turn_id, "output_end", result);
-            backchannel_duck_play.store(false, Ordering::Release);
             if let Some(ref rt) = tts_rt_play {
                 rt.clear_bridge_tail();
             }
@@ -1364,7 +1362,7 @@ impl VoiceOutPipeline {
         if synth_spawned.is_err() || play_spawned.is_err() {
             let notify = playback.lock().finish_with_notify("failed");
             notify.dispatch();
-            audio_done.store(true, Ordering::SeqCst);
+            phase.mark_completed_if_active();
         }
 
         sent_tx

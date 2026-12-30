@@ -32,8 +32,8 @@ use serde::{Deserialize, Serialize};
 use wife_continuous::{ChannelId, NUM_CHANNELS};
 use wife_mind::capability::{CapabilityId, CapabilitySet};
 use wife_mind::slots::{
-    render_spatiotemporal_cue, AudioKind, ExternalSourceKind, HrLevel, MotionKind, PhoneStateKind,
-    PostureKind, ProsodyKind, SenseSlotId, SlotValue, SpatiotemporalCue, VocalKind,
+    render_spatiotemporal_cue, AudioKind, HrLevel, MotionKind, PhoneStateKind, PostureKind,
+    ProsodyKind, SenseSlotId, SlotValue, SpatiotemporalCue, VocalKind,
 };
 
 use crate::models::rgb_frame::{RgbFrame, THUMB_H, THUMB_W};
@@ -122,14 +122,24 @@ pub const fn domain_for_slot(slot: SenseSlotId) -> Option<SenseDomain> {
         | SenseSlotId::Earbud
         | SenseSlotId::PhoneNight
         | SenseSlotId::MobileTrend => Some(SenseDomain::Mobile),
-        SenseSlotId::ExternalContext | SenseSlotId::GameWorldTrend => Some(SenseDomain::GameWorld),
+        SenseSlotId::AddonState
+        | SenseSlotId::AddonEvents
+        | SenseSlotId::AddonActionReceipts
+        | SenseSlotId::GameWorldTrend => Some(SenseDomain::GameWorld),
         SenseSlotId::HerMood
         | SenseSlotId::HerBody
         | SenseSlotId::HerSomatic
         | SenseSlotId::IntimatePhase
         | SenseSlotId::ClimateWarm
         | SenseSlotId::SleepCompanion
-        | SenseSlotId::InterruptedUnsaid => None,
+        | SenseSlotId::InterruptedUnsaid
+        | SenseSlotId::HerActivity
+        | SenseSlotId::DueThread
+        | SenseSlotId::TimeAnchor
+        | SenseSlotId::ProactiveTrigger
+        | SenseSlotId::VisualObservation
+        | SenseSlotId::Calculation
+        | SenseSlotId::SupersededFact => None,
     }
 }
 
@@ -1170,7 +1180,7 @@ impl SpatiotemporalWorld {
             return Vec::new();
         }
         let mut st = self.inner.write();
-        if let Some(ch) = st.channels.get_mut(&SenseSlotId::ExternalContext) {
+        if let Some(ch) = st.channels.get_mut(&SenseSlotId::AddonState) {
             if at >= ch.last_seen_at {
                 ch.last_seen_at = at;
                 ch.unchanged_secs = (at - ch.last_changed_at).max(0.0);
@@ -1319,7 +1329,7 @@ impl SpatiotemporalWorld {
                 st.active_observations.remove(&key);
                 st.cooldowns.remove(&key);
             }
-            SenseSlotId::ExternalContext => {
+            SenseSlotId::AddonState => {
                 st.behavioral.clear_domain(SenseDomain::GameWorld);
                 st.semantic_rings.remove(&SenseDomain::GameWorld);
                 st.active_observations
@@ -1395,17 +1405,6 @@ impl SpatiotemporalWorld {
         let Some(domain) = domain_for_slot(slot) else {
             return Vec::new();
         };
-        if slot == SenseSlotId::ExternalContext
-            && !matches!(
-                value,
-                SlotValue::ExternalContext {
-                    source: ExternalSourceKind::Addon,
-                    ..
-                }
-            )
-        {
-            return Vec::new();
-        }
 
         let (sig, summary) = slot_signature_and_summary(slot, value);
         let mut st = self.inner.write();
@@ -1730,7 +1729,30 @@ fn slot_signature_and_summary(slot: SenseSlotId, value: &SlotValue) -> (u64, Str
         SlotValue::MediaPlaying { app, title } => format!("{app}: {title}"),
         SlotValue::PcAudio { content, .. } => clamp_chars(content, 160),
         SlotValue::CameraScene { description } => description.clone(),
-        SlotValue::ExternalContext { content, .. } => clamp_chars(content, 160),
+        SlotValue::AddonState(entries) => {
+            let joined = entries
+                .values()
+                .map(|e| e.summary.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            clamp_chars(&joined, 160)
+        }
+        SlotValue::AddonEvents(events) => {
+            let joined = events
+                .iter()
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            clamp_chars(&joined, 160)
+        }
+        SlotValue::AddonActionReceipts(receipts) => {
+            let joined = receipts
+                .iter()
+                .map(|r| r.summary.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            clamp_chars(&joined, 160)
+        }
         _ => format!("{slot:?}"),
     };
     (sig, summary)
@@ -2068,7 +2090,7 @@ fn advance_game_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiotemp
     let mut emitted = Vec::new();
     let is_fresh = st
         .channels
-        .get(&SenseSlotId::ExternalContext)
+        .get(&SenseSlotId::AddonState)
         .is_some_and(|ch| (now - ch.last_seen_at) <= spec.game_active_stale_secs);
     if !is_fresh {
         st.behavioral.game_session_start = None;
@@ -2077,7 +2099,7 @@ fn advance_game_locked(st: &mut SpatiotemporalInner, now: f64) -> Vec<Spatiotemp
             .retain(|(d, _), _| *d != SenseDomain::GameWorld);
         return emitted;
     }
-    if let Some(ch) = st.channels.get(&SenseSlotId::ExternalContext) {
+    if let Some(ch) = st.channels.get(&SenseSlotId::AddonState) {
         let unchanged = (now - ch.last_changed_at).max(ch.unchanged_secs).max(0.0);
         if unchanged >= spec.game_stuck_min_secs {
             let mins = (unchanged / 60.0).round().max(1.0) as u32;
@@ -2356,13 +2378,7 @@ fn evaluate_slot_persistence(
             st.active_observations
                 .remove(&(SenseDomain::Mobile, "mobile_posture".to_string()));
         }
-        (
-            SenseSlotId::ExternalContext,
-            SlotValue::ExternalContext {
-                source: ExternalSourceKind::Addon,
-                ..
-            },
-        ) => {
+        (SenseSlotId::AddonState, SlotValue::AddonState(_)) => {
             st.behavioral.game_session_start.get_or_insert(at);
             if changed_now {
                 st.active_observations
@@ -2469,7 +2485,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use wife_i18n::{Lang, LocaleContext};
     use wife_mind::capability::RuntimeHardwareState;
-    use wife_mind::preference_policy::PreferencePolicy;
+    use wife_mind::policy::PreferencePolicy;
     use wife_mind::slots::AmbientSoundKind;
 
     fn make_patterned_frame(w: u32, h: u32, base_luma: u8, head_y_frac: f32) -> Arc<RgbFrame> {
@@ -2833,12 +2849,21 @@ mod tests {
             .any(|o| o.kind == SpatiotemporalKind::ScreenStagnation));
 
         // GameWorld: single initial addon state, then unchanged heartbeat 31m later -> GameStuckDwell!
-        let _ = world.record_slot_update(
-            SenseSlotId::ExternalContext,
-            &SlotValue::ExternalContext {
-                source: ExternalSourceKind::Addon,
-                content: "dungeon_room_4".into(),
+        let mut game_entries = std::collections::BTreeMap::new();
+        game_entries.insert(
+            "game".to_string(),
+            wife_mind::slots::AddonStateEntry {
+                addon_id: "game".into(),
+                summary: "dungeon_room_4".into(),
+                abilities: Vec::new(),
+                updated_at: 100.0,
+                ttl_secs: None,
+                trust: wife_mind::provenance::TrustLevel::AppFact,
             },
+        );
+        let _ = world.record_slot_update(
+            SenseSlotId::AddonState,
+            &SlotValue::AddonState(game_entries),
             100.0,
         );
         let game_obs = world.note_game_unchanged(2000.0);
@@ -3030,12 +3055,21 @@ mod tests {
 
         // 2. GameWorld: stale addon past game_active_stale_secs emits neither Stuck nor Marathon.
         let game_world = SpatiotemporalWorld::new();
-        let _ = game_world.record_slot_update(
-            SenseSlotId::ExternalContext,
-            &SlotValue::ExternalContext {
-                source: ExternalSourceKind::Addon,
-                content: "boss_room".into(),
+        let mut boss_entries = std::collections::BTreeMap::new();
+        boss_entries.insert(
+            "game".to_string(),
+            wife_mind::slots::AddonStateEntry {
+                addon_id: "game".into(),
+                summary: "boss_room".into(),
+                abilities: Vec::new(),
+                updated_at: 100.0,
+                ttl_secs: None,
+                trust: wife_mind::provenance::TrustLevel::AppFact,
             },
+        );
+        let _ = game_world.record_slot_update(
+            SenseSlotId::AddonState,
+            &SlotValue::AddonState(boss_entries),
             100.0,
         );
         let stale_game = game_world.active_observations(7500.0);

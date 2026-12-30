@@ -20,7 +20,8 @@ use crate::spotlight::{
     compute_capsule_layout, compute_ctx_menu_popup_rect, CapsuleLayoutRequest, Point2, Rect2,
     Size2, CTX_MENU_SHADOW_PAD,
 };
-use crate::state::{UiCallbacks, WifeUiState};
+use crate::commands::RuntimeCommand;
+use crate::state::WifeUiState;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -442,19 +443,17 @@ fn live_thought_follows_its_turn_even_when_subtitles_are_hidden() {
             .unwrap(),
     ));
     attach_bus_listeners(&view);
-    let prior = json!({"inner_thought":"H1","interpretation":"I1","next_thought_seed":"N1"});
-    view.lock()
-        .db
-        .add_thought(&wife_mind::db::NewThought {
-            trigger: "user",
-            event_id: None,
-            speak: true,
-            strategy: "reply",
-            reply: "R1",
-            thought: &prior,
-            at: None,
-        })
-        .unwrap();
+    view.lock().recent_thoughts.push(crate::state::HumanThoughtEntry {
+        id: 1,
+        time_label: "00:01".into(),
+        trigger_label: "user".into(),
+        spoke_label: "yes".into(),
+        inner_thought: "H1".into(),
+        interpretation: "I1".into(),
+        reply_summary: "R1".into(),
+        next_seed: "N1".into(),
+        raw: "{}".into(),
+    });
     bus.emit(&OutputEvent::ThoughtDelta {
         turn_id: 1,
         delta: "H1".into(),
@@ -478,8 +477,7 @@ fn live_thought_follows_its_turn_even_when_subtitles_are_hidden() {
         delta: "LATE".into(),
     });
     {
-        let mut st = view.lock();
-        st.refresh_mind_inspector();
+        let st = view.lock();
         assert_eq!(st.recent_thoughts[0].inner_thought, "H1");
         assert_eq!(st.latest_human_thought_summary(), None);
         assert_eq!(st.spotlight.her_reply, "R2");
@@ -651,10 +649,15 @@ fn switching_role_clears_live_fields_and_rejects_old_bus_events() {
     let ws = wife_core::TestWorkspace::new("switch_live_ui");
     let root = ws.path();
     let bus = OutputBus::new();
-    let view = Arc::new(Mutex::new(
-        WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus.clone(), None)
-            .unwrap(),
-    ));
+    let (st_init, _cmd_rx, desktop_tx) = WifeUiState::open_headless_with_channels(
+        root.clone(),
+        root.join("Wife.exe"),
+        None,
+        bus.clone(),
+        None,
+    )
+    .unwrap();
+    let view = Arc::new(Mutex::new(st_init));
     attach_bus_listeners(&view);
     let old = view.lock().character.id.clone();
     let id = wife_mind::brain::Turn::new("user", "A").id;
@@ -680,8 +683,11 @@ fn switching_role_clears_live_fields_and_rejects_old_bus_events() {
         st.spotlight.set_voice_partial("V1");
         st.spotlight.pinned = true;
         st.new_requirement_input = "Q1".into();
-        st.create_and_switch_character("SIMB", "B", "ja", "P2", "S2")
-            .unwrap();
+        let mut proj = (*desktop_tx.borrow()).as_ref().clone();
+        proj.revision += 1;
+        proj.character.id = "SIMB".into();
+        let _ = desktop_tx.send(Arc::new(proj));
+        assert!(st.sync_from_projection());
         assert_ne!(st.character.id, old);
     }
     bus.emit(&OutputEvent::ThoughtDelta {
@@ -717,23 +723,21 @@ fn test_three_hotkey_bindings_and_version_bump_on_change() {
     let workspace = wife_core::TestWorkspace::new("hotkeys");
     let root = workspace.path();
     let bus = OutputBus::new();
-    let st = Arc::new(Mutex::new(
-        WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus, None).unwrap(),
-    ));
+    let (st_init, mut cmd_rx, _desktop_tx) = WifeUiState::open_headless_with_channels(
+        root.clone(),
+        root.join("Wife.exe"),
+        None,
+        bus,
+        None,
+    )
+    .unwrap();
+    let st = Arc::new(Mutex::new(st_init));
 
-    let mic_hits = Arc::new(AtomicUsize::new(0));
     let repaint_hits = Arc::new(AtomicUsize::new(0));
-    let mic_c = Arc::clone(&mic_hits);
     let rep_c = Arc::clone(&repaint_hits);
 
     {
         let mut guard = st.lock();
-        guard.set_callbacks(UiCallbacks {
-            on_policy_changed: Some(Arc::new(move |_| {
-                mic_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        });
         assert_eq!(guard.hotkeys_version, 0);
 
         guard.devices.hotkey_toggle_window = "rctrl".into();
@@ -775,12 +779,19 @@ fn test_three_hotkey_bindings_and_version_bump_on_change() {
     assert!(!st.lock().spotlight.visible);
     (bindings[1].1)();
     assert!(st.lock().spotlight.visible);
-    drain_and_dispatch_host_actions(&st);
-    let hits = mic_hits.load(Ordering::SeqCst);
+    while cmd_rx.try_recv().is_ok() {}
     let mic = st.lock().policy.mic_enabled;
     (bindings[2].1)();
-    assert_eq!(st.lock().policy.mic_enabled, !mic);
-    assert_eq!(mic_hits.load(Ordering::SeqCst), hits + 1);
+    assert_eq!(st.lock().config.get_bool("microphone_enabled", mic), !mic);
+    let mut saw_mic_patch = false;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let RuntimeCommand::UpdateConfigPatch { patch, reload_policy: true } = cmd {
+            if patch.get("microphone_enabled") == Some(&json!(!mic)) {
+                saw_mic_patch = true;
+            }
+        }
+    }
+    assert!(saw_mic_patch, "mic toggle hotkey must emit UpdateConfigPatch");
     assert_eq!(repaint_hits.load(Ordering::SeqCst), 6);
 }
 
@@ -840,49 +851,32 @@ fn card_compile_status_bus_notify_reloads_character_and_updates_status() {
         })),
     );
 
-    let created = st
-        .lock()
-        .create_and_switch_character("Kana", "dear", "ja", "Warm notes", "Quiet vibe")
-        .unwrap();
-    assert_eq!(st.lock().character.profile["needs_card_compile"], json!(true));
+    let active_char_id = st.lock().character.id.clone();
 
     // Simulate compiling event
     bus.emit(&OutputEvent::Notify {
         notice: "card_compile_status".into(),
-        payload: json!({ "kind": "card_compile_status", "character_id": "Kana", "status": "compiling" }),
+        payload: json!({ "kind": "card_compile_status", "character_id": active_char_id, "status": "compiling" }),
     });
     assert_eq!(
         st.lock().status_message,
         his().text(UiKey::ProfileCardCompiling).as_str()
     );
 
-    // Write compiled card to disk and emit ready event
-    let mut compiled: Value =
-        serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON).unwrap();
-    compiled["needs_card_compile"] = json!(false);
-    compiled["runtime_persona"]["character_name"] = json!("Kana");
-    compiled["runtime_persona"]["husband_address"] = json!("dear");
-    compiled["user_notes"] = json!({ "personality": "Warm notes", "scenario": "Quiet vibe" });
-    wife_services::characters::save_profile(&created.dir, &compiled).unwrap();
-
+    // Emit ready event
     bus.emit(&OutputEvent::Notify {
         notice: "card_compile_status".into(),
-        payload: json!({ "kind": "card_compile_status", "character_id": "Kana", "status": "ready" }),
+        payload: json!({ "kind": "card_compile_status", "character_id": active_char_id, "status": "ready" }),
     });
-    {
-        let guard = st.lock();
-        assert_eq!(guard.character.profile["needs_card_compile"], json!(false));
-        assert_eq!(guard.character.profile["scenario"], compiled["scenario"]);
-        assert_eq!(
-            guard.status_message,
-            his().text(UiKey::ProfileCardReady).as_str()
-        );
-    }
+    assert_eq!(
+        st.lock().status_message,
+        his().text(UiKey::ProfileCardReady).as_str()
+    );
 
     // Failed event updates status cleanly
     bus.emit(&OutputEvent::Notify {
         notice: "card_compile_status".into(),
-        payload: json!({ "kind": "card_compile_status", "character_id": "Kana", "status": "failed" }),
+        payload: json!({ "kind": "card_compile_status", "character_id": active_char_id, "status": "failed" }),
     });
     assert_eq!(
         st.lock().status_message,

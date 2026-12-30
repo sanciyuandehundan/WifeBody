@@ -12,7 +12,7 @@ pub(super) const ASSISTANT_START: &str = "<|im_start|>assistant\n<think></think>
 /// Resolve optional `I1_prefill4` assistant prefix strictly for unconstrained dialogue channels.
 /// Never applies to JSON Schema FSM auxiliary tasks or `subtitle`.
 pub(super) fn effective_assistant_prefill<'a>(req: &'a TurnRequest, logical_task: &str) -> Option<&'a str> {
-    if req.schema.is_some() || !wife_infer::w4m::TaskFamily::is_dialogue(logical_task) {
+    if !wife_infer::w4m::TaskFamily::is_dialogue(logical_task) {
         return None;
     }
     req.assistant_prefill.as_deref().filter(|s| !s.is_empty())

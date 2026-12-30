@@ -31,11 +31,10 @@ use wife_mind::context_epoch::ContextEpochState;
 use wife_mind::db::Database;
 use wife_mind::intuition::SensoryIntuition;
 use wife_mind::lived_attitudes::match_attitudes;
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::PreferencePolicy;
 use wife_mind::slots::{
-    render_slot_value, AudioKind, ExternalSourceKind, HrLevel, MicroMotionKind, PhoneStateKind,
-    RefreshMode, SensePayload, SenseSlot, SenseSlotId, SenseSlotStore, SlotValue,
-    SpatiotemporalCue, VocalKind,
+    render_slot_value, AudioKind, HrLevel, MicroMotionKind, PhoneStateKind, RefreshMode,
+    SensePayload, SenseSlot, SenseSlotId, SenseSlotStore, SlotValue, SpatiotemporalCue, VocalKind,
 };
 use wife_mind::snapshot::BeatMode;
 
@@ -690,7 +689,7 @@ struct ProactiveEvalContext<'a> {
 
 /// Returns true for core proprioceptive, conversational, and safety slots that are ALWAYS
 /// pinned in L5 whenever valid.
-pub fn is_essential_slot(id: SenseSlotId, value: &SlotValue, privacy_guarded: bool) -> bool {
+pub fn is_essential_slot(id: SenseSlotId, _value: &SlotValue, privacy_guarded: bool) -> bool {
     match id {
         SenseSlotId::InputMode
         | SenseSlotId::AsrUnsure
@@ -702,15 +701,16 @@ pub fn is_essential_slot(id: SenseSlotId, value: &SlotValue, privacy_guarded: bo
         | SenseSlotId::ClimateWarm
         | SenseSlotId::SleepCompanion
         | SenseSlotId::InterruptedUnsaid
-        | SenseSlotId::BackAfter => true,
+        | SenseSlotId::BackAfter
+        | SenseSlotId::HerActivity
+        | SenseSlotId::DueThread
+        | SenseSlotId::TimeAnchor
+        | SenseSlotId::ProactiveTrigger
+        | SenseSlotId::VisualObservation
+        | SenseSlotId::Calculation
+        | SenseSlotId::SupersededFact
+        | SenseSlotId::AddonActionReceipts => true,
         SenseSlotId::CameraScene => privacy_guarded,
-        SenseSlotId::ExternalContext => !matches!(
-            value,
-            SlotValue::ExternalContext {
-                source: ExternalSourceKind::Addon,
-                ..
-            }
-        ),
         _ => false,
     }
 }

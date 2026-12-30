@@ -1,0 +1,838 @@
+//! Single co-located `ToolRegistry` uniting every tool's name, schema, localized description,
+//! policy gate (`fn(&EffectivePolicy) -> bool`), execution mode (`SyncQuery` vs `AsyncErrand`),
+//! mutability flag, and executor function.
+//!
+//! Compile-time impossible for schema, i18n description, policy gate, and executor to drift!
+
+use anyhow::{bail, Result};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use wife_i18n::PromptKey;
+use wife_mind::acting::{ToolDescription, ToolDescriptor, ToolMode};
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority};
+
+use crate::outputs::tools::tool_dispatcher::{
+    ToolContext, ToolDispatcher, ToolExecutorBackend, ToolInvocation, ToolOutcome,
+};
+
+pub type ToolPolicyGate = fn(&EffectivePolicy) -> bool;
+pub type ToolContextGate = fn(&ToolContext) -> bool;
+pub type ToolExecFn = fn(&ToolDispatcher, &ToolInvocation) -> Result<ToolOutcome>;
+
+/// One co-located registration record for a built-in tool.
+pub struct RegisteredTool {
+    pub name: &'static str,
+    pub description: ToolDescription,
+    pub parameters: Value,
+    pub policy_gate: ToolPolicyGate,
+    pub context_gate: ToolContextGate,
+    pub mode: ToolMode,
+    pub mutates: bool,
+    pub executor: ToolExecFn,
+}
+
+impl RegisteredTool {
+    pub fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: self.name.to_string(),
+            description: self.description.clone(),
+            parameters: self.parameters.clone(),
+            mode: self.mode,
+            mutates: self.mutates,
+        }
+    }
+}
+
+fn gate_always(_: &EffectivePolicy) -> bool {
+    true
+}
+
+fn gate_her_life(p: &EffectivePolicy) -> bool {
+    p.preferences.her_life_enabled
+}
+
+fn gate_her_pc(p: &EffectivePolicy) -> bool {
+    p.preferences.her_life_enabled && p.preferences.her_pc_enabled
+}
+
+fn gate_her_sandbox_install(p: &EffectivePolicy) -> bool {
+    p.preferences.her_life_enabled
+        && p.preferences.her_pc_enabled
+        && p.preferences.her_sandbox_install_allowed
+}
+
+fn gate_his_pc(p: &EffectivePolicy) -> bool {
+    p.preferences.his_pc_control_allowed
+}
+
+fn ctx_always(_: &ToolContext) -> bool {
+    true
+}
+
+fn ctx_chrome_search(ctx: &ToolContext) -> bool {
+    ctx.chrome_search.is_some()
+}
+
+fn ctx_bilibili(ctx: &ToolContext) -> bool {
+    ctx.bilibili.is_some()
+}
+
+fn ctx_her_pc(ctx: &ToolContext) -> bool {
+    ctx.her_pc.is_some()
+}
+
+fn ctx_her_sandbox(ctx: &ToolContext) -> bool {
+    ctx.her_sandbox.is_some()
+}
+
+fn ctx_her_world(ctx: &ToolContext) -> bool {
+    ctx.her_world.is_some()
+}
+
+fn ctx_pc_control(ctx: &ToolContext) -> bool {
+    ctx.pc_control.is_some()
+}
+
+fn empty_params() -> Value {
+    json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    })
+}
+
+/// Builds the complete canonical table of built-in tools.
+pub fn builtin_tools() -> Vec<RegisteredTool> {
+    vec![
+        // ---- SyncQuery tools (grounded into live reply before speaking) ----
+        RegisteredTool {
+            name: "calculate",
+            description: ToolDescription::Localized(PromptKey::ToolCalculate),
+            parameters: json!({
+                "type": "object",
+                "required": ["expression"],
+                "properties": { "expression": { "type": "string", "minLength": 1 } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_always,
+            context_gate: ctx_always,
+            mode: ToolMode::SyncQuery,
+            mutates: false,
+            executor: |d, r| d.exec_calculate(r),
+        },
+        RegisteredTool {
+            name: "weather",
+            description: ToolDescription::Localized(PromptKey::ToolWeather),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "city": { "type": "string" },
+                    "day": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_always,
+            context_gate: ctx_always,
+            mode: ToolMode::SyncQuery,
+            mutates: false,
+            executor: |d, r| d.exec_weather(r),
+        },
+        RegisteredTool {
+            name: "look_up",
+            description: ToolDescription::Localized(PromptKey::ToolLookUp),
+            parameters: json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string", "minLength": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
+                },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_always,
+            context_gate: ctx_chrome_search,
+            mode: ToolMode::SyncQuery,
+            mutates: false,
+            executor: |d, r| d.exec_lookup(r),
+        },
+        RegisteredTool {
+            name: "pc_list_windows",
+            description: ToolDescription::Localized(PromptKey::ToolHisPc),
+            parameters: empty_params(),
+            policy_gate: gate_his_pc,
+            context_gate: ctx_pc_control,
+            mode: ToolMode::SyncQuery,
+            mutates: false,
+            executor: |d, r| d.exec_pc_control(r, "pc_list_windows"),
+        },
+        // ---- AsyncErrand: Bilibili ----
+        RegisteredTool {
+            name: "bilibili_feed",
+            description: ToolDescription::Localized(PromptKey::SandboxToolsBiliFeedDesc),
+            parameters: empty_params(),
+            policy_gate: gate_her_life,
+            context_gate: ctx_bilibili,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_bilibili(r, "feed"),
+        },
+        RegisteredTool {
+            name: "bilibili_search",
+            description: ToolDescription::Localized(PromptKey::SandboxToolsBiliSearchDesc),
+            parameters: json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": { "query": { "type": "string", "minLength": 1 } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_life,
+            context_gate: ctx_bilibili,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_bilibili(r, "search"),
+        },
+        RegisteredTool {
+            name: "bilibili_watch",
+            description: ToolDescription::Localized(PromptKey::SandboxToolsBiliWatchDesc),
+            parameters: json!({
+                "type": "object",
+                "required": ["bvid"],
+                "properties": { "bvid": { "type": "string", "minLength": 1 } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_life,
+            context_gate: ctx_bilibili,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_bilibili(r, "watch"),
+        },
+        // ---- AsyncErrand: HerPc ----
+        RegisteredTool {
+            name: "her_pc_start",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_pc(r, "start"),
+        },
+        RegisteredTool {
+            name: "her_pc_stop",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_pc(r, "stop"),
+        },
+        RegisteredTool {
+            name: "her_pc_open",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: json!({
+                "type": "object",
+                "required": ["url"],
+                "properties": { "url": { "type": "string", "minLength": 1 } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_pc(r, "open"),
+        },
+        RegisteredTool {
+            name: "her_pc_click",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: json!({
+                "type": "object",
+                "required": ["item"],
+                "properties": { "item": { "type": "integer", "minimum": 1 } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_pc(r, "click"),
+        },
+        RegisteredTool {
+            name: "her_pc_type",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: json!({
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "text": { "type": "string", "minLength": 1 },
+                    "enter": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_pc(r, "type"),
+        },
+        RegisteredTool {
+            name: "her_pc_key",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: json!({
+                "type": "object",
+                "required": ["key"],
+                "properties": {
+                    "key": { "type": "string", "minLength": 1 },
+                    "times": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_pc(r, "key"),
+        },
+        RegisteredTool {
+            name: "her_pc_describe",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_her_pc(r, "describe"),
+        },
+        RegisteredTool {
+            name: "her_pc_view",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_her_pc(r, "view"),
+        },
+        RegisteredTool {
+            name: "her_pc_screenshot",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_her_pc(r, "screenshot"),
+        },
+        RegisteredTool {
+            name: "her_pc_status",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_her_pc(r, "status"),
+        },
+        RegisteredTool {
+            name: "show_her_window",
+            description: ToolDescription::Localized(PromptKey::ToolHerPc),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "window_id": { "type": "string", "enum": ["her_pc", "her_box"] },
+                    "character_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_pc,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_show_her_window(r),
+        },
+        // ---- AsyncErrand: HerSandbox ----
+        RegisteredTool {
+            name: "her_box_start",
+            description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_sandbox,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_sandbox(r, "start"),
+        },
+        RegisteredTool {
+            name: "her_box_stop",
+            description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_sandbox,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_sandbox(r, "stop"),
+        },
+        RegisteredTool {
+            name: "her_box_park",
+            description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_sandbox,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_sandbox(r, "park"),
+        },
+        RegisteredTool {
+            name: "her_box_show",
+            description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_sandbox,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_sandbox(r, "show"),
+        },
+        RegisteredTool {
+            name: "her_box_describe",
+            description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_sandbox,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_her_sandbox(r, "describe"),
+        },
+        RegisteredTool {
+            name: "her_box_screenshot",
+            description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_sandbox,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_her_sandbox(r, "screenshot"),
+        },
+        RegisteredTool {
+            name: "her_box_status",
+            description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
+            parameters: empty_params(),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_sandbox,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_her_sandbox(r, "status"),
+        },
+        RegisteredTool {
+            name: "her_box_open",
+            description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
+            parameters: json!({
+                "type": "object",
+                "properties": { "app": { "type": "string" } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_sandbox,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_sandbox(r, "open"),
+        },
+        RegisteredTool {
+            name: "her_box_install",
+            description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
+            parameters: json!({
+                "type": "object",
+                "properties": { "package": { "type": "string" } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_sandbox_install,
+            context_gate: ctx_her_sandbox,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_sandbox(r, "install"),
+        },
+        RegisteredTool {
+            name: "her_box_key",
+            description: ToolDescription::Localized(PromptKey::ToolHerSandbox),
+            parameters: json!({
+                "type": "object",
+                "required": ["key"],
+                "properties": { "key": { "type": "string", "minLength": 1 } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_pc,
+            context_gate: ctx_her_sandbox,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_sandbox(r, "key"),
+        },
+        // ---- AsyncErrand: HerWorld ----
+        RegisteredTool {
+            name: "her_world_start",
+            description: ToolDescription::Summary("Start her companion world server".into()),
+            parameters: empty_params(),
+            policy_gate: gate_her_life,
+            context_gate: ctx_her_world,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_world(r, "start"),
+        },
+        RegisteredTool {
+            name: "her_world_stop",
+            description: ToolDescription::Summary("Stop her companion world server".into()),
+            parameters: json!({
+                "type": "object",
+                "properties": { "wait_secs": { "type": "integer", "minimum": 1, "maximum": 300 } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_life,
+            context_gate: ctx_her_world,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_world(r, "stop"),
+        },
+        RegisteredTool {
+            name: "her_world_command",
+            description: ToolDescription::Summary("Send console or RCON command to her world server".into()),
+            parameters: json!({
+                "type": "object",
+                "required": ["command"],
+                "properties": { "command": { "type": "string", "minLength": 1 } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_life,
+            context_gate: ctx_her_world,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_world(r, "command"),
+        },
+        RegisteredTool {
+            name: "her_world_status",
+            description: ToolDescription::Summary("Check her companion world server status".into()),
+            parameters: empty_params(),
+            policy_gate: gate_her_life,
+            context_gate: ctx_her_world,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_her_world(r, "status"),
+        },
+        RegisteredTool {
+            name: "her_world_backup",
+            description: ToolDescription::Summary("Create backup of her companion world save".into()),
+            parameters: empty_params(),
+            policy_gate: gate_her_life,
+            context_gate: ctx_her_world,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_her_world(r, "backup"),
+        },
+        RegisteredTool {
+            name: "her_world_logs",
+            description: ToolDescription::Summary("Read recent log lines from her companion world server".into()),
+            parameters: json!({
+                "type": "object",
+                "properties": { "max_lines": { "type": "integer", "minimum": 1, "maximum": 500 } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_her_life,
+            context_gate: ctx_her_world,
+            mode: ToolMode::AsyncErrand,
+            mutates: false,
+            executor: |d, r| d.exec_her_world(r, "logs"),
+        },
+        // ---- AsyncErrand: His PC & Game Control ----
+        RegisteredTool {
+            name: "pc_volume",
+            description: ToolDescription::Localized(PromptKey::ToolHisPc),
+            parameters: json!({
+                "type": "object",
+                "required": ["volume_action"],
+                "properties": {
+                    "volume_action": { "type": "string", "enum": ["up", "down", "mute"] },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 10 }
+                },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_his_pc,
+            context_gate: ctx_pc_control,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_pc_control(r, "pc_volume"),
+        },
+        RegisteredTool {
+            name: "pc_media",
+            description: ToolDescription::Localized(PromptKey::ToolHisPc),
+            parameters: json!({
+                "type": "object",
+                "required": ["media_action"],
+                "properties": {
+                    "media_action": { "type": "string", "enum": ["play_pause", "play", "pause", "next", "previous", "stop"] }
+                },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_his_pc,
+            context_gate: ctx_pc_control,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_pc_control(r, "pc_media"),
+        },
+        RegisteredTool {
+            name: "pc_focus_window",
+            description: ToolDescription::Localized(PromptKey::ToolHisPc),
+            parameters: json!({
+                "type": "object",
+                "required": ["target"],
+                "properties": { "target": { "type": "string", "minLength": 1 } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_his_pc,
+            context_gate: ctx_pc_control,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_pc_control(r, "pc_focus_window"),
+        },
+        RegisteredTool {
+            name: "pc_press_key",
+            description: ToolDescription::Localized(PromptKey::ToolHisPc),
+            parameters: json!({
+                "type": "object",
+                "required": ["key"],
+                "properties": {
+                    "key": { "type": "string", "minLength": 1 },
+                    "game_scancode": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_his_pc,
+            context_gate: ctx_pc_control,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_pc_control(r, "pc_press_key"),
+        },
+        RegisteredTool {
+            name: "game_key",
+            description: ToolDescription::Localized(PromptKey::ToolGame),
+            parameters: json!({
+                "type": "object",
+                "required": ["key"],
+                "properties": {
+                    "key": { "type": "string", "minLength": 1 },
+                    "mode": { "type": "string", "enum": ["tap", "hold", "down", "up"] },
+                    "duration_ms": { "type": "integer", "minimum": 10, "maximum": 5000 }
+                },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_his_pc,
+            context_gate: ctx_pc_control,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_pc_control(r, "game_key"),
+        },
+        RegisteredTool {
+            name: "game_mouse",
+            description: ToolDescription::Localized(PromptKey::ToolGame),
+            parameters: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["click", "move_rel", "scroll", "down", "up"] },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "dx": { "type": "integer" },
+                    "dy": { "type": "integer" },
+                    "delta": { "type": "integer" }
+                },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_his_pc,
+            context_gate: ctx_pc_control,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_pc_control(r, "game_mouse"),
+        },
+        RegisteredTool {
+            name: "game_stop_input",
+            description: ToolDescription::Localized(PromptKey::ToolGame),
+            parameters: empty_params(),
+            policy_gate: gate_his_pc,
+            context_gate: ctx_pc_control,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_pc_control(r, "game_stop_input"),
+        },
+        RegisteredTool {
+            name: "game_exit",
+            description: ToolDescription::Localized(PromptKey::ToolGame),
+            parameters: json!({
+                "type": "object",
+                "properties": { "reason": { "type": "string" } },
+                "additionalProperties": false
+            }),
+            policy_gate: gate_his_pc,
+            context_gate: ctx_pc_control,
+            mode: ToolMode::AsyncErrand,
+            mutates: true,
+            executor: |d, r| d.exec_pc_control(r, "game_exit"),
+        },
+    ]
+}
+
+/// Co-located single source of truth for tool discovery, policy gating, and execution.
+pub struct ToolRegistry {
+    dispatcher: Arc<ToolDispatcher>,
+    policy: Arc<PolicyAuthority>,
+    builtins: Vec<RegisteredTool>,
+    index: HashMap<&'static str, usize>,
+}
+
+impl ToolRegistry {
+    pub fn new(dispatcher: Arc<ToolDispatcher>, policy: Arc<PolicyAuthority>) -> Self {
+        let builtins = builtin_tools();
+        let mut index = HashMap::with_capacity(builtins.len());
+        for (i, tool) in builtins.iter().enumerate() {
+            index.insert(tool.name, i);
+        }
+        Self {
+            dispatcher,
+            policy,
+            builtins,
+            index,
+        }
+    }
+
+    pub fn dispatcher(&self) -> &Arc<ToolDispatcher> {
+        &self.dispatcher
+    }
+
+    pub fn mode_of(&self, tool_name: &str) -> ToolMode {
+        self.index
+            .get(tool_name)
+            .map(|&i| self.builtins[i].mode)
+            .unwrap_or(ToolMode::AsyncErrand)
+    }
+
+    /// Returns active `ToolDescriptor`s matching `effective`, live `ToolContext`, and optional
+    /// `mode_filter` (`SyncQuery` vs `AsyncErrand`), plus dynamic Addon v2 tools when allowed.
+    pub fn active_descriptors(
+        &self,
+        effective: &EffectivePolicy,
+        mode_filter: Option<ToolMode>,
+    ) -> Vec<ToolDescriptor> {
+        let ctx = self.dispatcher.context();
+        let mut out = Vec::new();
+        for tool in &self.builtins {
+            if mode_filter.is_some_and(|m| tool.mode != m) {
+                continue;
+            }
+            if !(tool.policy_gate)(effective) || !(tool.context_gate)(&ctx) {
+                continue;
+            }
+            out.push(tool.descriptor());
+        }
+        if effective.preferences.addons_acting_allowed
+            && mode_filter.is_none_or(|m| m == ToolMode::AsyncErrand)
+        {
+            for raw in self.dispatcher.declared_addon_tools() {
+                let Some(name) = raw.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if let Some((addon_id, _)) = name.split_once('/') {
+                    if effective.is_addon_disabled(addon_id) {
+                        continue;
+                    }
+                }
+                let desc = raw
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(name)
+                    .to_string();
+                let params = raw
+                    .get("parameters")
+                    .cloned()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(empty_params);
+                let mutates = !raw.get("reads").and_then(Value::as_bool).unwrap_or(false);
+                out.push(ToolDescriptor {
+                    name: name.to_string(),
+                    description: ToolDescription::Summary(desc),
+                    parameters: params,
+                    mode: ToolMode::AsyncErrand,
+                    mutates,
+                });
+            }
+        }
+        out
+    }
+
+    /// Executes a tool through the co-located `policy_gate` + `executor` (or addon delegate).
+    pub fn execute(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
+        let effective = self.policy.snapshot();
+        if let Some(&idx) = self.index.get(req.tool_name.as_str()) {
+            let entry = &self.builtins[idx];
+            if !(entry.policy_gate)(&effective) {
+                bail!("tool '{}' denied by EffectivePolicy", req.tool_name);
+            }
+            return (entry.executor)(&self.dispatcher, req);
+        }
+        if let Some((addon_id, tool_name)) = req.tool_name.split_once('/') {
+            if !addon_id.is_empty() && !tool_name.is_empty() {
+                if !effective.preferences.addons_acting_allowed
+                    || effective.is_addon_disabled(addon_id)
+                {
+                    bail!("addon tool '{}' denied by EffectivePolicy", req.tool_name);
+                }
+                return self
+                    .dispatcher
+                    .exec_addon_tool(req, addon_id, tool_name, req.args.clone());
+            }
+        }
+        bail!("unknown tool: {}", req.tool_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wife_mind::acting::{parse_plan_for_descriptors, tools_from_descriptors};
+    use wife_mind::policy::HardwareMasterPolicy;
+
+    #[test]
+    fn her_pc_click_schema_matches_item_integer_and_all_builtins_have_unique_names() {
+        let tools = builtin_tools();
+        let mut seen = std::collections::HashSet::new();
+        for t in &tools {
+            assert!(seen.insert(t.name), "duplicate tool name {}", t.name);
+        }
+        let click = tools.iter().find(|t| t.name == "her_pc_click").unwrap();
+        assert_eq!(click.parameters["required"], json!(["item"]));
+        assert_eq!(click.parameters["properties"]["item"]["type"], "integer");
+        assert!(click.parameters["properties"].get("x").is_none());
+        assert!(click.parameters["properties"].get("y").is_none());
+    }
+
+    #[test]
+    fn active_descriptors_separate_sync_query_from_async_errand_and_honor_policy() {
+        let mut hw = HardwareMasterPolicy::default();
+        hw.his_pc_control = false;
+        let auth = Arc::new(PolicyAuthority::new(hw, Default::default()));
+        let disp = Arc::new(ToolDispatcher::new(ToolContext::default()));
+        let reg = ToolRegistry::new(disp, Arc::clone(&auth));
+
+        let eff = auth.snapshot();
+        let sync_tools = reg.active_descriptors(&eff, Some(ToolMode::SyncQuery));
+        assert!(sync_tools.iter().any(|t| t.name == "calculate"));
+        assert!(sync_tools.iter().any(|t| t.name == "weather"));
+        assert!(!sync_tools.iter().any(|t| t.name == "pc_list_windows"));
+
+        let ctx = wife_i18n::LocaleContext::new(wife_i18n::Lang::Zh);
+        let rendered = tools_from_descriptors(&ctx.her(), &sync_tools);
+        assert_eq!(rendered.len(), sync_tools.len());
+
+        let plan = parse_plan_for_descriptors(
+            &json!({"action": "calculate", "args": {"expression": "10+5"}}).to_string(),
+            &sync_tools,
+        )
+        .unwrap();
+        assert_eq!(plan["calls"][0]["action"], "calculate");
+    }
+}

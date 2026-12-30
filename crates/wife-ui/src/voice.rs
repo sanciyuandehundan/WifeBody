@@ -12,14 +12,12 @@ use std::{
 };
 use wife_i18n::{his, ErrKey, Lang, PromptKey, UiKey};
 use wife_services::{
-    audio_player::{AudioSink, Delivery, WaveOutPlayer},
-    characters::language_code,
-    foley::load_wav_mono,
-    outputs::voice::voice_ingest::{
-        run_voice_ingest, VoiceIngestConfig, VoiceIngestEngines,
-    },
-    runtime::scale_pcm16_le,
-    tts_client::{AudioChunk, TTSClient, TtsOptions},
+    bootstrap::scale_pcm16_le,
+    drivers::waveout_sink::{AudioSink, Delivery, WaveOutPlayer},
+    mind_loop::characters::language_code,
+    models::tts_zonos3::{AudioChunk, TTSClient, TtsOptions},
+    outputs::voice::foley::load_wav_mono,
+    outputs::voice::voice_ingest::{run_voice_ingest, VoiceIngestConfig, VoiceIngestEngines},
 };
 
 pub use wife_services::outputs::voice::voice_ingest::{

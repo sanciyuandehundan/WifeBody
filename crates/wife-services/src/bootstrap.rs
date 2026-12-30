@@ -11,10 +11,10 @@
 //!   explicit `CapabilityHealth::Unavailable`).
 //! - Fails fast on `AddonApiServer::start()` TCP bind error.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,20 +22,24 @@ use anyhow::{Context, Result};
 use chrono::FixedOffset;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 use wife_core::character::{load_character, Character};
 use wife_core::config::{SharedListenerHeadPose, WifeConfig};
 use wife_core::home::AppHome;
 use wife_core::output_bus::{
-    OutputBus, OutputEvent, OutputEventKind, OutputSink, OutputSubscriptionId,
+    CapabilityHealth as BusCapabilityHealth, OutputBus, OutputEvent, OutputEventKind, OutputSink,
+    OutputSubscriptionId,
 };
+use wife_core::projection::{HostStateSnapshot as CoreHostSnapshot, UiProjection};
 use wife_mind::brain::{BrainClient, Mind};
 use wife_mind::db::Database;
 use wife_mind::emotions::Emotions;
 use wife_mind::intuition::SensoryIntuition;
 use wife_mind::memory::Memory;
-use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::SenseSlotId;
+use wife_mind::policy::{CharacterPolicyOverrides, PolicyAuthority};
+use wife_mind::provenance::{
+    AddonInteraction, DesktopOwnerChannel, MobileOwnerChannel, TrustLevel, VerifiedOwnerUtterance,
+};
 use wife_mind::threads::Threads;
 
 use crate::drivers::pc_control::{InputBackend, MockInputBackend, PcController, Win32InputBackend};
@@ -45,44 +49,46 @@ use crate::drivers::vram_nvml::{
 use crate::drivers::wasapi_in::{encode_wav_pcm16, VoiceInputGate};
 use crate::drivers::waveout_sink::{AudioSink, NullAudioSink, WaveOutPlayer};
 use crate::drivers::win32_screen::Win32GdiCapturer;
-use crate::models::native::{self, NativeKernel};
-use crate::models::audio_ced::CedAudioTagger;
-use crate::models::audio_gemma4_e4b::{E4bAudioFrontend, DEFAULT_E4B_MANIFEST_REL};
-use crate::models::embed_gemma2::EmbeddingCache;
-use crate::models::catalog;
-use crate::models::asr_sensevoice::SenseVoiceOrt;
-use crate::models::speaker_campplus::{CamPlusPlusOrt, SpeakerVerifier, VoiceprintCondition};
-use crate::models::turn_sense::TurnSenseOrt;
-use crate::models::vision_ocr::{NativeOcrEngine, OcrReader};
-use crate::models::vision_siglip2::{Siglip2Config, Siglip2ImageEmbedder};
-use crate::models::{NativeAsrPaths, SpeechModels};
-use crate::models::asr_qwen3::{HighAccuracyAsrEngine, Qwen3AsrOnnx, Qwen3AsrResult};
-use crate::models::rgb_frame::RgbFrame;
-use crate::models::traits::{
-    base64_encode, is_dark_image_bytes, AsrEngine, AudioUnderstander, CapabilityHealth,
-    ImageSemantic, MultimodalEmbedder, SemanticTurnEngine, ServicesSpec, SpeakerEmbedder,
-    SpeechEmotionRecognizer, TextCondenser, TurnEndpointEngine, VadEngine,
-};
-use crate::models::tts_zonos3::TTSClient;
+use crate::mind_loop::affective_kernel::AffectiveKernel;
 use crate::mind_loop::characters::VoiceBank;
 use crate::mind_loop::continuous_mind::{
-    ContinuousMind, ContinuousMindConfig, InputKind, UserInputOptions,
+    ContinuousMind, ContinuousMindConfig, ContinuousMindExtras, InputKind, UserInputOptions,
 };
+use crate::mind_loop::proactive_arbiter::ProactiveArbiter;
 use crate::mind_loop::schedulers::{
     OfflineMemoryScheduler, SubconsciousPump, ThinkingScheduler,
 };
 use crate::mind_loop::subconscious::SubconsciousAttention;
+use crate::models::asr_qwen3::{HighAccuracyAsrEngine, Qwen3AsrOnnx, Qwen3AsrResult};
+use crate::models::asr_sensevoice::SenseVoiceOrt;
+use crate::models::audio_ced::CedAudioTagger;
+use crate::models::catalog;
+use crate::models::embed_gemma2::EmbeddingCache;
+use crate::models::native::{self, NativeKernel};
+use crate::models::rgb_frame::RgbFrame;
+use crate::models::speaker_campplus::{CamPlusPlusOrt, SpeakerVerifier, VoiceprintCondition};
+use crate::models::traits::{
+    base64_encode, is_dark_image_bytes, AsrEngine, CapabilityHealth, ImageSemantic,
+    MultimodalEmbedder, SemanticTurnEngine, ServicesSpec, SpeechEmotionRecognizer, TextCondenser,
+    VadEngine,
+};
+use crate::models::tts_zonos3::TTSClient;
+use crate::models::turn_sense::TurnSenseOrt;
+use crate::models::vision_ocr::{NativeOcrEngine, OcrReader};
+use crate::models::vision_siglip2::{Siglip2Config, Siglip2ImageEmbedder};
+use crate::models::{NativeAsrPaths, SpeechModels};
 use crate::outputs::addons::frame::{
     is_valid_addon_id, ExpressionSnapshot, SpatialAudioMeta,
 };
 use crate::outputs::addons::process_mgr::discover_addons;
 use crate::outputs::addons::ws_server::{
-    sensory_gates, start_background_addons, AddonApiServer, AddonOutputSink,
+    start_background_addons, AddonApiServer, AddonOutputSink,
 };
 use crate::outputs::addons::InboundSenseSink;
 use crate::outputs::desktop_ui::DesktopUiSink;
 use crate::outputs::mobile_relay::{
-    ConfiguredAudioSink, ConfiguredSinkConfig, MobileRelayOutputSink,
+    CompositeDownlinkTransport, ConfiguredAudioSink, ConfiguredSinkConfig,
+    DirectMobileDownlinkTransport, MobileRelayOutputSink,
 };
 use crate::outputs::tools::bilibili::BilibiliClient;
 use crate::outputs::tools::chrome_search::ChromeGoogleSearch;
@@ -90,10 +96,11 @@ use crate::outputs::tools::her_pc::HerPc;
 use crate::outputs::tools::her_sandbox::HerSandbox;
 use crate::outputs::tools::her_world::{HerWorld, HerWorldConfig};
 use crate::outputs::tools::lookup::UserLocationStore;
+use crate::outputs::tools::registry::ToolRegistry;
 use crate::outputs::tools::tool_dispatcher::{ToolContext, ToolDispatcher};
 use crate::outputs::voice::binaural_physics::resolve_foley_dir;
 use crate::outputs::voice::companionship_beds::{
-    ClingingBreathPlayer, SilenceKeeper, SleepAmbienceRunner,
+    ClingingBreathContext, ClingingBreathPlayer, SilenceKeeper, SleepAmbienceRunner,
 };
 use crate::outputs::voice::cue_manifest::{TtsManager, TtsManagerConfig};
 use crate::outputs::voice::foley::FoleyAssetPool;
@@ -105,10 +112,13 @@ use crate::senses::camera::{CameraFrameInput, CameraSense, CameraSenseConfig};
 use crate::senses::desktop_os::{DesktopOsSense, PerceptionWatcher};
 use crate::senses::game_world::GameWorldSense;
 use crate::senses::mic_voice::{
-    MicAmbientPacket, MicVoiceConfig, MicVoiceEngines, MicVoiceGates, MicVoicePaths,
-    MicVoiceSense, MicVoiceTuning, MobileUplinkPcmRequest, VoiceprintEnrollmentHandle,
+    AsrBackend, MicAmbientPacket, MicVoiceConfig, MicVoiceEngines, MicVoiceGates, MicVoicePaths,
+    MicVoiceSense, MicVoiceTuning, MobileUplinkPcmRequest, SpeakerBackend, TurnEndpointBackend,
+    VoiceprintEnrollmentHandle,
 };
-use crate::senses::mobile::MobileSense;
+use crate::senses::mobile::{
+    DirectMobileHostSink, HostSnapshotMeta, MobileClient, MobileSense, MobileService,
+};
 use crate::senses::pc_audio::{LoopbackSegmentConfig, PcAudioConfig, PcAudioSense};
 use crate::senses::screen::{ScreenSense, ScreenSenseConfig, VisionPipeline};
 use crate::senses::world_state::{FrameSource, LiveWorld};
@@ -260,6 +270,10 @@ impl VoiceInputController {
         let _ = self.mic_voice.reload_voiceprints();
         Ok(removed)
     }
+
+    pub fn enrollment(&self) -> &Arc<VoiceprintEnrollmentHandle> {
+        &self.handle
+    }
 }
 
 /// Decode WAV (RIFF/PCM16) or raw PCM16-LE bytes into normalized `f32` samples.
@@ -365,13 +379,13 @@ impl AvatarCache {
     }
 }
 
-/// Layer-4 adapter implementing Layer-2b `InboundSenseSink` linearly (ZERO `Weak` cycles!).
+/// Layer-4 adapter implementing `InboundSenseSink` linearly (ZERO `Weak` cycles!).
 struct BootstrapInboundSink {
     world: Arc<LiveWorld>,
     mind: Arc<ContinuousMind>,
     voice_out: Arc<VoiceOutPipeline>,
     image_semantic: Option<Arc<dyn ImageSemantic>>,
-    policy: Arc<RwLock<PreferencePolicy>>,
+    policy: Arc<PolicyAuthority>,
     rt_handle: tokio::runtime::Handle,
     camera: Arc<CameraSense>,
     mic_voice: Arc<MicVoiceSense>,
@@ -417,6 +431,14 @@ impl InboundSenseSink for BootstrapInboundSink {
         SpatialAudioMeta::from_context(channels, Some(&m))
     }
 
+    fn tts_ready(&self) -> bool {
+        self.voice_out.tts.is_some()
+    }
+
+    fn llm_ready(&self) -> bool {
+        true
+    }
+
     fn on_user_message(
         &self,
         addon_id: &str,
@@ -424,9 +446,77 @@ impl InboundSenseSink for BootstrapInboundSink {
     ) -> std::result::Result<Value, (u16, String)> {
         let text = body.get("text").and_then(Value::as_str).unwrap_or("");
         let opts = UserInputOptions::from_packet(addon_id, body);
+        let now = unix_now();
+        let utterance = if body
+            .get("verified_mobile")
+            .and_then(Value::as_bool)
+            .unwrap_or(addon_id == "wife-mobile")
+        {
+            let channel = match opts.input_kind {
+                InputKind::Voice => MobileOwnerChannel::VoiceprintVerified,
+                InputKind::Photo => MobileOwnerChannel::PairedPhoto,
+                InputKind::Text => MobileOwnerChannel::PairedText,
+            };
+            VerifiedOwnerUtterance::from_verified_mobile(channel, &opts.route.session, text, now)
+                .map_err(|e| (400, format!("invalid_mobile_utterance: {e}")))?
+        } else {
+            let channel = match opts.input_kind {
+                InputKind::Voice => DesktopOwnerChannel::Voice,
+                InputKind::Photo => DesktopOwnerChannel::Photo,
+                InputKind::Text => DesktopOwnerChannel::Text,
+            };
+            VerifiedOwnerUtterance::from_desktop(channel, &opts.route.session, text, now)
+                .map_err(|e| (400, format!("invalid_desktop_utterance: {e}")))?
+        };
         let outcome = self
             .mind
-            .handle_user_input(text, opts)
+            .handle_verified_owner_turn(utterance, opts)
+            .map_err(|e| {
+                let msg = e.to_string();
+                let code = if msg.contains("recipient mismatch")
+                    || msg.contains("stale character activation")
+                    || msg.contains("message ID reused")
+                {
+                    409
+                } else {
+                    503
+                };
+                (code, msg)
+            })?;
+        let emotion = if !outcome.emotion.is_empty() {
+            outcome.emotion.clone()
+        } else {
+            self.expression_snapshot().voice_emotion
+        };
+        Ok(json!({
+            "accepted": true,
+            "turn_id": outcome.turn_id,
+            "reply": outcome.reply,
+            "played": outcome.played,
+            "emotion": emotion,
+            "cancelled": outcome.interrupted,
+            "voice_allowed": outcome.voice_allowed,
+            "subtitle_unavailable": false,
+        }))
+    }
+
+    fn on_addon_turn(
+        &self,
+        addon_id: &str,
+        body: &Value,
+    ) -> std::result::Result<Value, (u16, String)> {
+        let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+        let trust = match body.get("trust").and_then(Value::as_str) {
+            Some("app_fact") => TrustLevel::AppFact,
+            _ => TrustLevel::UntrustedExternal,
+        };
+        let opts = UserInputOptions::from_packet(addon_id, body);
+        let interaction =
+            AddonInteraction::new(addon_id, &opts.route.session, text, trust, unix_now())
+                .map_err(|e| (400, format!("invalid_addon_interaction: {e}")))?;
+        let outcome = self
+            .mind
+            .handle_addon_interaction(interaction, opts)
             .map_err(|e| {
                 let msg = e.to_string();
                 let code = if msg.contains("recipient mismatch")
@@ -514,10 +604,11 @@ impl InboundSenseSink for BootstrapInboundSink {
         bytes: Vec<u8>,
         body: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
+        let peer_id = body.get("peer_id").and_then(Value::as_u64).unwrap_or(1);
         let stamp = self.world.start_capture(FrameSource::Camera);
         let captured_at = unix_now();
         if is_dark_image_bytes(&bytes) {
-            self.world.clear_latest_camera_frame();
+            self.world.clear_mobile_peer_frames(peer_id);
             return Ok(json!({ "dark_frame": true, "persisted": false }));
         }
         let img = image::load_from_memory(&bytes)
@@ -531,18 +622,19 @@ impl InboundSenseSink for BootstrapInboundSink {
             .get("third_person")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let mut input = CameraFrameInput::mobile(
+            peer_id,
+            frame,
+            body.get("description")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
+            captured_at,
+        );
+        input.third_person_detected = third_person;
         let obs = self
             .camera
-            .observe_captured(stamp, CameraFrameInput {
-                frame,
-                raw_vlm_json: body
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string),
-                third_person_detected: third_person,
-                at: captured_at,
-            })
+            .observe_captured(stamp, input)
             .map_err(|e| (503, format!("capability_unavailable: {e}")))?;
         Ok(json!({
             "persisted": false,
@@ -670,9 +762,13 @@ impl InboundSenseSink for BootstrapInboundSink {
         bytes: Vec<u8>,
         body: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
-        let is_phone = body.get("speaker").and_then(Value::as_str) == Some("phone");
+        let is_phone = body.get("speaker").and_then(Value::as_str) == Some("phone")
+            || body
+                .get("verified_mobile")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let pcm_f32 = decode_wav_or_pcm16_to_f32(&bytes);
-        let vp_required = is_phone && self.policy.read().voiceprint_check;
+        let vp_required = is_phone && self.policy.snapshot().preferences.voiceprint_check;
         let (master, transcript) = self
             .mic_voice
             .transcribe_mobile_clip(&pcm_f32, vp_required, unix_now())
@@ -808,14 +904,11 @@ impl InboundSenseSink for BootstrapInboundSink {
         app_context: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
         let now = unix_now();
-        let state_payload = json!({
-            "events": events,
-            "app_context": app_context,
-        });
-        let _ = self.game_world.ingest_state(addon_id, &state_payload, now);
+        let _ = app_context;
+        let accepted = self.game_world.ingest_events(addon_id, events, now);
         Ok(json!({
             "ok": true,
-            "accepted": events.len(),
+            "accepted": accepted,
             "actions": [],
         }))
     }
@@ -949,10 +1042,9 @@ impl InboundSenseSink for BootstrapInboundSink {
         addon_id: &str,
         body: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
-        let payload = json!({
-            "action_results": body.get("results").cloned().unwrap_or_else(|| json!([])),
-        });
-        let _ = self.game_world.ingest_state(addon_id, &payload, unix_now());
+        let _ = self
+            .game_world
+            .ingest_action_report(addon_id, body, unix_now());
         Ok(json!({ "ok": true }))
     }
 
@@ -969,7 +1061,7 @@ impl InboundSenseSink for BootstrapInboundSink {
             decode_wav_or_pcm16_to_f32(&chunk.pcm)
         };
         let route = wife_mind::brain::TurnRoute::new(&chunk.addon_id, &chunk.session);
-        let vp_required = self.policy.read().voiceprint_check;
+        let vp_required = self.policy.snapshot().preferences.voiceprint_check;
         self.mic_voice
             .push_mobile_uplink_chunk(crate::senses::mic_voice::MobileUplinkStreamChunk {
                 peer_id: chunk.peer_id,
@@ -982,7 +1074,9 @@ impl InboundSenseSink for BootstrapInboundSink {
     }
 
     fn on_mobile_peer_disconnected(&self, peer_id: u64) {
-        self.world.clear_latest_camera_frame();
+        // Strictly clears ONLY mobile-origin camera frames, preserving desktop webcam frames!
+        self.world.clear_mobile_peer_frames(peer_id);
+        self.mobile.on_peer_disconnected(peer_id);
         self.mic_voice.clear_mobile_uplink_peer(peer_id);
     }
 
@@ -1000,97 +1094,64 @@ struct BrainSelection {
     total_l1_cap: Option<f64>,
 }
 
-struct SpeechEngineBundle {
-    mic_vad: Option<Arc<Mutex<dyn VadEngine>>>,
-    pc_vad: Option<Arc<Mutex<dyn VadEngine>>>,
-    endpoint: Option<Arc<dyn TurnEndpointEngine>>,
+struct SharedSpeechEngines {
     turn_sense: Option<Arc<TurnSenseOrt>>,
-    semantic_turn: Option<Arc<dyn SemanticTurnEngine>>,
     livekit_turn: Option<Arc<crate::models::turn_livekit::LiveKitTurnOrt>>,
-    asr: Option<Arc<dyn AsrEngine>>,
     sensevoice: Option<Arc<SenseVoiceOrt>>,
     qwen3_asr: Option<Arc<Qwen3AsrOnnx>>,
-    speaker: Option<Arc<dyn SpeakerEmbedder>>,
     campplus: Option<Arc<CamPlusPlusOrt>>,
     ced: Option<Arc<CedAudioTagger>>,
     ser: Option<Arc<dyn SpeechEmotionRecognizer>>,
-    e4b: Option<Arc<dyn AudioUnderstander>>,
 }
 
 fn load_layer0_speech_engines(
-    home: &AppHome,
-    wife_cfg: &WifeConfig,
     asr_paths: &NativeAsrPaths,
     world: &LiveWorld,
-) -> SpeechEngineBundle {
+) -> SharedSpeechEngines {
     let models = SpeechModels::default();
-    let mut bundle = SpeechEngineBundle {
-        mic_vad: None,
-        pc_vad: None,
-        endpoint: None,
+    let mut bundle = SharedSpeechEngines {
         turn_sense: None,
-        semantic_turn: None,
         livekit_turn: None,
-        asr: None,
         sensevoice: None,
         qwen3_asr: None,
-        speaker: None,
         campplus: None,
         ced: None,
         ser: None,
-        e4b: None,
     };
 
     match models.vad_instance(asr_paths) {
-        Ok(vad) => {
-            bundle.mic_vad = Some(Arc::new(Mutex::new(vad)));
-            if let Ok(vad2) = models.vad_instance(asr_paths) {
-                bundle.pc_vad = Some(Arc::new(Mutex::new(vad2)));
-            }
-            world.set_health("engine.vad", CapabilityHealth::Active);
-        }
-        Err(e) => {
-            world.set_health("engine.vad", CapabilityHealth::unavailable(e.to_string()));
-        }
+        Ok(_) => world.set_health("engine.vad", CapabilityHealth::Active),
+        Err(e) => world.set_health("engine.vad", CapabilityHealth::unavailable(e.to_string())),
     }
 
     match models.turnsense(asr_paths) {
         Ok(ts) => {
-            bundle.endpoint = Some(Arc::clone(&ts) as Arc<dyn TurnEndpointEngine>);
             bundle.turn_sense = Some(ts);
             world.set_health("engine.turnsense", CapabilityHealth::Active);
         }
-        Err(e) => {
-            world.set_health(
-                "engine.turnsense",
-                CapabilityHealth::unavailable(e.to_string()),
-            );
-        }
+        Err(e) => world.set_health(
+            "engine.turnsense",
+            CapabilityHealth::unavailable(e.to_string()),
+        ),
     }
 
     match models.livekit_turn(asr_paths) {
         Ok(lk) => {
-            bundle.livekit_turn = Some(Arc::clone(&lk));
-            bundle.semantic_turn = Some(lk as Arc<dyn SemanticTurnEngine>);
+            bundle.livekit_turn = Some(lk);
             world.set_health("engine.livekit_turn", CapabilityHealth::Active);
         }
-        Err(e) => {
-            world.set_health(
-                "engine.livekit_turn",
-                CapabilityHealth::unavailable(e.to_string()),
-            );
-        }
+        Err(e) => world.set_health(
+            "engine.livekit_turn",
+            CapabilityHealth::unavailable(e.to_string()),
+        ),
     }
 
     match models.sensevoice(asr_paths) {
         Ok(sv) => {
-            bundle.asr = Some(Arc::clone(&sv) as Arc<dyn AsrEngine>);
             bundle.sensevoice = Some(sv);
             world.set_health("engine.asr", CapabilityHealth::Active);
         }
-        Err(e) => {
-            world.set_health("engine.asr", CapabilityHealth::unavailable(e.to_string()));
-        }
+        Err(e) => world.set_health("engine.asr", CapabilityHealth::unavailable(e.to_string())),
     }
 
     match models.qwen3_asr(asr_paths) {
@@ -1098,26 +1159,21 @@ fn load_layer0_speech_engines(
             bundle.qwen3_asr = Some(q3);
             world.set_health("engine.qwen3_asr", CapabilityHealth::Active);
         }
-        Err(e) => {
-            world.set_health(
-                "engine.qwen3_asr",
-                CapabilityHealth::unavailable(e.to_string()),
-            );
-        }
+        Err(e) => world.set_health(
+            "engine.qwen3_asr",
+            CapabilityHealth::unavailable(e.to_string()),
+        ),
     }
 
     match models.speaker(asr_paths) {
         Ok(sp) => {
-            bundle.speaker = Some(Arc::clone(&sp) as Arc<dyn SpeakerEmbedder>);
             bundle.campplus = Some(sp);
             world.set_health("engine.speaker", CapabilityHealth::Active);
         }
-        Err(e) => {
-            world.set_health(
-                "engine.speaker",
-                CapabilityHealth::unavailable(e.to_string()),
-            );
-        }
+        Err(e) => world.set_health(
+            "engine.speaker",
+            CapabilityHealth::unavailable(e.to_string()),
+        ),
     }
 
     match models.ced(asr_paths) {
@@ -1125,12 +1181,10 @@ fn load_layer0_speech_engines(
             bundle.ced = Some(ced);
             world.set_health("engine.ced_audio", CapabilityHealth::Active);
         }
-        Err(e) => {
-            world.set_health(
-                "engine.ced_audio",
-                CapabilityHealth::unavailable(e.to_string()),
-            );
-        }
+        Err(e) => world.set_health(
+            "engine.ced_audio",
+            CapabilityHealth::unavailable(e.to_string()),
+        ),
     }
 
     match models.emotion2vec(asr_paths) {
@@ -1138,87 +1192,961 @@ fn load_layer0_speech_engines(
             bundle.ser = Some(ser as Arc<dyn SpeechEmotionRecognizer>);
             world.set_health("engine.ser", CapabilityHealth::Active);
         }
-        Err(e) => {
-            world.set_health("engine.ser", CapabilityHealth::unavailable(e.to_string()));
-        }
-    }
-
-    match resolve_e4b_audio_config(home, wife_cfg) {
-        None => {
-            world.set_health("engine.e4b_audio", CapabilityHealth::DisabledByUser);
-        }
-        Some((e4b_manifest, e4b_threads)) if e4b_manifest.is_file() => {
-            match E4bAudioFrontend::from_manifest(&e4b_manifest, e4b_threads) {
-                Ok(fe) => {
-                    bundle.e4b = Some(Arc::new(fe) as Arc<dyn AudioUnderstander>);
-                    world.set_health("engine.e4b_audio", CapabilityHealth::Active);
-                }
-                Err(e) => world.set_health(
-                    "engine.e4b_audio",
-                    CapabilityHealth::unavailable(e.to_string()),
-                ),
-            }
-        }
-        Some((e4b_manifest, _)) => {
-            world.set_health(
-                "engine.e4b_audio",
-                CapabilityHealth::unavailable(format!(
-                    "gemma4_e4b manifest missing at {}",
-                    e4b_manifest.display()
-                )),
-            );
-        }
+        Err(e) => world.set_health("engine.ser", CapabilityHealth::unavailable(e.to_string())),
     }
 
     bundle
 }
 
-pub(crate) fn resolve_e4b_audio_config(
-    home: &AppHome,
-    wife_cfg: &WifeConfig,
-) -> Option<(PathBuf, usize)> {
-    if !wife_cfg.get_bool("e4b_audio_frontend", true) {
-        return None;
+fn to_bus_health(h: &CapabilityHealth) -> BusCapabilityHealth {
+    match h {
+        CapabilityHealth::Active => BusCapabilityHealth::Active,
+        CapabilityHealth::Unavailable(r) => BusCapabilityHealth::Unavailable(r.clone()),
+        CapabilityHealth::DisabledByUser => BusCapabilityHealth::DisabledByUser,
     }
-    let cfg_p = wife_cfg.get_str("e4b_manifest_path").trim();
-    let manifest_path = if !cfg_p.is_empty() {
-        wife_core::config::resolve_project_path(cfg_p, home.root())
-    } else {
-        home.root().join(DEFAULT_E4B_MANIFEST_REL)
-    };
-    let threads = wife_cfg.get_u64("e4b_audio_threads", 8).clamp(1, 32) as usize;
-    Some((manifest_path, threads))
 }
 
-/// Top-level portable runtime assembled via strictly linear acyclic DAG bootstrap.
-pub struct WifeRuntime {
+/// Scope 1 (Process Lifetime): Hardware, CUDA `WifeBrainKernel`, `EmbeddingCache`, speech/vision
+/// engines, `OutputBus`, `AddonApiServer`, `MobileService` (`DirectMobileHostSink`), and the single
+/// shared `PolicyAuthority`.
+pub struct HostHardwareContext {
     pub home: AppHome,
+    pub rt_handle: tokio::runtime::Handle,
     pub output_bus: OutputBus,
-    pub world: Arc<LiveWorld>,
-    pub senses: Arc<SenseRegistry>,
-    pub subconscious: Arc<SubconsciousAttention>,
-    pub coordinator: Arc<ContinuousMind>,
+    pub policy: Arc<PolicyAuthority>,
+    pub brain_client: Arc<dyn BrainClient>,
+    pub text_condenser: Option<Arc<dyn TextCondenser>>,
+    pub image_semantic: Option<Arc<dyn ImageSemantic>>,
+    pub brain_kernel: Option<Arc<dyn NativeKernel>>,
+    pub control_vectors: Vec<wife_mind::steering::ControlVectorEntry>,
+    pub total_l1_cap: Option<f64>,
+    pub embed_cache: Option<Arc<EmbeddingCache>>,
+    pub tts_manager: Arc<TtsManager>,
+    pub asr_paths: NativeAsrPaths,
+    speech_engines: SharedSpeechEngines,
+    pub ocr_engine: Arc<NativeOcrEngine>,
+    pub siglip2: Option<Arc<Siglip2ImageEmbedder>>,
+    pub shared_head_pose: Arc<SharedListenerHeadPose>,
+    pub configured_voice_sink: Arc<ConfiguredAudioSink>,
+    pub configured_sleep_sink: Arc<ConfiguredAudioSink>,
+    pub breath_local_sink: Arc<dyn AudioSink>,
     pub addon: Arc<AddonApiServer>,
     pub bound_addon_addr: SocketAddr,
-    pub tts_manager: Arc<TtsManager>,
+    pub mobile_direct_sink: Arc<DirectMobileHostSink>,
+    mobile_service: Mutex<Option<MobileService>>,
+    pub mobile_client: Option<MobileClient>,
+    pub user_location: Arc<UserLocationStore>,
+    vram_watcher: Mutex<Option<VramModeWatcher>>,
+    silence_keeper: Mutex<Option<SilenceKeeper>>,
+    pub low_vram: Arc<AtomicBool>,
+    pub enable_tts: bool,
+    pub is_test_injected_brain: bool,
+}
+
+/// Scope 2 (Per-Character Immutable Lifetime): Constructed in ONE single pass with ZERO post-init
+/// `.set_*()`/`.attach_*()` patches. Dropping `CharacterSession` cleanly cancels all background
+/// tasks, stops senses & schedulers, releases `PcController` held keys, and shuts down
+/// `HerPc`/`HerSandbox`/`HerWorld`/`ChromeGoogleSearch`.
+pub struct CharacterSession {
+    pub session_epoch: u64,
+    pub character: Character,
+    pub world: Arc<LiveWorld>,
+    pub policy: Arc<PolicyAuthority>,
+    pub affective: Arc<AffectiveKernel>,
+    pub proactive_arbiter: Arc<ProactiveArbiter>,
+    pub subconscious: Arc<SubconsciousAttention>,
+    pub coordinator: Arc<ContinuousMind>,
+    pub voice_out: Arc<VoiceOutPipeline>,
+    pub tool_registry: Arc<ToolRegistry>,
     pub her_pc: Arc<HerPc>,
+    pub pc_control: Arc<PcController>,
+    pub her_sandbox: Arc<HerSandbox>,
+    pub her_world: Option<Arc<HerWorld>>,
+    pub chrome_search: Option<Arc<ChromeGoogleSearch>>,
     pub voice_in_gate: Arc<RwLock<VoiceInputGate>>,
     pub audio_input: Arc<VoiceInputController>,
-    pub thinking: Arc<ThinkingScheduler>,
-    pub offline_memory: Arc<OfflineMemoryScheduler>,
+    pub mic_voice: Arc<MicVoiceSense>,
+    pub pc_audio: Arc<PcAudioSense>,
+    pub screen_sense: Arc<ScreenSense>,
+    pub camera_sense: Arc<CameraSense>,
+    pub desktop_os: Arc<DesktopOsSense>,
+    pub mobile_sense: Arc<MobileSense>,
+    pub game_world: Arc<GameWorldSense>,
+    pub senses: Arc<SenseRegistry>,
     pub sleep_ambience: Arc<SleepAmbience>,
     pub sleep_runner: Arc<SleepAmbienceRunner>,
     pub clinging_breath: Arc<ClingingBreathPlayer>,
-    pub vram_watcher: Option<VramModeWatcher>,
-    policy: Arc<RwLock<PreferencePolicy>>,
-    embed_cache: Option<Arc<EmbeddingCache>>,
-    brain_kernel: Option<Arc<dyn NativeKernel>>,
-    voice_out: Arc<VoiceOutPipeline>,
-    mic_voice: Arc<MicVoiceSense>,
-    pc_audio: Arc<PcAudioSense>,
+    pub thinking: Arc<ThinkingScheduler>,
+    pub offline_memory: Arc<OfflineMemoryScheduler>,
     subconscious_pump: SubconsciousPump,
-    silence_keeper: Mutex<Option<SilenceKeeper>>,
-    _ai_speaking_sub: OutputSubscriptionId,
+    policy_revocation_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    output_bus: OutputBus,
+    ai_speaking_sub: OutputSubscriptionId,
+    cancelled: Arc<AtomicBool>,
+    stopped: AtomicBool,
+}
+
+impl CharacterSession {
+    fn build(
+        host: &Arc<HostHardwareContext>,
+        char_id: Option<&str>,
+        session_epoch: u64,
+        ui_projection_tx: &watch::Sender<Arc<UiProjection>>,
+    ) -> Result<Arc<Self>> {
+        let wife_cfg = WifeConfig::load(host.home.root(), None)?;
+        let initial_ui_lang = wife_cfg.ui_language();
+        wife_i18n::global().set_his_lang(initial_ui_lang);
+
+        let effective_char_id = char_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| wife_cfg.get_str("active_character").to_string());
+        let mut character = if effective_char_id.is_empty() {
+            load_character(&wife_cfg).context("load active character")?
+        } else {
+            let mut override_cfg = wife_cfg.clone();
+            let resolved_profile = resolve_character_profile_value(&host.home, &effective_char_id);
+            override_cfg
+                .values
+                .insert("active_character_profile".into(), json!(resolved_profile));
+            load_character(&override_cfg)
+                .with_context(|| format!("load character {effective_char_id:?}"))?
+        };
+
+        // Compile pending character user_notes into pure-JA Schema v6 card before constructing Mind.
+        if crate::mind_loop::characters::profile_needs_card_compile(&character.profile) {
+            if let Some(char_dir) = character.profile_path.parent() {
+                host.output_bus.post(OutputEvent::Notify {
+                    notice: "card_compile_status".into(),
+                    payload: json!({
+                        "kind": "card_compile_status",
+                        "character_id": character.id,
+                        "status": "compiling",
+                    }),
+                });
+                let cancel = AtomicBool::new(false);
+                match crate::mind_loop::characters::compile_character_card(
+                    &*host.brain_client,
+                    char_dir,
+                    &cancel,
+                ) {
+                    Ok(true) => {
+                        let mut reload_cfg = wife_cfg.clone();
+                        reload_cfg.values.insert(
+                            "active_character_profile".into(),
+                            json!(character.profile_path.to_string_lossy().to_string()),
+                        );
+                        if let Ok(reloaded) = load_character(&reload_cfg) {
+                            character = reloaded;
+                        }
+                        host.output_bus.post(OutputEvent::Notify {
+                            notice: "card_compile_status".into(),
+                            payload: json!({
+                                "kind": "card_compile_status",
+                                "character_id": character.id,
+                                "status": "ready",
+                            }),
+                        });
+                    }
+                    Ok(false) => {
+                        host.output_bus.post(OutputEvent::Notify {
+                            notice: "card_compile_status".into(),
+                            payload: json!({
+                                "kind": "card_compile_status",
+                                "character_id": character.id,
+                                "status": "pending",
+                            }),
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            character_id = %character.id,
+                            "character card compilation failed: {err}"
+                        );
+                        host.output_bus.post(OutputEvent::Notify {
+                            notice: "card_compile_status".into(),
+                            payload: json!({
+                                "kind": "card_compile_status",
+                                "character_id": character.id,
+                                "status": "failed",
+                                "error": err.to_string(),
+                            }),
+                        });
+                    }
+                }
+            }
+        }
+
+        let db = Arc::new(Database::open(character.db_path())?);
+
+        // Single-source PolicyAuthority updated atomically from config + character DB overrides,
+        // and hooked directly to DB preference updates so EVERY requirement edit propagates live.
+        host.policy.update_from_config(&wife_cfg);
+        host.policy.reload_overrides_from_store(db.as_ref());
+        {
+            let policy_cb = Arc::clone(&host.policy);
+            let db_cb = Arc::clone(&db);
+            let reload: wife_mind::db::ChangedCallback = Arc::new(move || {
+                policy_cb.reload_overrides_from_store(db_cb.as_ref());
+            });
+            db.set_requirement_changed(Some(reload));
+        }
+        let eff_policy = host.policy.snapshot();
+
+        let world = Arc::new(LiveWorld::new());
+        world.set_health("engine.brain", CapabilityHealth::Active);
+        world.set_health(
+            "engine.embedding",
+            if host.embed_cache.is_some() {
+                CapabilityHealth::Active
+            } else {
+                CapabilityHealth::unavailable("embedding model unavailable")
+            },
+        );
+        world.set_health(
+            "engine.tts",
+            if !host.enable_tts {
+                CapabilityHealth::DisabledByUser
+            } else if host.tts_manager.client.is_ready_sync() {
+                CapabilityHealth::Active
+            } else {
+                CapabilityHealth::unavailable("Zonos3 TTS unavailable")
+            },
+        );
+        world.set_health(
+            "engine.ocr",
+            if host.ocr_engine.is_ready() {
+                CapabilityHealth::Active
+            } else {
+                CapabilityHealth::unavailable("OCR models missing")
+            },
+        );
+        world.set_health(
+            "engine.siglip2",
+            if host.siglip2.is_some() {
+                CapabilityHealth::Active
+            } else {
+                CapabilityHealth::unavailable("SigLIP2 manifest not discovered")
+            },
+        );
+        world.set_source_enabled(FrameSource::Camera, eff_policy.preferences.camera_enabled);
+        world.set_source_enabled(FrameSource::Screen, eff_policy.preferences.sees_screen);
+
+        let tz = FixedOffset::east_opt(chrono::Local::now().offset().local_minus_utc())
+            .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
+        let init_leanings = wife_mind::emotions::leaning(&character.profile["runtime_persona"]);
+        let emotions = Arc::new(Emotions::new(
+            Arc::clone(&db),
+            Arc::new(|| false),
+            Arc::new(move || init_leanings.clone()),
+        ));
+        let embed_for_mem = host
+            .embed_cache
+            .as_ref()
+            .map(|c| Arc::clone(c) as Arc<dyn wife_mind::memory::EmbedClient>);
+        let memory = Arc::new(Memory::new(Arc::clone(&db), embed_for_mem, true));
+        let threads = Arc::new(Threads::new(Arc::clone(&db), tz.local_minus_utc()));
+        let mind = Arc::new(Mind {
+            character: character.clone(),
+            db: Arc::clone(&db),
+            policy: Arc::clone(&host.policy),
+            memory,
+            emotions,
+            threads,
+            tz,
+        });
+
+        // VoiceOutPipeline (bound to PolicyAuthority + per-character voice_dir & ref_audio).
+        let tts_client: Option<TTSClient> = if host.tts_manager.client.is_ready_sync() {
+            Some(host.tts_manager.client.clone())
+        } else {
+            None
+        };
+        let active_voice_dir = resolve_active_voice_dir(&character.voice_dir, &character.id);
+        let ref_audio_path = resolve_ref_audio_in_dir(&active_voice_dir);
+        let speak_enabled = Arc::new(AtomicBool::new(host.enable_tts));
+        let voice_out = Arc::new(
+            VoiceOutPipeline::from_config(VoiceOutConfig {
+                output_bus: host.output_bus.clone(),
+                tts: tts_client,
+                sink: Arc::clone(&host.configured_voice_sink) as Arc<dyn AudioSink>,
+                ref_audio_path: ref_audio_path.clone(),
+                speak_enabled,
+                rt_handle: host.rt_handle.clone(),
+            })
+            .with_policy_authority(Arc::clone(&host.policy)),
+        );
+        voice_out.set_project_root(host.home.root().to_path_buf());
+        voice_out.set_voice_dir(active_voice_dir.to_string_lossy().to_string());
+        voice_out.set_ref_audio(ref_audio_path);
+        voice_out.set_head_pose(Some(Arc::clone(&host.shared_head_pose)));
+        voice_out.set_emit_bus_replies(false);
+
+        let sleep_ambience = Arc::new(SleepAmbience::new(host.enable_tts));
+        voice_out.set_sleep_ambience(Arc::clone(&sleep_ambience));
+        let sleep_runner = Arc::new(SleepAmbienceRunner::new(
+            Arc::clone(&sleep_ambience),
+            Arc::clone(&host.configured_sleep_sink) as Arc<dyn AudioSink>,
+        ));
+
+        let tts_speaking = Arc::new(AtomicBool::new(false));
+        let tts_speaking_sub = Arc::clone(&tts_speaking);
+        let ai_speaking_sub = host.output_bus.subscribe_kinds(
+            &[OutputEventKind::AiSpeaking],
+            Arc::new(move |ev| {
+                if let OutputEvent::AiSpeaking { speaking, .. } = ev {
+                    tts_speaking_sub.store(*speaking, Ordering::Release);
+                }
+            }),
+        );
+        host.output_bus
+            .register_sink(Arc::clone(&voice_out) as Arc<dyn OutputSink>);
+
+        // Domain 1 + Domain 6: Tool drivers wired directly to PolicyAuthority + unified ToolRegistry.
+        let input_backend: Box<dyn InputBackend> = if host.is_test_injected_brain {
+            Box::new(MockInputBackend::default())
+        } else {
+            Box::new(Win32InputBackend)
+        };
+        let pc_control = Arc::new(PcController::with_policy_authority(
+            input_backend,
+            Arc::clone(&host.policy),
+        ));
+        let her_pc = Arc::new(HerPc::new(
+            host.home.data_dir().join("her_pc"),
+            Arc::clone(&host.policy),
+        ));
+        let her_sandbox = Arc::new(HerSandbox::new(
+            host.home.data_dir().join("her_sandbox"),
+            host.home.root().to_path_buf(),
+            Arc::clone(&host.policy),
+        ));
+        let her_world = HerWorldConfig::from_wife_config(&wife_cfg)
+            .map(|wcfg| Arc::new(HerWorld::new(wcfg, Arc::clone(&host.policy))));
+        let chrome_search = Some(Arc::new(ChromeGoogleSearch::new(
+            host.home.data_dir().join("chrome_search_profile"),
+        )));
+        let tool_ctx = ToolContext {
+            pc_control: Some(Arc::clone(&pc_control)),
+            her_pc: Some(Arc::clone(&her_pc)),
+            her_sandbox: Some(Arc::clone(&her_sandbox)),
+            her_world: her_world.clone(),
+            chrome_search: chrome_search.clone(),
+            bilibili: Some(Arc::new(BilibiliClient::new(
+                host.home.data_dir().join("bilibili_cookies.bin"),
+                false,
+            ))),
+            show_her_pc: None,
+        };
+        let dispatcher = Arc::new(
+            ToolDispatcher::new(tool_ctx)
+                .with_rt_handle(host.rt_handle.clone())
+                .with_user_location(Arc::clone(&host.user_location))
+                .with_addon_delegate(Arc::clone(&host.addon) as Arc<dyn AddonToolDelegate>),
+        );
+        host.output_bus
+            .register_sink(Arc::clone(&dispatcher) as Arc<dyn OutputSink>);
+        let tool_registry = Arc::new(ToolRegistry::new(dispatcher, Arc::clone(&host.policy)));
+
+        // Domain 2: Single AffectiveKernel + Single ProactiveArbiter + SubconsciousAttention.
+        let affective = Arc::new(AffectiveKernel::new(
+            Arc::clone(&world),
+            Arc::clone(&host.brain_client),
+        ));
+        let init_emo_pairs: Vec<(String, f64)> = mind.emotions.values(None).into_iter().collect();
+        affective.sync_baseline_emotions(&init_emo_pairs, unix_now());
+        let proactive_arbiter = Arc::new(ProactiveArbiter::new(
+            Arc::clone(&host.policy),
+            Arc::clone(&world),
+            60.0,
+        ));
+        let multimodal_emb: Option<Arc<dyn MultimodalEmbedder>> = host
+            .embed_cache
+            .as_ref()
+            .map(|c| Arc::clone(c) as Arc<dyn MultimodalEmbedder>);
+        let intuition = host.embed_cache.as_ref().map(|c| {
+            Arc::new(SensoryIntuition::new(
+                Some(Arc::clone(c) as Arc<dyn wife_mind::intuition::IntuitionEmbedder>),
+                None,
+            ))
+        });
+        let subconscious = Arc::new(SubconsciousAttention::new(
+            Arc::clone(&world),
+            Arc::clone(&affective),
+            multimodal_emb,
+            intuition,
+        ));
+
+        // Build ClingingBreathPlayer cleanly via late-bound context slot so ContinuousMind receives
+        // it in ONE single pass (ZERO post-init `.attach_clinging_breath()` patch!).
+        let breath_ctx_provider: Arc<RwLock<Option<Arc<dyn Fn() -> ClingingBreathContext + Send + Sync>>>> =
+            Arc::new(RwLock::new(None));
+        let breath_ctx_read = Arc::clone(&breath_ctx_provider);
+        let foley_pool = resolve_foley_dir(Some(host.home.root()))
+            .map(FoleyAssetPool::from_root)
+            .unwrap_or_else(FoleyAssetPool::empty);
+        let clinging_breath = Arc::new(ClingingBreathPlayer::new(
+            Arc::clone(&host.breath_local_sink),
+            foley_pool,
+            Arc::new(move || {
+                breath_ctx_read
+                    .read()
+                    .as_ref()
+                    .map(|f| f())
+                    .unwrap_or_default()
+            }),
+        ));
+        clinging_breath.set_sidechain(voice_out.voice_sidechain());
+        clinging_breath.set_room_tone_enabled(host.enable_tts);
+
+        // Domain 5: Immutable Single-Pass ContinuousMind construction (ZERO post-init patches!).
+        let coordinator = Arc::new(ContinuousMind::new(ContinuousMindConfig {
+            mind: Arc::clone(&mind),
+            brain: Arc::clone(&host.brain_client),
+            world: Arc::clone(&world),
+            policy: Arc::clone(&host.policy),
+            affective: Arc::clone(&affective),
+            proactive_arbiter: Arc::clone(&proactive_arbiter),
+            subconscious: Arc::clone(&subconscious),
+            output_bus: host.output_bus.clone(),
+            voice_out: Arc::clone(&voice_out),
+            tool_registry: Arc::clone(&tool_registry),
+            rt_handle: host.rt_handle.clone(),
+            extras: ContinuousMindExtras {
+                cvec_table: host.control_vectors.clone(),
+                total_l1_cap: host.total_l1_cap,
+                sleep_runner: Some(Arc::clone(&sleep_runner)),
+                clinging_breath: Some(Arc::clone(&clinging_breath)),
+                livekit_turn: host.speech_engines.livekit_turn.clone(),
+                his_lang: initial_ui_lang,
+                sync_post_turn: false,
+            },
+        }));
+        {
+            let coord_weak = Arc::downgrade(&coordinator);
+            *breath_ctx_provider.write() = Some(Arc::new(move || {
+                coord_weak
+                    .upgrade()
+                    .map(|c| c.clinging_breath_context())
+                    .unwrap_or_default()
+            }));
+        }
+        if host.enable_tts {
+            clinging_breath.start();
+        }
+
+        // Plug-and-play Senses wired cleanly to single-source PolicyAuthority & per-character state_dir.
+        let voice_in_gate = Arc::new(RwLock::new(VoiceInputGate::from_policy(
+            &eff_policy.preferences,
+        )));
+        let vision_gate = crate::senses::screen::OnDemandVisionGate::with_policy_authority(
+            Arc::clone(&host.policy),
+            ServicesSpec::global().screen.glance_cooldown_secs as f32,
+        );
+        let vision_pipe = Arc::new(Mutex::new(VisionPipeline::new(
+            Arc::new(Win32GdiCapturer),
+            vision_gate,
+            Some(Arc::clone(&host.ocr_engine) as Arc<dyn OcrReader>),
+            host.siglip2.clone(),
+        )));
+
+        let screen_sense = Arc::new(ScreenSense::with_config(
+            Arc::clone(&world),
+            vision_pipe,
+            host.image_semantic.clone(),
+            ScreenSenseConfig {
+                policy: Some(Arc::clone(&host.policy)),
+                poll_interval: Duration::from_secs(2),
+                is_busy: Some(coordinator.busy_flag()),
+                foreground_provider: None,
+                condenser: host.text_condenser.clone(),
+            },
+        ));
+        let camera_sense = Arc::new(CameraSense::with_config(
+            Arc::clone(&world),
+            host.image_semantic.clone(),
+            CameraSenseConfig {
+                policy: Some(Arc::clone(&host.policy)),
+                frame_source: None,
+                poll_interval: Duration::from_secs(3),
+                is_busy: Some(coordinator.busy_flag()),
+                third_person_detector: None,
+            },
+        ));
+
+        // Pure CED-Mini ambient sense (gemma4-e4b-audio archived cleanly to WifeArchive).
+        let ambient_sense = Arc::new(AmbientSense::new(
+            Arc::clone(&world),
+            host.speech_engines.ced.clone(),
+        ));
+        ambient_sense.set_breathing_enabled(true);
+        if let Ok(verifier) = SpeakerVerifier::load_dir(&host.asr_paths.speaker_dir) {
+            if !verifier.prototypes.is_empty() {
+                ambient_sense.set_master_templates(
+                    verifier.prototypes.into_iter().map(|(_, v)| v).collect(),
+                );
+            }
+        }
+        let ambient_tx = ambient_sense.frame_sender();
+
+        let enrollment_handle = Arc::new(VoiceprintEnrollmentHandle::new(
+            host.asr_paths.speaker_dir.clone(),
+        ));
+        if let Some(ref q3) = host.speech_engines.qwen3_asr {
+            let hotwords = format_character_hotwords(&character);
+            if !hotwords.is_empty() {
+                q3.set_hotwords(hotwords);
+            }
+        }
+        let models = SpeechModels::default();
+        let mic_vad = models
+            .vad_instance(&host.asr_paths)
+            .ok()
+            .map(|v| Arc::new(Mutex::new(v)) as Arc<Mutex<dyn VadEngine>>);
+        let pc_vad = models
+            .vad_instance(&host.asr_paths)
+            .ok()
+            .map(|v| Arc::new(Mutex::new(v)) as Arc<Mutex<dyn VadEngine>>);
+
+        // Wire Addon v2 ListenLease directly into MicVoiceSense (host_mic_blocked + publish_voice_final).
+        let addon_for_lease = Arc::clone(&host.addon);
+        let host_mic_blocked: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || addon_for_lease.listen().host_mic_blocked());
+        let addon_for_final = Arc::clone(&host.addon);
+        let on_voice_final: Arc<dyn Fn(&str, &str) + Send + Sync> = Arc::new(move |text, session| {
+            let _ = addon_for_final.publish_voice_final(text, session);
+        });
+
+        // Per-character calibrator paths inside `character.state_dir` (fixing first-character leak!).
+        let mic_voice = Arc::new(
+            MicVoiceSense::with_config(
+                Arc::clone(&world),
+                MicVoiceEngines {
+                    vad: mic_vad,
+                    endpoint: host
+                        .speech_engines
+                        .turn_sense
+                        .clone()
+                        .map(TurnEndpointBackend::TurnSense),
+                    semantic_turn: host
+                        .speech_engines
+                        .livekit_turn
+                        .clone()
+                        .map(|lk| lk as Arc<dyn SemanticTurnEngine>),
+                    asr: host
+                        .speech_engines
+                        .sensevoice
+                        .clone()
+                        .map(AsrBackend::SenseVoice),
+                    speaker: host
+                        .speech_engines
+                        .campplus
+                        .clone()
+                        .map(SpeakerBackend::CamPlusPlus),
+                    ser: host.speech_engines.ser.clone(),
+                    high_accuracy_asr: host
+                        .speech_engines
+                        .qwen3_asr
+                        .clone()
+                        .map(|q| q as Arc<dyn HighAccuracyAsrEngine>),
+                },
+                MicVoiceConfig {
+                    paths: MicVoicePaths::from_dirs(
+                        &character.state_dir,
+                        host.asr_paths.speaker_dir.clone(),
+                        host.asr_paths.phone_speaker_dir.clone(),
+                        None,
+                    ),
+                    tuning: MicVoiceTuning::default(),
+                    gates: MicVoiceGates {
+                        voice_in_gate: Some(Arc::clone(&voice_in_gate)),
+                        policy: Some(Arc::clone(&host.policy)),
+                        tts_speaking: Some(Arc::clone(&tts_speaking)),
+                        enrollment: Some(Arc::clone(&enrollment_handle)),
+                        host_mic_blocked: Some(host_mic_blocked),
+                        on_voice_final: Some(on_voice_final),
+                    },
+                    ambient_sink: Some(Arc::new(move |pkt: MicAmbientPacket| match pkt {
+                        MicAmbientPacket::PreAgcPcm {
+                            pcm_i16,
+                            sample_rate_hz,
+                            speech_active,
+                            at,
+                        } => {
+                            ambient_tx.send(AmbientFrame::BreathingPcm {
+                                pcm_i16,
+                                sample_rate_hz,
+                                speech_active,
+                                at,
+                            });
+                        }
+                        MicAmbientPacket::NonSpeechBurst { samples_16k, at } => {
+                            ambient_tx.send(AmbientFrame::CedPcm16k {
+                                samples: samples_16k,
+                                at,
+                            });
+                        }
+                        MicAmbientPacket::SpeakerEmbedding {
+                            embedding,
+                            voiced_secs,
+                            at,
+                        } => {
+                            ambient_tx.send(AmbientFrame::SpeakerEmbedding {
+                                embedding,
+                                voiced_secs,
+                                origin: AudioOrigin::Mic,
+                                at,
+                            });
+                        }
+                    })),
+                    source_factory: None,
+                },
+            )
+            .with_tts_duck_counter(voice_out.backchannel_duck_counter()),
+        );
+
+        let pc_audio = Arc::new(PcAudioSense::with_config(
+            Arc::clone(&world),
+            host.text_condenser.clone(),
+            host.speech_engines
+                .ced
+                .clone()
+                .map(|c| c as Arc<dyn crate::models::traits::AudioTagger>),
+            PcAudioConfig {
+                asr: host
+                    .speech_engines
+                    .sensevoice
+                    .clone()
+                    .map(|sv| sv as Arc<dyn AsrEngine>),
+                vad: pc_vad,
+                policy: Some(Arc::clone(&host.policy)),
+                voice_in_gate: Some(Arc::clone(&voice_in_gate)),
+                segmentation: LoopbackSegmentConfig::default(),
+                source_factory: None,
+            },
+        ));
+        let watcher = Arc::new(PerceptionWatcher::with_policy_authority(
+            host.output_bus.clone(),
+            Arc::clone(&host.policy),
+        ));
+        let desktop_os = Arc::new(DesktopOsSense::new(Arc::clone(&world), watcher));
+        desktop_os.wire_native_process_classifier(
+            host.home.data_dir().join("process_classifier_cache.json"),
+            Arc::clone(&host.brain_client),
+        );
+        let mobile_sense = Arc::new(MobileSense::new(
+            Arc::clone(&world),
+            Some(Arc::clone(&host.shared_head_pose)),
+        ));
+        let game_world = Arc::new(GameWorldSense::with_condenser(
+            Arc::clone(&world),
+            host.text_condenser.clone(),
+        ));
+
+        let senses = Arc::new(SenseRegistry::new(Arc::clone(&world)));
+        senses.plug(Arc::clone(&screen_sense) as Arc<dyn crate::senses::SenseSocket>);
+        senses.plug(Arc::clone(&camera_sense) as Arc<dyn crate::senses::SenseSocket>);
+        senses.plug(Arc::clone(&mic_voice) as Arc<dyn crate::senses::SenseSocket>);
+        senses.plug(Arc::clone(&pc_audio) as Arc<dyn crate::senses::SenseSocket>);
+        senses.plug(ambient_sense);
+        senses.plug(Arc::clone(&desktop_os) as Arc<dyn crate::senses::SenseSocket>);
+        senses.plug(Arc::clone(&mobile_sense) as Arc<dyn crate::senses::SenseSocket>);
+        senses.plug(Arc::clone(&game_world) as Arc<dyn crate::senses::SenseSocket>);
+
+        // Bind session inbound sink directly into BOTH AddonApiServer AND DirectMobileHostSink (ZERO WS hop!).
+        let inbound_sink: Arc<dyn InboundSenseSink> = Arc::new(BootstrapInboundSink {
+            world: Arc::clone(&world),
+            mind: Arc::clone(&coordinator),
+            voice_out: Arc::clone(&voice_out),
+            image_semantic: host.image_semantic.clone(),
+            policy: Arc::clone(&host.policy),
+            rt_handle: host.rt_handle.clone(),
+            camera: Arc::clone(&camera_sense),
+            mic_voice: Arc::clone(&mic_voice),
+            mobile: Arc::clone(&mobile_sense),
+            game_world: Arc::clone(&game_world),
+            desktop_os: Arc::clone(&desktop_os),
+            avatar_cache: Mutex::new(AvatarCache::default()),
+        });
+        host.addon.set_inbound_sink(Some(Arc::clone(&inbound_sink)));
+        host.mobile_direct_sink.bind_session(
+            Some(inbound_sink),
+            Some(Arc::clone(&mobile_sense)),
+            Some(Arc::clone(&host.policy)),
+        );
+
+        // Push versioned HostStateSnapshot to paired mobile peers immediately.
+        let (avatar_id, avatar_jpeg_b64) = AvatarCache::default()
+            .load(&character.state_dir)
+            .map(|(id, jpeg)| (id, Some(jpeg)))
+            .unwrap_or_else(|| (String::new(), None));
+        let snapshot_meta = HostSnapshotMeta {
+            name: character.name.clone(),
+            character: character.id.clone(),
+            session_epoch,
+            awake: true,
+            away: false,
+            avatar_id: avatar_id.clone(),
+            avatar_jpeg_b64,
+            sleep_supported: host.enable_tts,
+            her_lang: character.her_lang().code().to_string(),
+            ui_lang: initial_ui_lang.code().to_string(),
+        };
+        host.mobile_direct_sink.push_host_state(snapshot_meta);
+
+        // Start all senses + SubconsciousPump + bounded schedulers.
+        let _ = senses.start_all();
+        let subconscious_pump = SubconsciousPump::start(
+            Arc::clone(&world),
+            Arc::clone(&subconscious),
+            Arc::clone(&coordinator),
+            &host.rt_handle,
+        );
+        let thinking = Arc::new(ThinkingScheduler::start(Arc::clone(&coordinator), true));
+        let offline_memory = Arc::new(OfflineMemoryScheduler::start(Arc::clone(&coordinator)));
+
+        let audio_input = Arc::new(VoiceInputController::new(
+            mic_voice.enrollment_handle(),
+            Arc::clone(&mic_voice),
+        ));
+
+        // Domain 1: Active Revocation Subscriber Task listening to `policy.subscribe()`.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut policy_rx = host.policy.subscribe();
+        let cancel_rev = Arc::clone(&cancelled);
+        let pc_rev = Arc::clone(&pc_control);
+        let her_pc_rev = Arc::clone(&her_pc);
+        let sandbox_rev = Arc::clone(&her_sandbox);
+        let her_world_rev = her_world.clone();
+        let desktop_os_rev = Arc::clone(&desktop_os);
+        let screen_rev = Arc::clone(&screen_sense);
+        let camera_rev = Arc::clone(&camera_sense);
+        let voice_gate_rev = Arc::clone(&voice_in_gate);
+        let voice_out_rev = Arc::clone(&voice_out);
+        let addon_rev = Arc::clone(&host.addon);
+        let mobile_rev = Arc::clone(&host.mobile_direct_sink);
+        let world_rev = Arc::clone(&world);
+        let coord_rev = Arc::clone(&coordinator);
+        let proj_tx = ui_projection_tx.clone();
+        let char_id_rev = character.id.clone();
+        let char_name_rev = character.name.clone();
+        let avatar_id_rev = avatar_id.clone();
+        let her_lang_rev = character.her_lang();
+        let policy_revocation_task = host.rt_handle.spawn(async move {
+            while !cancel_rev.load(Ordering::Acquire) {
+                if policy_rx.changed().await.is_err() {
+                    break;
+                }
+                if cancel_rev.load(Ordering::Acquire) {
+                    break;
+                }
+                let eff = Arc::clone(&*policy_rx.borrow_and_update());
+                // Active hardware & capability revocation across EVERY component!
+                pc_rev.on_policy_update(&eff);
+                her_pc_rev.on_policy_update(&eff);
+                sandbox_rev.on_policy_update(&eff);
+                if let Some(ref hw) = her_world_rev {
+                    hw.on_policy_update(&eff);
+                }
+                desktop_os_rev.on_policy_update(&eff);
+                screen_rev.on_policy_update(&eff);
+                camera_rev.on_policy_update(&eff);
+                *voice_gate_rev.write() = VoiceInputGate::from_policy(&eff.preferences);
+                voice_out_rev.sync_policy(&eff.preferences);
+                let live_caps = coord_rev.derive_live_capabilities(&eff.preferences, unix_now());
+                world_rev.apply_capabilities(&live_caps);
+                addon_rev.on_policy_update(&eff);
+                mobile_rev.notify_policy_changed();
+
+                // Broadcast updated immutable UiProjection to wife-ui.
+                let mut gates = BTreeMap::new();
+                for (k, v) in eff.to_sensory_gates_map() {
+                    gates.insert(k, v);
+                }
+                let mut cap_health = BTreeMap::new();
+                for (k, v) in world_rev.health_snapshot() {
+                    cap_health.insert(k, to_bus_health(&v));
+                }
+                let proj = Arc::new(UiProjection {
+                    revision: eff.version,
+                    host: CoreHostSnapshot {
+                        session_epoch,
+                        policy_version: eff.version,
+                        her_lang: her_lang_rev,
+                        ui_lang: wife_i18n::global().his().lang(),
+                        awake: true,
+                        sensory_gates: gates,
+                    },
+                    character_id: char_id_rev.clone(),
+                    character_name: char_name_rev.clone(),
+                    avatar_id: avatar_id_rev.clone(),
+                    expression: ExpressionSnapshot::from_mind(Some(&coord_rev.active_mind())).mood,
+                    tts_ready: voice_out_rev.tts.is_some(),
+                    llm_ready: true,
+                    listening: eff.preferences.mic_enabled,
+                    speaking: voice_out_rev.is_speaking(),
+                    enrolling: false,
+                    hide_desktop_captions: false,
+                    hide_desktop_transcripts: false,
+                    active_turn_id: None,
+                    vram_mode: if coord_rev.context_tier() == wife_mind::context_epoch::ContextTier::Game32K {
+                        "game".into()
+                    } else {
+                        "daily".into()
+                    },
+                    recent_memories_count: 0,
+                    open_threads_count: coord_rev.active_mind().threads.open_threads_at(32, None).len(),
+                    pending_review_preferences: coord_rev
+                        .active_mind()
+                        .db
+                        .active_preferences()
+                        .len(),
+                    capabilities_health: cap_health,
+                });
+                let _ = proj_tx.send(proj);
+            }
+        });
+
+        let session = Arc::new(Self {
+            session_epoch,
+            character,
+            world,
+            policy: Arc::clone(&host.policy),
+            affective,
+            proactive_arbiter,
+            subconscious,
+            coordinator,
+            voice_out,
+            tool_registry,
+            her_pc,
+            pc_control,
+            her_sandbox,
+            her_world,
+            chrome_search,
+            voice_in_gate,
+            audio_input,
+            mic_voice,
+            pc_audio,
+            screen_sense,
+            camera_sense,
+            desktop_os,
+            mobile_sense,
+            game_world,
+            senses,
+            sleep_ambience,
+            sleep_runner,
+            clinging_breath,
+            thinking,
+            offline_memory,
+            subconscious_pump,
+            policy_revocation_task: Mutex::new(Some(policy_revocation_task)),
+            output_bus: host.output_bus.clone(),
+            ai_speaking_sub,
+            cancelled,
+            stopped: AtomicBool::new(false),
+        });
+        session.coordinator.spawn_card_compile_if_needed();
+        Ok(session)
+    }
+
+    pub fn build_ui_projection(&self) -> Arc<UiProjection> {
+        let eff = self.policy.snapshot();
+        let mut gates = BTreeMap::new();
+        for (k, v) in eff.to_sensory_gates_map() {
+            gates.insert(k, v);
+        }
+        let mut cap_health = BTreeMap::new();
+        for (k, v) in self.world.health_snapshot() {
+            cap_health.insert(k, to_bus_health(&v));
+        }
+        let avatar_id = AvatarCache::default()
+            .load(&self.character.state_dir)
+            .map(|(id, _)| id)
+            .unwrap_or_default();
+        let active = self.coordinator.active_mind();
+        Arc::new(UiProjection {
+            revision: eff.version,
+            host: CoreHostSnapshot {
+                session_epoch: self.session_epoch,
+                policy_version: eff.version,
+                her_lang: self.character.her_lang(),
+                ui_lang: wife_i18n::global().his().lang(),
+                awake: !self.stopped.load(Ordering::Acquire),
+                sensory_gates: gates,
+            },
+            character_id: self.character.id.clone(),
+            character_name: self.character.name.clone(),
+            avatar_id,
+            expression: ExpressionSnapshot::from_mind(Some(&active)).mood,
+            tts_ready: self.voice_out.tts.is_some(),
+            llm_ready: true,
+            listening: eff.preferences.mic_enabled,
+            speaking: self.voice_out.is_speaking(),
+            enrolling: self.audio_input.enrollment().has_pending(),
+            hide_desktop_captions: false,
+            hide_desktop_transcripts: false,
+            active_turn_id: None,
+            vram_mode: if self.coordinator.context_tier()
+                == wife_mind::context_epoch::ContextTier::Game32K
+            {
+                "game".into()
+            } else {
+                "daily".into()
+            },
+            recent_memories_count: 0,
+            open_threads_count: active.threads.open_threads_at(32, None).len(),
+            pending_review_preferences: active.db.active_preferences().len(),
+            capabilities_health: cap_health,
+        })
+    }
+
+    pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(h) = self.policy_revocation_task.lock().take() {
+            h.abort();
+        }
+        let _ = self.coordinator.interrupt_active_turn(None);
+        self.coordinator.close_continuous_ticker();
+        self.voice_out.stop();
+        self.output_bus.abort_turn(0, "session_stop");
+        self.subconscious_pump.stop();
+        self.thinking.stop();
+        self.offline_memory.stop();
+        self.senses.stop_all();
+        self.sleep_runner.stop();
+        self.sleep_ambience.close();
+        self.clinging_breath.stop();
+        self.pc_control.safe_release();
+        self.her_pc.stop();
+        if let Some(ref cs) = self.chrome_search {
+            cs.close();
+        }
+        if let Some(ref hw) = self.her_world {
+            let _ = hw.stop(2);
+        }
+        let _ = self.her_sandbox.stop();
+        self.output_bus.unsubscribe(self.ai_speaking_sub);
+    }
+}
+
+impl Drop for CharacterSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Top-level portable runtime organized strictly into two immutable lifetime scopes:
+/// 1. `HostHardwareContext` (process lifetime)
+/// 2. `CharacterSession` (per-character immutable lifetime; replaced atomically on switch)
+pub struct WifeRuntime {
+    pub host: Arc<HostHardwareContext>,
+    session: RwLock<Arc<CharacterSession>>,
+    session_epoch_seq: AtomicU64,
+    ui_projection_tx: watch::Sender<Arc<UiProjection>>,
     stopped: AtomicBool,
 }
 
@@ -1239,74 +2167,29 @@ impl WifeRuntime {
         let wife_cfg = WifeConfig::load(home.root(), None)?;
         let output_bus = cfg.output_bus.clone().unwrap_or_else(OutputBus::new);
 
-        // 1. LiveWorld (38/38 slots + explicit CapabilityHealth registry)
-        let world = Arc::new(LiveWorld::new());
+        let init_world_probe = LiveWorld::new();
 
-        // 2. Active Character + Mind DB
-        let char_id = cfg
-            .character_id
-            .clone()
-            .unwrap_or_else(|| wife_cfg.get_str("active_character").to_string());
-        let mut character = if char_id.trim().is_empty() {
-            load_character(&wife_cfg).context("load active character")?
-        } else {
-            let mut override_cfg = wife_cfg.clone();
-            let resolved_profile = resolve_character_profile_value(&home, &char_id);
-            override_cfg
-                .values
-                .insert("active_character_profile".into(), json!(resolved_profile));
-            load_character(&override_cfg)
-                .with_context(|| format!("load character {char_id:?}"))?
-        };
-        let db = Arc::new(Database::open(character.db_path())?);
-        db.configure_desktop(&wife_cfg);
-        let policy = Arc::new(RwLock::new(PreferencePolicy::from_db(&db)));
-        world.set_source_enabled(FrameSource::Camera, policy.read().camera_enabled);
-        world.set_source_enabled(FrameSource::Screen, policy.read().sees_screen);
-        let tz = FixedOffset::east_opt(chrono::Local::now().offset().local_minus_utc())
-            .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
-
-        // 3. Engines (Layer 0) publish explicit capability health.
+        // Layer 0 Engines (process lifetime).
         let embed_manifest = home
             .root()
             .join(crate::models::embed_gemma2::default_gemma_embedding_manifest_rel());
         let embed_cache: Option<Arc<EmbeddingCache>> = if embed_manifest.is_file() {
-            match EmbeddingCache::from_gemma_manifest(&embed_manifest, 4, 4096) {
-                Ok(c) => {
-                    world.set_health("engine.embedding", CapabilityHealth::Active);
-                    Some(Arc::new(c))
-                }
-                Err(e) => {
-                    world.set_health(
-                        "engine.embedding",
-                        CapabilityHealth::unavailable(format!("embedding load failed: {e}")),
-                    );
-                    None
-                }
-            }
+            EmbeddingCache::from_gemma_manifest(&embed_manifest, 4, 4096)
+                .ok()
+                .map(Arc::new)
         } else {
-            world.set_health(
-                "engine.embedding",
-                CapabilityHealth::unavailable(format!(
-                    "embedding manifest missing at {}",
-                    embed_manifest.display()
-                )),
-            );
             None
         };
 
-        // Probe initial game/VRAM tier BEFORE loading local WifeBrainKernel.
         let vram_setting = VramModeSetting::from_config(&wife_cfg)?;
         let initial_low_vram =
             VramAutoSwitcher::initial_low_vram(vram_setting, sample_vram_and_game());
 
-        // Set his_lang BEFORE opening native WifeBrainKernel so initial masks/adapters match the user's real language.
         let initial_ui_lang = wife_cfg.ui_language();
         wife_i18n::global().set_his_lang(initial_ui_lang);
 
         let is_test_injected_brain = brain_override.is_some();
         let brain_sel = if let Some(injected) = brain_override {
-            world.set_health("engine.brain", CapabilityHealth::Active);
             BrainSelection {
                 client: injected,
                 condenser: None,
@@ -1325,14 +2208,7 @@ impl WifeRuntime {
             manifest.game_coexist_mode = Some(initial_low_vram);
             let control_vectors = manifest.control_vectors.clone();
             let total_l1_cap = manifest.total_l1_cap;
-            let her_lang = character.her_lang();
-            let kernel = native::open(
-                &manifest_path,
-                manifest,
-                her_lang,
-                initial_low_vram,
-            )?;
-            world.set_health("engine.brain", CapabilityHealth::Active);
+            let kernel = native::open(&manifest_path, manifest, wife_i18n::Lang::Ja, initial_low_vram)?;
             BrainSelection {
                 client: Arc::clone(&kernel) as Arc<dyn BrainClient>,
                 condenser: Some(Arc::clone(&kernel) as Arc<dyn TextCondenser>),
@@ -1343,160 +2219,12 @@ impl WifeRuntime {
             }
         };
 
-        let brain_client = brain_sel.client;
-        let text_condenser = brain_sel.condenser;
-        let image_semantic = brain_sel.image_semantic;
-        let multimodal_emb: Option<Arc<dyn MultimodalEmbedder>> = embed_cache
-            .as_ref()
-            .map(|c| Arc::clone(c) as Arc<dyn MultimodalEmbedder>);
-
-        // Auto-compile pending user notes into a pure-Japanese Schema v6 card BEFORE first greeting.
-        if crate::mind_loop::characters::profile_needs_card_compile(&character.profile) {
-            if let Some(char_dir) = character.profile_path.parent() {
-                output_bus.post(OutputEvent::Notify {
-                    notice: "card_compile_status".into(),
-                    payload: json!({
-                        "kind": "card_compile_status",
-                        "character_id": character.id,
-                        "status": "compiling",
-                    }),
-                });
-                let cancel = AtomicBool::new(false);
-                match crate::mind_loop::characters::compile_character_card(
-                    &*brain_client,
-                    char_dir,
-                    &cancel,
-                ) {
-                    Ok(true) => {
-                        let mut reload_cfg = wife_cfg.clone();
-                        reload_cfg.values.insert(
-                            "active_character_profile".into(),
-                            json!(character.profile_path.to_string_lossy().to_string()),
-                        );
-                        if let Ok(reloaded) = load_character(&reload_cfg) {
-                            character = reloaded;
-                        }
-                        output_bus.post(OutputEvent::Notify {
-                            notice: "card_compile_status".into(),
-                            payload: json!({
-                                "kind": "card_compile_status",
-                                "character_id": character.id,
-                                "status": "ready",
-                            }),
-                        });
-                    }
-                    Ok(false) => match crate::mind_loop::characters::load_profile(char_dir) {
-                        Ok(latest)
-                            if !crate::mind_loop::characters::profile_needs_card_compile(
-                                &latest,
-                            ) =>
-                        {
-                            let mut reload_cfg = wife_cfg.clone();
-                            reload_cfg.values.insert(
-                                "active_character_profile".into(),
-                                json!(character.profile_path.to_string_lossy().to_string()),
-                            );
-                            if let Ok(reloaded) = load_character(&reload_cfg) {
-                                character = reloaded;
-                            }
-                            output_bus.post(OutputEvent::Notify {
-                                notice: "card_compile_status".into(),
-                                payload: json!({
-                                    "kind": "card_compile_status",
-                                    "character_id": character.id,
-                                    "status": "ready",
-                                }),
-                            });
-                        }
-                        Ok(_) => {
-                            output_bus.post(OutputEvent::Notify {
-                                notice: "card_compile_status".into(),
-                                payload: json!({
-                                    "kind": "card_compile_status",
-                                    "character_id": character.id,
-                                    "status": "pending",
-                                }),
-                            });
-                        }
-                        Err(err) => {
-                            output_bus.post(OutputEvent::Notify {
-                                notice: "card_compile_status".into(),
-                                payload: json!({
-                                    "kind": "card_compile_status",
-                                    "character_id": character.id,
-                                    "status": "failed",
-                                    "error": err.to_string(),
-                                }),
-                            });
-                        }
-                    },
-                    Err(err) => {
-                        tracing::warn!(
-                            character_id = %character.id,
-                            "startup character card compilation failed: {err}"
-                        );
-                        output_bus.post(OutputEvent::Notify {
-                            notice: "card_compile_status".into(),
-                            payload: json!({
-                                "kind": "card_compile_status",
-                                "character_id": character.id,
-                                "status": "failed",
-                                "error": err.to_string(),
-                            }),
-                        });
-                    }
-                }
-            }
-        }
-
-        // Mind core state
-        let init_leanings = wife_mind::emotions::leaning(&character.profile["runtime_persona"]);
-        let emotions = Arc::new(Emotions::new(
-            Arc::clone(&db),
-            Arc::new(|| false),
-            Arc::new(move || init_leanings.clone()),
-        ));
-        let embed_for_mem = embed_cache
-            .as_ref()
-            .map(|c| Arc::clone(c) as Arc<dyn wife_mind::memory::EmbedClient>);
-        let memory = Arc::new(Memory::new(Arc::clone(&db), embed_for_mem, true));
-        let threads = Arc::new(Threads::new(Arc::clone(&db), tz.local_minus_utc()));
-        let mind = Arc::new(Mind {
-            character: character.clone(),
-            db: Arc::clone(&db),
-            memory,
-            emotions,
-            threads,
-            tz,
-        });
-
-        // 4. Drivers & Output Sinks (Layers 1 + 2b)
         let shared_head_pose = Arc::new(SharedListenerHeadPose::new());
-        let tts_cfg = TtsManagerConfig::new(home.root().to_path_buf());
-        let tts_mgr = TtsManager::new(tts_cfg);
+        let tts_mgr = TtsManager::new(TtsManagerConfig::new(home.root().to_path_buf()));
         if cfg.enable_tts {
-            match tts_mgr.start() {
-                Ok(true) => world.set_health("engine.tts", CapabilityHealth::Active),
-                Ok(false) => world.set_health(
-                    "engine.tts",
-                    CapabilityHealth::unavailable("Zonos3 model assets not found on disk"),
-                ),
-                Err(e) => {
-                    world.set_health(
-                        "engine.tts",
-                        CapabilityHealth::unavailable(format!("tts_manager.start failed: {e}")),
-                    );
-                }
-            }
-        } else {
-            world.set_health("engine.tts", CapabilityHealth::DisabledByUser);
+            let _ = tts_mgr.start();
         }
         let tts_manager = Arc::new(tts_mgr);
-        let tts_client: Option<TTSClient> = if tts_manager.client.is_ready_sync() {
-            Some(tts_manager.client.clone())
-        } else {
-            None
-        };
 
         let local_sink: Arc<dyn AudioSink> = if cfg.enable_tts {
             Arc::new(WaveOutPlayer::new())
@@ -1514,400 +2242,77 @@ impl WifeRuntime {
             Arc::new(NullAudioSink::new())
         };
 
-        let addon_base = AddonApiServer::with_policy(
-            cfg.addon_port,
-            String::new(),
-            Arc::clone(&policy),
-        );
+        let policy = Arc::new(PolicyAuthority::from_config(
+            &wife_cfg,
+            CharacterPolicyOverrides::default(),
+        ));
+        let low_vram_flag = Arc::new(AtomicBool::new(initial_low_vram));
 
+        // Addon Wire Protocol v2 server (`/v2/addon`, process lifetime).
+        let addon = Arc::new(
+            AddonApiServer::with_policy_authority(cfg.addon_port, String::new(), Arc::clone(&policy))
+                .with_output_bus(output_bus.clone()),
+        );
+        let devices_path = home.root().join("data/mobile/devices.json");
+        if devices_path.is_file() {
+            let _ = addon.auth().load_paired_devices_file(&devices_path);
+        }
+
+        // Direct in-process MobileService + DirectMobileHostSink (ZERO localhost WS hop!).
+        let mobile_direct_sink = Arc::new(DirectMobileHostSink::new());
+        let mobile_enabled = wife_cfg.get_bool("mobile_enabled", false) && !is_test_injected_brain;
+        let mobile_data_dir = home.data_dir().join("mobile");
+        let mobile_service = if mobile_enabled {
+            match MobileService::start_direct(
+                mobile_data_dir,
+                None,
+                true,
+                Arc::clone(&mobile_direct_sink),
+                cfg.rt_handle.clone(),
+            ) {
+                Ok(svc) => Some(svc),
+                Err(e) => {
+                    tracing::warn!("embedded mobile bridge failed to start: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mobile_client = mobile_service.as_ref().map(MobileService::client);
+        let direct_mobile_downlink = mobile_client
+            .as_ref()
+            .map(|c| Arc::new(DirectMobileDownlinkTransport::new(c.handle().clone())));
+
+        let downlink_transport: Arc<dyn DownlinkAudioTransport> = Arc::new(
+            CompositeDownlinkTransport::new(
+                direct_mobile_downlink,
+                Some(Arc::clone(&addon) as Arc<dyn DownlinkAudioTransport>),
+            ),
+        );
         let configured_voice_sink = Arc::new(ConfiguredAudioSink::from_config(ConfiguredSinkConfig {
             inner: local_sink,
             volume_gain: 1.0,
             relay_downlink: true,
             sleep_track: false,
-            transport: None,
+            transport: Some(Arc::clone(&downlink_transport)),
         }));
         let configured_sleep_sink = Arc::new(ConfiguredAudioSink::from_config(ConfiguredSinkConfig {
             inner: sleep_local_sink,
             volume_gain: 0.75,
             relay_downlink: true,
             sleep_track: true,
-            transport: None,
+            transport: Some(Arc::clone(&downlink_transport)),
         }));
-
-        // P0-4: Resolve active character voice_dir & ref_audio_path and wire head_pose + single-emitter UI.
-        let active_voice_dir = resolve_active_voice_dir(&character.voice_dir, &character.id);
-        let ref_audio_path = resolve_ref_audio_in_dir(&active_voice_dir);
-        let speak_enabled = Arc::new(AtomicBool::new(cfg.enable_tts));
-        let voice_out = Arc::new(
-            VoiceOutPipeline::from_config(VoiceOutConfig {
-                output_bus: output_bus.clone(),
-                tts: tts_client,
-                sink: Arc::clone(&configured_voice_sink) as Arc<dyn AudioSink>,
-                ref_audio_path: ref_audio_path.clone(),
-                speak_enabled,
-                rt_handle: cfg.rt_handle.clone(),
-            })
-            .with_db(Arc::clone(&db)),
-        );
-        voice_out.set_project_root(home.root().to_path_buf());
-        voice_out.set_voice_dir(active_voice_dir.to_string_lossy().to_string());
-        voice_out.set_ref_audio(ref_audio_path);
-        voice_out.set_head_pose(Some(Arc::clone(&shared_head_pose)));
-        voice_out.set_emit_bus_replies(false);
-
-        let sleep_ambience = Arc::new(SleepAmbience::new(cfg.enable_tts));
-        voice_out.set_sleep_ambience(Arc::clone(&sleep_ambience));
-        let sleep_runner = Arc::new(SleepAmbienceRunner::new(
-            Arc::clone(&sleep_ambience),
-            Arc::clone(&configured_sleep_sink) as Arc<dyn AudioSink>,
-        ));
-
-        let tts_speaking = Arc::new(AtomicBool::new(false));
-        let tts_speaking_sub = Arc::clone(&tts_speaking);
-        let ai_speaking_sub = output_bus.subscribe_kinds(
-            &[OutputEventKind::AiSpeaking],
-            Arc::new(move |ev| {
-                if let OutputEvent::AiSpeaking { speaking, .. } = ev {
-                    tts_speaking_sub.store(*speaking, Ordering::Release);
-                }
-            }),
-        );
 
         output_bus.register_sink(Arc::new(DesktopUiSink::new(output_bus.clone())));
-        output_bus.register_sink(Arc::clone(&voice_out) as Arc<dyn OutputSink>);
-
-        // Tools (test-injected brain path uses MockInputBackend so tests never emit live OS SendInput/SMTC)
-        let input_backend: Box<dyn InputBackend> = if is_test_injected_brain {
-            Box::new(MockInputBackend::default())
-        } else {
-            Box::new(Win32InputBackend)
-        };
-        let pc_ctrl = Arc::new(PcController::with_policy(
-            input_backend,
-            policy.read().clone(),
-        ));
-        let her_pc = Arc::new(HerPc::new(
-            home.data_dir().join("her_pc"),
-            policy.read().clone(),
-        ));
-        let her_sandbox = Arc::new(HerSandbox::new(
-            home.data_dir().join("her_sandbox"),
-            home.root().to_path_buf(),
-            policy.read().clone(),
-        ));
-        let her_world = HerWorldConfig::from_wife_config(&wife_cfg)
-            .map(|wcfg| Arc::new(HerWorld::new(wcfg, policy.read().clone())));
-        let user_location = Arc::new(UserLocationStore::load_or_new(
-            home.data_dir().join("user_location.json"),
-        ));
-        let tool_ctx = ToolContext {
-            pc_control: Some(pc_ctrl),
-            her_pc: Some(Arc::clone(&her_pc)),
-            her_sandbox: Some(her_sandbox),
-            her_world,
-            chrome_search: Some(Arc::new(ChromeGoogleSearch::new(
-                home.data_dir().join("chrome_search_profile"),
-            ))),
-            bilibili: Some(Arc::new(BilibiliClient::new(
-                home.data_dir().join("bilibili_cookies.bin"),
-                false,
-            ))),
-            show_her_pc: None,
-        };
-        let initial_tool_dispatcher = Arc::new(
-            ToolDispatcher::new(tool_ctx.clone())
-                .with_rt_handle(cfg.rt_handle.clone())
-                .with_user_location(Arc::clone(&user_location)),
-        );
-        output_bus.register_sink(Arc::clone(&initial_tool_dispatcher) as Arc<dyn OutputSink>);
-
-        // 5. Layer 3: SubconsciousAttention & ContinuousMind
-        let intuition = embed_cache.as_ref().map(|c| {
-            Arc::new(SensoryIntuition::new(
-                Some(Arc::clone(c) as Arc<dyn wife_mind::intuition::IntuitionEmbedder>),
-                None,
-            ))
-        });
-        let subconscious = Arc::new(SubconsciousAttention::new(
-            Arc::clone(&world),
-            Arc::clone(&brain_client),
-            multimodal_emb,
-            intuition,
-        ));
-        let coordinator = Arc::new(ContinuousMind::new(ContinuousMindConfig {
-            mind: Arc::clone(&mind),
-            brain: Arc::clone(&brain_client),
-            world: Arc::clone(&world),
-            subconscious: Arc::clone(&subconscious),
-            output_bus: output_bus.clone(),
-            voice_out: Arc::clone(&voice_out),
-            tools: initial_tool_dispatcher,
-            tool_ctx: tool_ctx.clone(),
-            rt_handle: cfg.rt_handle.clone(),
-        }));
-        coordinator.set_his_lang(wife_cfg.ui_language());
-        coordinator.set_control_vectors(brain_sel.control_vectors, brain_sel.total_l1_cap);
-        coordinator.set_context_tier(initial_low_vram);
-        coordinator.attach_sleep_runner(Arc::clone(&sleep_runner));
-
-        let foley_pool = resolve_foley_dir(Some(home.root()))
-            .map(FoleyAssetPool::from_root)
-            .unwrap_or_else(FoleyAssetPool::empty);
-        let coord_for_breath = Arc::clone(&coordinator);
-        let clinging_breath = Arc::new(ClingingBreathPlayer::new(
-            breath_local_sink,
-            foley_pool,
-            Arc::new(move || coord_for_breath.clinging_breath_context()),
-        ));
-        clinging_breath.set_sidechain(voice_out.voice_sidechain());
-        clinging_breath.set_room_tone_enabled(cfg.enable_tts);
-        coordinator.attach_clinging_breath(Arc::clone(&clinging_breath));
-        if cfg.enable_tts {
-            clinging_breath.start();
-        }
-
-        // 6. Layer 2a: Plug-and-Play Senses with Real Layer-0 Engines (Wave A1 APIs!)
-        let voice_in_gate = Arc::new(RwLock::new(VoiceInputGate::from_policy(&policy.read())));
-        let asr_paths = NativeAsrPaths::from_env_or_base(home.root());
-        let speech_engines = load_layer0_speech_engines(&home, &wife_cfg, &asr_paths, &world);
-        if let Some(ref lk) = speech_engines.livekit_turn {
-            coordinator.attach_livekit_turn(Arc::clone(lk));
-        }
-
-        let ocr_dir = NativeOcrEngine::default_model_dir_in(&home);
-        let ocr_engine = Arc::new(NativeOcrEngine::new(&ocr_dir, 2));
-        if ocr_engine.is_ready() {
-            world.set_health("engine.ocr", CapabilityHealth::Active);
-        } else {
-            world.set_health(
-                "engine.ocr",
-                CapabilityHealth::unavailable(format!("OCR models missing or incomplete in {}", ocr_dir.display())),
-            );
-        }
-        let siglip2 = Siglip2Config::default_discovered_in(&home)
-            .map(Siglip2ImageEmbedder::new)
-            .map(Arc::new);
-        if siglip2.is_some() {
-            world.set_health("engine.siglip2", CapabilityHealth::Active);
-        } else {
-            world.set_health(
-                "engine.siglip2",
-                CapabilityHealth::unavailable("SigLIP2 manifest not discovered"),
-            );
-        }
-        let vision_gate = crate::senses::screen::OnDemandVisionGate::new(
-            policy.read().sees_screen,
-            ServicesSpec::global().screen.glance_cooldown_secs as f32,
-        );
-        let vision_pipe = Arc::new(Mutex::new(VisionPipeline::new(
-            Arc::new(Win32GdiCapturer),
-            vision_gate,
-            Some(ocr_engine as Arc<dyn crate::models::vision_ocr::OcrReader>),
-            siglip2,
+        output_bus.register_sink(Arc::new(AddonOutputSink::new(Arc::clone(&addon))));
+        output_bus.register_sink(Arc::new(MobileRelayOutputSink::with_bridge(
+            Some(downlink_transport),
+            mobile_client.as_ref().map(|c| c.handle().clone()),
+            String::new(),
         )));
 
-        let screen_sense = Arc::new(ScreenSense::with_config(
-            Arc::clone(&world),
-            vision_pipe,
-            image_semantic.clone(),
-            ScreenSenseConfig {
-                policy: Some(Arc::clone(&policy)),
-                poll_interval: Duration::from_secs(2),
-                is_busy: Some(coordinator.busy_flag()),
-                foreground_provider: None,
-                condenser: text_condenser.clone(),
-            },
-        ));
-        let camera_sense = Arc::new(CameraSense::with_config(
-            Arc::clone(&world),
-            image_semantic.clone(),
-            CameraSenseConfig {
-                policy: Some(Arc::clone(&policy)),
-                frame_source: None,
-                poll_interval: Duration::from_secs(3),
-                is_busy: Some(coordinator.busy_flag()),
-                third_person_detector: None,
-            },
-        ));
-
-        let ambient_sense = Arc::new(AmbientSense::with_ced_and_e4b(
-            Arc::clone(&world),
-            speech_engines.ced.clone(),
-            speech_engines.e4b,
-        ));
-        ambient_sense.set_breathing_enabled(true);
-        if let Ok(verifier) = SpeakerVerifier::load_dir(&asr_paths.speaker_dir) {
-            if !verifier.prototypes.is_empty() {
-                ambient_sense.set_master_templates(
-                    verifier.prototypes.into_iter().map(|(_, v)| v).collect(),
-                );
-            }
-        }
-        let ambient_tx = ambient_sense.frame_sender();
-
-        let enrollment_handle = Arc::new(VoiceprintEnrollmentHandle::new(
-            asr_paths.speaker_dir.clone(),
-        ));
-        if let Some(ref q3) = speech_engines.qwen3_asr {
-            let hotwords = format_character_hotwords(&character);
-            if !hotwords.is_empty() {
-                q3.set_hotwords(hotwords);
-            }
-        }
-        // Loopback and interactive ASR share SenseVoice. The cancellable
-        // high-accuracy refinement runs independently of audio capture.
-        let pc_audio_asr = speech_engines.asr.clone();
-
-        let mic_voice_sense = Arc::new(MicVoiceSense::with_config(
-            Arc::clone(&world),
-            MicVoiceEngines {
-                vad: speech_engines.mic_vad,
-                endpoint: speech_engines.endpoint,
-                semantic_turn: speech_engines.semantic_turn,
-                asr: speech_engines.asr.clone(),
-                speaker: speech_engines.speaker,
-                ser: speech_engines.ser,
-                secondary_asr: None,
-                turn_sense: speech_engines.turn_sense,
-                sensevoice: speech_engines.sensevoice,
-                high_accuracy_asr: speech_engines
-                    .qwen3_asr
-                    .map(|q| q as Arc<dyn HighAccuracyAsrEngine>),
-                campplus: speech_engines.campplus,
-            },
-            MicVoiceConfig {
-                paths: MicVoicePaths::from_dirs(
-                    &character.state_dir,
-                    asr_paths.speaker_dir.clone(),
-                    asr_paths.phone_speaker_dir.clone(),
-                    None,
-                ),
-                tuning: MicVoiceTuning::default(),
-                gates: MicVoiceGates {
-                    voice_in_gate: Some(Arc::clone(&voice_in_gate)),
-                    policy: Some(Arc::clone(&policy)),
-                    tts_speaking: Some(Arc::clone(&tts_speaking)),
-                    enrollment: Some(Arc::clone(&enrollment_handle)),
-                },
-                ambient_sink: Some(Arc::new(move |pkt: MicAmbientPacket| match pkt {
-                    MicAmbientPacket::PreAgcPcm {
-                        pcm_i16,
-                        sample_rate_hz,
-                        speech_active,
-                        at,
-                    } => {
-                        ambient_tx.send(AmbientFrame::BreathingPcm {
-                            pcm_i16,
-                            sample_rate_hz,
-                            speech_active,
-                            at,
-                        });
-                    }
-                    MicAmbientPacket::NonSpeechBurst { samples_16k, at } => {
-                        ambient_tx.send(AmbientFrame::CedPcm16k {
-                            samples: samples_16k,
-                            at,
-                        });
-                    }
-                    MicAmbientPacket::SpeakerEmbedding {
-                        embedding,
-                        voiced_secs,
-                        at,
-                    } => {
-                        ambient_tx.send(AmbientFrame::SpeakerEmbedding {
-                            embedding,
-                            voiced_secs,
-                            origin: AudioOrigin::Mic,
-                            at,
-                        });
-                    }
-                })),
-                source_factory: None,
-            },
-        )
-        .with_tts_duck_flag(voice_out.backchannel_duck_flag()));
-        let pc_audio_sense = Arc::new(PcAudioSense::with_config(
-            Arc::clone(&world),
-            text_condenser.clone(),
-            speech_engines
-                .ced
-                .map(|c| c as Arc<dyn crate::models::traits::AudioTagger>),
-            PcAudioConfig {
-                asr: pc_audio_asr,
-                vad: speech_engines.pc_vad,
-                policy: Some(Arc::clone(&policy)),
-                voice_in_gate: Some(Arc::clone(&voice_in_gate)),
-                segmentation: LoopbackSegmentConfig::default(),
-                source_factory: None,
-            },
-        ));
-        let watcher = Arc::new(PerceptionWatcher::new(
-            output_bus.clone(),
-            Some(policy.read().clone()),
-        ));
-        let desktop_os_sense = Arc::new(DesktopOsSense::new(Arc::clone(&world), watcher));
-        desktop_os_sense.wire_native_process_classifier(
-            home.data_dir().join("process_classifier_cache.json"),
-            Arc::clone(&brain_client),
-        );
-        let mobile_sense = Arc::new(MobileSense::new(
-            Arc::clone(&world),
-            Some(Arc::clone(&shared_head_pose)),
-        ));
-        let game_world_sense = Arc::new(GameWorldSense::with_condenser(
-            Arc::clone(&world),
-            text_condenser,
-        ));
-
-        let senses = Arc::new(SenseRegistry::new(Arc::clone(&world)));
-        senses.plug(screen_sense);
-        senses.plug(Arc::clone(&camera_sense) as Arc<dyn crate::senses::SenseSocket>);
-        senses.plug(Arc::clone(&mic_voice_sense) as Arc<dyn crate::senses::SenseSocket>);
-        senses.plug(Arc::clone(&pc_audio_sense) as Arc<dyn crate::senses::SenseSocket>);
-        senses.plug(ambient_sense);
-        senses.plug(Arc::clone(&desktop_os_sense) as Arc<dyn crate::senses::SenseSocket>);
-        senses.plug(Arc::clone(&mobile_sense) as Arc<dyn crate::senses::SenseSocket>);
-        senses.plug(Arc::clone(&game_world_sense) as Arc<dyn crate::senses::SenseSocket>);
-
-        // 7. Wire AddonApiServer linearly with BootstrapInboundSink + DownlinkAudioTransport + AddonToolDelegate
-        let inbound_sink = Arc::new(BootstrapInboundSink {
-            world: Arc::clone(&world),
-            mind: Arc::clone(&coordinator),
-            voice_out: Arc::clone(&voice_out),
-            image_semantic,
-            policy: Arc::clone(&policy),
-            rt_handle: cfg.rt_handle.clone(),
-            camera: camera_sense,
-            mic_voice: Arc::clone(&mic_voice_sense),
-            mobile: mobile_sense,
-            game_world: game_world_sense,
-            desktop_os: desktop_os_sense,
-            avatar_cache: Mutex::new(AvatarCache::default()),
-        });
-        let addon = Arc::new(addon_base.with_inbound_sink(
-            inbound_sink,
-            Some(home.root().join("data/mobile/devices.json")),
-        ));
-        let downlink_transport: Arc<dyn DownlinkAudioTransport> =
-            Arc::clone(&addon) as Arc<dyn DownlinkAudioTransport>;
-        configured_voice_sink.set_transport(Some(Arc::clone(&downlink_transport)));
-        configured_sleep_sink.set_transport(Some(Arc::clone(&downlink_transport)));
-        output_bus.register_sink(Arc::new(AddonOutputSink::new(Arc::clone(&addon))));
-        output_bus.register_sink(Arc::new(MobileRelayOutputSink::new(Some(downlink_transport))));
-
-        // Upgrade ToolDispatcher with real AddonToolDelegate + UserLocationStore + rt_handle!
-        let wired_tool_dispatcher = Arc::new(
-            ToolDispatcher::new(tool_ctx)
-                .with_rt_handle(cfg.rt_handle.clone())
-                .with_user_location(user_location)
-                .with_addon_delegate(Arc::clone(&addon) as Arc<dyn AddonToolDelegate>),
-        );
-        output_bus.register_sink(Arc::clone(&wired_tool_dispatcher) as Arc<dyn OutputSink>);
-        coordinator.set_tool_backend(wired_tool_dispatcher);
-
-        // P0-1 & P0-C: Bind AddonApiServer (fail fast!), provision/load `<AppHome>/addons/<port>/id-*.token`,
-        // and start background addons!
         let addon_for_start = Arc::clone(&addon);
         let bound_addon_addr = block_on_safe(&cfg.rt_handle, async move {
             addon_for_start.start().await
@@ -1923,92 +2328,159 @@ impl WifeRuntime {
         }
         let _ = start_background_addons(&addon, &addon_roots, &[]);
 
-        // P0-1: Start ALL plugged senses AND spawn non-blocking SubconsciousPump subscribed to LiveWorld!
-        let _ = senses.start_all();
-        let subconscious_pump = SubconsciousPump::start(
-            Arc::clone(&world),
-            Arc::clone(&subconscious),
-            Arc::clone(&coordinator),
-            &cfg.rt_handle,
-        );
-
-        // P0-5: Start real bounded background schedulers (replacing hollow SchedulerGate)!
-        let thinking = Arc::new(ThinkingScheduler::start(Arc::clone(&coordinator), true));
-        let offline_memory = Arc::new(OfflineMemoryScheduler::start(Arc::clone(&coordinator)));
-
-        // P1-4: Start VramModeWatcher with user config, is_busy turn guard, and ContextTier sync!
-        let coord_for_tier = Arc::clone(&coordinator);
-        let vram_watcher = if brain_sel.kernel.is_some() {
-            Some(VramModeWatcher::start_with_config(VramWatcherConfig {
-                brain: Arc::clone(&brain_client),
-                setting: vram_setting,
-                is_busy: Some(coordinator.busy_flag()),
-                on_tier_changed: Some(Arc::new(move |low_vram| {
-                    coord_for_tier.set_context_tier(low_vram);
-                })),
-                sampler: None,
-            }))
-        } else {
-            None
-        };
-
-        let audio_input = Arc::new(VoiceInputController::new(
-            mic_voice_sense.enrollment_handle(),
-            Arc::clone(&mic_voice_sense),
+        let asr_paths = NativeAsrPaths::from_env_or_base(home.root());
+        let speech_engines = load_layer0_speech_engines(&asr_paths, &init_world_probe);
+        let ocr_dir = NativeOcrEngine::default_model_dir_in(&home);
+        let ocr_engine = Arc::new(NativeOcrEngine::new(&ocr_dir, 2));
+        let siglip2 = Siglip2Config::default_discovered_in(&home)
+            .map(Siglip2ImageEmbedder::new)
+            .map(Arc::new);
+        let user_location = Arc::new(UserLocationStore::load_or_new(
+            home.data_dir().join("user_location.json"),
         ));
+
+        let host = Arc::new(HostHardwareContext {
+            home,
+            rt_handle: cfg.rt_handle.clone(),
+            output_bus,
+            policy: Arc::clone(&policy),
+            brain_client: Arc::clone(&brain_sel.client),
+            text_condenser: brain_sel.condenser,
+            image_semantic: brain_sel.image_semantic,
+            brain_kernel: brain_sel.kernel,
+            control_vectors: brain_sel.control_vectors,
+            total_l1_cap: brain_sel.total_l1_cap,
+            embed_cache,
+            tts_manager,
+            asr_paths,
+            speech_engines,
+            ocr_engine,
+            siglip2,
+            shared_head_pose,
+            configured_voice_sink,
+            configured_sleep_sink,
+            breath_local_sink,
+            addon,
+            bound_addon_addr,
+            mobile_direct_sink,
+            mobile_service: Mutex::new(mobile_service),
+            mobile_client,
+            user_location,
+            vram_watcher: Mutex::new(None),
+            silence_keeper: Mutex::new(None),
+            low_vram: Arc::clone(&low_vram_flag),
+            enable_tts: cfg.enable_tts,
+            is_test_injected_brain,
+        });
+
+        let (ui_projection_tx, _rx) = watch::channel(Arc::new(UiProjection::default()));
+        let session = CharacterSession::build(&host, cfg.character_id.as_deref(), 1, &ui_projection_tx)?;
+        session.coordinator.apply_context_tier(initial_low_vram);
+        let _ = ui_projection_tx.send(session.build_ui_projection());
 
         let initial_bt_keepalive = wife_cfg.get_bool("bluetooth_always_listen", false);
         let initial_bt_device = wife_cfg.get_str("audio_output_device").to_string();
 
         let runtime = Arc::new(Self {
-            home,
-            output_bus,
-            world,
-            senses,
-            subconscious,
-            coordinator,
-            addon,
-            bound_addon_addr,
-            tts_manager,
-            her_pc,
-            voice_in_gate,
-            audio_input,
-            thinking,
-            offline_memory,
-            sleep_ambience,
-            sleep_runner,
-            clinging_breath,
-            vram_watcher,
-            policy,
-            embed_cache,
-            brain_kernel: brain_sel.kernel,
-            voice_out,
-            mic_voice: mic_voice_sense,
-            pc_audio: pc_audio_sense,
-            subconscious_pump,
-            silence_keeper: Mutex::new(None),
-            _ai_speaking_sub: ai_speaking_sub,
+            host: Arc::clone(&host),
+            session: RwLock::new(Arc::clone(&session)),
+            session_epoch_seq: AtomicU64::new(1),
+            ui_projection_tx: ui_projection_tx.clone(),
             stopped: AtomicBool::new(false),
         });
+
+        if host.brain_kernel.is_some() {
+            let rt_weak = Arc::downgrade(&runtime);
+            let watcher = VramModeWatcher::start_with_config(VramWatcherConfig {
+                brain: Arc::clone(&host.brain_client),
+                setting: vram_setting,
+                is_busy: Some(session.coordinator.busy_flag()),
+                on_tier_changed: Some(Arc::new(move |low_vram| {
+                    low_vram_flag.store(low_vram, Ordering::Release);
+                    if let Some(rt) = rt_weak.upgrade() {
+                        let s = rt.session();
+                        s.coordinator.apply_context_tier(low_vram);
+                        let _ = rt.ui_projection_tx.send(s.build_ui_projection());
+                    }
+                })),
+                sampler: None,
+            });
+            *host.vram_watcher.lock() = Some(watcher);
+        }
         if initial_bt_keepalive {
             runtime.set_bluetooth_keepalive(true, &initial_bt_device);
         }
-        // Catch any mid-bootstrap character note edit or exhausted startup compile pass.
-        runtime.coordinator.spawn_card_compile_if_needed();
         Ok(runtime)
     }
 
+    pub fn session(&self) -> Arc<CharacterSession> {
+        Arc::clone(&self.session.read())
+    }
+
+    pub fn home(&self) -> &AppHome {
+        &self.host.home
+    }
+
+    pub fn output_bus(&self) -> &OutputBus {
+        &self.host.output_bus
+    }
+
+    pub fn bound_addon_addr(&self) -> SocketAddr {
+        self.host.bound_addon_addr
+    }
+
+    pub fn addon(&self) -> &Arc<AddonApiServer> {
+        &self.host.addon
+    }
+
+    pub fn policy_authority(&self) -> &Arc<PolicyAuthority> {
+        &self.host.policy
+    }
+
+    pub fn coordinator(&self) -> Arc<ContinuousMind> {
+        Arc::clone(&self.session.read().coordinator)
+    }
+
+    pub fn world(&self) -> Arc<LiveWorld> {
+        Arc::clone(&self.session.read().world)
+    }
+
+    pub fn thinking(&self) -> Arc<ThinkingScheduler> {
+        Arc::clone(&self.session.read().thinking)
+    }
+
+    pub fn her_pc(&self) -> Arc<HerPc> {
+        Arc::clone(&self.session.read().her_pc)
+    }
+
+    pub fn audio_input(&self) -> Arc<VoiceInputController> {
+        Arc::clone(&self.session.read().audio_input)
+    }
+
+    pub fn mobile_client(&self) -> Option<MobileClient> {
+        self.host.mobile_client.clone()
+    }
+
+    pub fn ui_projection_rx(&self) -> watch::Receiver<Arc<UiProjection>> {
+        self.ui_projection_tx.subscribe()
+    }
+
+    pub fn refresh_ui_projection(&self) -> Arc<UiProjection> {
+        let proj = self.session.read().build_ui_projection();
+        let _ = self.ui_projection_tx.send(Arc::clone(&proj));
+        proj
+    }
+
     pub fn verify_startup_health(&self) -> HashMap<String, CapabilityHealth> {
-        self.world.health_snapshot()
+        self.session.read().world.health_snapshot()
     }
 
     pub fn active_voice_dir(&self) -> String {
-        self.voice_out.voice_dir()
+        self.session.read().voice_out.voice_dir()
     }
 
-    /// Toggle Bluetooth A2DP stereo keep-alive (`SilenceKeeper`) wired from desktop UI settings.
     pub fn set_bluetooth_keepalive(&self, enabled: bool, device_id: &str) {
-        let mut guard = self.silence_keeper.lock();
+        let mut guard = self.host.silence_keeper.lock();
         if let Some(prev) = guard.take() {
             prev.stop();
         }
@@ -2022,133 +2494,73 @@ impl WifeRuntime {
 
     pub fn set_ui_language(&self, lang: wife_i18n::Lang) -> Result<()> {
         wife_i18n::global().set_his_lang(lang);
-        self.coordinator.set_his_lang(lang);
-        if let Some(ref kernel) = self.brain_kernel {
+        if let Some(ref kernel) = self.host.brain_kernel {
             kernel
                 .set_his_language(lang)
                 .map_err(|e| anyhow::anyhow!("brain set_his_language failed: {e}"))?;
         }
-        self.addon.set_ui_lang(lang);
+        self.host.addon.set_ui_lang(lang);
+        self.host.mobile_direct_sink.notify_policy_changed();
+        let _ = self.refresh_ui_projection();
         Ok(())
     }
 
     pub fn reload_policy(&self) -> Result<()> {
-        let active = self.coordinator.active_mind();
-        let wife_cfg = WifeConfig::load(self.home.root(), None)?;
+        let session = self.session();
+        let active = session.coordinator.active_mind();
+        let wife_cfg = WifeConfig::load(self.host.home.root(), None)?;
         self.set_ui_language(wife_cfg.ui_language())?;
-        active.db.configure_desktop(&wife_cfg);
-        let next = PreferencePolicy::from_db(&active.db);
-        let live_caps = self.coordinator.derive_live_capabilities(&next, unix_now());
-        self.world.set_source_enabled(FrameSource::Camera, next.camera_enabled);
-        self.world.set_source_enabled(FrameSource::Screen, next.sees_screen);
-        self.world.apply_capabilities(&live_caps);
-        *self.policy.write() = next.clone();
-        *self.voice_in_gate.write() = VoiceInputGate::from_policy(&next);
-        self.voice_out.sync_policy(&next);
-        self.addon.set_policy(next);
+        self.host.policy.update_from_config(&wife_cfg);
+        self.host
+            .policy
+            .reload_overrides_from_store(active.db.as_ref());
+        let _ = self.refresh_ui_projection();
         Ok(())
     }
 
-    /// P1-5: Switch active character while retaining `embed_cache`, hot-switching `WifeBrainKernel`
-    /// language pair, refreshing `VoiceOutPipeline` `voice_dir`/`ref_audio_path`, and clearing stale
-    /// character-scoped slots in `LiveWorld` + `PcAudioSense`.
+    /// Domain 5: Cleanly switch character by constructing ONE brand-new immutable `CharacterSession`
+    /// in a single pass and dropping the previous `CharacterSession` (tearing down all old background
+    /// tasks, calibrators, `HerPc`, `HerSandbox`, `PcController`, and senses cleanly!).
     pub fn switch_character(&self, char_id: &str) -> Result<Character> {
-        let mut wife_cfg = WifeConfig::load(self.home.root(), None)?;
-        let resolved_profile = resolve_character_profile_value(&self.home, char_id);
-        wife_cfg
-            .values
-            .insert("active_character_profile".into(), json!(resolved_profile));
-        let character = load_character(&wife_cfg)?;
-        let db = Arc::new(Database::open(character.db_path())?);
-        db.configure_desktop(&wife_cfg);
-        let tz = self.coordinator.tz();
-        let char_leanings = wife_mind::emotions::leaning(&character.profile["runtime_persona"]);
-        let emotions = Arc::new(Emotions::new(
-            Arc::clone(&db),
-            Arc::new(|| false),
-            Arc::new(move || char_leanings.clone()),
-        ));
-        let embed_for_mem = self
-            .embed_cache
-            .as_ref()
-            .map(|c| Arc::clone(c) as Arc<dyn wife_mind::memory::EmbedClient>);
-        let memory = Arc::new(Memory::new(Arc::clone(&db), embed_for_mem, true));
-        let threads = Arc::new(Threads::new(Arc::clone(&db), tz.local_minus_utc()));
-        let new_mind = Arc::new(Mind {
-            character: character.clone(),
-            db: Arc::clone(&db),
-            memory,
-            emotions,
-            threads,
-            tz,
-        });
-
-        let mut brain_switch_err: Option<String> = None;
-        self.coordinator.replace_mind(new_mind, || {
-            // Reset brain state for new character.
-            let his_lang = wife_i18n::global().his().lang();
-            if let Some(ref kernel) = self.brain_kernel {
-                if let Err(e) = kernel.set_his_language(his_lang) {
-                    brain_switch_err = Some(e);
-                }
-            }
-
-            // Refresh active character voice directory & reference audio.
-            let active_voice_dir = resolve_active_voice_dir(&character.voice_dir, &character.id);
-            let ref_audio_path = resolve_ref_audio_in_dir(&active_voice_dir);
-            self.voice_out
-                .set_voice_dir(active_voice_dir.to_string_lossy().to_string());
-            self.voice_out.set_ref_audio(ref_audio_path);
-            self.voice_out.set_db(Arc::clone(&db));
-
-            // Clear stale character-scoped slots in LiveWorld & reset PcAudio rolling stream.
-            for slot in [
-                SenseSlotId::HerMood,
-                SenseSlotId::HerBody,
-                SenseSlotId::HerSomatic,
-                SenseSlotId::IntimatePhase,
-                SenseSlotId::SleepCompanion,
-                SenseSlotId::InterruptedUnsaid,
-                SenseSlotId::PcAudio,
-                SenseSlotId::PcAudioTrend,
-            ] {
-                self.world.clear_sense_slot(slot);
-            }
-            self.pc_audio.reset_stream();
-            self.world.clear_latest_refined_asr();
-            self.world.spatiotemporal().reset_observations_and_cooldowns();
-            self.mic_voice
-                .set_high_accuracy_hotwords(&format_character_hotwords(&character));
-
-            let next = PreferencePolicy::from_db(&db);
-            self.world.set_source_enabled(FrameSource::Camera, next.camera_enabled);
-            self.world.set_source_enabled(FrameSource::Screen, next.sees_screen);
-            *self.policy.write() = next;
-        });
-        if let Some(err) = brain_switch_err {
-            anyhow::bail!("brain switch failed for character {char_id}: {err}");
+        let next_epoch = self.session_epoch_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        // Stop old session cleanly before constructing the new one so senses & audio release cleanly.
+        {
+            let old = self.session();
+            old.stop();
         }
-        self.reload_policy()?;
-        self.coordinator.spawn_card_compile_if_needed();
-        let active_after = self.coordinator.active_mind();
+        let new_session =
+            CharacterSession::build(&self.host, Some(char_id), next_epoch, &self.ui_projection_tx)?;
+        let character = new_session.character.clone();
+        let active_after = new_session.coordinator.active_mind();
+        let his_lang = wife_i18n::global().his().lang();
+        if let Some(ref kernel) = self.host.brain_kernel {
+            kernel
+                .set_his_language(his_lang)
+                .map_err(|e| anyhow::anyhow!("brain switch failed for character {char_id}: {e}"))?;
+        }
+        {
+            let mut guard = self.session.write();
+            *guard = Arc::clone(&new_session);
+        }
+        let _ = self.ui_projection_tx.send(new_session.build_ui_projection());
         let avatar_id = AvatarCache::default()
             .load(&active_after.character.state_dir)
             .map(|(id, _)| id)
             .unwrap_or_default();
-        self.addon.publish(
+        self.host.addon.publish(
             "character.changed",
             json!({
                 "character": active_after.character.id,
                 "name": active_after.character.name,
                 "her_lang": active_after.character.her_lang().code(),
-                "ui_lang": wife_i18n::global().his().lang().code(),
+                "ui_lang": his_lang.code(),
                 "awake": true,
                 "avatar_id": avatar_id,
-                "sensory_gates": sensory_gates(&self.policy.read()),
+                "sensory_gates": self.host.policy.snapshot().to_sensory_gates_json(),
                 "expression": ExpressionSnapshot::from_mind(Some(&active_after)),
             }),
         );
-        self.output_bus.post(OutputEvent::Notify {
+        self.host.output_bus.post(OutputEvent::Notify {
             notice: "character_switched".into(),
             payload: json!({ "kind": "character_switched", "id": char_id }),
         });
@@ -2156,79 +2568,51 @@ impl WifeRuntime {
     }
 
     pub fn clear_voiceprint_templates(&self) -> Result<usize> {
-        self.audio_input.clear_templates()
+        self.session.read().audio_input.clear_templates()
     }
 
-    /// Explicit off-hot-path high-accuracy ASR transcription (`Qwen3-ASR-0.6B-ONNX-INT4` with
-    /// active character/user hotwords applied). Returns `Ok(None)` when the model is not loaded
-    /// or `pcm16k` is shorter than 0.25 s.
     pub fn refine_utterance_high_accuracy(&self, pcm16k: &[f32]) -> Result<Option<Qwen3AsrResult>> {
-        let lang = self.policy.read().asr_language.clone();
+        let lang = self.host.policy.snapshot().preferences.asr_language.clone();
         let effective_lang = if lang.trim().is_empty() {
             "auto"
         } else {
             lang.as_str()
         };
-        self.mic_voice
+        self.session
+            .read()
+            .mic_voice
             .refine_utterance_high_accuracy(pcm16k, effective_lang)
     }
 
-    /// Hot-attaches or replaces the high-accuracy ASR engine (automatically syncing active
-    /// character/user hotwords).
     pub fn set_high_accuracy_asr(&self, engine: Option<Arc<dyn HighAccuracyAsrEngine>>) {
+        let session = self.session();
         if let Some(ref eng) = engine {
-            let active = self.coordinator.active_mind();
-            eng.set_hotwords(&format_character_hotwords(&active.character));
+            eng.set_hotwords(&format_character_hotwords(&session.character));
         }
-        self.mic_voice.set_high_accuracy_asr(engine);
+        session.mic_voice.set_high_accuracy_asr(engine);
     }
 
-    /// Returns the active character/user hotwords string currently configured on `Qwen3-ASR`.
     pub fn high_accuracy_hotwords(&self) -> String {
-        self.mic_voice.high_accuracy_hotwords()
+        self.session.read().mic_voice.high_accuracy_hotwords()
     }
 
     pub fn stop(&self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        // 1. Interrupt active turns, backchannel audio, and all output sinks FIRST so schedulers unblock immediately.
-        let _ = self.coordinator.interrupt_active_turn(None);
-        self.coordinator.close_continuous_ticker();
-        self.voice_out.interrupt_backchannel();
-        self.output_bus.abort_turn(0, "runtime_stop");
-        // 2. Stop pump and background schedulers.
-        self.subconscious_pump.stop();
-        self.thinking.stop();
-        self.offline_memory.stop();
-        // 3. Stop all senses (including DesktopOsSense -> PerceptionWatcher).
-        self.senses.stop_all();
-        // 4. Stop ambient, sleep, and breath audio beds.
-        self.sleep_runner.stop();
-        self.sleep_ambience.close();
-        self.clinging_breath.stop();
-        if let Some(keeper) = self.silence_keeper.lock().take() {
+        self.session.read().stop();
+        self.host.mobile_direct_sink.clear_session();
+        self.host.addon.set_inbound_sink(None);
+        if let Some(mut svc) = self.host.mobile_service.lock().take() {
+            svc.stop();
+        }
+        if let Some(keeper) = self.host.silence_keeper.lock().take() {
             keeper.stop();
         }
-        // 5. Stop VRAM watcher, HerPC (kills Chrome CDP), tool child processes (Chrome search / HerWorld / HerSandbox),
-        //    and Addon server (kills addon processes).
-        if let Some(ref watcher) = self.vram_watcher {
+        if let Some(watcher) = self.host.vram_watcher.lock().take() {
             watcher.stop();
         }
-        self.her_pc.stop();
-        let tool_ctx = self.coordinator.tool_context();
-        if let Some(ref cs) = tool_ctx.chrome_search {
-            cs.close();
-        }
-        if let Some(ref hw) = tool_ctx.her_world {
-            let _ = hw.stop(2);
-        }
-        if let Some(ref hs) = tool_ctx.her_sandbox {
-            let _ = hs.stop();
-        }
-        self.addon.stop();
-        // 6. Unsubscribe bus listeners.
-        self.output_bus.unsubscribe(self._ai_speaking_sub);
+        self.host.addon.stop();
     }
 }
 
@@ -2253,42 +2637,4 @@ pub fn format_character_hotwords(character: &Character) -> String {
         }
     }
     terms.join(", ")
-}
-
-#[cfg(test)]
-mod e4b_bootstrap_tests {
-    use super::*;
-
-    #[test]
-    fn resolve_e4b_audio_config_uses_default_rel_and_honors_config_keys() {
-        let root = std::env::temp_dir().join(format!(
-            "wife_e4b_bootstrap_test_{}_{}",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let home = AppHome::from_root(&root);
-        let mut cfg = WifeConfig::load(&root, None).unwrap();
-
-        // Default: enabled, DEFAULT_E4B_MANIFEST_REL, 8 threads.
-        let (path, threads) = resolve_e4b_audio_config(&home, &cfg).expect("enabled by default");
-        assert_eq!(path, root.join(DEFAULT_E4B_MANIFEST_REL));
-        assert_eq!(threads, 8);
-
-        // Custom threads + relative path override.
-        cfg.values.insert("e4b_audio_threads".into(), json!(12));
-        cfg.values.insert(
-            "e4b_manifest_path".into(),
-            json!("models/asr/custom-e4b/manifest.json"),
-        );
-        let (path2, threads2) = resolve_e4b_audio_config(&home, &cfg).unwrap();
-        assert_eq!(path2, root.join("models/asr/custom-e4b/manifest.json"));
-        assert_eq!(threads2, 12);
-
-        // Disabled via e4b_audio_frontend = false.
-        cfg.values.insert("e4b_audio_frontend".into(), json!(false));
-        assert!(resolve_e4b_audio_config(&home, &cfg).is_none());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

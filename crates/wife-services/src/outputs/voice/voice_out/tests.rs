@@ -323,9 +323,9 @@ fn first_beat_is_independent_of_cancelled_or_unconfirmed_tail() {
 #[test]
 fn test_policy_text_input_no_voice_and_subtitle_and_confirm_gates() {
     let db = Arc::new(Database::open(":memory:").unwrap());
-    db.save_requirement(fx("req_no_voice_on_type"), None, Some(1.0), None, Some(&wife_mind::preference_policy::Settings::parse(serde_json::json!({"text_input_voice_reply":false})).unwrap()));
-    db.save_requirement(fx("req_no_subtitle"), None, Some(2.0), None, Some(&wife_mind::preference_policy::Settings::parse(serde_json::json!({"reply_subtitles":false})).unwrap()));
-    db.save_requirement(fx("req_confirm_send"), None, Some(3.0), None, Some(&wife_mind::preference_policy::Settings::parse(serde_json::json!({"voice_confirm_before_send":true})).unwrap()));
+    db.save_requirement(fx("req_no_voice_on_type"), None, Some(1.0), None, Some(&wife_mind::policy::Settings::parse(serde_json::json!({"text_input_voice_reply":false})).unwrap()));
+    db.save_requirement(fx("req_no_subtitle"), None, Some(2.0), None, Some(&wife_mind::policy::Settings::parse(serde_json::json!({"reply_subtitles":false})).unwrap()));
+    db.save_requirement(fx("req_confirm_send"), None, Some(3.0), None, Some(&wife_mind::policy::Settings::parse(serde_json::json!({"voice_confirm_before_send":true})).unwrap()));
 
     let fake_tts = Some(TTSClient::unavailable());
     let (pipe, _sink, replies, _rt) = make_pipe(Some(Arc::clone(&db)), fake_tts);
@@ -364,7 +364,7 @@ fn test_policy_text_input_no_voice_and_subtitle_and_confirm_gates() {
     assert!(!pipe.requires_voice_confirm(true));
 
     // Global voice off blocks even voice channel
-    db.save_requirement(fx("req_text_only"), None, Some(4.0), None, Some(&wife_mind::preference_policy::Settings::parse(serde_json::json!({"voice_reply_enabled":false})).unwrap()));
+    db.save_requirement(fx("req_text_only"), None, Some(4.0), None, Some(&wife_mind::policy::Settings::parse(serde_json::json!({"voice_reply_enabled":false})).unwrap()));
     assert!(!pipe.should_voice(&voice_turn, &ctrl));
 }
 
@@ -404,7 +404,7 @@ fn typed_silence_follows_the_input_across_devices_and_blocks_late_synthesis() {
     assert!(pipe.begin_turn(&voice, &control));
     pipe.sync_policy(&policy);
     assert!(pipe.may_synthesize(Some(voice.id)));
-    pipe.set_db(Arc::new(Database::open(":memory:").unwrap()));
+    pipe.set_policy_authority(Arc::new(PolicyAuthority::default()));
     assert!(!pipe.may_synthesize(Some(voice.id)));
 
     db.save_requirement(
@@ -413,11 +413,15 @@ fn typed_silence_follows_the_input_across_devices_and_blocks_late_synthesis() {
         Some(1.),
         None,
         Some(
-            &wife_mind::preference_policy::Settings::parse(json!({"text_input_voice_reply":false}))
+            &wife_mind::policy::Settings::parse(json!({"text_input_voice_reply":false}))
                 .unwrap(),
         ),
     );
-    pipe.set_db(db);
+    let auth2 = Arc::new(PolicyAuthority::new(
+        Default::default(),
+        wife_mind::policy::CharacterPolicyOverrides::from_store(db.as_ref()),
+    ));
+    pipe.set_policy_authority(auth2);
     typed.voice = true;
     assert!(pipe.begin_turn(&typed, &control));
     pipe.text_turn(&typed, "m");
@@ -454,7 +458,7 @@ fn test_reflex_backchannel_policy_and_barge_in_stop() {
 
     // Policy disables backchannels -> hard blocked
     sink.stopped.store(false, Ordering::SeqCst);
-    db.save_requirement(fx("req_no_backchannel"), None, Some(10.0), None, Some(&wife_mind::preference_policy::Settings::parse(serde_json::json!({"backchannels_enabled":false})).unwrap()));
+    db.save_requirement(fx("req_no_backchannel"), None, Some(10.0), None, Some(&wife_mind::policy::Settings::parse(serde_json::json!({"backchannels_enabled":false})).unwrap()));
     assert!(!pipe.play_backchannel_sync("acknowledge", "general"));
     assert_eq!(*sink.chunks_played.lock(), 1);
 }
@@ -2668,13 +2672,20 @@ fn voice_out_live_playback_soft_ducks_during_backchannel_without_interrupting() 
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
-    let pipe_duck = pipe.backchannel_duck_flag();
+    let pipe_duck = pipe.backchannel_duck_counter();
     let src_duck = Arc::clone(&tmp_duck);
     let stop_watch = Arc::new(AtomicBool::new(false));
     let stop_w = Arc::clone(&stop_watch);
     let watcher = std::thread::spawn(move || {
+        let mut active_lease: Option<DuckLease> = None;
         while !stop_w.load(Ordering::Acquire) {
-            pipe_duck.store(src_duck.load(Ordering::Acquire), Ordering::Release);
+            if src_duck.load(Ordering::Acquire) {
+                if active_lease.is_none() {
+                    active_lease = Some(DuckLease::acquire(Arc::clone(&pipe_duck)));
+                }
+            } else {
+                active_lease = None;
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     });
@@ -2745,14 +2756,17 @@ fn voice_out_interrupt_and_clear_turn_audio_always_reset_duck_flag_and_stitch_si
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     });
-    // Even with no active utterance handle, interrupt() and clear_turn_audio() clear stale ducking.
-    pipe.set_backchannel_duck(true);
-    assert!(pipe.is_backchannel_ducked());
-    pipe.interrupt();
-    assert!(!pipe.is_backchannel_ducked());
-
-    pipe.set_backchannel_duck(true);
-    pipe.clear_turn_audio();
+    // RAII DuckLease refcounts cleanly across concurrent holders and drops to 0 deterministically.
+    {
+        let lease_a = pipe.acquire_duck_lease();
+        assert!(pipe.is_backchannel_ducked());
+        {
+            let _lease_b = pipe.acquire_duck_lease();
+            assert_eq!(lease_a.active_count(), 2);
+        }
+        assert_eq!(lease_a.active_count(), 1);
+        assert!(pipe.is_backchannel_ducked());
+    }
     assert!(!pipe.is_backchannel_ducked());
 
     // Non-constant oscillating sine wave across two adjacent clauses stitched through
@@ -2909,14 +2923,14 @@ fn non_voiced_turn_started_interrupts_prior_voiced_turn_and_resets_duck() {
     playing_rx
         .recv_timeout(std::time::Duration::from_secs(3))
         .expect("Turn 1 audio playback should start");
-    pipe.set_backchannel_duck(true);
+    let duck_lease = pipe.acquire_duck_lease();
     assert!(pipe.is_speaking(), "Turn 1 should be actively speaking");
     assert!(
         pipe.is_backchannel_ducked(),
-        "duck flag should be armed before Turn 2"
+        "duck lease should be active before Turn 2"
     );
 
-    // Turn 2 starts non-voiced (silent/text-only): MUST interrupt Turn 1 and reset duck!
+    // Turn 2 starts non-voiced (silent/text-only): MUST interrupt Turn 1; dropping lease releases duck!
     bus.emit(&OutputEvent::TurnStarted {
         turn_id: 2,
         control: wife_core::output_bus::TurnOutputControl {
@@ -2931,8 +2945,9 @@ fn non_voiced_turn_started_interrupts_prior_voiced_turn_and_resets_duck() {
         !pipe.is_speaking(),
         "non-voiced TurnStarted must interrupt prior active voiced turn"
     );
+    drop(duck_lease);
     assert!(
         !pipe.is_backchannel_ducked(),
-        "non-voiced TurnStarted must reset backchannel_duck flag"
+        "dropping DuckLease must restore unducked state"
     );
 }

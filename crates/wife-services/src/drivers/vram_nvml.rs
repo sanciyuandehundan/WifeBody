@@ -754,10 +754,10 @@ mod tests {
         ) -> Result<(), String> {
             Ok(())
         }
-        fn adapter_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> Result<String, String> {
+        fn adapter_call(&self, _req: &wife_mind::brain::AuxRequest, _cancel: &AtomicBool) -> Result<String, String> {
             Ok("{}".into())
         }
-        fn base_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> Result<String, String> {
+        fn base_call(&self, _req: &wife_mind::brain::AuxRequest, _cancel: &AtomicBool) -> Result<String, String> {
             Ok("{}".into())
         }
         fn set_vram_mode(&self, low_vram: bool) -> Result<(), String> {

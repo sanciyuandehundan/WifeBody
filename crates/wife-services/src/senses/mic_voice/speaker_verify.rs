@@ -15,7 +15,7 @@ use crate::models::speaker_campplus::{
 use crate::models::traits::{ServicesSpec, ASR_SAMPLE_RATE};
 use crate::senses::world_state::SensoryPulse;
 
-use super::{mic_unix_now, MicAmbientPacket, MicVoiceCore, MicVoiceSense};
+use super::{mic_unix_now, MicAmbientPacket, MicVoiceCore, MicVoiceSense, SpeakerBackend};
 
 /// Pending voiceprint enrollment request submitted by UI / `VoiceInputController`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,22 +117,24 @@ pub(super) struct SpeakerVerifyRequest<'a> {
 
 impl MicVoiceCore {
     pub(super) fn has_any_speaker_embedder(&self) -> bool {
-        self.engines.speaker.is_some() || self.engines.campplus.is_some()
+        self.engines.speaker.is_some()
     }
 
     pub(super) fn extract_embedding(&self, samples_16k: &[f32]) -> Result<(Vec<f32>, f32)> {
         let min_voiced = self.tuning.speaker.min_voiced_secs;
-        if let Some(ref spk) = self.engines.campplus {
-            return spk.extract_embedding(samples_16k, min_voiced);
+        match self.engines.speaker.as_ref() {
+            Some(SpeakerBackend::CamPlusPlus(spk)) => {
+                spk.extract_embedding(samples_16k, min_voiced)
+            }
+            Some(SpeakerBackend::Generic(spk)) => {
+                let emb = spk.embed_speaker(samples_16k)?;
+                let voiced = trim_voice(samples_16k, ASR_SAMPLE_RATE)
+                    .map(|(_, v)| v)
+                    .unwrap_or(samples_16k.len() as f32 / ASR_SAMPLE_RATE as f32);
+                Ok((emb, voiced))
+            }
+            None => bail!("speaker embedder unavailable"),
         }
-        if let Some(ref spk) = self.engines.speaker {
-            let emb = spk.embed_speaker(samples_16k)?;
-            let voiced = trim_voice(samples_16k, ASR_SAMPLE_RATE)
-                .map(|(_, v)| v)
-                .unwrap_or(samples_16k.len() as f32 / ASR_SAMPLE_RATE as f32);
-            return Ok((emb, voiced));
-        }
-        bail!("speaker embedder unavailable")
     }
 
     pub(super) fn handle_enrollment_request(

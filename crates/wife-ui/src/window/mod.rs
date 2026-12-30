@@ -21,10 +21,7 @@ mod win32_host;
 #[cfg(test)]
 mod tests;
 
-pub use bus_bridge::{
-    attach_bus_listeners, build_hotkey_bindings, drain_and_dispatch_host_actions,
-    extract_inner_thought,
-};
+pub use bus_bridge::{attach_bus_listeners, build_hotkey_bindings, extract_inner_thought};
 pub use dxgi_igpu::{
     build_webview2_browser_args, format_adapter_luid_arg, select_hardware_igpu_luid,
     DxgiAdapterCandidate, GpuAdapterLuid, DXGI_ADAPTER_FLAG_SOFTWARE, WRY_DEFAULT_BROWSER_ARGS,

@@ -27,14 +27,14 @@ use wife_continuous::ChannelId;
 use wife_core::output_bus::OutputEvent;
 use wife_mind::daily_slices;
 use wife_mind::life;
-use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::snapshot::BeatMode;
 
-use crate::models::traits::VocalEventKind;
 use crate::mind_loop::continuous_mind::{
     ContinuousMind, InputKind, ProactiveTurnRequest, UserInputOptions,
 };
+use crate::mind_loop::proactive_arbiter::{WakeCandidate, WakeSource, WakeVerdict};
 use crate::mind_loop::subconscious::SubconsciousAttention;
+use crate::models::traits::VocalEventKind;
 use crate::senses::cerebellum::VocalBurstEvalInput;
 use crate::senses::spatiotemporal::SenseDomain;
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld, OwnedPulse, SensoryPulse};
@@ -175,9 +175,31 @@ impl SubconsciousPump {
                     let cm = Arc::clone(&cm_proactive);
                     let sub = Arc::clone(&sub_proactive);
                     let _ = tokio::task::spawn_blocking(move || {
-                        let mut req = work.req;
-                        req.expected_owner = Some(work.owner);
-                        if cm.run_proactive_turn(req).is_ok() {
+                        let now = unix_now();
+                        let local_hour = cm.local_hour_at(now);
+                        let source = if work.req.reason == "first_meet" {
+                            WakeSource::FirstMeet
+                        } else if work.req.reason == "due_thread" {
+                            WakeSource::DueThread
+                        } else {
+                            WakeSource::Subconscious
+                        };
+                        let mut candidate =
+                            WakeCandidate::new(source, work.req.trigger_note, 0.75);
+                        candidate.reason = work.req.reason;
+                        candidate.beat_mode = work.req.beat_mode;
+                        candidate.attach_camera = work.req.attach_camera;
+                        candidate.attach_screen = work.req.attach_screen;
+                        candidate.route = work.req.route;
+                        candidate.voice = work.req.voice;
+                        candidate.pending_care = work.req.pending_care;
+                        candidate.due_thread_id = work.req.due_thread_id;
+                        candidate.expected_owner = Some(work.owner);
+                        if cm
+                            .proactive_arbiter()
+                            .try_dispatch(&cm, candidate, local_hour, now)
+                            == WakeVerdict::Approved
+                        {
                             sub.relax_tension(work.relax_factor);
                         }
                     })
@@ -744,41 +766,43 @@ impl ThinkingScheduler {
                     }
                     if wake.urgent || !mind_w.is_busy() {
                         let trigger = format!("[{}] {}", wake.kind, wake.reason);
-                        let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
-                            beat_mode: BeatMode::Proactive,
-                            trigger_note: trigger,
-                            reason: wake.kind,
-                            attach_camera: false,
-                            attach_screen: false,
-                            route: None,
-                            voice: true,
-                            expected_owner: wake.owner,
-                            ..Default::default()
-                        });
+                        let source = if wake.kind == "first_meet" {
+                            WakeSource::FirstMeet
+                        } else {
+                            WakeSource::ThinkingScheduler
+                        };
+                        let mut candidate = WakeCandidate::new(source, trigger, 0.80);
+                        candidate.reason = wake.kind;
+                        candidate.beat_mode = BeatMode::Proactive;
+                        candidate.expected_owner = wake.owner;
+                        let local_hour = mind_w.local_hour_at(now);
+                        let _ = mind_w
+                            .proactive_arbiter()
+                            .try_dispatch(&mind_w, candidate, local_hour, now);
                     }
                 } else {
                     // Check due threads / pinned care / own-life offers organically when idle.
+                    // ALL candidates flow strictly through `ProactiveArbiter` (enforcing DND even on DueThread!).
                     let (owner, active) = mind_w.active_snapshot();
-                    let policy = PreferencePolicy::from_db(&active.db);
+                    let eff = mind_w.policy_authority().snapshot();
+                    let policy = &eff.preferences;
                     let local_hour = mind_w.local_hour_at(now);
-                    let user_state = mind_w.world().active_user_state();
                     if !mind_w.is_busy() && now - mind_w.last_turn_at() >= 60.0 {
                         let due = active.threads.due(Some(now), true);
                         if let Some(th) = due.first() {
                             let note = life::due_trigger(th);
-                            let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
-                                beat_mode: BeatMode::Proactive,
-                                trigger_note: note,
-                                reason: "due_thread".into(),
-                                attach_camera: false,
-                                attach_screen: false,
-                                route: None,
-                                voice: true,
-                                pending_care: None,
-                                due_thread_id: Some(th.id),
-                                expected_owner: Some(Arc::clone(&owner)),
-                            });
-                        } else if policy.allows_proactive(&user_state, local_hour) {
+                            let mut candidate =
+                                WakeCandidate::new(WakeSource::DueThread, note, 0.85);
+                            candidate.reason = "due_thread".into();
+                            candidate.due_thread_id = Some(th.id);
+                            candidate.expected_owner = Some(Arc::clone(&owner));
+                            let _ = mind_w.proactive_arbiter().try_dispatch(
+                                &mind_w,
+                                candidate,
+                                local_hour,
+                                now,
+                            );
+                        } else {
                             let tz_offset = active.tz.local_minus_utc();
                             if let Some(care) = daily_slices::peek_pending_care_followup(
                                 &active.db,
@@ -786,52 +810,70 @@ impl ThinkingScheduler {
                                 tz_offset,
                                 2700,
                             ) {
-                                let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
-                                    beat_mode: BeatMode::Proactive,
-                                    trigger_note: care.text.clone(),
-                                    reason: "pinned_care".into(),
-                                    attach_camera: false,
-                                    attach_screen: false,
-                                    route: None,
-                                    voice: true,
-                                    pending_care: Some(care),
-                                    expected_owner: Some(Arc::clone(&owner)),
-                                    ..Default::default()
-                                });
-                            } else if let Some(offer) =
-                                life::PersonalActivity::pending(&active.db, now, policy.her_life_enabled)
-                            {
+                                let mut candidate = WakeCandidate::new(
+                                    WakeSource::ThinkingScheduler,
+                                    care.text.clone(),
+                                    0.78,
+                                );
+                                candidate.reason = "pinned_care".into();
+                                candidate.pending_care = Some(care);
+                                candidate.expected_owner = Some(Arc::clone(&owner));
+                                let _ = mind_w.proactive_arbiter().try_dispatch(
+                                    &mind_w,
+                                    candidate,
+                                    local_hour,
+                                    now,
+                                );
+                            } else if let Some(offer) = life::PersonalActivity::pending(
+                                &active.db,
+                                now,
+                                policy.her_life_enabled,
+                            ) {
                                 if offer.available(now) {
                                     if let Ok(_commit) = owner.commit() {
                                         offer.considered(&active.db, now);
                                     }
-                                    let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
-                                        beat_mode: BeatMode::Proactive,
-                                        trigger_note: offer.describe(),
-                                        reason: "her_life".into(),
-                                        attach_camera: false,
-                                        attach_screen: false,
-                                        route: None,
-                                        voice: true,
-                                        expected_owner: Some(Arc::clone(&owner)),
-                                        ..Default::default()
-                                    });
+                                    let desc = offer.describe();
+                                    // Autonomous `her_life` idle ticks can invoke `AsyncErrand` tools
+                                    // (her_pc / bilibili / her_sandbox / her_world / addons) and share
+                                    // notable results cleanly via ProactiveArbiter.
+                                    if mind_w.run_autonomous_errand_tick(&desc, now).is_none() {
+                                        let mut candidate = WakeCandidate::new(
+                                            WakeSource::ThinkingScheduler,
+                                            desc,
+                                            0.65,
+                                        );
+                                        candidate.reason = "her_life".into();
+                                        candidate.expected_owner = Some(Arc::clone(&owner));
+                                        let _ = mind_w.proactive_arbiter().try_dispatch(
+                                            &mind_w,
+                                            candidate,
+                                            local_hour,
+                                            now,
+                                        );
+                                    }
                                 }
                             } else {
                                 let selection = mind_w.evaluate_proactive_attention(now);
                                 if selection.proactive_wake.should_wake {
                                     let wake = selection.proactive_wake;
-                                    let _ = mind_w.run_proactive_turn(ProactiveTurnRequest {
-                                        beat_mode: wake.beat_mode,
-                                        trigger_note: wake.trigger_note,
-                                        reason: wake.reason,
-                                        attach_camera: wake.attach_camera,
-                                        attach_screen: wake.attach_screen,
-                                        route: None,
-                                        voice: wake.beat_mode != BeatMode::Silent,
-                                        expected_owner: Some(owner),
-                                        ..Default::default()
-                                    });
+                                    let mut candidate = WakeCandidate::new(
+                                        WakeSource::ExternalAttention,
+                                        wake.trigger_note,
+                                        wake.salience,
+                                    );
+                                    candidate.beat_mode = wake.beat_mode;
+                                    candidate.reason = wake.reason;
+                                    candidate.attach_camera = wake.attach_camera;
+                                    candidate.attach_screen = wake.attach_screen;
+                                    candidate.voice = wake.beat_mode != BeatMode::Silent;
+                                    candidate.expected_owner = Some(owner);
+                                    let _ = mind_w.proactive_arbiter().try_dispatch(
+                                        &mind_w,
+                                        candidate,
+                                        local_hour,
+                                        now,
+                                    );
                                 }
                             }
                         }
@@ -939,7 +981,7 @@ mod tests {
     use chrono::FixedOffset;
     use wife_core::output_bus::OutputBus;
     use wife_core::character::Character;
-    use wife_mind::brain::{BrainClient, Mind, TurnRequest};
+    use wife_mind::brain::{AuxRequest, BrainClient, Mind, TurnRequest};
     use wife_mind::db::Database;
     use wife_mind::emotions::{Emotions, Leanings};
     use wife_mind::memory::Memory;
@@ -957,14 +999,14 @@ mod tests {
         }
         fn adapter_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok("{}".into())
         }
         fn base_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok("{}".into())
@@ -1001,6 +1043,7 @@ mod tests {
                 primary_language: "ja".into(),
             },
             db: Arc::clone(&db),
+            policy: Arc::new(wife_mind::policy::PolicyAuthority::default()),
             memory: Arc::new(Memory::new(Arc::clone(&db), None, true)),
             emotions: Arc::new(Emotions::new(
                 Arc::clone(&db),
@@ -1106,14 +1149,14 @@ mod tests {
         }
         fn adapter_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok("{}".into())
         }
         fn base_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok("{}".into())
@@ -1148,6 +1191,7 @@ mod tests {
                 primary_language: "ja".into(),
             },
             db: Arc::clone(&db),
+            policy: Arc::new(wife_mind::policy::PolicyAuthority::default()),
             memory: Arc::new(Memory::new(Arc::clone(&db), None, true)),
             emotions: Arc::new(Emotions::new(
                 Arc::clone(&db),

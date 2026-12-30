@@ -1,7 +1,7 @@
 use serde_json::json;
 use wife_infer::grammar::JsonSchemaFsm;
 use wife_infer::w4m::{ActiveUnionPlan, TaskId, TaskMaskTable};
-use wife_mind::brain::{BrainClient, TurnRequest};
+use wife_mind::brain::{AuxRequest, BrainClient};
 
 use super::aux_branch::screen_schema;
 use super::client::DecodeCosts;
@@ -45,7 +45,7 @@ mod inference_regression {
 
     #[test]
     fn native_camera_and_screen_are_distinct_wire_contracts() {
-        let camera = crate::vision::camera_observation_schema();
+        let camera = crate::senses::camera::camera_observation_schema();
         let screen = screen_schema();
         let frame = r#"{"visible":true,"description":"desk","speaking":false,"occluded":false,"expression":"frown","confidence":0.91}"#;
         let display = r#"{"visible":true,"description":"desk"}"#;
@@ -56,10 +56,10 @@ mod inference_regression {
             assert!(fsm.is_complete());
             assert!(!wrong.advance_bytes(invalid.as_bytes()) || !wrong.is_complete());
         }
-        let cue = crate::vision::observation(frame).unwrap().cue.unwrap();
-        assert_eq!(cue.kind, crate::vision::MicroExpressionKind::Frown);
+        let cue = crate::senses::camera::observation(frame).unwrap().cue.unwrap();
+        assert_eq!(cue.kind, crate::senses::camera::MicroExpressionKind::Frown);
         assert_eq!(cue.confidence, 0.91);
-        assert!(crate::vision::observation(display).unwrap().cue.is_none());
+        assert!(crate::senses::camera::observation(display).unwrap().cue.is_none());
     }
 
     fn test_tokenizer() -> Qwen4Tokenizer {
@@ -311,8 +311,7 @@ mod template_tests {
         kernel.manifest = Some(manifest);
         kernel.set_his_language(Lang::Zh).unwrap();
 
-        let make_req = |adapter: &str, task: &str| TurnRequest {
-            cloud_scope: None,
+        let make_req = |adapter: &str, task: &str| AuxRequest {
             messages: vec![],
             schema: None,
             max_tokens: 16,
@@ -323,24 +322,22 @@ mod template_tests {
             control_vectors: vec![ControlVectorScale { id: 0, scale: 2.0 }],
             task_id: task.into(),
             images: vec![],
-            epoch_checkpoint_id: None,
-            assistant_prefill: None,
         };
 
         // Slot order in active_ja_zh: [0]=SpeechPersona, [1]=ThinkStructured, [2]=ListenHis, [3]=Subtitle
         // Dialogue (speech + vision) allows ONLY [0] (SpeechPersona); vision outputs the same {inner_thought, voice, body} persona dialogue.
-        assert_eq!(kernel.lora_scales(&make_req("speech", "speech_ja"), "speech_ja"), [1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(kernel.lora_scales(&make_req("speech", "vision_ja"), "vision_ja"), [1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(kernel.lora_scales(&make_req("speech", "vision"), "vision"), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(kernel.lora_scales_aux(&make_req("speech", "speech_ja"), "speech_ja"), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(kernel.lora_scales_aux(&make_req("speech", "vision_ja"), "vision_ja"), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(kernel.lora_scales_aux(&make_req("speech", "vision"), "vision"), [1.0, 0.0, 0.0, 0.0]);
         // Subtitle hard-zeroes ALL non-Subtitle slots even if caller passes adapter="hands"!
-        assert_eq!(kernel.lora_scales(&make_req("hands", "subtitle"), "subtitle"), [0.0, 0.0, 0.0, 1.0]);
-        assert_eq!(kernel.lora_scales(&make_req("base", "subtitle"), "subtitle"), [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(kernel.lora_scales_aux(&make_req("hands", "subtitle"), "subtitle"), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(kernel.lora_scales_aux(&make_req("base", "subtitle"), "subtitle"), [0.0, 0.0, 0.0, 0.0]);
         // Listen & calculator hard-zero ALL her_lang adapters (SpeechPersona / ThinkStructured / Subtitle)!
-        assert_eq!(kernel.lora_scales(&make_req("hands", "listen"), "listen"), [0.0, 0.0, 1.0, 0.0]);
-        assert_eq!(kernel.lora_scales(&make_req("hands", "calculator"), "calculator"), [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(kernel.lora_scales_aux(&make_req("hands", "listen"), "listen"), [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(kernel.lora_scales_aux(&make_req("hands", "calculator"), "calculator"), [0.0, 0.0, 1.0, 0.0]);
         // Structured Think tasks hard-zero SpeechPersona even if caller passes adapter="speech"!
         for t in ["act", "profile", "reflect", "episodic_bridge"] {
-            assert_eq!(kernel.lora_scales(&make_req("speech", t), t), [0.0, 1.0, 0.0, 0.0], "task={t}");
+            assert_eq!(kernel.lora_scales_aux(&make_req("speech", t), t), [0.0, 1.0, 0.0, 0.0], "task={t}");
         }
 
         // 3. Test 3-family mask files on disk + same-lang subtitle exclusion + router_bias + alias resolution

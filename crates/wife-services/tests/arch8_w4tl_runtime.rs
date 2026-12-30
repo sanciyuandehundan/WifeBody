@@ -18,7 +18,7 @@ use wife_core::character::ensure_default_character;
 use wife_core::config::{write_text_atomic, WifeConfig};
 use wife_core::home::AppHome;
 use wife_core::output_bus::{OutputBus, OutputEvent};
-use wife_mind::brain::{BrainClient, TurnRequest};
+use wife_mind::brain::{AuxRequest, BrainClient, TurnRequest};
 use wife_services::senses::cerebellum::{
     bootstrap_continuous_dirs, continuous_models_dir, continuous_timelines_dir, discover_w4cm_path,
     list_timeline_segments, prune_timeline_segments, ContinuousRuntimeConfig, ContinuousTickerMode,
@@ -26,7 +26,7 @@ use wife_services::senses::cerebellum::{
     CONFIG_KEY_TIMELINE_RECORDING_ENABLED, CONFIG_KEY_W4CM_PATH, DEFAULT_W4CM_FILENAME,
     DEFAULT_W4TL_FILE_PREFIX, DEFAULT_W4TL_MAX_MIB, DEFAULT_W4TL_MAX_ROLLING_FILES,
 };
-use wife_services::runtime::{WifeRuntime, WifeRuntimeConfig};
+use wife_services::bootstrap::{WifeRuntime, WifeRuntimeConfig};
 
 struct TempPortableHome {
     root: PathBuf,
@@ -103,11 +103,11 @@ impl BrainClient for SpyBrain {
         Ok(())
     }
 
-    fn adapter_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> Result<String, String> {
+    fn adapter_call(&self, _req: &AuxRequest, _cancel: &AtomicBool) -> Result<String, String> {
         Ok(r#"{"inner_thought":"ok","voice":"hello"}"#.to_string())
     }
 
-    fn base_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> Result<String, String> {
+    fn base_call(&self, _req: &AuxRequest, _cancel: &AtomicBool) -> Result<String, String> {
         Ok("ok".to_string())
     }
 }
@@ -168,35 +168,36 @@ fn startup_without_w4cm_records_valid_daily_w4tl_and_flushes_on_runtime_stop() {
     let runtime = boot_test_runtime(&home, Arc::clone(&brain) as Arc<dyn BrainClient>, tokio_rt.handle().clone());
 
     let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
+    let emotion_writes_before_ticker = brain.emotion_writes.load(Ordering::Relaxed);
     let started = runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_for_home(&home, &wife_cfg)
         .unwrap();
     assert!(started);
-    assert!(runtime.coordinator.is_continuous_ticker_running());
+    assert!(runtime.coordinator().is_continuous_ticker_running());
     assert_eq!(
-        runtime.coordinator.continuous_ticker_mode(),
+        runtime.coordinator().continuous_ticker_mode(),
         Some(ContinuousTickerMode::ScalarCaptureOnly)
     );
 
     // Publish real physical scalar samples and an AiSpeaking state transition.
     runtime
-        .world
+        .world()
         .spatiotemporal()
         .publish_continuous_scalar(ChannelId::DesktopHidRate, 0.85, 100.0);
     runtime
-        .world
+        .world()
         .spatiotemporal()
         .publish_continuous_scalar(ChannelId::CameraLuma, 0.55, 100.1);
     runtime
-        .output_bus
+        .output_bus()
         .post(OutputEvent::AiSpeaking {
             speaking: true,
             turn_id: None,
         });
     thread::sleep(Duration::from_millis(120));
     runtime
-        .output_bus
+        .output_bus()
         .post(OutputEvent::AiSpeaking {
             speaking: false,
             turn_id: None,
@@ -204,7 +205,7 @@ fn startup_without_w4cm_records_valid_daily_w4tl_and_flushes_on_runtime_stop() {
     thread::sleep(Duration::from_millis(160));
 
     let tel = runtime
-        .coordinator
+        .coordinator()
         .continuous_ticker_telemetry()
         .expect("telemetry snapshot");
     assert!(tel.tick_count >= 3, "expected >=3 ticks, got {}", tel.tick_count);
@@ -213,11 +214,14 @@ fn startup_without_w4cm_records_valid_daily_w4tl_and_flushes_on_runtime_stop() {
 
     // Graceful runtime stop MUST stop ticker via SubconsciousPump::stop() and flush .w4tl.
     runtime.stop();
-    runtime.output_bus.stop();
-    assert!(!runtime.coordinator.is_continuous_ticker_running());
+    runtime.output_bus().stop();
+    assert!(!runtime.coordinator().is_continuous_ticker_running());
 
     // Without .w4cm, untrained baseline must NEVER pollute BrainClient live emotions or .w4cv v2.
-    assert_eq!(brain.emotion_writes.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        brain.emotion_writes.load(Ordering::Relaxed),
+        emotion_writes_before_ticker
+    );
     assert_eq!(brain.cvec_writes.load(Ordering::Relaxed), 0);
 
     let segments = list_timeline_segments(&continuous_timelines_dir(&home), DEFAULT_W4TL_FILE_PREFIX);
@@ -261,11 +265,11 @@ fn retention_cap_prunes_oldest_w4tl_files_and_restart_resumes_sequence_cleanly()
     };
 
     assert!(runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_with_config(rt_cfg.clone())
         .unwrap());
     thread::sleep(Duration::from_millis(450));
-    runtime.coordinator.stop_continuous_ticker();
+    runtime.coordinator().stop_continuous_ticker();
 
     let after_run1 = list_timeline_segments(&timelines_dir, DEFAULT_W4TL_FILE_PREFIX);
     assert!(
@@ -292,12 +296,12 @@ fn retention_cap_prunes_oldest_w4tl_files_and_restart_resumes_sequence_cleanly()
 
     // Restarting on the same day must resume at seq > highest_seq_run1 without clobbering.
     assert!(runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_with_config(rt_cfg)
         .unwrap());
     thread::sleep(Duration::from_millis(220));
     runtime.stop();
-    runtime.output_bus.stop();
+    runtime.output_bus().stop();
 
     let after_run2 = list_timeline_segments(&timelines_dir, DEFAULT_W4TL_FILE_PREFIX);
     assert!(!after_run2.is_empty() && after_run2.len() <= 2);
@@ -330,10 +334,10 @@ fn config_toggle_and_live_reconfigure_control_recording_cleanly() {
     .unwrap();
     let cfg_off = WifeConfig::load(home.root(), None).unwrap();
     assert!(!runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_for_home(&home, &cfg_off)
         .unwrap());
-    assert!(!runtime.coordinator.is_continuous_ticker_running());
+    assert!(!runtime.coordinator().is_continuous_ticker_running());
 
     // 2. Enabled with recording disabled -> ticker runs, zero .w4tl files written.
     write_text_atomic(
@@ -348,13 +352,13 @@ fn config_toggle_and_live_reconfigure_control_recording_cleanly() {
     .unwrap();
     let cfg_no_rec = WifeConfig::load(home.root(), None).unwrap();
     assert!(runtime
-        .coordinator
+        .coordinator()
         .reconfigure_continuous_ticker_for_home(&home, &cfg_no_rec)
         .unwrap());
     thread::sleep(Duration::from_millis(160));
-    assert!(runtime.coordinator.is_continuous_ticker_running());
+    assert!(runtime.coordinator().is_continuous_ticker_running());
     let ticks_before_noop = runtime
-        .coordinator
+        .coordinator()
         .continuous_ticker_telemetry()
         .unwrap()
         .tick_count;
@@ -374,13 +378,13 @@ fn config_toggle_and_live_reconfigure_control_recording_cleanly() {
     .unwrap();
     let cfg_noop = WifeConfig::load(home.root(), None).unwrap();
     assert!(runtime
-        .coordinator
+        .coordinator()
         .reconfigure_continuous_ticker_for_home(&home, &cfg_noop)
         .unwrap());
     thread::sleep(Duration::from_millis(80));
     assert!(
         runtime
-            .coordinator
+            .coordinator()
             .continuous_ticker_telemetry()
             .unwrap()
             .tick_count
@@ -388,7 +392,7 @@ fn config_toggle_and_live_reconfigure_control_recording_cleanly() {
     );
 
     runtime.stop();
-    runtime.output_bus.stop();
+    runtime.output_bus().stop();
     let segments = list_timeline_segments(&continuous_timelines_dir(&home), DEFAULT_W4TL_FILE_PREFIX);
     assert!(segments.is_empty(), "recording disabled must write 0 .w4tl files");
 }
@@ -408,11 +412,11 @@ fn w4cm_discovery_loads_trained_mode_and_corrupt_w4cm_fails_closed() {
     let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     assert_eq!(discover_w4cm_path(&home, &wife_cfg), Some(w4cm_path.clone()));
     assert!(runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_for_home(&home, &wife_cfg)
         .unwrap());
     assert_eq!(
-        runtime.coordinator.continuous_ticker_mode(),
+        runtime.coordinator().continuous_ticker_mode(),
         Some(ContinuousTickerMode::TrainedNeural)
     );
     thread::sleep(Duration::from_millis(160));
@@ -424,16 +428,16 @@ fn w4cm_discovery_loads_trained_mode_and_corrupt_w4cm_fails_closed() {
         brain.cvec_writes.load(Ordering::Relaxed) >= 1,
         "trained .w4cm mode must push .w4cv v2 axis weights into BrainClient"
     );
-    runtime.coordinator.stop_continuous_ticker();
+    runtime.coordinator().stop_continuous_ticker();
 
     // Corrupt .w4cm file MUST fail closed instead of silently degrading.
     std::fs::write(&w4cm_path, b"CORRUPT_W4CM_BYTES").unwrap();
     assert!(runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_for_home(&home, &wife_cfg)
         .is_err());
     runtime.stop();
-    runtime.output_bus.stop();
+    runtime.output_bus().stop();
 }
 
 #[test]
@@ -493,33 +497,33 @@ fn closed_slot_prevents_resurrection_after_runtime_stop() {
 
     let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     assert!(runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_for_home(&home, &wife_cfg)
         .unwrap());
-    assert!(runtime.coordinator.is_continuous_ticker_running());
+    assert!(runtime.coordinator().is_continuous_ticker_running());
 
     // Runtime teardown permanently closes the ticker slot via SubconsciousPump::stop().
     runtime.stop();
-    runtime.output_bus.stop();
-    assert!(runtime.coordinator.is_continuous_ticker_closed());
-    assert!(!runtime.coordinator.is_continuous_ticker_running());
+    runtime.output_bus().stop();
+    assert!(runtime.coordinator().is_continuous_ticker_closed());
+    assert!(!runtime.coordinator().is_continuous_ticker_running());
 
     // Racing policy reload or start attempts MUST return Ok(false) and spawn zero threads.
     assert!(!runtime
-        .coordinator
+        .coordinator()
         .reconfigure_continuous_ticker_for_home(&home, &wife_cfg)
         .unwrap());
     assert!(!runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_for_home(&home, &wife_cfg)
         .unwrap());
     let explicit_cfg = ContinuousRuntimeConfig::from_home_and_config(&home, &wife_cfg);
     assert!(!runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_with_config(explicit_cfg)
         .unwrap());
-    assert!(!runtime.coordinator.is_continuous_ticker_running());
-    assert!(runtime.coordinator.continuous_ticker_telemetry().is_none());
+    assert!(!runtime.coordinator().is_continuous_ticker_running());
+    assert!(runtime.coordinator().continuous_ticker_telemetry().is_none());
 }
 
 #[test]
@@ -560,11 +564,11 @@ fn disabled_config_touches_zero_disk_and_unwritable_timelines_degrades_cleanly()
     .unwrap();
     let cfg_off = WifeConfig::load(home.root(), None).unwrap();
     assert!(!runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_for_home(&home, &cfg_off)
         .unwrap());
     assert!(!runtime
-        .coordinator
+        .coordinator()
         .reconfigure_continuous_ticker_for_home(&home, &cfg_off)
         .unwrap());
     assert!(!continuous_timelines_dir(&home).exists());
@@ -585,15 +589,15 @@ fn disabled_config_touches_zero_disk_and_unwritable_timelines_degrades_cleanly()
     let cfg_on = WifeConfig::load(home.root(), None).unwrap();
     assert!(
         runtime
-            .coordinator
+            .coordinator()
             .start_continuous_ticker_for_home(&home, &cfg_on)
             .is_err(),
         "unwritable timelines path must fail closed"
     );
-    assert!(!runtime.coordinator.is_continuous_ticker_running());
+    assert!(!runtime.coordinator().is_continuous_ticker_running());
 
     runtime.stop();
-    runtime.output_bus.stop();
+    runtime.output_bus().stop();
 }
 
 #[test]
@@ -639,16 +643,16 @@ fn flush_continuous_timeline_operates_without_blocking_telemetry_reads() {
 
     let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     assert!(runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_for_home(&home, &wife_cfg)
         .unwrap());
-    assert!(runtime.coordinator.has_continuous_timeline_recorder());
+    assert!(runtime.coordinator().has_continuous_timeline_recorder());
     thread::sleep(Duration::from_millis(140));
 
     assert!(runtime
-        .coordinator
+        .coordinator()
         .flush_continuous_timeline(Duration::from_secs(2)));
-    assert!(runtime.coordinator.continuous_ticker_telemetry().is_some());
+    assert!(runtime.coordinator().continuous_ticker_telemetry().is_some());
 
     let segments = list_timeline_segments(&continuous_timelines_dir(&home), DEFAULT_W4TL_FILE_PREFIX);
     assert_eq!(segments.len(), 1);
@@ -657,7 +661,7 @@ fn flush_continuous_timeline_operates_without_blocking_telemetry_reads() {
     assert!(!frames.is_empty());
 
     runtime.stop();
-    runtime.output_bus.stop();
+    runtime.output_bus().stop();
 }
 
 #[test]
@@ -674,10 +678,10 @@ fn flush_returns_false_when_recorder_write_fails_instead_of_fake_success() {
 
     let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     assert!(runtime
-        .coordinator
+        .coordinator()
         .start_continuous_ticker_for_home(&home, &wife_cfg)
         .unwrap());
-    assert!(runtime.coordinator.has_continuous_timeline_recorder());
+    assert!(runtime.coordinator().has_continuous_timeline_recorder());
     thread::sleep(Duration::from_millis(140));
 
     // Remove the empty timelines dir and replace it with a regular file so atomic segment write fails.
@@ -687,14 +691,14 @@ fn flush_returns_false_when_recorder_write_fails_instead_of_fake_success() {
 
     assert!(
         !runtime
-            .coordinator
+            .coordinator()
             .flush_continuous_timeline(Duration::from_secs(2)),
         "flush must return false when write_segment_atomic fails"
     );
 
     let _ = std::fs::remove_file(&dir);
     runtime.stop();
-    runtime.output_bus.stop();
+    runtime.output_bus().stop();
 }
 
 #[test]
@@ -808,7 +812,7 @@ fn existing_write_denied_timelines_dir_fails_probe_closed() {
     assert!(dir.is_dir());
     let Ok(user) = std::env::var("USERNAME") else {
         runtime.stop();
-        runtime.output_bus.stop();
+        runtime.output_bus().stop();
         return;
     };
     let deny_arg = format!("{user}:(W)");
@@ -830,14 +834,14 @@ fn existing_write_denied_timelines_dir_fails_probe_closed() {
     let wife_cfg = WifeConfig::load(home.root(), None).unwrap();
     assert!(
         runtime
-            .coordinator
+            .coordinator()
             .start_continuous_ticker_for_home(&home, &wife_cfg)
             .is_err(),
         "write-denied existing dir must fail write probe closed"
     );
-    assert!(!runtime.coordinator.is_continuous_ticker_running());
+    assert!(!runtime.coordinator().is_continuous_ticker_running());
 
     runtime.stop();
-    runtime.output_bus.stop();
+    runtime.output_bus().stop();
 }
 

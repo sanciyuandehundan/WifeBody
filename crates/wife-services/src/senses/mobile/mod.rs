@@ -40,11 +40,16 @@ pub enum MobileTelemetryEvent {
     ListenerHeadPose { yaw_deg: f32, pitch_deg: f32, roll_deg: f32, at_ms: u64 },
 }
 
+/// Default heartbeat TTL (seconds) after which ephemeral mobile state slots
+/// (`PhonePowerFocus`, `Earbud`, `PhoneNight`, `Motion`, `Hr`) expire automatically.
+pub const DEFAULT_MOBILE_HEARTBEAT_TTL_SECS: f64 = 180.0;
+
 /// Plug-and-play mobile telemetry sense writing all 15 mobile `SenseSlotId`s into `LiveWorld`
 /// and updating shared `ListenerHeadPose` for binaural counter-rotation.
 pub struct MobileSense {
     world: Arc<LiveWorld>,
     head_pose: RwLock<Option<Arc<SharedListenerHeadPose>>>,
+    last_heartbeat_at: RwLock<Option<f64>>,
     running: AtomicBool,
     health: RwLock<CapabilityHealth>,
 }
@@ -56,9 +61,59 @@ impl MobileSense {
         Self {
             world,
             head_pose: RwLock::new(head_pose),
+            last_heartbeat_at: RwLock::new(None),
             running: AtomicBool::new(true),
             health: RwLock::new(health),
         }
+    }
+
+    pub fn record_heartbeat(&self, at: f64) {
+        if at.is_finite() && at > 0.0 {
+            *self.last_heartbeat_at.write() = Some(at);
+        }
+    }
+
+    pub fn last_heartbeat_at(&self) -> Option<f64> {
+        *self.last_heartbeat_at.read()
+    }
+
+    /// Clear ephemeral mobile presence/device slots (e.g. on disconnect or heartbeat TTL expiry)
+    /// without ever touching desktop camera/screen/mic slots.
+    pub fn clear_ephemeral_slots(&self) {
+        for slot in [
+            SenseSlotId::PhonePowerFocus,
+            SenseSlotId::Earbud,
+            SenseSlotId::PhoneNight,
+            SenseSlotId::Motion,
+            SenseSlotId::Hr,
+            SenseSlotId::HeadPosture,
+            SenseSlotId::HeadGesture,
+            SenseSlotId::HeadTurn,
+            SenseSlotId::HeadMicro,
+        ] {
+            self.world.clear_sense_slot(slot);
+        }
+    }
+
+    /// Cleanly clear mobile slots AND mobile-origin camera frames for a disconnected peer
+    /// while preserving desktop webcam frames untouched.
+    pub fn on_peer_disconnected(&self, peer_id: u64) {
+        self.clear_ephemeral_slots();
+        self.world.clear_mobile_peer_frames(peer_id);
+        *self.last_heartbeat_at.write() = None;
+    }
+
+    /// Expire stale mobile slots if no heartbeat/telemetry arrived within `ttl_secs`.
+    pub fn expire_stale_slots(&self, now: f64, ttl_secs: f64) -> bool {
+        let Some(last) = *self.last_heartbeat_at.read() else {
+            return false;
+        };
+        if now - last >= ttl_secs.max(1.0) {
+            self.clear_ephemeral_slots();
+            *self.last_heartbeat_at.write() = None;
+            return true;
+        }
+        false
     }
 
     pub fn set_head_pose(&self, head_pose: Option<Arc<SharedListenerHeadPose>>) {
@@ -170,6 +225,7 @@ impl MobileSense {
                 return None;
             }
         };
+        self.record_heartbeat(at);
         self.world.set_sense_value(slot, val, at);
         self.world
             .emit_pulse(SensoryPulse::MobileTelemetry { slot, at });
@@ -628,8 +684,11 @@ impl SenseSocket for MobileSense {
     }
 }
 
-mod service;
-pub use service::{MobileClient, MobileService, MobileServiceOptions, WasapiRelayCaptureFactory};
+pub mod service;
+pub use service::{
+    DirectMobileHostSink, HostSnapshotMeta, MobileClient, MobileRelayPolicy, MobileService,
+    WasapiRelayCaptureFactory,
+};
 
 #[cfg(test)]
 mod tests {

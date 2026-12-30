@@ -1,16 +1,15 @@
-//! Layer 2b (`outputs/addons/ws_server`): Clean-room AddonSDKWife v1 WebSocket server.
+//! Layer 2b (`outputs/addons/ws_server`): Clean-room AddonSDKWife v2 WebSocket server (`/v2/addon`).
 //!
 //! Strictly acyclic Layer 2b:
+//! - Serves ONLY `/v2/addon` (`protocol_version == 2`), rejecting legacy v1 paths/handshakes.
 //! - Talks to Layer 2a/3 ONLY via `InboundSenseSink` (ZERO `Weak<ConversationCoordinator>`,
-//!   ZERO `Weak<PerceptionWatcher>`, ZERO `runtime::*`, ZERO `vision::*`, ZERO `conversation::*`).
+//!   ZERO `Weak<PerceptionWatcher>`, ZERO `runtime::*`, ZERO `MOBILE_ADDON_ID`).
 //! - Implements `DownlinkAudioTransport` and `AddonToolDelegate` for zero-cross-output relay.
-//! - Full wire-compatible v1 handshake (`AddonAuth::authenticate_http_request` + mutable `hello`),
-//!   multi-chunk binary uploads (`upload.start` -> N binary chunks -> `upload.end`), and complete
-//!   RPC routing (`subscribe`, `listen`, `tools.register`, `tools.result`, `tts.cancel`,
-//!   `mobile.life_state`, `mobile.relay`, `mobile.sleep`, `mobile.camera`, `mobile.photo`,
-//!   `mobile.voice`, `mobile.voiceprint`, `mobile.biometrics`, `mobile.health`, `mobile.motion`,
-//!   `mobile.device`, `user.message`, `mobile.text`, `health`, `state.update`, `character.info`,
-//!   `history.get`).
+//! - Single v2 envelope (`request`, `response`, `event`), binary framing (`binary.start`/`end`/
+//!   `cancel` + `upload.start`/`end`), and clean RPC routing (`state.set`, `event.emit`,
+//!   `action.report`, `tools.register`, `tools.result`, `subscribe` with `PresentationState`,
+//!   `listen` lease with `host_mic_blocked`, `turn.submit` as `AddonInteraction`, `turn.cancel`,
+//!   `tts`, `tts.cancel`, `stt`, `see`, `voice.bank`, `audio.result`, `avatar`, `context`, `health`).
 //! - NEVER returns fake `{"accepted": true}` on unavailable/dropped RPCs: returns explicit `503`.
 
 use std::borrow::Cow;
@@ -26,8 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -35,7 +33,8 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_core::output_bus::OutputBus;
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority, PreferencePolicy};
 
 use crate::models::traits::Delivery;
 use crate::outputs::addons::actions::{
@@ -43,10 +42,11 @@ use crate::outputs::addons::actions::{
 };
 use crate::outputs::addons::auth::AddonAuth;
 use crate::outputs::addons::frame::{
-    analyze_pcm16_cue, encode_addon_event, encode_addon_response, encode_binary_frame,
-    is_valid_addon_id, split_binary_frame, truncate_chars, ExpressionSnapshot, SpatialAudioMeta,
-    ADDON_PROTOCOL_VERSION, ADDON_WS_PATH, DEFAULT_ADDON_HOST, MAX_UPLOAD_BYTES, PEER_OUTBOX_CAP,
-    PROTOCOL_MAX_IDENTIFIER_CHARS, PROTOCOL_MAX_TEXT_CHARS,
+    analyze_pcm16_cue, encode_addon_event, encode_addon_response, encode_binary_control,
+    encode_binary_frame, is_valid_addon_id, split_binary_frame, truncate_chars,
+    ExpressionSnapshot, SpatialAudioMeta, ADDON_PROTOCOL_VERSION, ADDON_WS_PATH,
+    DEFAULT_ADDON_HOST, MAX_UPLOAD_BYTES, PEER_OUTBOX_CAP, PROTOCOL_MAX_IDENTIFIER_CHARS,
+    PROTOCOL_MAX_TEXT_CHARS,
 };
 use crate::outputs::addons::lease::{LeaseOutcome, ListenLease};
 use crate::outputs::addons::process_mgr::AddonProcessManager;
@@ -356,26 +356,19 @@ impl RelayPlayback {
     }
 }
 
-pub fn sensory_gates(p: &PreferencePolicy) -> Value {
-    json!({
-        "camera": p.camera_enabled,
-        "ambient_audio": p.ambient_audio_enabled,
-        "heart_rate": p.heart_rate_enabled,
-        "health_sleep": p.health_sleep_enabled,
-        "motion_activity": p.motion_activity_enabled,
-        "device_state": p.device_state_enabled,
-        "location": p.location_enabled,
-    })
+pub fn sensory_gates(p: &EffectivePolicy) -> Value {
+    p.to_sensory_gates_json()
 }
 
-/// Clean-room AddonSDKWife WebSocket server with zero `Weak<ConversationCoordinator>` coupling.
+/// Clean-room Addon Wire Protocol v2 WebSocket server (`/v2/addon`, `protocol_version: 2`).
 pub struct AddonApiServer {
     pub port: u16,
     auth: Arc<AddonAuth>,
-    policy: Arc<RwLock<PreferencePolicy>>,
+    policy: Arc<PolicyAuthority>,
     actions: Arc<AddonActions>,
     listen: Arc<ListenLease>,
     processes: Arc<AddonProcessManager>,
+    output_bus: RwLock<Option<OutputBus>>,
     inbound_sink: RwLock<Option<Arc<dyn InboundSenseSink>>>,
     peers: RwLock<HashMap<u64, Arc<PeerEntry>>>,
     next_peer_id: AtomicU64,
@@ -395,14 +388,13 @@ pub struct AddonApiServer {
 impl AddonApiServer {
     #[cfg(test)]
     pub fn new(port: u16, token: impl Into<String>) -> Self {
-        let policy = Arc::new(RwLock::new(PreferencePolicy::default()));
-        Self::with_policy(port, token, policy)
+        Self::with_policy_authority(port, token, Arc::new(PolicyAuthority::default()))
     }
 
-    pub fn with_policy(
+    pub fn with_policy_authority(
         port: u16,
         token: impl Into<String>,
-        policy: Arc<RwLock<PreferencePolicy>>,
+        policy: Arc<PolicyAuthority>,
     ) -> Self {
         let auth = Arc::new(AddonAuth::with_loopback_token(token));
         Self::with_components(port, auth, policy)
@@ -411,10 +403,10 @@ impl AddonApiServer {
     pub fn with_components(
         port: u16,
         auth: Arc<AddonAuth>,
-        policy: Arc<RwLock<PreferencePolicy>>,
+        policy: Arc<PolicyAuthority>,
     ) -> Self {
         let actions = Arc::new(AddonActions::new(Arc::clone(&policy)));
-        let initial_gates = sensory_gates(&policy.read());
+        let initial_gates = sensory_gates(&policy.snapshot());
         let initial_ui_lang = wife_i18n::global().his().lang().code().to_string();
         Self {
             port,
@@ -423,6 +415,7 @@ impl AddonApiServer {
             actions,
             listen: Arc::new(ListenLease::new()),
             processes: Arc::new(AddonProcessManager::default()),
+            output_bus: RwLock::new(None),
             inbound_sink: RwLock::new(None),
             peers: RwLock::new(HashMap::new()),
             next_peer_id: AtomicU64::new(1),
@@ -440,19 +433,30 @@ impl AddonApiServer {
         }
     }
 
-    /// Attach the narrow Layer-2b `InboundSenseSink` during linear bootstrap.
+    /// Attach `OutputBus` so aggregate `hide_desktop_captions` / `hide_desktop_transcripts`
+    /// propagate live to `wife-ui`.
+    pub fn with_output_bus(self, bus: OutputBus) -> Self {
+        *self.output_bus.write() = Some(bus);
+        self
+    }
+
+    /// Attach the narrow Layer-2b `InboundSenseSink` during linear bootstrap or session swap.
     pub fn with_inbound_sink(
         self,
         sink: Arc<dyn InboundSenseSink>,
         devices_path: Option<PathBuf>,
     ) -> Self {
-        *self.inbound_sink.write() = Some(sink);
+        self.set_inbound_sink(Some(sink));
         if let Some(ref p) = devices_path {
             if p.is_file() {
                 let _ = self.auth.load_paired_devices_file(p);
             }
         }
         self
+    }
+
+    pub fn set_inbound_sink(&self, sink: Option<Arc<dyn InboundSenseSink>>) {
+        *self.inbound_sink.write() = sink;
     }
 
     pub fn auth(&self) -> &Arc<AddonAuth> {
@@ -472,17 +476,64 @@ impl AddonApiServer {
     }
 
     pub fn policy(&self) -> PreferencePolicy {
-        self.policy.read().clone()
+        self.policy.snapshot().preferences.clone()
     }
 
-    pub fn set_policy(&self, policy: PreferencePolicy) {
-        let new_gates = sensory_gates(&policy);
-        *self.policy.write() = policy;
+    pub fn effective_policy(&self) -> Arc<EffectivePolicy> {
+        self.policy.snapshot()
+    }
+
+    /// Called by `PolicyAuthority` watcher whenever effective policy changes.
+    pub fn on_policy_update(&self, effective: &EffectivePolicy) {
+        let new_gates = sensory_gates(effective);
         let mut last = self.last_sensory_gates.lock();
         if *last != new_gates {
             *last = new_gates.clone();
             drop(last);
-            self.publish("sensory.gates", new_gates);
+            self.publish("sensory_gates", new_gates);
+        }
+    }
+
+    /// Publishes an ASR `voice.final` transcript strictly to the peer currently holding `ListenLease`.
+    pub fn publish_voice_final(&self, text: &str, session: &str) -> bool {
+        let Some(holder_peer_id) = self.listen.holder_peer_id() else {
+            return false;
+        };
+        let peer = self.peers.read().get(&holder_peer_id).cloned();
+        let Some(peer) = peer else {
+            return false;
+        };
+        let frame = encode_addon_event(
+            "voice.final",
+            json!({
+                "text": text,
+                "session": session,
+            }),
+        );
+        peer.tx.try_send(Message::Text(frame)).is_ok()
+    }
+
+    /// Aggregates `hide_desktop_captions` / `hide_desktop_transcripts` across all active peers
+    /// and emits `OutputEvent::PresentationState` onto `OutputBus`.
+    fn sync_desktop_presentation_flags(&self) {
+        let (hide_captions, hide_transcripts) = {
+            let peers = self.peers.read();
+            let mut captions = false;
+            let mut transcripts = false;
+            for p in peers.values() {
+                let s = p.subs.read();
+                captions |= s.hide_desktop_captions;
+                transcripts |= s.hide_desktop_transcripts;
+            }
+            (captions, transcripts)
+        };
+        if let Some(bus) = self.output_bus.read().clone() {
+            bus.post(OutputEvent::PresentationState {
+                payload: json!({
+                    "hide_desktop_captions": hide_captions,
+                    "hide_desktop_transcripts": hide_transcripts,
+                }),
+            });
         }
     }
 
@@ -660,7 +711,7 @@ impl AddonApiServer {
             if let Some(tid) = pkt.turn_id {
                 start_body["turn_id"] = json!(tid);
             }
-            let start_msg = encode_addon_event("binary.start", start_body);
+            let start_msg = encode_binary_control("binary.start", start_body);
             if peer.tx.try_send(Message::Text(start_msg)).is_ok() {
                 let mut ok = true;
                 for chunk in pkt.pcm.chunks(16384) {
@@ -679,7 +730,7 @@ impl AddonApiServer {
                 }
                 let end_ok = peer
                     .tx
-                    .try_send(Message::Text(encode_addon_event("binary.end", end_body)))
+                    .try_send(Message::Text(encode_binary_control("binary.end", end_body)))
                     .is_ok();
                 if ok && end_ok {
                     sent += 1;
@@ -749,7 +800,7 @@ impl AddonApiServer {
         if !completed {
             let peers: Vec<Arc<PeerEntry>> = self.peers.read().values().cloned().collect();
             for sid in cancelled_streams {
-                let frame = encode_addon_event(
+                let frame = encode_binary_control(
                     "binary.cancel",
                     json!({ "stream_id": sid, "turn_id": turn_id }),
                 );
@@ -864,25 +915,27 @@ impl AddonApiServer {
     }
 
     fn ready_frame_payload(&self) -> Value {
-        let char_info = self
-            .inbound_sink
-            .read()
-            .as_ref()
-            .and_then(|s| s.character_info_snapshot());
+        let sink = self.inbound_sink.read().clone();
+        let char_info = sink.as_ref().and_then(|s| s.character_info_snapshot());
         let ui_lang = char_info
             .as_ref()
             .and_then(|c| c.get("ui_lang"))
             .cloned()
             .unwrap_or_else(|| json!(wife_i18n::global().his().lang().code()));
+        let tts_ready = sink.as_ref().is_some_and(|s| s.tts_ready());
+        let llm_ready = sink.as_ref().is_some_and(|s| s.llm_ready());
+        let awake = sink.is_some();
         json!({
             "type": "ready",
-            "version": ADDON_PROTOCOL_VERSION,
             "protocol_version": ADDON_PROTOCOL_VERSION,
+            "tts_ready": tts_ready,
+            "llm_ready": llm_ready,
+            "awake": awake,
             "character": char_info.as_ref().and_then(|c| c.get("character").or_else(|| c.get("id"))).cloned().unwrap_or(Value::Null),
             "name": char_info.as_ref().and_then(|c| c.get("name")).cloned().unwrap_or(Value::Null),
             "her_lang": char_info.as_ref().and_then(|c| c.get("her_lang")).cloned().unwrap_or(Value::Null),
             "ui_lang": ui_lang,
-            "sensory_gates": sensory_gates(&self.policy.read()),
+            "sensory_gates": sensory_gates(&self.policy.snapshot()),
         })
     }
 
@@ -922,7 +975,7 @@ impl AddonApiServer {
                 return Err(err);
             }
             let path = req.uri().path();
-            if path != ADDON_WS_PATH && path != "/" {
+            if path != ADDON_WS_PATH {
                 let err = tokio_tungstenite::tungstenite::http::Response::builder()
                     .status(tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND)
                     .body(Some("not found".into()))
@@ -987,11 +1040,20 @@ impl AddonApiServer {
             };
             if parsed.get("type").and_then(Value::as_str) == Some("hello") {
                 let body = parsed.get("body").filter(|v| v.is_object()).unwrap_or(&parsed);
+                // Strictly require v2 `protocol_version: 2` and reject legacy `version`.
+                if parsed.get("version").is_some() || body.get("version").is_some() {
+                    let _ = ws_tx
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Policy,
+                            reason: Cow::Borrowed("legacy v1 version field rejected; use protocol_version: 2"),
+                        })))
+                        .await;
+                    return Ok(());
+                }
                 let ver = parsed
-                    .get("version")
-                    .or_else(|| body.get("version"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(ADDON_PROTOCOL_VERSION as u64);
+                    .get("protocol_version")
+                    .or_else(|| body.get("protocol_version"))
+                    .and_then(Value::as_u64);
                 let aid = parsed
                     .get("addon_id")
                     .or_else(|| body.get("addon_id"))
@@ -1002,7 +1064,7 @@ impl AddonApiServer {
                     .or_else(|| body.get("token"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if ver != ADDON_PROTOCOL_VERSION as u64 || !is_valid_addon_id(aid) {
+                if ver != Some(ADDON_PROTOCOL_VERSION as u64) || !is_valid_addon_id(aid) {
                     let _ = ws_tx
                         .send(Message::Close(Some(CloseFrame {
                             code: CloseCode::Policy,
@@ -1047,7 +1109,7 @@ impl AddonApiServer {
             }
         };
 
-        if self.policy().disabled_addons.contains(&initial_addon_id) {
+        if self.effective_policy().is_addon_disabled(&initial_addon_id) {
             let _ = ws_tx.send(Message::Close(None)).await;
             return Ok(());
         }
@@ -1093,7 +1155,7 @@ impl AddonApiServer {
 
         while let Some(Ok(msg)) = ws_rx.next().await {
             let aid = peer.addon_id();
-            if self.policy.read().disabled_addons.contains(&aid) {
+            if self.effective_policy().is_addon_disabled(&aid) {
                 break;
             }
             match msg {
@@ -1140,6 +1202,7 @@ impl AddonApiServer {
         }
         self.actions.disconnected(peer_id);
         self.listen.release(peer_id);
+        self.sync_desktop_presentation_flags();
         self.tts_pending
             .lock()
             .retain(|(pid, _), _| *pid != peer_id);
@@ -1200,7 +1263,7 @@ impl AddonApiServer {
             Self::send_rpc_result(peer, req_id, Err((400, "empty or oversized text".into())));
             return;
         }
-        if !self.policy.read().voice_reply_enabled {
+        if !self.policy.snapshot().preferences.voice_reply_enabled {
             Self::send_rpc_result(peer, req_id, Err((503, "voice reply disabled".into())));
             return;
         }
@@ -1235,7 +1298,7 @@ impl AddonApiServer {
             srv.tts_pending.lock().remove(&key);
             match outcome {
                 Ok(wav) => {
-                    let start = encode_addon_event(
+                    let start = encode_binary_control(
                         "binary.start",
                         json!({
                             "request_id": req_id_owned,
@@ -1258,12 +1321,12 @@ impl AddonApiServer {
                             return;
                         }
                     }
-                    let end = encode_addon_event("binary.end", json!({ "stream_id": sid }));
+                    let end = encode_binary_control("binary.end", json!({ "stream_id": sid }));
                     let _ = peer_c.tx.send(Message::Text(end)).await;
                 }
                 Err((499, msg)) => {
                     if !peer_c.tx.is_closed() {
-                        let cancel_ev = encode_addon_event(
+                        let cancel_ev = encode_binary_control(
                             "binary.cancel",
                             json!({
                                 "stream_id": sid,
@@ -1576,6 +1639,13 @@ impl AddonApiServer {
         peer: &Arc<PeerEntry>,
         body: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
+        if body.get("context").is_some() || body.get("abilities").is_some() {
+            return Err((
+                400,
+                "subscribe accepts output routing fields only; use state.set for context/abilities"
+                    .into(),
+            ));
+        }
         let wants_presence = {
             let mut sub = peer.subs.write();
             if let Some(arr) = body.get("topics").and_then(Value::as_array) {
@@ -1615,6 +1685,7 @@ impl AddonApiServer {
             }
             sub.wants_all || sub.events.contains("presence") || sub.events.contains("*")
         };
+        self.sync_desktop_presentation_flags();
         if wants_presence {
             let away = *self.away_state.read();
             let _ = peer
@@ -1714,19 +1785,83 @@ impl AddonApiServer {
                     .as_ref()
                     .map(|s| s.expression_snapshot())
                     .unwrap_or_default();
+                let tts_ready = sink.as_ref().is_some_and(|s| s.tts_ready());
+                let llm_ready = sink.as_ref().is_some_and(|s| s.llm_ready());
                 if let Some(obj) = res.as_object_mut() {
                     obj.insert("ok".into(), json!(true));
+                    obj.insert("protocol_version".into(), json!(ADDON_PROTOCOL_VERSION));
+                    obj.insert("tts_ready".into(), json!(tts_ready));
+                    obj.insert("llm_ready".into(), json!(llm_ready));
                     obj.insert("awake".into(), json!(sink.is_some()));
-                    obj.insert("llm_ready".into(), json!(sink.is_some()));
+                    obj.entry("character").or_insert(Value::Null);
+                    obj.entry("name").or_insert(Value::Null);
+                    obj.entry("her_lang").or_insert(Value::Null);
+                    obj.entry("avatar_id").or_insert_with(|| json!(""));
                     obj.entry("ui_lang")
                         .or_insert_with(|| json!(wife_i18n::global().his().lang().code()));
                     obj.insert("expression".into(), json!(expr));
                     obj.insert(
                         "sensory_gates".into(),
-                        sensory_gates(&self.policy.read()),
+                        sensory_gates(&self.policy.snapshot()),
                     );
                 }
                 Ok(res)
+            }
+            "state.set" => {
+                let sink = self.require_sink("state.set")?;
+                sink.on_addon_state(&current_aid, body);
+                Ok(json!({ "ok": true }))
+            }
+            "event.emit" => {
+                let sink = self.require_sink("event.emit")?;
+                let events = body
+                    .get("events")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                sink.on_addon_events(&current_aid, &events, &Value::Null)
+            }
+            "action.report" => {
+                let sink = self.require_sink("action.report")?;
+                sink.on_action_result(&current_aid, body)
+            }
+            "turn.submit" => {
+                let sink = self.require_sink("turn.submit")?;
+                let mut merged = body.clone();
+                if let Some(obj) = merged.as_object_mut() {
+                    if !obj.contains_key("session") {
+                        obj.insert("session".into(), json!(peer.session()));
+                    }
+                }
+                sink.on_addon_turn(&current_aid, &merged)
+            }
+            "voice.bank" => {
+                let sink = self.require_sink("voice.bank")?;
+                sink.on_voice_bank(&current_aid, body)
+            }
+            "audio.result" => {
+                let turn_id = body.get("turn_id").and_then(Value::as_i64).unwrap_or(0);
+                let stream_id = body.get("stream_id").and_then(Value::as_u64);
+                let played = body.get("played").and_then(Value::as_bool).unwrap_or(false);
+                let samples = body.get("samples").and_then(Value::as_u64).unwrap_or(0);
+                let is_final = body.get("final").and_then(Value::as_bool).unwrap_or(true);
+                if turn_id > 0 {
+                    let settlement = self.relay_playback.record_result(RemoteRelayResult {
+                        turn_id,
+                        stream_id,
+                        played,
+                        samples,
+                        is_final,
+                    });
+                    if settlement.all_finalized {
+                        self.stream_turns.lock().retain(|_, (t, _)| *t != turn_id);
+                    }
+                }
+                if let Some(sink) = self.inbound_sink.read().clone() {
+                    sink.on_audio_result(&current_aid, body)
+                } else {
+                    Ok(json!({ "ok": true }))
+                }
             }
             "avatar" => {
                 let sink = self.require_sink("avatar")?;
@@ -1754,7 +1889,7 @@ impl AddonApiServer {
                 sink.on_stt(&current_aid, bytes, body)
             }
             "see" => {
-                if !self.policy.read().sees_screen {
+                if !self.policy.snapshot().preferences.sees_screen {
                     return Err((403, "screen_vision_disabled_by_policy".into()));
                 }
                 let bytes = upload.unwrap_or_default();
@@ -2169,109 +2304,6 @@ mod tests {
     use super::*;
     use tokio_tungstenite::connect_async;
 
-    struct RecordingSink {
-        photos: Mutex<Vec<Vec<u8>>>,
-        cameras: Mutex<Vec<Vec<u8>>>,
-        voices: Mutex<Vec<Vec<u8>>>,
-        voiceprints: Mutex<Vec<Vec<u8>>>,
-        telemetries: Mutex<Vec<(String, Value)>>,
-        sleep_syncs: Mutex<Vec<(String, bool)>>,
-        cancelled_turns: Mutex<Vec<i64>>,
-    }
-
-    impl RecordingSink {
-        fn new() -> Self {
-            Self {
-                photos: Mutex::new(Vec::new()),
-                cameras: Mutex::new(Vec::new()),
-                voices: Mutex::new(Vec::new()),
-                voiceprints: Mutex::new(Vec::new()),
-                telemetries: Mutex::new(Vec::new()),
-                sleep_syncs: Mutex::new(Vec::new()),
-                cancelled_turns: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl InboundSenseSink for RecordingSink {
-        fn active_character_id(&self) -> String {
-            "c1".into()
-        }
-        fn character_info_snapshot(&self) -> Option<Value> {
-            Some(json!({ "character": "c1", "name": "Hana", "her_lang": "zh" }))
-        }
-        fn expression_snapshot(&self) -> ExpressionSnapshot {
-            ExpressionSnapshot::default()
-        }
-        fn spatial_audio_meta(&self, channels: u16) -> SpatialAudioMeta {
-            SpatialAudioMeta::from_context(channels, None)
-        }
-        fn on_user_message(
-            &self,
-            _addon_id: &str,
-            body: &Value,
-        ) -> std::result::Result<Value, (u16, String)> {
-            Ok(json!({ "echo": body["text"] }))
-        }
-        fn on_mobile_photo(
-            &self,
-            _addon_id: &str,
-            bytes: Vec<u8>,
-            _body: &Value,
-        ) -> std::result::Result<Value, (u16, String)> {
-            let len = bytes.len();
-            self.photos.lock().push(bytes);
-            Ok(json!({ "photo_bytes": len }))
-        }
-        fn on_mobile_camera_frame(
-            &self,
-            bytes: Vec<u8>,
-            _body: &Value,
-        ) -> std::result::Result<Value, (u16, String)> {
-            let len = bytes.len();
-            self.cameras.lock().push(bytes);
-            Ok(json!({ "camera_bytes": len }))
-        }
-        fn on_mobile_voice(
-            &self,
-            bytes: Vec<u8>,
-            _body: &Value,
-        ) -> std::result::Result<Value, (u16, String)> {
-            let len = bytes.len();
-            self.voices.lock().push(bytes);
-            Ok(json!({ "voice_bytes": len }))
-        }
-        fn on_mobile_voiceprint(
-            &self,
-            bytes: Vec<u8>,
-            _body: &Value,
-        ) -> std::result::Result<Value, (u16, String)> {
-            let len = bytes.len();
-            self.voiceprints.lock().push(bytes);
-            Ok(json!({ "voiceprint_bytes": len }))
-        }
-        fn on_mobile_telemetry(
-            &self,
-            kind: &str,
-            body: &Value,
-        ) -> std::result::Result<Value, (u16, String)> {
-            self.telemetries.lock().push((kind.to_string(), body.clone()));
-            Ok(json!({ "recorded": kind }))
-        }
-        fn on_addon_state(&self, _addon_id: &str, _state: &Value) {}
-        fn cancel_turn(&self, turn_id: i64) -> bool {
-            self.cancelled_turns.lock().push(turn_id);
-            true
-        }
-        fn record_mobile_activity(&self, _activity: &str) {}
-        fn sync_mobile_sleep(&self, session: &str, active: bool) {
-            self.sleep_syncs.lock().push((session.to_string(), active));
-        }
-        fn query_history(&self, _body: &Value) -> std::result::Result<Value, (u16, String)> {
-            Ok(json!({ "items": [] }))
-        }
-    }
-
     async fn ws_connect_hello(
         addr: SocketAddr,
         addon_id: &str,
@@ -2286,11 +2318,10 @@ mod tests {
         let (mut ws, _) = connect_async(&url).await.expect("ws connect");
         let hello = json!({
             "type": "hello",
-            "version": ADDON_PROTOCOL_VERSION,
+            "protocol_version": ADDON_PROTOCOL_VERSION,
             "addon_id": addon_id,
             "token": token,
             "session": "phone-sess-1",
-            "capabilities": ["audio", "camera"],
         });
         ws.send(Message::Text(hello.to_string())).await.unwrap();
         let Message::Text(txt) = ws.next().await.unwrap().unwrap() else {
@@ -2329,12 +2360,10 @@ mod tests {
 
     #[tokio::test]
     async fn tools_register_dispatch_and_tools_result_round_trip() {
-        let mut policy = PreferencePolicy::default();
-        policy.addons_acting_allowed = true;
-        let server = Arc::new(AddonApiServer::with_policy(
+        let server = Arc::new(AddonApiServer::with_policy_authority(
             0,
             "loop-tok",
-            Arc::new(RwLock::new(policy)),
+            Arc::new(PolicyAuthority::default()),
         ));
         server
             .auth()
@@ -2344,6 +2373,14 @@ mod tests {
 
         let (mut ws, ready) = ws_connect_hello(addr, "mc-maid", "maid-secret").await;
         assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["protocol_version"], 2);
+        assert!(ready.get("version").is_none());
+        assert_eq!(ready["sensory_gates"]["addons_acting_allowed"], true);
+
+        // subscribe MUST reject legacy context/abilities with 400
+        let bad_sub = ws_request(&mut ws, "sub-bad", "subscribe", json!({"context": {}})).await;
+        assert_eq!(bad_sub["ok"], false);
+        assert_eq!(bad_sub["body"]["status"], 400);
 
         let reg = ws_request(
             &mut ws,
@@ -2378,7 +2415,9 @@ mod tests {
                 continue;
             };
             let v: Value = serde_json::from_str(&txt).unwrap();
-            if v.get("type").and_then(Value::as_str) == Some("tool.call") {
+            if v.get("type").and_then(Value::as_str) == Some("event")
+                && v.get("event").and_then(Value::as_str) == Some("tool.call")
+            {
                 break v;
             }
         };

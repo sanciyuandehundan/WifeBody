@@ -1584,7 +1584,7 @@ mod tests {
     fn model_catalog_matches_native_asr_and_onnx_simd_paths() {
         let catalog = embedded_catalog().unwrap();
         let fake_root = PathBuf::from("wife_root");
-        let native = crate::asr_native::NativeAsrPaths::from_base_dir(&fake_root);
+        let native = crate::models::NativeAsrPaths::from_base_dir(&fake_root);
         let models_root = fake_root.join("models");
 
         let find_slot = |slot: &str| -> &ModelCatalogEntry {

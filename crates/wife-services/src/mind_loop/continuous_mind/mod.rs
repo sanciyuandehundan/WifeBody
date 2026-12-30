@@ -21,7 +21,6 @@
 
 mod post_turn;
 mod speculative;
-mod tools_schema;
 mod turn_prepare;
 mod turn_stream;
 #[cfg(test)]
@@ -29,7 +28,6 @@ mod tests;
 
 pub use post_turn::{aligned_mind_call, PostTurnExecutor};
 pub use speculative::{InterruptedThoughtContext, SpeculativePrefillMetrics};
-pub use tools_schema::build_declared_tools;
 pub use turn_stream::SubtitleRequestInput;
 
 use std::collections::HashMap;
@@ -40,32 +38,41 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use chrono::{FixedOffset, TimeZone, Timelike};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 use wife_core::config::WifeConfig;
 use wife_core::home::AppHome;
 use wife_core::output_bus::{OutputBus, OutputEvent, OutputId};
 use wife_i18n::{Lang, LocaleContext};
+use wife_mind::acting::ToolDescriptor;
 use wife_mind::brain::{BrainClient, Mind, TurnRoute};
 use wife_mind::capability::{CapabilitySet, TurnInputPresence};
 use wife_mind::context_epoch::{ContextEpochState, ContextTier};
 use wife_mind::daily_slices;
 use wife_mind::life;
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::{
+    CharacterPolicyOverrides, HardwareMasterPolicy, PolicyAuthority, PreferencePolicy,
+};
+use wife_mind::provenance::{
+    AddonInteraction, DesktopOwnerChannel, MobileOwnerChannel, VerifiedOwnerUtterance,
+};
 use wife_mind::slots::{
     InputKind as SlotInputKind, SenseSlotId, SleepPhaseKind, SleepVoiceMode, SlotValue,
 };
 use wife_mind::snapshot::BeatMode;
 use wife_mind::steering::{self, ControlVectorEntry, CANONICAL_EMOTIONS_16};
 
-use crate::models::turn_livekit::LiveKitTurnOrt;
-use crate::models::rgb_frame::RgbFrame;
+use crate::mind_loop::affective_kernel::AffectiveKernel;
 use crate::mind_loop::external_attention::{
     AttentionSelectRequest, AttentionSelection, ExternalAttention,
 };
 use crate::mind_loop::inbox::Inbox;
+use crate::mind_loop::proactive_arbiter::{ProactiveArbiter, WakeCandidate, WakeSource};
 use crate::mind_loop::subconscious::SubconsciousAttention;
-use crate::outputs::tools::tool_dispatcher::{ToolContext, ToolDispatcher, ToolExecutorBackend};
+use crate::models::rgb_frame::RgbFrame;
+use crate::models::turn_livekit::LiveKitTurnOrt;
+use crate::outputs::tools::registry::ToolRegistry;
+use crate::outputs::tools::tool_dispatcher::{ToolContext, ToolDispatcher};
 use crate::outputs::voice::companionship_beds::{
     ClingingBreathContext, ClingingBreathPlayer, SleepAmbienceRunner,
 };
@@ -76,7 +83,8 @@ use crate::outputs::voice::spatial_presence::Presence;
 use crate::outputs::voice::voice_out::{RemotePlaybackReceipt, VoiceOutPipeline};
 use crate::senses::cerebellum::{
     AtomicMindPhase, CerebellumRuntime, ContinuousEventDirective, ContinuousRuntimeConfig,
-    ContinuousTelemetrySnapshot, ContinuousTickerMode, MindPhase, TickerLiveHandles,
+    ContinuousTelemetrySnapshot, ContinuousTickerCallbacks, ContinuousTickerMode, MindPhase,
+    TickerLiveHandles,
 };
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld, SleepCompanionState};
 
@@ -370,36 +378,67 @@ impl MindLoopState {
     }
 }
 
-/// Configuration bundle for constructing `ContinuousMind` cleanly in Layer 4 (`bootstrap.rs`).
+/// Optional immutable runtime extras passed in ONE single pass into `ContinuousMind::new`
+/// (ZERO post-init `.set_*()` / `.attach_*()` patches!).
+pub struct ContinuousMindExtras {
+    pub cvec_table: Vec<ControlVectorEntry>,
+    pub total_l1_cap: Option<f64>,
+    pub sleep_runner: Option<Arc<SleepAmbienceRunner>>,
+    pub clinging_breath: Option<Arc<ClingingBreathPlayer>>,
+    pub livekit_turn: Option<Arc<LiveKitTurnOrt>>,
+    pub his_lang: Lang,
+    pub sync_post_turn: bool,
+}
+
+impl Default for ContinuousMindExtras {
+    fn default() -> Self {
+        Self {
+            cvec_table: default_control_vector_table(),
+            total_l1_cap: Some(steering::default_total_l1_cap()),
+            sleep_runner: None,
+            clinging_breath: None,
+            livekit_turn: None,
+            his_lang: wife_i18n::global().his().lang(),
+            sync_post_turn: false,
+        }
+    }
+}
+
+/// Configuration bundle for immutable single-pass construction of `ContinuousMind` (Layer 4 `bootstrap.rs`).
 pub struct ContinuousMindConfig {
     pub mind: Arc<Mind>,
     pub brain: Arc<dyn BrainClient>,
     pub world: Arc<LiveWorld>,
+    pub policy: Arc<PolicyAuthority>,
+    pub affective: Arc<AffectiveKernel>,
+    pub proactive_arbiter: Arc<ProactiveArbiter>,
     pub subconscious: Arc<SubconsciousAttention>,
     pub output_bus: OutputBus,
     pub voice_out: Arc<VoiceOutPipeline>,
-    pub tools: Arc<dyn ToolExecutorBackend>,
-    pub tool_ctx: ToolContext,
+    pub tool_registry: Arc<ToolRegistry>,
     pub rt_handle: tokio::runtime::Handle,
+    pub extras: ContinuousMindExtras,
 }
 
-/// Single-owner Continuous Living-Mind orchestrator.
+/// Single-owner Continuous Living-Mind orchestrator (immutable per `CharacterSession`,
+/// ZERO post-init `.set_*()` / `.attach_*()` patches!).
 pub struct ContinuousMind {
     /// Serialized conscious turn mutex (single owner of KV stream & epoch state).
     turn_lock: Mutex<()>,
-    switch_lock: Mutex<()>,
     inbox: Inbox,
     /// Serializes automatic Schema v6 card compilation against foreground turns & background compiles.
     card_compile_lock: Mutex<()>,
     state: Arc<Mutex<MindLoopState>>,
-    brain: RwLock<Arc<dyn BrainClient>>,
+    brain: Arc<dyn BrainClient>,
     world: Arc<LiveWorld>,
+    policy: Arc<PolicyAuthority>,
+    affective: Arc<AffectiveKernel>,
+    proactive_arbiter: Arc<ProactiveArbiter>,
     subconscious: Arc<SubconsciousAttention>,
     external_attention: Arc<ExternalAttention>,
     output_bus: OutputBus,
     voice_out: Arc<VoiceOutPipeline>,
-    tools: RwLock<Arc<dyn ToolExecutorBackend>>,
-    tool_ctx: RwLock<ToolContext>,
+    tool_registry: Arc<ToolRegistry>,
     post_turn: PostTurnExecutor,
     preparing_voice: AtomicBool,
     speculative_prefill: Mutex<Option<Arc<SpeculativePrefillHandle>>>,
@@ -408,12 +447,11 @@ pub struct ContinuousMind {
     busy: Arc<AtomicBool>,
     mind_phase: Arc<AtomicMindPhase>,
     cerebellum: Arc<CerebellumRuntime>,
-    cvec_table: RwLock<Vec<ControlVectorEntry>>,
-    total_l1_cap: RwLock<Option<f64>>,
-    sleep_runner: RwLock<Option<Arc<SleepAmbienceRunner>>>,
-    clinging_breath: RwLock<Option<Arc<ClingingBreathPlayer>>>,
-    livekit_turn: RwLock<Option<Arc<LiveKitTurnOrt>>>,
-    his_lang: RwLock<Lang>,
+    cvec_table: Vec<ControlVectorEntry>,
+    total_l1_cap: Option<f64>,
+    sleep_runner: Option<Arc<SleepAmbienceRunner>>,
+    clinging_breath: Option<Arc<ClingingBreathPlayer>>,
+    livekit_turn: Option<Arc<LiveKitTurnOrt>>,
 }
 
 /// Public alias preserving ergonomic external naming (`wife_services::conversation::ConversationCoordinator`).
@@ -436,21 +474,32 @@ impl ContinuousMind {
                 Arc::clone(&cfg.voice_out) as Arc<dyn wife_core::output_bus::OutputSink>,
             );
         }
+        let post_turn = PostTurnExecutor::new_with_mode(cfg.rt_handle, cfg.extras.sync_post_turn);
+        let cvec_table = if cfg.extras.cvec_table.is_empty() {
+            default_control_vector_table()
+        } else {
+            cfg.extras.cvec_table
+        };
+        let total_l1_cap = cfg
+            .extras
+            .total_l1_cap
+            .or_else(|| Some(steering::default_total_l1_cap()));
         Self {
             turn_lock: Mutex::new(()),
-            switch_lock: Mutex::new(()),
             inbox: Inbox::default(),
             card_compile_lock: Mutex::new(()),
             state: Arc::new(Mutex::new(state)),
-            brain: RwLock::new(cfg.brain),
+            brain: cfg.brain,
             world: cfg.world,
+            policy: cfg.policy,
+            affective: cfg.affective,
+            proactive_arbiter: cfg.proactive_arbiter,
             subconscious: cfg.subconscious,
             external_attention,
             output_bus: cfg.output_bus,
             voice_out: cfg.voice_out,
-            tools: RwLock::new(cfg.tools),
-            tool_ctx: RwLock::new(cfg.tool_ctx),
-            post_turn: PostTurnExecutor::new(cfg.rt_handle),
+            tool_registry: cfg.tool_registry,
+            post_turn,
             preparing_voice: AtomicBool::new(false),
             speculative_prefill: Mutex::new(None),
             speculative_metrics: SpeculativeMetricsCounters::default(),
@@ -458,24 +507,35 @@ impl ContinuousMind {
             busy: Arc::new(AtomicBool::new(false)),
             mind_phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
             cerebellum: Arc::new(CerebellumRuntime::new_default(init_epoch)),
-            cvec_table: RwLock::new(default_control_vector_table()),
-            total_l1_cap: RwLock::new(Some(steering::default_total_l1_cap())),
-            sleep_runner: RwLock::new(None),
-            clinging_breath: RwLock::new(None),
-            livekit_turn: RwLock::new(None),
-            his_lang: RwLock::new(wife_i18n::global().his().lang()),
+            cvec_table,
+            total_l1_cap,
+            sleep_runner: cfg.extras.sleep_runner,
+            clinging_breath: cfg.extras.clinging_breath,
+            livekit_turn: cfg.extras.livekit_turn,
         }
     }
 
-    pub fn set_his_lang(&self, lang: Lang) {
-        *self.his_lang.write() = lang;
-    }
-
     pub fn his_lang(&self) -> Lang {
-        *self.his_lang.read()
+        self.policy.snapshot().hardware.ui_language
     }
 
-    /// Minimal constructor used by standalone CLI / unit tests (`wife-app` tests, etc.).
+    pub fn policy_authority(&self) -> &Arc<PolicyAuthority> {
+        &self.policy
+    }
+
+    pub fn affective(&self) -> &Arc<AffectiveKernel> {
+        &self.affective
+    }
+
+    pub fn proactive_arbiter(&self) -> &Arc<ProactiveArbiter> {
+        &self.proactive_arbiter
+    }
+
+    pub fn tool_registry(&self) -> &Arc<ToolRegistry> {
+        &self.tool_registry
+    }
+
+    /// Minimal single-pass constructor used by standalone CLI / unit tests.
     pub fn with_client(
         mind: Arc<Mind>,
         brain: Arc<dyn BrainClient>,
@@ -483,51 +543,69 @@ impl ContinuousMind {
         output_bus: OutputBus,
         rt_handle: tokio::runtime::Handle,
     ) -> Self {
+        Self::with_client_and_extras(
+            mind,
+            brain,
+            voice_out,
+            output_bus,
+            rt_handle,
+            ContinuousMindExtras::default(),
+        )
+    }
+
+    /// Single-pass constructor with explicit `ContinuousMindExtras` (for tests & CLI tools).
+    pub fn with_client_and_extras(
+        mind: Arc<Mind>,
+        brain: Arc<dyn BrainClient>,
+        voice_out: Arc<VoiceOutPipeline>,
+        output_bus: OutputBus,
+        rt_handle: tokio::runtime::Handle,
+        extras: ContinuousMindExtras,
+    ) -> Self {
         let world = Arc::new(LiveWorld::new());
-        let subconscious = Arc::new(SubconsciousAttention::new(
+        let policy = Arc::new(PolicyAuthority::new(
+            HardwareMasterPolicy::default(),
+            CharacterPolicyOverrides::from_store(&mind.db),
+        ));
+        let affective = Arc::new(AffectiveKernel::new(
             Arc::clone(&world),
             Arc::clone(&brain),
+        ));
+        let proactive_arbiter = Arc::new(ProactiveArbiter::new(
+            Arc::clone(&policy),
+            Arc::clone(&world),
+            60.0,
+        ));
+        let subconscious = Arc::new(SubconsciousAttention::new(
+            Arc::clone(&world),
+            Arc::clone(&affective),
             None,
             None,
         ));
         let tool_ctx = ToolContext::default();
-        let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
+        let dispatcher = Arc::new(ToolDispatcher::new(tool_ctx));
+        let tool_registry = Arc::new(ToolRegistry::new(
+            Arc::clone(&dispatcher),
+            Arc::clone(&policy),
+        ));
         output_bus
             .register_sink(Arc::clone(&voice_out) as Arc<dyn wife_core::output_bus::OutputSink>);
-        output_bus.register_sink(Arc::clone(&tools) as Arc<dyn wife_core::output_bus::OutputSink>);
+        output_bus
+            .register_sink(Arc::clone(&dispatcher) as Arc<dyn wife_core::output_bus::OutputSink>);
         Self::new(ContinuousMindConfig {
             mind,
             brain,
             world,
+            policy,
+            affective,
+            proactive_arbiter,
             subconscious,
             output_bus,
             voice_out,
-            tools,
-            tool_ctx,
+            tool_registry,
             rt_handle,
+            extras,
         })
-    }
-
-    pub fn set_control_vectors(&self, table: Vec<ControlVectorEntry>, total_l1_cap: Option<f64>) {
-        if !table.is_empty() {
-            *self.cvec_table.write() = table;
-        }
-        *self.total_l1_cap.write() =
-            total_l1_cap.or_else(|| Some(steering::default_total_l1_cap()));
-    }
-
-    pub fn attach_sleep_runner(&self, runner: Arc<SleepAmbienceRunner>) {
-        *self.sleep_runner.write() = Some(runner);
-    }
-
-    pub fn attach_clinging_breath(&self, player: Arc<ClingingBreathPlayer>) {
-        *self.clinging_breath.write() = Some(player);
-    }
-
-    /// Attach `LiveKitTurnOrt` so her delivered utterances continuously condition end-of-turn
-    /// semantic prediction (LiveKit Turn v1.1 assistant-to-user context).
-    pub fn attach_livekit_turn(&self, lk: Arc<LiveKitTurnOrt>) {
-        *self.livekit_turn.write() = Some(lk);
     }
 
     pub fn busy_flag(&self) -> Arc<AtomicBool> {
@@ -553,6 +631,7 @@ impl ContinuousMind {
     }
 
     fn ticker_live_handles(&self) -> TickerLiveHandles {
+        let affective = Arc::clone(&self.affective);
         TickerLiveHandles {
             world: Arc::clone(self.world.spatiotemporal()),
             brain: self.brain(),
@@ -560,6 +639,13 @@ impl ContinuousMind {
             output_bus: self.output_bus.clone(),
             initial_speaking: self.voice_out.is_speaking(),
             initial_epoch: self.activation().character_activation_epoch.max(1),
+            callbacks: ContinuousTickerCallbacks {
+                on_overdue_silence: None,
+                on_expression_directive: None,
+                on_emotion_delta: Some(Arc::new(move |fast_16| {
+                    affective.apply_cerebellum_fast(fast_16, unix_now());
+                })),
+            },
         }
     }
 
@@ -689,10 +775,9 @@ impl ContinuousMind {
     /// Evaluates cross-modal external attention for proactive ticks without mutating epoch state.
     pub fn evaluate_proactive_attention(&self, now: f64) -> AttentionSelection {
         let active = self.active_mind();
-        let policy = PreferencePolicy::from_db(&active.db);
+        let eff = self.policy.snapshot();
         let local_hour = local_hour_for(now, active.tz);
-        let his_lang = *self.his_lang.read();
-        let locale_ctx = LocaleContext::new(his_lang);
+        let locale_ctx = LocaleContext::new(self.his_lang());
         let her = locale_ctx.her();
         let slots = self.world.snapshot_sense_slots();
         let sub_snap = self.subconscious.snapshot();
@@ -704,7 +789,7 @@ impl ContinuousMind {
             trigger_note: None,
             recalled_memories: &[],
             subconscious: &sub_snap,
-            policy: Some(&policy),
+            policy: Some(&eff.preferences),
             local_hour,
             db: Some(&active.db),
             now,
@@ -720,12 +805,7 @@ impl ContinuousMind {
     }
 
     pub fn brain(&self) -> Arc<dyn BrainClient> {
-        Arc::clone(&self.brain.read())
-    }
-
-    pub fn set_brain(&self, brain: Arc<dyn BrainClient>) {
-        self.subconscious.set_brain(Arc::clone(&brain));
-        *self.brain.write() = brain;
+        Arc::clone(&self.brain)
     }
 
     pub fn active_mind(&self) -> Arc<Mind> {
@@ -734,6 +814,21 @@ impl ContinuousMind {
 
     pub fn context_tier(&self) -> ContextTier {
         self.state.lock().epoch.tier
+    }
+
+    /// Apply a dynamic Daily131K <-> Game32K VRAM tier transition triggered by GPU headroom.
+    pub fn apply_context_tier(&self, low_vram: bool) {
+        let mut st = self.state.lock();
+        let next = if low_vram {
+            ContextTier::Game32K
+        } else {
+            ContextTier::Daily131K
+        };
+        if st.epoch.tier != next {
+            st.epoch.tier = next;
+            st.epoch_mutation_seq = st.epoch_mutation_seq.wrapping_add(1);
+            st.epoch.save_to_db(&st.mind.db);
+        }
     }
 
     pub fn epoch_mutation_seq(&self) -> u64 {
@@ -749,26 +844,10 @@ impl ContinuousMind {
         self.state.lock().interrupted_thought.clone()
     }
 
-    /// Update `ContextEpochState::tier` cleanly on VRAM mode switches (`VramModeWatcher::on_tier_changed`).
-    pub fn set_context_tier(&self, low_vram: bool) {
-        self.cancel_speculative_prefill(None);
-        let mut st = self.state.lock();
-        let next = if low_vram {
-            ContextTier::Game32K
-        } else {
-            ContextTier::Daily131K
-        };
-        if st.epoch.tier != next {
-            st.epoch.tier = next;
-            st.epoch_mutation_seq = st.epoch_mutation_seq.wrapping_add(1);
-            st.epoch.save_to_db(&st.mind.db);
-        }
-    }
-
     /// Snapshot live posture/proximity state for `ClingingBreathPlayer`.
     pub fn clinging_breath_context(&self) -> ClingingBreathContext {
         let st = self.state.lock();
-        let policy = PreferencePolicy::from_db(&st.mind.db);
+        let policy = &self.policy.snapshot().preferences;
         let (closeness, _) = st.mind.emotions.spatial_proximity(Some(unix_now()));
         let voice_dir = {
             let v = self.voice_out.voice_dir();
@@ -803,41 +882,6 @@ impl ContinuousMind {
     pub fn active_snapshot(&self) -> (Arc<Activation>, Arc<Mind>) {
         let st = self.state.lock();
         (st.owner.clone(), st.mind.clone())
-    }
-
-    pub fn set_mind(&self, new_mind: Arc<Mind>) {
-        self.replace_mind(new_mind, || {});
-    }
-
-    pub(crate) fn replace_mind(&self, new_mind: Arc<Mind>, switch_outputs: impl FnOnce()) {
-        let _switch = self.switch_lock.lock();
-        self.activation().retire();
-        self.interrupt_active_turn(None);
-        self.world.clear_sense_slot(SenseSlotId::InterruptedUnsaid);
-        if let Some(ref lk) = *self.livekit_turn.read() {
-            lk.set_last_assistant_utterance(None);
-        }
-        self.external_attention.reset_proactive_cooldown();
-        self.subconscious.reset();
-        self.mind_phase.store(MindPhase::Idle);
-        switch_outputs();
-        let tier = self.context_tier();
-        let n_ctx = match tier {
-            ContextTier::Game32K => wife_infer::vram_guard::GAME_SLOT_CTX,
-            ContextTier::Daily131K => wife_infer::vram_guard::DAILY_SLOT_CTX,
-        };
-        let owner = self.world.activate(&new_mind.character.id);
-        let next_epoch = owner.character_activation_epoch;
-        self.cerebellum.reset_for_epoch(next_epoch);
-        let next = MindLoopState::new(new_mind, n_ctx, owner);
-        let prev_mind = {
-            let mut st = self.state.lock();
-            let prev = Arc::clone(&st.mind);
-            *st = next;
-            prev
-        };
-        prev_mind.memory.invalidate_hot_index(next_epoch);
-        self.epoch_counter.fetch_add(1, Ordering::AcqRel);
     }
 
     fn reload_active_character_from_disk(&self) -> Result<bool> {
@@ -892,6 +936,7 @@ impl ContinuousMind {
         let updated_mind = Arc::new(Mind {
             character: updated_char,
             db: Arc::clone(&cur.db),
+            policy: Arc::clone(&cur.policy),
             memory: Arc::clone(&cur.memory),
             emotions,
             threads: Arc::clone(&cur.threads),
@@ -1057,30 +1102,21 @@ impl ContinuousMind {
     }
 
     pub fn tool_context(&self) -> ToolContext {
-        self.tool_ctx.read().clone()
+        self.tool_registry.dispatcher().context()
     }
 
-    /// Updates `ToolContext` in place on the active `ToolExecutorBackend` so bootstrap wiring
-    /// (`rt_handle`, `user_location`, `addon_delegate`, `game_target`) is NEVER destroyed!
-    pub fn set_tool_context(&self, ctx: ToolContext) {
-        self.tools.read().update_context(ctx.clone());
-        *self.tool_ctx.write() = ctx;
-    }
-
-    pub fn set_tool_backend(&self, backend: Arc<dyn ToolExecutorBackend>) {
-        *self.tools.write() = backend;
+    pub fn active_tool_descriptors(&self) -> Vec<ToolDescriptor> {
+        let eff = self.policy.snapshot();
+        self.tool_registry.active_descriptors(&eff, None)
     }
 
     pub fn declared_tools(&self) -> Vec<Value> {
-        let mind = self.active_mind();
-        let policy = PreferencePolicy::from_db(&mind.db);
-        let ctx = self.tool_ctx.read().clone();
-        let addon_tools = self.tools.read().declared_addon_tools();
-        build_declared_tools(&ctx, &policy, &addon_tools)
-    }
-
-    pub fn set_sync_post_turn(&self, sync_mode: bool) {
-        self.post_turn.set_sync_mode(sync_mode);
+        let locale_ctx = LocaleContext::new(self.his_lang());
+        let her = locale_ctx.her();
+        self.active_tool_descriptors()
+            .into_iter()
+            .map(|d| d.to_declared_json(&her))
+            .collect()
     }
 
     /// Stage a voice transcript awaiting user edit/confirmation (when push-to-confirm is active).
@@ -1127,16 +1163,61 @@ impl ContinuousMind {
         self.voice_out.record_remote_receipt(receipt)
     }
 
-    pub fn handle_user_input(&self, text: &str, opts: UserInputOptions) -> Result<TurnOutcome> {
-        self.handle_input_for(text, opts, None)
+    /// Handle a verified owner utterance (`VerifiedOwnerUtterance`, desktop or paired/voiceprint mobile).
+    pub fn handle_verified_owner_turn(
+        &self,
+        utterance: VerifiedOwnerUtterance,
+        opts: UserInputOptions,
+    ) -> Result<TurnOutcome> {
+        self.handle_input_inner(utterance.text(), opts, None, false)
     }
 
-    /// Execute one serialized conscious user turn against the live `LivingStream` KV & 38-slot `LiveWorld`.
+    /// Handle an isolated third-party Addon v2 `turn.submit` (`AddonInteraction`):
+    /// NEVER mutates `user_profile`, `preferences`, owner-fact `memories`, or invokes `his_pc_control`.
+    pub fn handle_addon_interaction(
+        &self,
+        interaction: AddonInteraction,
+        opts: UserInputOptions,
+    ) -> Result<TurnOutcome> {
+        self.handle_input_inner(interaction.text(), opts, None, true)
+    }
+
+    pub fn handle_user_input(&self, text: &str, opts: UserInputOptions) -> Result<TurnOutcome> {
+        let now = unix_now();
+        let utterance = if opts.route.is_mobile() {
+            let channel = match opts.input_kind {
+                InputKind::Voice => MobileOwnerChannel::VoiceprintVerified,
+                InputKind::Photo => MobileOwnerChannel::PairedPhoto,
+                InputKind::Text => MobileOwnerChannel::PairedText,
+            };
+            VerifiedOwnerUtterance::from_verified_mobile(channel, &opts.route.session, text, now)?
+        } else {
+            let channel = match opts.input_kind {
+                InputKind::Voice => DesktopOwnerChannel::Voice,
+                InputKind::Photo => DesktopOwnerChannel::Photo,
+                InputKind::Text => DesktopOwnerChannel::Text,
+            };
+            VerifiedOwnerUtterance::from_desktop(channel, &opts.route.session, text, now)?
+        };
+        self.handle_verified_owner_turn(utterance, opts)
+    }
+
+    /// Execute one serialized conscious user turn against the live `LivingStream` KV & 56-slot `LiveWorld`.
     pub fn handle_input_for(
         &self,
         text: &str,
         opts: UserInputOptions,
         expected_owner: Option<&Arc<Mind>>,
+    ) -> Result<TurnOutcome> {
+        self.handle_input_inner(text, opts, expected_owner, false)
+    }
+
+    fn handle_input_inner(
+        &self,
+        text: &str,
+        opts: UserInputOptions,
+        expected_owner: Option<&Arc<Mind>>,
+        is_addon_interaction: bool,
     ) -> Result<TurnOutcome> {
         let (owner, active_mind) = self.active_snapshot();
         if let Some(expected) = expected_owner {
@@ -1176,16 +1257,26 @@ impl ContinuousMind {
             let now = unix_now();
             self.cerebellum
                 .notify_user_event(self.world.spatiotemporal(), now);
-            match self.prepare_user_turn(&owner, text, opts.clone(), content_id, now)? {
+            match self.prepare_user_turn(
+                &owner,
+                text,
+                opts.clone(),
+                content_id,
+                is_addon_interaction,
+                now,
+            )? {
                 PrepareUserResult::Replayed(outcome) => Ok(outcome),
                 PrepareUserResult::Ready(prepared) => self.execute_turn_stream(prepared),
             }
         })
     }
 
-    /// Execute a dedicated proactive/silent conscious turn WITHOUT inserting any bogus empty `"user"` row
-    /// into SQLite `events` or `daily_slices`.
-    pub fn run_proactive_turn(&self, mut req: ProactiveTurnRequest) -> Result<TurnOutcome> {
+    /// Execute a dedicated proactive/silent conscious turn strictly invoked by `ProactiveArbiter`
+    /// WITHOUT inserting any bogus empty `"user"` row into SQLite `events` or `daily_slices`.
+    pub(crate) fn run_proactive_turn_internal(
+        &self,
+        mut req: ProactiveTurnRequest,
+    ) -> Result<TurnOutcome> {
         self.cancel_speculative_prefill(None);
         let _serial_guard = self.turn_lock.lock();
         let _busy_guard = BusyFlagGuard::enter(&self.busy);
@@ -1195,7 +1286,7 @@ impl ContinuousMind {
             MindPhase::Thinking
         };
         let _phase_guard = MindPhaseGuard::enter(&self.mind_phase, initial_phase);
-        let (active_owner, active) = self.active_snapshot();
+        let (active_owner, _active) = self.active_snapshot();
         let owner = match req.expected_owner.take() {
             Some(expected) => {
                 expected.check()?;
@@ -1210,61 +1301,56 @@ impl ContinuousMind {
             tracing::warn!("character card compilation before proactive turn failed: {err}");
         }
         let now = unix_now();
+        let eff_policy = self.policy.snapshot();
+        if req.beat_mode != BeatMode::Silent
+            && req.reason != "first_meet"
+            && !eff_policy.preferences.proactive_enabled
+        {
+            return Ok(TurnOutcome {
+                route: req.route.unwrap_or_else(|| self.current_route()),
+                turn_id: 0,
+                kind: "proactive".into(),
+                reason: "suppressed_by_policy".into(),
+                reply: String::new(),
+                follow_beat: None,
+                played: "none".into(),
+                emotion: String::new(),
+                voice_allowed: false,
+                interrupted: false,
+                has_addon: false,
+                listen_result: None,
+                act_result: None,
+            });
+        }
         let privacy_guarded =
             self.world.third_person_present(now) || self.subconscious.snapshot().privacy_guarded;
         if privacy_guarded {
             req.beat_mode = BeatMode::Silent;
             req.voice = false;
         }
-        if req.beat_mode != BeatMode::Silent
-            && req.reason != "first_meet"
-            && req.reason != "due_thread"
-        {
-            let policy = PreferencePolicy::from_db(&active.db);
-            let local_hour = local_hour_for(now, active.tz);
-            let user_state = self.world.active_user_state();
-            if !policy.allows_proactive(&user_state, local_hour) {
-                return Ok(TurnOutcome {
-                    route: req.route.unwrap_or_default(),
-                    turn_id: 0,
-                    kind: "auto".into(),
-                    reason: "suppressed_by_policy".into(),
-                    reply: String::new(),
-                    follow_beat: None,
-                    played: String::new(),
-                    emotion: String::new(),
-                    voice_allowed: false,
-                    interrupted: false,
-                    has_addon: false,
-                    listen_result: None,
-                    act_result: None,
-                });
-            }
-        }
-
         let prepared = self.prepare_proactive_turn(&owner, req, now)?;
         self.execute_turn_stream(prepared)
     }
 
-    /// Execute a proactive conscious turn woken organically by `SubconsciousAttention` (attaching
-    /// zero-copy visual frames directly into `TurnRequest.images`).
+    /// Submit a subconscious wake candidate strictly through `ProactiveArbiter`.
     pub fn handle_subconscious_wake(&self, reason: &str) -> Result<Option<TurnOutcome>> {
         let snap = self.subconscious.snapshot();
         if !snap.should_wake_conscious() {
             return Ok(None);
         }
-        let outcome = self.run_proactive_turn(ProactiveTurnRequest {
-            beat_mode: BeatMode::Proactive,
-            trigger_note: reason.to_string(),
-            reason: reason.to_string(),
-            attach_camera: true,
-            attach_screen: true,
-            route: None,
-            voice: true,
-            ..Default::default()
-        })?;
-        self.subconscious.relax_tension(0.25);
-        Ok(Some(outcome))
+        let now = unix_now();
+        let local_hour = self.local_hour_at(now);
+        let mut candidate = WakeCandidate::new(WakeSource::Subconscious, reason, snap.attention_tension);
+        candidate.reason = reason.to_string();
+        candidate.attach_camera = true;
+        candidate.attach_screen = true;
+        let out = self
+            .proactive_arbiter
+            .dispatch_with_outcome(self, candidate, local_hour, now)?;
+        if out.is_some() {
+            self.subconscious.relax_tension(0.25);
+        }
+        Ok(out)
     }
 
     /// Real bedtime readiness evaluation stepping `BedtimeStateMachine`, updating `SlotId::SleepCompanion`,
@@ -1338,7 +1424,7 @@ impl ContinuousMind {
                 phase: SleepPhaseKind::P1,
                 at,
             });
-            if let Some(runner) = self.sleep_runner.read().as_ref() {
+            if let Some(runner) = self.sleep_runner.as_ref() {
                 runner.ambience.set_playing(true);
                 runner.ensure_playing();
             }
@@ -1349,12 +1435,12 @@ impl ContinuousMind {
                 phase: SleepPhaseKind::P3,
                 at,
             });
-            if let Some(runner) = self.sleep_runner.read().as_ref() {
+            if let Some(runner) = self.sleep_runner.as_ref() {
                 runner.ambience.fade_out_over(20.0);
             }
         } else if readiness.should_cancel_with_cooldown {
             self.world.clear_sense_slot(SenseSlotId::SleepCompanion);
-            if let Some(runner) = self.sleep_runner.read().as_ref() {
+            if let Some(runner) = self.sleep_runner.as_ref() {
                 runner.ambience.set_playing(false);
             }
         }
@@ -1378,14 +1464,14 @@ impl ContinuousMind {
                 phase: SleepPhaseKind::P1,
                 at,
             });
-            if let Some(runner) = self.sleep_runner.read().as_ref() {
+            if let Some(runner) = self.sleep_runner.as_ref() {
                 runner.ambience.set_playing(true);
                 runner.ensure_playing();
             }
             tracing::debug!(session, "mobile sleep companion activated");
         } else {
             self.world.clear_sense_slot(SenseSlotId::SleepCompanion);
-            if let Some(runner) = self.sleep_runner.read().as_ref() {
+            if let Some(runner) = self.sleep_runner.as_ref() {
                 runner.ambience.set_playing(false);
             }
             tracing::debug!(session, "mobile sleep companion stopped");

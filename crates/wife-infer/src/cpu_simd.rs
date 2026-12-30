@@ -4138,7 +4138,7 @@ struct PoolTask {
 
 impl PoolTask {
     fn claim(&self) -> Option<usize> {
-        self.next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| {
+        self.next.try_update(Ordering::Relaxed, Ordering::Relaxed, |i| {
             (i < self.total).then(|| i.saturating_add(self.grain))
         }).ok()
     }

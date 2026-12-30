@@ -18,9 +18,10 @@ use wife_mind::brain::TurnRoute;
 use wife_mind::capability::CapabilitySet;
 use wife_mind::emotion_constants::FeelingId;
 use wife_mind::slots::{
-    AudioKind, Degree, ExperienceLevel, ExternalSourceKind, InputKind, IntimacyPhaseKind,
-    OffReason, PostureKind, SensePayload, SenseSlotId, SenseSlotStore, SleepPhaseKind,
-    SleepVoiceMode, SlotPowerState, SlotValue, SomaticKind, SpatiotemporalCue,
+    AddonActionReceipt, AddonEventItem, AddonStateEntry, AudioKind, Degree, ExperienceLevel,
+    InputKind, IntimacyPhaseKind, OffReason, PostureKind, SensePayload, SenseSlotId,
+    SenseSlotStore, SleepPhaseKind, SleepVoiceMode, SlotPowerState, SlotValue, SomaticKind,
+    SpatiotemporalCue,
 };
 
 use crate::models::traits::{CapabilityHealth, RgbFrame, ServicesSpec, VocalEventKind};
@@ -268,6 +269,14 @@ pub enum FrameSource {
     Screen,
 }
 
+/// Origin tag distinguishing desktop captures from paired mobile peer captures so disconnecting
+/// a mobile peer NEVER wipes a live desktop webcam or screen frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameOrigin {
+    Desktop,
+    Mobile(u64),
+}
+
 #[derive(Debug, Clone)]
 pub struct CaptureStamp {
     source: FrameSource,
@@ -278,6 +287,7 @@ pub struct CaptureStamp {
 #[derive(Clone)]
 struct LiveFrame {
     capture: CaptureStamp,
+    origin: FrameOrigin,
     frame: Arc<RgbFrame>,
     at: f64,
 }
@@ -473,11 +483,11 @@ impl LiveWorld {
     }
 
     pub(crate) fn activate(&self, id: &str) -> Arc<Activation> {
+        static GLOBAL_ACTIVATION_EPOCH: AtomicU64 = AtomicU64::new(1);
         self.activation().retire();
         let mut state = self.capture.write();
-        let epoch = state
-            .owner
-            .character_activation_epoch
+        let epoch = GLOBAL_ACTIVATION_EPOCH
+            .fetch_add(1, Ordering::AcqRel)
             .checked_add(1)
             .expect("activation exhausted");
         state.owner = Arc::new(Activation::new(id, epoch));
@@ -755,6 +765,16 @@ impl LiveWorld {
     }
 
     pub fn store_frame(&self, capture: CaptureStamp, frame: Arc<RgbFrame>, at: f64) -> bool {
+        self.store_frame_with_origin(capture, FrameOrigin::Desktop, frame, at)
+    }
+
+    pub fn store_frame_with_origin(
+        &self,
+        capture: CaptureStamp,
+        origin: FrameOrigin,
+        frame: Arc<RgbFrame>,
+        at: f64,
+    ) -> bool {
         let mut state = self.capture.write();
         if !state.valid(&capture) || !at.is_finite() {
             return false;
@@ -763,8 +783,27 @@ impl LiveWorld {
         if slot.latest.as_ref().is_some_and(|previous| previous.at > at) {
             return false;
         }
-        slot.latest = Some(LiveFrame { capture, frame, at });
+        slot.latest = Some(LiveFrame {
+            capture,
+            origin,
+            frame,
+            at,
+        });
         true
+    }
+
+    /// Clears ONLY frames owned by `FrameOrigin::Mobile(peer_id)`, leaving desktop webcam/screen frames intact.
+    pub fn clear_mobile_peer_frames(&self, peer_id: u64) {
+        let mut state = self.capture.write();
+        for slot in &mut state.slots {
+            if slot
+                .latest
+                .as_ref()
+                .is_some_and(|f| f.origin == FrameOrigin::Mobile(peer_id))
+            {
+                slot.invalidate();
+            }
+        }
     }
 
     pub fn live_frame(&self, source: FrameSource, now: f64) -> Option<Arc<RgbFrame>> {
@@ -821,6 +860,15 @@ impl LiveWorld {
 
     pub fn latest_screen_frame(&self, max_age_secs: f64, now: f64) -> Option<Arc<RgbFrame>> {
         self.latest_frame(FrameSource::Screen, max_age_secs, now)
+    }
+
+    pub fn set_latest_mobile_camera_frame(&self, peer_id: u64, frame: Arc<RgbFrame>, at: f64) {
+        self.store_frame_with_origin(
+            self.start_capture(FrameSource::Camera),
+            FrameOrigin::Mobile(peer_id),
+            frame,
+            at,
+        );
     }
 
     pub fn set_latest_camera_frame(&self, frame: Arc<RgbFrame>, at: f64) {
@@ -951,19 +999,161 @@ impl LiveWorld {
         )
     }
 
-    pub fn record_external_context(
-        &self,
-        source: ExternalSourceKind,
-        content: impl Into<String>,
-        at: f64,
-    ) -> u64 {
+    pub fn record_her_activity(&self, summary: impl Into<String>, at: f64) -> u64 {
+        let s = summary.into();
+        if s.trim().is_empty() {
+            self.clear_sense_slot(SenseSlotId::HerActivity);
+            return 0;
+        }
         self.set_sense_value(
-            SenseSlotId::ExternalContext,
-            SlotValue::ExternalContext {
-                source,
-                content: content.into(),
-            },
+            SenseSlotId::HerActivity,
+            SlotValue::HerActivity { summary: s },
             at,
         )
+    }
+
+    pub fn record_due_thread(&self, summary: impl Into<String>, at: f64) -> u64 {
+        let s = summary.into();
+        if s.trim().is_empty() {
+            self.clear_sense_slot(SenseSlotId::DueThread);
+            return 0;
+        }
+        self.set_sense_value(
+            SenseSlotId::DueThread,
+            SlotValue::DueThread { summary: s },
+            at,
+        )
+    }
+
+    pub fn record_time_anchor(&self, anchor: impl Into<String>, at: f64) -> u64 {
+        let s = anchor.into();
+        if s.trim().is_empty() {
+            self.clear_sense_slot(SenseSlotId::TimeAnchor);
+            return 0;
+        }
+        self.set_sense_value(
+            SenseSlotId::TimeAnchor,
+            SlotValue::TimeAnchor { anchor: s },
+            at,
+        )
+    }
+
+    pub fn record_proactive_trigger(&self, reason: impl Into<String>, at: f64) -> u64 {
+        let s = reason.into();
+        if s.trim().is_empty() {
+            self.clear_sense_slot(SenseSlotId::ProactiveTrigger);
+            return 0;
+        }
+        self.set_sense_value(
+            SenseSlotId::ProactiveTrigger,
+            SlotValue::ProactiveTrigger { reason: s },
+            at,
+        )
+    }
+
+    pub fn record_visual_observation(&self, description: impl Into<String>, at: f64) -> u64 {
+        let s = description.into();
+        if s.trim().is_empty() {
+            self.clear_sense_slot(SenseSlotId::VisualObservation);
+            return 0;
+        }
+        self.set_sense_value(
+            SenseSlotId::VisualObservation,
+            SlotValue::VisualObservation { description: s },
+            at,
+        )
+    }
+
+    pub fn record_calculation(&self, result: impl Into<String>, at: f64) -> u64 {
+        let s = result.into();
+        if s.trim().is_empty() {
+            self.clear_sense_slot(SenseSlotId::Calculation);
+            return 0;
+        }
+        self.set_sense_value(
+            SenseSlotId::Calculation,
+            SlotValue::Calculation { result: s },
+            at,
+        )
+    }
+
+    pub fn record_superseded_fact(&self, summary: impl Into<String>, at: f64) -> u64 {
+        let s = summary.into();
+        if s.trim().is_empty() {
+            self.clear_sense_slot(SenseSlotId::SupersededFact);
+            return 0;
+        }
+        self.set_sense_value(
+            SenseSlotId::SupersededFact,
+            SlotValue::SupersededFact { summary: s },
+            at,
+        )
+    }
+
+    pub fn upsert_addon_state(&self, entry: AddonStateEntry, at: f64) -> u64 {
+        let ts = if at.is_finite() && at > 0.0 {
+            at
+        } else {
+            unix_now()
+        };
+        let rev = self.slots.write().upsert_addon_state(entry, ts).unwrap_or(0);
+        if rev > 0 {
+            self.emit_pulse(SensoryPulse::SlotUpdated {
+                id: SenseSlotId::AddonState,
+                revision: rev,
+                at: ts,
+            });
+        }
+        rev
+    }
+
+    pub fn remove_addon_state(&self, addon_id: &str, at: f64) -> u64 {
+        let ts = if at.is_finite() && at > 0.0 {
+            at
+        } else {
+            unix_now()
+        };
+        self.slots
+            .write()
+            .remove_addon_state(addon_id, ts)
+            .unwrap_or(0)
+    }
+
+    pub fn push_addon_event(&self, event: AddonEventItem, at: f64) -> u64 {
+        let ts = if at.is_finite() && at > 0.0 {
+            at
+        } else {
+            unix_now()
+        };
+        let rev = self.slots.write().push_addon_event(event, ts).unwrap_or(0);
+        if rev > 0 {
+            self.emit_pulse(SensoryPulse::SlotUpdated {
+                id: SenseSlotId::AddonEvents,
+                revision: rev,
+                at: ts,
+            });
+        }
+        rev
+    }
+
+    pub fn push_addon_receipt(&self, receipt: AddonActionReceipt, at: f64) -> u64 {
+        let ts = if at.is_finite() && at > 0.0 {
+            at
+        } else {
+            unix_now()
+        };
+        let rev = self
+            .slots
+            .write()
+            .push_addon_receipt(receipt, ts)
+            .unwrap_or(0);
+        if rev > 0 {
+            self.emit_pulse(SensoryPulse::SlotUpdated {
+                id: SenseSlotId::AddonActionReceipts,
+                revision: rev,
+                at: ts,
+            });
+        }
+        rev
     }
 }

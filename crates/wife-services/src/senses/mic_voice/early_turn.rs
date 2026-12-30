@@ -10,7 +10,7 @@ use crate::models::turn_sense::{
 use crate::models::traits::ASR_SAMPLE_RATE;
 
 use super::duplex_gate::DuplexVoiceSpec;
-use super::MicVoiceCore;
+use super::{AsrBackend, MicVoiceCore, SpeakerBackend, TurnEndpointBackend};
 
 /// Dual-threshold Voice-Light early turn-endpoint configuration:
 /// - Stage 1 (`speculative_silence_secs`, default `0.096` s = 80-100 ms): triggers cancellable
@@ -221,51 +221,53 @@ impl MicVoiceCore {
         let complete_thr = self.tuning.turn.complete_confidence;
         let incomplete_thr = self.tuning.turn.incomplete_confidence;
         let mut prepared = None;
-        let mut base = if let Some(ts) = &self.engines.turn_sense {
-            if let (Some(speech), Some(speaker), None) = (
-                &self.engines.sensevoice,
-                &self.engines.campplus,
-                &self.engines.secondary_asr,
-            ) {
-                let local = ts
-                    .analyze_turn(LocalTurn {
-                        previous: prev,
-                        audio: cur,
-                        speech,
-                        speaker,
-                        language: &lang,
-                        min_voiced: self.tuning.speaker.min_voiced_secs,
-                        incomplete_confidence: incomplete_thr,
-                    })
-                    .ok()?;
-                if local.prediction.label == "invalid"
-                    || (local.prediction.label == "incomplete"
-                        && local.prediction.confidence() >= incomplete_thr)
+        let mut base = match self.engines.endpoint.as_ref() {
+            Some(TurnEndpointBackend::TurnSense(ts)) => {
+                if let (
+                    Some(AsrBackend::SenseVoice(speech)),
+                    Some(SpeakerBackend::CamPlusPlus(speaker)),
+                ) = (&self.engines.asr, &self.engines.speaker)
                 {
-                    return Some((local.prediction, None));
+                    let local = ts
+                        .analyze_turn(LocalTurn {
+                            previous: prev,
+                            audio: cur,
+                            speech,
+                            speaker,
+                            language: &lang,
+                            min_voiced: self.tuning.speaker.min_voiced_secs,
+                            incomplete_confidence: incomplete_thr,
+                        })
+                        .ok()?;
+                    if local.prediction.label == "invalid"
+                        || (local.prediction.label == "incomplete"
+                            && local.prediction.confidence() >= incomplete_thr)
+                    {
+                        return Some((local.prediction, None));
+                    }
+                    let transcript = self
+                        .run_dual_asr_span(&cur.samples(), Some(cur), &lang, Some(local.speech))
+                        .ok()
+                        .flatten();
+                    prepared = Some(PreparedTurn {
+                        language: lang.clone(),
+                        transcript,
+                        embedding: Some(local.speaker),
+                    });
+                    local.prediction
+                } else {
+                    ts.predict_spans(prev, cur).ok()?
                 }
-                let transcript = self
-                    .run_dual_asr_span(&cur.samples(), Some(cur), &lang, Some(local.speech))
-                    .ok()
-                    .flatten();
-                prepared = Some(PreparedTurn {
-                    language: lang.clone(),
-                    transcript,
-                    embedding: Some(local.speaker),
-                });
-                local.prediction
-            } else {
-                ts.predict_spans(prev, cur).ok()?
             }
-        } else if let Some(ref ep) = self.engines.endpoint {
-            let p = ep.completion_probability(&cur.samples()).ok()?.clamp(0.0, 1.0);
-            let label = if p >= 0.5 { "complete" } else { "incomplete" };
-            TurnPrediction {
-                label,
-                probs: [p, 1.0 - p, 0.0],
+            Some(TurnEndpointBackend::Generic(ep)) => {
+                let p = ep.completion_probability(&cur.samples()).ok()?.clamp(0.0, 1.0);
+                let label = if p >= 0.5 { "complete" } else { "incomplete" };
+                TurnPrediction {
+                    label,
+                    probs: [p, 1.0 - p, 0.0],
+                }
             }
-        } else {
-            return None;
+            None => return None,
         };
 
         let decided = base.label == "invalid"
@@ -331,42 +333,57 @@ impl MicVoiceCore {
         }
         let lang = self.current_asr_language();
         let mut acoustic_prob: Option<f32> = None;
-        let prepared = if let Some(ts) = &self.engines.turn_sense {
-            if let (Some(speech), Some(speaker), None) = (
-                &self.engines.sensevoice,
-                &self.engines.campplus,
-                &self.engines.secondary_asr,
-            ) {
-                let local = ts
-                    .analyze_turn(LocalTurn {
-                        previous: prev,
-                        audio: cur,
-                        speech,
-                        speaker,
-                        language: &lang,
-                        min_voiced: self.tuning.speaker.min_voiced_secs,
-                        incomplete_confidence: self.tuning.turn.incomplete_confidence,
-                    })
-                    .ok()?;
-                if local.prediction.label == "invalid" {
-                    return None;
-                }
-                acoustic_prob = Some(local.prediction.probs[0]);
-                let transcript = self
-                    .run_dual_asr_span(&cur.samples(), Some(cur), &lang, Some(local.speech))
-                    .ok()
-                    .flatten();
-                PreparedTurn {
-                    language: lang.clone(),
-                    transcript,
-                    embedding: Some(local.speaker),
-                }
-            } else {
-                if let Ok(pred) = ts.predict_spans(prev, cur) {
-                    if pred.label == "invalid" {
+        let prepared = match self.engines.endpoint.as_ref() {
+            Some(TurnEndpointBackend::TurnSense(ts)) => {
+                if let (
+                    Some(AsrBackend::SenseVoice(speech)),
+                    Some(SpeakerBackend::CamPlusPlus(speaker)),
+                ) = (&self.engines.asr, &self.engines.speaker)
+                {
+                    let local = ts
+                        .analyze_turn(LocalTurn {
+                            previous: prev,
+                            audio: cur,
+                            speech,
+                            speaker,
+                            language: &lang,
+                            min_voiced: self.tuning.speaker.min_voiced_secs,
+                            incomplete_confidence: self.tuning.turn.incomplete_confidence,
+                        })
+                        .ok()?;
+                    if local.prediction.label == "invalid" {
                         return None;
                     }
-                    acoustic_prob = Some(pred.probs[0]);
+                    acoustic_prob = Some(local.prediction.probs[0]);
+                    let transcript = self
+                        .run_dual_asr_span(&cur.samples(), Some(cur), &lang, Some(local.speech))
+                        .ok()
+                        .flatten();
+                    PreparedTurn {
+                        language: lang.clone(),
+                        transcript,
+                        embedding: Some(local.speaker),
+                    }
+                } else {
+                    if let Ok(pred) = ts.predict_spans(prev, cur) {
+                        if pred.label == "invalid" {
+                            return None;
+                        }
+                        acoustic_prob = Some(pred.probs[0]);
+                    }
+                    let transcript = self.quick_tail_asr(cur, &lang)?;
+                    PreparedTurn {
+                        language: lang.clone(),
+                        transcript: Some(transcript),
+                        embedding: None,
+                    }
+                }
+            }
+            Some(TurnEndpointBackend::Generic(ep)) => {
+                if let Ok(p) = ep.completion_probability(&cur.samples()) {
+                    if p.is_finite() {
+                        acoustic_prob = Some(p.clamp(0.0, 1.0));
+                    }
                 }
                 let transcript = self.quick_tail_asr(cur, &lang)?;
                 PreparedTurn {
@@ -375,19 +392,13 @@ impl MicVoiceCore {
                     embedding: None,
                 }
             }
-        } else {
-            if let Some(ref ep) = self.engines.endpoint {
-                if let Ok(p) = ep.completion_probability(&cur.samples()) {
-                    if p.is_finite() {
-                        acoustic_prob = Some(p.clamp(0.0, 1.0));
-                    }
+            None => {
+                let transcript = self.quick_tail_asr(cur, &lang)?;
+                PreparedTurn {
+                    language: lang.clone(),
+                    transcript: Some(transcript),
+                    embedding: None,
                 }
-            }
-            let transcript = self.quick_tail_asr(cur, &lang)?;
-            PreparedTurn {
-                language: lang.clone(),
-                transcript: Some(transcript),
-                embedding: None,
             }
         };
 
@@ -446,64 +457,68 @@ impl MicVoiceCore {
         let lang = self.current_asr_language();
 
         let mut prepared: Option<PreparedTurn> = cached.filter(|p| p.language == lang);
-        let base = if let Some(ts) = &self.engines.turn_sense {
-            if prepared.is_none() {
-                if let (Some(speech), Some(speaker), None) = (
-                    &self.engines.sensevoice,
-                    &self.engines.campplus,
-                    &self.engines.secondary_asr,
-                ) {
-                    let Ok(local) = ts.analyze_turn(LocalTurn {
-                        previous: prev,
-                        audio: cur,
-                        speech,
-                        speaker,
-                        language: &lang,
-                        min_voiced: self.tuning.speaker.min_voiced_secs,
-                        incomplete_confidence: incomplete_thr,
-                    }) else {
-                        return EarlyTurnProbeOutcome::Hold { partial_text: None };
-                    };
-                    if local.prediction.label == "invalid"
-                        || (local.prediction.label == "incomplete"
-                            && local.prediction.confidence() >= incomplete_thr)
+        let base = match self.engines.endpoint.as_ref() {
+            Some(TurnEndpointBackend::TurnSense(ts)) => {
+                if prepared.is_none() {
+                    if let (
+                        Some(AsrBackend::SenseVoice(speech)),
+                        Some(SpeakerBackend::CamPlusPlus(speaker)),
+                    ) = (&self.engines.asr, &self.engines.speaker)
                     {
-                        return EarlyTurnProbeOutcome::Hold { partial_text: None };
+                        let Ok(local) = ts.analyze_turn(LocalTurn {
+                            previous: prev,
+                            audio: cur,
+                            speech,
+                            speaker,
+                            language: &lang,
+                            min_voiced: self.tuning.speaker.min_voiced_secs,
+                            incomplete_confidence: incomplete_thr,
+                        }) else {
+                            return EarlyTurnProbeOutcome::Hold { partial_text: None };
+                        };
+                        if local.prediction.label == "invalid"
+                            || (local.prediction.label == "incomplete"
+                                && local.prediction.confidence() >= incomplete_thr)
+                        {
+                            return EarlyTurnProbeOutcome::Hold { partial_text: None };
+                        }
+                        let transcript = self
+                            .run_dual_asr_span(&cur.samples(), Some(cur), &lang, Some(local.speech))
+                            .ok()
+                            .flatten();
+                        prepared = Some(PreparedTurn {
+                            language: lang.clone(),
+                            transcript,
+                            embedding: Some(local.speaker),
+                        });
+                        local.prediction
+                    } else {
+                        let Ok(pred) = ts.predict_spans(prev, cur) else {
+                            return EarlyTurnProbeOutcome::Hold { partial_text: None };
+                        };
+                        pred
                     }
-                    let transcript = self
-                        .run_dual_asr_span(&cur.samples(), Some(cur), &lang, Some(local.speech))
-                        .ok()
-                        .flatten();
-                    prepared = Some(PreparedTurn {
-                        language: lang.clone(),
-                        transcript,
-                        embedding: Some(local.speaker),
-                    });
-                    local.prediction
                 } else {
                     let Ok(pred) = ts.predict_spans(prev, cur) else {
                         return EarlyTurnProbeOutcome::Hold { partial_text: None };
                     };
                     pred
                 }
-            } else {
-                let Ok(pred) = ts.predict_spans(prev, cur) else {
+            }
+            Some(TurnEndpointBackend::Generic(ep)) => {
+                let Ok(raw_p) = ep.completion_probability(&cur.samples()) else {
                     return EarlyTurnProbeOutcome::Hold { partial_text: None };
                 };
-                pred
+                let p = raw_p.clamp(0.0, 1.0);
+                let label = if p >= 0.5 { "complete" } else { "incomplete" };
+                TurnPrediction {
+                    label,
+                    probs: [p, 1.0 - p, 0.0],
+                }
             }
-        } else if let Some(ref ep) = self.engines.endpoint {
-            let Ok(raw_p) = ep.completion_probability(&cur.samples()) else {
+            None => {
                 return EarlyTurnProbeOutcome::Hold { partial_text: None };
-            };
-            let p = raw_p.clamp(0.0, 1.0);
-            let label = if p >= 0.5 { "complete" } else { "incomplete" };
-            TurnPrediction {
-                label,
-                probs: [p, 1.0 - p, 0.0],
             }
-        } else {
-            return EarlyTurnProbeOutcome::Hold { partial_text: None };
         };
 
         let partial_text = |p: &Option<PreparedTurn>| {

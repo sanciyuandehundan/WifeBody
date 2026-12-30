@@ -10,8 +10,9 @@ use chrono::{FixedOffset, TimeZone};
 use serde_json::{json, Value};
 use wife_i18n::{Lang, LocaleContext};
 use wife_infer::w4m::{DialogueVisual, TaskId};
+use wife_mind::acting::ToolMode;
 use wife_mind::brain::{
-    default_control, BrainImageRef, Mind, SamplingParams, Turn, TurnRequest, TurnRoute,
+    default_control, AuxRequest, BrainImageRef, Mind, SamplingParams, Turn, TurnRequest, TurnRoute,
 };
 use wife_mind::capability::{CapabilitySet, RuntimeHardwareState, TurnInputPresence};
 use wife_mind::cognition::input_assembler::{InputAssembleRequest, InputAssembler};
@@ -22,16 +23,18 @@ use wife_mind::lived_attitudes::render_active_attitudes_for_locale;
 use wife_mind::memory::{
     MemoryQueryChannels, RecallRequest, SpeculativeHotRecallRequest, SpeculativeHotRecallResult,
 };
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::PreferencePolicy;
 use wife_mind::protocol::Control;
 use wife_mind::relationship::RelationshipState;
-use wife_mind::slots::SenseSlotId;
+use wife_mind::slots::{SenseSlotId, SlotValue};
 use wife_mind::snapshot::{BeatMode, CharacterCardV6View, CurrentTurnInput};
 use wife_mind::steering;
 
+use crate::mind_loop::external_attention::AttentionSelectRequest;
 use crate::models::rgb_frame::RgbFrame;
 use crate::models::traits::{CapabilityHealth, ServicesSpec};
-use crate::mind_loop::external_attention::AttentionSelectRequest;
+use crate::outputs::tools::tool_dispatcher::ToolInvocation;
+use crate::outputs::OutputEvent;
 use crate::senses::spatiotemporal::SenseDomain;
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld};
 
@@ -81,6 +84,7 @@ pub(super) struct PreparedTurn {
     pub(super) due_thread_id: Option<i64>,
     pub(super) approx_total_tokens: usize,
     pub(super) is_proactive: bool,
+    pub(super) is_addon_interaction: bool,
 }
 
 pub(super) enum PrepareUserResult {
@@ -251,8 +255,12 @@ impl ContinuousMind {
             .is_some();
         let game_addon_active = self
             .world
-            .get_sense_value(SenseSlotId::ExternalContext, now)
-            .is_some();
+            .get_sense_value(SenseSlotId::AddonState, now)
+            .is_some()
+            || self
+                .world
+                .get_sense_value(SenseSlotId::AddonEvents, now)
+                .is_some();
 
         let hw = RuntimeHardwareState {
             camera_connected,
@@ -298,9 +306,105 @@ impl ContinuousMind {
         let feelings = mind
             .emotions
             .values_for_stage_with_tz(stage, Some(now), tz_offset);
-        let table = self.cvec_table.read();
-        let cap = *self.total_l1_cap.read();
-        steering::vectors_with_cap(&feelings, &table, cap)
+        steering::vectors_with_cap(&feelings, &self.cvec_table, self.total_l1_cap)
+    }
+
+    /// Runs a grounded synchronous `SyncQuery` tool round (`calculate`, `weather`, `look_up`,
+    /// `pc_list_windows`) before assembling the live reply, writing results directly into
+    /// `SenseSlotId::Calculation` or `SenseSlotId::HerActivity` so her live reply contains the
+    /// actual answer (NEVER discarded!).
+    pub fn run_sync_query_round(
+        &self,
+        mind: &Mind,
+        user_text: &str,
+        turn_id: i64,
+        allow_his_pc_control: bool,
+        now: f64,
+    ) -> Option<(String, String)> {
+        let eff = self.policy.snapshot();
+        let mut descriptors = self
+            .tool_registry
+            .active_descriptors(&eff, Some(ToolMode::SyncQuery));
+        if !allow_his_pc_control {
+            descriptors.retain(|d| !d.name.starts_with("pc_"));
+        }
+        if descriptors.is_empty() {
+            return None;
+        }
+        let locale_ctx = LocaleContext::new(self.his_lang());
+        let her = locale_ctx.her();
+        let declared: Vec<Value> = descriptors
+            .iter()
+            .map(|d| d.to_declared_json(&her))
+            .collect();
+        let tool_specs = wife_mind::acting::tools_from_descriptors(&her, &descriptors);
+        let catalog = wife_mind::acting::format_tool_catalog(&her, &tool_specs);
+        let sys_base = wife_mind::acting::system_prompt(&her, &catalog);
+        let sys_prompt = wife_mind::acting::who_she_is_with_locale(&sys_base, &mind.character, &her);
+        let schema = wife_mind::acting::schema_for_descriptors(&descriptors);
+        let rendered = wife_mind::acting::render(&wife_mind::acting::ActRenderRequest {
+            name: &mind.character.name,
+            address: &mind.character.address,
+            identity: &mind.character.id,
+            tools: &declared,
+            state: &json!({ "at": now, "mode": "sync_query" }),
+            wishes: &[],
+            recent_lines: &[],
+            trigger: user_text,
+            rounds: &[],
+            notes_map: None,
+            state_label: "live",
+        });
+        let act_req = AuxRequest {
+            messages: wife_mind::acting::messages(sys_prompt, rendered),
+            schema: Some(schema),
+            max_tokens: wife_mind::brain::production_max_tokens("act"),
+            think: false,
+            think_budget: None,
+            sampling: SamplingParams::for_task("act"),
+            adapter: "act".into(),
+            control_vectors: Vec::new(),
+            task_id: "act".into(),
+            images: Vec::new(),
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let raw = self.brain.adapter_call(&act_req, &cancel).ok()?;
+        let plan = wife_mind::acting::parse_plan_for_descriptors(&raw, &descriptors)?;
+        let action = plan.get("action").and_then(Value::as_str)?;
+        if !allow_his_pc_control && action.starts_with("pc_") {
+            return None;
+        }
+        let args = plan.get("args").cloned().unwrap_or_else(|| json!({}));
+        let out = self
+            .tool_registry
+            .execute(&ToolInvocation {
+                tool_name: action.to_string(),
+                args,
+                turn_id,
+                policy: eff.preferences.clone(),
+            })
+            .ok()?;
+        if out.ok && !out.summary.trim().is_empty() {
+            let tag = if out.tool_name == "calculate" {
+                "calculated"
+            } else {
+                "searched"
+            };
+            if out.tool_name == "calculate" {
+                self.world.record_calculation(out.summary.clone(), now);
+            } else {
+                self.world
+                    .record_her_activity(format!("{tag}: {}", out.summary), now);
+            }
+            let _ = self.output_bus.emit(&OutputEvent::ToolExecuted {
+                turn_id,
+                tool_name: out.tool_name.clone(),
+                ok: out.ok,
+                summary: out.summary.clone(),
+            });
+            return Some((tag.to_string(), out.summary));
+        }
+        None
     }
 
     pub(super) fn assemble_turn_request(
@@ -318,10 +422,11 @@ impl ContinuousMind {
         } = input;
         let now = unix_now();
         let mind = Arc::clone(&snap.mind);
-        let policy = PreferencePolicy::from_db(&mind.db);
+        let eff_policy = self.policy.snapshot();
+        let policy = &eff_policy.preferences;
         let tz_offset = mind.tz.local_minus_utc();
         let her_lang = Lang::Ja;
-        let his_lang = *self.his_lang.read();
+        let his_lang = self.his_lang();
         let locale_ctx = LocaleContext::new(his_lang);
         let her = locale_ctx.her();
 
@@ -329,7 +434,7 @@ impl ContinuousMind {
             photo_now: turn.kind == "user" && !images.is_empty(),
             screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
-        let caps = self.derive_capability_set(&mind, &policy, inputs, now, read_only_speculative);
+        let caps = self.derive_capability_set(&mind, policy, inputs, now, read_only_speculative);
         self.world.sync_active_spatiotemporal_trends(now);
         let mut slots = self.world.snapshot_sense_slots();
         slots.apply_capabilities(&caps);
@@ -340,7 +445,7 @@ impl ContinuousMind {
             requirements_her_text,
             self_narrative,
             lived_attitudes,
-        } = SpeechBackground::read(&mind, &policy, &her);
+        } = SpeechBackground::read(&mind, policy, &her);
 
         // Full WifeMemory v2 structured recall (with timestamps & felt_note!).
         let recent_ctx: Vec<String> = snap
@@ -359,7 +464,7 @@ impl ContinuousMind {
         };
         // Stage-1 96ms speculative prefill uses sub-ms strictly read-only hot recall
         // (zero DB write locks, zero side effects, character-epoch & DB-revision gated).
-        let (recalled_memories, mut transient_events) = if read_only_speculative {
+        let (mut recalled_memories, transient_events) = if read_only_speculative {
             let recall_cap = MindSpec::global().recall.max_recall_items;
             let hot = mind
                 .memory
@@ -384,18 +489,59 @@ impl ContinuousMind {
         } else {
             recall_full_context(&mind, query_primary, &recent_refs, now, tz_offset)
         };
-        for item in &visual.seen {
-            let trimmed = item.trim();
-            if !trimmed.is_empty() {
-                transient_events.push(format!("visual_observation: {trimmed}"));
+        for line in transient_events {
+            if !line.trim().is_empty() {
+                recalled_memories.push((0, line));
             }
         }
+
+        // Write structured turn context into their canonical 56-slot SenseSlotIds (ZERO ad-hoc injection).
         let time_anchor = format_time_anchor(now, mind.tz);
+        if !time_anchor.is_empty() {
+            slots.set_payload(
+                SenseSlotId::TimeAnchor,
+                wife_mind::slots::SensePayload::Value(SlotValue::TimeAnchor {
+                    anchor: time_anchor,
+                }),
+                now,
+            );
+        }
+        let seen_joined: String = visual
+            .seen
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        if !seen_joined.is_empty() {
+            slots.set_payload(
+                SenseSlotId::VisualObservation,
+                wife_mind::slots::SensePayload::Value(SlotValue::VisualObservation {
+                    description: seen_joined,
+                }),
+                now,
+            );
+        }
+        if let Some(note) = trigger_note.map(str::trim).filter(|s| !s.is_empty()) {
+            let has_trigger = slots
+                .slot(SenseSlotId::ProactiveTrigger)
+                .is_payload_valid(now);
+            let has_due = slots.slot(SenseSlotId::DueThread).is_payload_valid(now);
+            if !has_trigger && !has_due {
+                slots.set_payload(
+                    SenseSlotId::ProactiveTrigger,
+                    wife_mind::slots::SensePayload::Value(SlotValue::ProactiveTrigger {
+                        reason: note.to_string(),
+                    }),
+                    now,
+                );
+            }
+        }
 
         // Check if session/capability/L3/day changed and needs an epoch bump before assembling.
         let day_key = local_day_key_for(now, mind.tz);
         if !read_only_speculative && !turn.route().session.is_empty() {
-            let n_ctx = self.brain.read().slot_context().unwrap_or(131_072);
+            let n_ctx = self.brain.slot_context().unwrap_or(131_072);
             snap.epoch
                 .handoff_session_with_db(&mind.db, &turn.route().session, n_ctx);
         }
@@ -411,7 +557,7 @@ impl ContinuousMind {
                 trigger_note,
                 recalled_memories: &recalled_memories,
                 subconscious: &sub_snap,
-                policy: Some(&policy),
+                policy: Some(policy),
                 local_hour,
                 db: Some(&mind.db),
                 now,
@@ -419,10 +565,6 @@ impl ContinuousMind {
         };
         let mut attention = select_attention(&snap.epoch);
         let focus_slots = attention.focused_sense_slot_ids();
-        let intimacy_mutual = self
-            .world
-            .get_sense_payload(SenseSlotId::IntimatePhase, now)
-            .is_some();
 
         let assembled = InputAssembler::assemble(&InputAssembleRequest {
             her: &her,
@@ -439,11 +581,7 @@ impl ContinuousMind {
             turn: &CurrentTurnInput {
                 user_text: &turn.text,
                 recalled_memories: &recalled_memories,
-                transient_events: &transient_events,
-                time_anchor: Some(&time_anchor),
                 beat_mode,
-                trigger_note,
-                intimacy_mutual,
                 now,
             },
             last_sense_revisions: &snap.last_sense_revisions,
@@ -453,8 +591,8 @@ impl ContinuousMind {
         let final_assembled = if snap
             .epoch
             .check_external_bump(
-                assembled.capabilities_hash,
-                assembled.l3_hash,
+                assembled.capabilities_hash(),
+                assembled.l3_hash(),
                 &day_key,
             )
             .is_some()
@@ -482,11 +620,7 @@ impl ContinuousMind {
                 turn: &CurrentTurnInput {
                     user_text: &turn.text,
                     recalled_memories: &recalled_memories,
-                    transient_events: &transient_events,
-                    time_anchor: Some(&time_anchor),
                     beat_mode,
-                    trigger_note,
-                    intimacy_mutual,
                     now,
                 },
                 last_sense_revisions: &snap.last_sense_revisions,
@@ -497,6 +631,11 @@ impl ContinuousMind {
         };
         let surfaced_spatiotemporal = attention.surfaced_spatiotemporal_keys();
 
+        let emitted_revisions = final_assembled.emitted_revisions().to_vec();
+        let emitted_memory_ids = final_assembled.emitted_memory_ids().to_vec();
+        let current_user_content = final_assembled.current_user_content().to_string();
+        let approx_total_tokens = final_assembled.approx_total_tokens();
+
         let control_vectors = self.compute_control_vectors(&mind, stage, now);
         let epoch_id = snap.epoch.epoch_id.max(1);
         if !read_only_speculative {
@@ -504,8 +643,7 @@ impl ContinuousMind {
         }
         let task_id = visual.route(her_lang, &images);
         let turn_req = TurnRequest {
-            messages: final_assembled.messages,
-            schema: None,
+            input: final_assembled,
             max_tokens: wife_mind::brain::production_max_tokens(&task_id),
             think: true,
             think_budget: None,
@@ -530,11 +668,11 @@ impl ContinuousMind {
             her_lang,
             his_lang,
             body_limits,
-            emitted_revisions: final_assembled.emitted_revisions,
-            emitted_memory_ids: final_assembled.emitted_memory_ids,
+            emitted_revisions,
+            emitted_memory_ids,
             surfaced_spatiotemporal,
-            current_user_content: final_assembled.current_user_content,
-            approx_total_tokens: final_assembled.approx_total_tokens,
+            current_user_content,
+            approx_total_tokens,
         }
     }
 
@@ -560,6 +698,7 @@ impl ContinuousMind {
         text: &str,
         opts: UserInputOptions,
         content_id: Option<&str>,
+        is_addon_interaction: bool,
         now: f64,
     ) -> Result<PrepareUserResult> {
         // Take an initial snapshot to identify active mind and record the deduplicated user event once.
@@ -584,12 +723,16 @@ impl ContinuousMind {
         let control = default_control(&mind, &[]);
 
         // Record lossless user event into SQLite event ledger (strict dedup by msg_id + content_id).
+        // Addon interactions are tagged `addon_interaction` and NEVER recorded as verified owner facts.
         let mut meta = serde_json::Map::new();
         meta.insert("channel".into(), json!(opts.route.channel));
         if !opts.route.session.is_empty() {
             meta.insert("session".into(), json!(opts.route.session));
         }
         meta.insert("input_type".into(), json!(opts.input_kind.as_str()));
+        if is_addon_interaction {
+            meta.insert("addon_interaction".into(), json!(true));
+        }
         if let Some(cid) = content_id {
             meta.insert("content_id".into(), json!(cid));
         }
@@ -604,7 +747,7 @@ impl ContinuousMind {
                     }
                 }
             }
-            if created {
+            if created && !is_addon_interaction {
                 let tz = mind.tz.local_minus_utc();
                 daily_slices::record_user(&mind.db, Some(&mind.memory), eid, "", tz);
             }
@@ -740,6 +883,7 @@ impl ContinuousMind {
             due_thread_id: None,
             approx_total_tokens: assembled.approx_total_tokens,
             is_proactive: false,
+            is_addon_interaction,
         }))
     }
 
@@ -839,6 +983,7 @@ impl ContinuousMind {
             due_thread_id: req_in.due_thread_id,
             approx_total_tokens: assembled.approx_total_tokens,
             is_proactive: true,
+            is_addon_interaction: false,
         })
     }
 }
@@ -870,25 +1015,7 @@ fn recall_full_context(
 }
 
 fn load_self_narrative(db: &wife_mind::db::Database, limit: usize) -> Vec<String> {
-    let lim = limit.max(1) as i64;
-    db.with_conn(|conn| {
-        let Ok(mut stmt) =
-            conn.prepare("SELECT text FROM narrative ORDER BY at DESC, id DESC LIMIT ?")
-        else {
-            return Vec::new();
-        };
-        let mut rows: Vec<String> = stmt
-            .query_map([lim], |r| r.get::<_, String>(0))
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        rows.reverse();
-        rows
-    })
+    db.recent_narrative_texts(limit.max(1))
 }
 
 fn format_speculative_hot_memories(

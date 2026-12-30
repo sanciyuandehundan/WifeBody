@@ -14,7 +14,7 @@ use wife_infer::qwen4_runner::Qwen4GpuRunner;
 use wife_infer::sampler::{LogitTelemetry, LogitTelemetryAccumulator, SamplerRng};
 use wife_infer::vram_guard::{GAME_MAX_ACTIVE_TOKENS, GAME_SLOT_CTX};
 use wife_infer::RepeatLoopBreaker;
-use wife_mind::brain::{BrainClient, SamplingParams, TurnRequest};
+use wife_mind::brain::{AuxRequest, BrainClient, SamplingParams, TurnRequest};
 
 use crate::models::traits::{ImageSemantic, RgbFrame, TextCondenser, TextLlm};
 
@@ -390,15 +390,11 @@ impl BrainClient for WifeBrainKernel {
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
         let _fg = self.begin_foreground();
-        let logical_task = self.resolve_task_name(req, "speech");
+        let logical_task = self.resolve_task_name(&req.task_id, "speech");
         if !is_foreground_dialogue_task(&logical_task) {
-            let result = if req.schema.is_some() {
-                self.execute_aux_branch(req, logical_task, false, cancel)?
-            } else {
-                self.execute_aux_branch_free(req, logical_task, false, cancel)?
-            };
-            on_piece(&result);
-            return Ok(());
+            return Err(format!(
+                "stream_turn accepts dialogue tasks only; use adapter_call/base_call for '{logical_task}'"
+            ));
         }
         crate::models::timing::model_stage("native_queued");
         let queued_at = Instant::now();
@@ -431,9 +427,9 @@ impl BrainClient for WifeBrainKernel {
             .ok_or_else(|| "brain tokenizer not loaded".to_string())?;
         let mut decoder=tokenizer.new_stream_decoder();
         let (prompt, image_position) = if req.images.is_empty() {
-            (self.prompt_cache.lock().encode(&living, &req.messages), 0)
+            (self.prompt_cache.lock().encode(&living, req.messages()), 0)
         } else {
-            image_prompt(&tokenizer, &req.messages)?
+            image_prompt(&tokenizer, req.messages())?
         };
         if let Some(base) = living.asr_prefill_base_len() {
             living.stream.truncate_to(base);
@@ -595,7 +591,7 @@ impl BrainClient for WifeBrainKernel {
             || sampling.presence_penalty != 0.0
             || sampling.repeat_penalty != 1.0;
         let is_greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
-        let use_mtp = req.schema.is_none() && runner.has_mtp();
+        let use_mtp = runner.has_mtp();
         let vocab_size = runner.vocab_size();
         // Queue the exact uncertainty sample in stream order, before the
         // next graph overwrites logits. Defer its CPU reduction until delivery.
@@ -806,12 +802,7 @@ impl BrainClient for WifeBrainKernel {
             tracing::debug!(?costs, pair_tokens_ms = costs.pair.tokens_per_ms(),
                 single_tokens_ms = costs.single.tokens_per_ms(), "native MTP");
         } else {
-            let mut fsm = req
-                .schema
-                .as_ref()
-                .map(JsonSchemaFsm::try_compile)
-                .transpose()
-                .map_err(|e| e.to_string())?;
+            let mut fsm: Option<JsonSchemaFsm> = None;
             let vocab_bytes = tokenizer.vocab_token_bytes(vocab_size);
             let vocab_index = tokenizer.vocab_byte_index(vocab_size);
             let build_mask = |f: &JsonSchemaFsm| {
@@ -958,8 +949,11 @@ impl BrainClient for WifeBrainKernel {
         Ok(())
     }
 
-    fn adapter_call(&self, req: &TurnRequest, cancel: &AtomicBool) -> Result<String, String> {
-        let task_name = self.resolve_task_name(req, if req.adapter == "speech" { "speech" } else { "act" });
+    fn adapter_call(&self, req: &AuxRequest, cancel: &AtomicBool) -> Result<String, String> {
+        let task_name = self.resolve_task_name(
+            &req.task_id,
+            if req.adapter == "speech" { "speech" } else { "act" },
+        );
         if req.schema.is_some() {
             return self.execute_aux_branch(req, task_name, true, cancel);
         }
@@ -968,14 +962,14 @@ impl BrainClient for WifeBrainKernel {
         self.execute_aux_branch_free(&clean_req, task_name, true, cancel)
     }
 
-    fn base_call(&self, req: &TurnRequest, cancel: &AtomicBool) -> Result<String, String> {
-        let task_name = self.resolve_task_name(req, "act");
+    fn base_call(&self, req: &AuxRequest, cancel: &AtomicBool) -> Result<String, String> {
+        let task_name = self.resolve_task_name(&req.task_id, "act");
         self.execute_aux_branch(req, task_name, true, cancel)
     }
 
     /// Route B real-time subtitle translation: hard-routed to non-preemptible (`preemptible = false`)
     /// `subtitle` micro-branch so foreground Speech never kills or starves subtitle delivery.
-    fn subtitle_call(&self, req: &TurnRequest, cancel: &AtomicBool) -> Result<String, String> {
+    fn subtitle_call(&self, req: &AuxRequest, cancel: &AtomicBool) -> Result<String, String> {
         self.execute_aux_branch(req, "subtitle".to_string(), false, cancel)
     }
 }
@@ -991,7 +985,7 @@ impl TextLlm for WifeBrainKernel {
             .map_err(|e| anyhow::anyhow!(e))
     }
 
-    fn generate_text(&self, req: &TurnRequest, cancel: &AtomicBool) -> anyhow::Result<String> {
+    fn generate_text(&self, req: &AuxRequest, cancel: &AtomicBool) -> anyhow::Result<String> {
         self.base_call(req, cancel)
             .map_err(|e| anyhow::anyhow!(e))
     }
@@ -1016,8 +1010,7 @@ impl TextCondenser for WifeBrainKernel {
             her.fmt_condense_input_with_prev(&joined, existing_gist)
                 .into_string()
         };
-        let req = TurnRequest {
-            cloud_scope: None,
+        let req = AuxRequest {
             messages: vec![("system".into(), sys), ("user".into(), usr)],
             schema: None,
             max_tokens: wife_mind::brain::RUNAWAY_MAX_TOKENS,
@@ -1028,8 +1021,6 @@ impl TextCondenser for WifeBrainKernel {
             control_vectors: Vec::new(),
             task_id: "reflect".into(),
             images: Vec::new(),
-            epoch_checkpoint_id: None,
-            assistant_prefill: None,
         };
         let raw = self.base_call(&req, cancel).map_err(|e| anyhow::anyhow!(e))?;
         Ok(raw.trim().to_string())
@@ -1041,8 +1032,7 @@ impl TextCondenser for WifeBrainKernel {
         schema: serde_json::Value,
         cancel: &AtomicBool,
     ) -> anyhow::Result<String> {
-        let req = TurnRequest {
-            cloud_scope: None,
+        let req = AuxRequest {
             messages: vec![("user".into(), prompt.to_string())],
             schema: Some(schema),
             max_tokens: wife_mind::brain::RUNAWAY_MAX_TOKENS,
@@ -1053,8 +1043,6 @@ impl TextCondenser for WifeBrainKernel {
             control_vectors: Vec::new(),
             task_id: "reflect".into(),
             images: Vec::new(),
-            epoch_checkpoint_id: None,
-            assistant_prefill: None,
         };
         let raw = self.base_call(&req, cancel).map_err(|e| anyhow::anyhow!(e))?;
         Ok(raw.trim().to_string())

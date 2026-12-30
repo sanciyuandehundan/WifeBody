@@ -3,12 +3,13 @@
 //! Strictly Layer 2b: ZERO cross-output imports, ZERO imports of `mind_loop/` or `bootstrap`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use wife_mind::brain::TurnRoute;
+use wife_mobile::MobileBridgeHandle;
 
 use crate::drivers::wasapi_in::AecReferenceRing;
 use crate::drivers::waveout_sink::AudioSink;
@@ -226,21 +227,206 @@ impl AudioSink for ConfiguredAudioSink {
     }
 }
 
+/// Direct in-process `DownlinkAudioTransport` streaming TTS & sleep PCM straight into
+/// `wife-mobile::MobileBridgeHandle` with ZERO localhost WebSocket hop.
+pub struct DirectMobileDownlinkTransport {
+    bridge: MobileBridgeHandle,
+    active_turn_stream: Mutex<Option<(i64, u64)>>,
+    active_sleep_stream: Mutex<Option<u64>>,
+    next_stream_id: AtomicU64,
+}
+
+impl DirectMobileDownlinkTransport {
+    pub fn new(bridge: MobileBridgeHandle) -> Self {
+        Self {
+            bridge,
+            active_turn_stream: Mutex::new(None),
+            active_sleep_stream: Mutex::new(None),
+            next_stream_id: AtomicU64::new(1),
+        }
+    }
+
+    pub fn bridge(&self) -> &MobileBridgeHandle {
+        &self.bridge
+    }
+}
+
+impl DownlinkAudioTransport for DirectMobileDownlinkTransport {
+    fn forward_turn_pcm(&self, pkt: &DownlinkAudioPacket<'_>) -> (usize, bool) {
+        if pkt.channel != "wife-mobile" && !pkt.channel.eq_ignore_ascii_case("mobile") {
+            return (0, false);
+        }
+        let turn = pkt.turn_id.unwrap_or(0);
+        let stream_id = {
+            let mut active = self.active_turn_stream.lock();
+            match *active {
+                Some((t, sid)) if t == turn => sid,
+                old => {
+                    if let Some((_, old_sid)) = old {
+                        self.bridge.push_audio_end(old_sid, false);
+                    }
+                    let sid = self.next_stream_id.fetch_add(1, Ordering::AcqRel);
+                    self.bridge
+                        .push_audio_start(sid, pkt.sample_rate, pkt.channels as usize, false, 0.0);
+                    *active = Some((turn, sid));
+                    sid
+                }
+            }
+        };
+        self.bridge.push_audio_chunk(stream_id, pkt.pcm.to_vec());
+        (1, true)
+    }
+
+    fn finish_turn(&self, turn_id: Option<i64>, completed: bool) {
+        let mut active = self.active_turn_stream.lock();
+        if let Some((t, sid)) = *active {
+            if turn_id.is_none_or(|wanted| wanted == t) {
+                self.bridge.push_audio_end(sid, completed);
+                *active = None;
+            }
+        }
+    }
+
+    fn drain_turn(&self, _turn_id: i64, _cancel: &AtomicBool) -> Delivery {
+        Delivery::Forwarded
+    }
+
+    fn forward_sleep_pcm(&self, sample_rate: u32, channels: u16, pcm: &[u8]) -> bool {
+        let stream_id = {
+            let mut active = self.active_sleep_stream.lock();
+            if let Some(sid) = *active {
+                sid
+            } else {
+                let sid = self.next_stream_id.fetch_add(1, Ordering::AcqRel);
+                self.bridge
+                    .push_audio_start(sid, sample_rate, channels as usize, true, 1.0);
+                *active = Some(sid);
+                sid
+            }
+        };
+        self.bridge.push_audio_chunk(stream_id, pcm.to_vec());
+        true
+    }
+
+    fn finish_sleep(&self) {
+        if let Some(sid) = self.active_sleep_stream.lock().take() {
+            self.bridge.push_audio_end(sid, true);
+        }
+    }
+
+    fn publish_event_json(&self, event: &str, body: serde_json::Value) {
+        let _ = (event, body);
+    }
+}
+
+/// Composite `DownlinkAudioTransport` fanning out cleanly to direct in-process mobile transport
+/// AND Addon v2 WebSocket audio subscribers without any localhost WS hop for mobile.
+pub struct CompositeDownlinkTransport {
+    mobile: Option<Arc<DirectMobileDownlinkTransport>>,
+    addon: Option<Arc<dyn DownlinkAudioTransport>>,
+}
+
+impl CompositeDownlinkTransport {
+    pub fn new(
+        mobile: Option<Arc<DirectMobileDownlinkTransport>>,
+        addon: Option<Arc<dyn DownlinkAudioTransport>>,
+    ) -> Self {
+        Self { mobile, addon }
+    }
+}
+
+impl DownlinkAudioTransport for CompositeDownlinkTransport {
+    fn forward_turn_pcm(&self, pkt: &DownlinkAudioPacket<'_>) -> (usize, bool) {
+        let (m_sent, m_mute) = self
+            .mobile
+            .as_ref()
+            .map(|m| m.forward_turn_pcm(pkt))
+            .unwrap_or((0, false));
+        let (a_sent, a_mute) = self
+            .addon
+            .as_ref()
+            .map(|a| a.forward_turn_pcm(pkt))
+            .unwrap_or((0, false));
+        (m_sent + a_sent, m_mute || a_mute)
+    }
+
+    fn finish_turn(&self, turn_id: Option<i64>, completed: bool) {
+        if let Some(ref m) = self.mobile {
+            m.finish_turn(turn_id, completed);
+        }
+        if let Some(ref a) = self.addon {
+            a.finish_turn(turn_id, completed);
+        }
+    }
+
+    fn drain_turn(&self, turn_id: i64, cancel: &AtomicBool) -> Delivery {
+        if let Some(ref a) = self.addon {
+            return a.drain_turn(turn_id, cancel);
+        }
+        if let Some(ref m) = self.mobile {
+            return m.drain_turn(turn_id, cancel);
+        }
+        Delivery::Forwarded
+    }
+
+    fn forward_sleep_pcm(&self, sample_rate: u32, channels: u16, pcm: &[u8]) -> bool {
+        let m = self
+            .mobile
+            .as_ref()
+            .is_some_and(|t| t.forward_sleep_pcm(sample_rate, channels, pcm));
+        let a = self
+            .addon
+            .as_ref()
+            .is_some_and(|t| t.forward_sleep_pcm(sample_rate, channels, pcm));
+        m || a
+    }
+
+    fn finish_sleep(&self) {
+        if let Some(ref m) = self.mobile {
+            m.finish_sleep();
+        }
+        if let Some(ref a) = self.addon {
+            a.finish_sleep();
+        }
+    }
+
+    fn publish_event_json(&self, event: &str, body: serde_json::Value) {
+        if let Some(ref a) = self.addon {
+            a.publish_event_json(event, body.clone());
+        }
+        if let Some(ref m) = self.mobile {
+            m.publish_event_json(event, body);
+        }
+    }
+}
+
 /// Plug-and-play mobile expression & status downlink `OutputSink`.
 pub struct MobileRelayOutputSink {
     transport: Option<Arc<dyn DownlinkAudioTransport>>,
+    bridge: Option<MobileBridgeHandle>,
+    character_id: RwLock<String>,
     health: RwLock<BusCapabilityHealth>,
 }
 
 impl MobileRelayOutputSink {
     pub fn new(transport: Option<Arc<dyn DownlinkAudioTransport>>) -> Self {
-        let health = if transport.is_some() {
+        Self::with_bridge(transport, None, String::new())
+    }
+
+    pub fn with_bridge(
+        transport: Option<Arc<dyn DownlinkAudioTransport>>,
+        bridge: Option<MobileBridgeHandle>,
+        character_id: String,
+    ) -> Self {
+        let health = if transport.is_some() || bridge.is_some() {
             BusCapabilityHealth::Active
         } else {
             BusCapabilityHealth::unavailable("mobile relay transport unavailable")
         };
         Self {
             transport,
+            bridge,
+            character_id: RwLock::new(character_id),
             health: RwLock::new(health),
         }
     }
@@ -256,18 +442,61 @@ impl OutputSink for MobileRelayOutputSink {
     }
 
     fn on_event(&self, event: &OutputEvent) -> Result<()> {
-        let Some(ref transport) = self.transport else {
+        if self.transport.is_none() && self.bridge.is_none() {
             anyhow::bail!("mobile relay transport unavailable");
-        };
-        // `AddonOutputSink` is the SINGLE authoritative publisher of WS reply/expression events
-        // (eliminating duplicate `reply.final`/`expression.aura` broadcasts). `MobileRelayOutputSink`
-        // handles only downlink audio stream cancellation on turn aborts/shutdown.
+        }
         match event {
+            OutputEvent::VoiceDelta {
+                turn_id,
+                text,
+                kana,
+                follow_beat,
+            } => {
+                if kana.is_none() {
+                    if let Some(ref bridge) = self.bridge {
+                        let cid = self.character_id.read().clone();
+                        bridge.push_reply_delta(*turn_id, text.clone(), cid, *follow_beat);
+                    }
+                }
+            }
+            OutputEvent::SubtitleDelta {
+                turn_id,
+                text,
+                voiced,
+                is_final,
+            } => {
+                if let Some(ref bridge) = self.bridge {
+                    let cid = self.character_id.read().clone();
+                    if *is_final {
+                        bridge.push_reply_final(*turn_id, text.clone(), cid, *voiced);
+                    } else {
+                        bridge.push_reply_delta(*turn_id, text.clone(), cid, false);
+                    }
+                }
+            }
+            OutputEvent::TurnStreamEnded {
+                turn_id,
+                full_text,
+                voiced,
+                ..
+            } => {
+                if let Some(ref bridge) = self.bridge {
+                    let cid = self.character_id.read().clone();
+                    bridge.push_reply_final(*turn_id, full_text.clone(), cid, *voiced);
+                }
+            }
             OutputEvent::TurnAborted { turn_id, .. } => {
-                transport.finish_turn(Some(*turn_id), false);
+                if let Some(ref bridge) = self.bridge {
+                    bridge.push_reply_cancel(*turn_id);
+                }
+                if let Some(ref transport) = self.transport {
+                    transport.finish_turn(Some(*turn_id), false);
+                }
             }
             OutputEvent::Shutdown => {
-                transport.finish_sleep();
+                if let Some(ref transport) = self.transport {
+                    transport.finish_sleep();
+                }
             }
             _ => {}
         }
@@ -275,6 +504,9 @@ impl OutputSink for MobileRelayOutputSink {
     }
 
     fn abort_turn(&self, turn_id: i64) {
+        if let Some(ref bridge) = self.bridge {
+            bridge.push_reply_cancel(turn_id);
+        }
         if let Some(ref transport) = self.transport {
             transport.finish_turn(Some(turn_id), false);
         }

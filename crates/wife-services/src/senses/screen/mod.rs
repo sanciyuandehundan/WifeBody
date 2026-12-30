@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority, PreferencePolicy};
 use wife_mind::slots::{FrameChangeKind, SenseSlotId, SlotValue};
 
 use crate::drivers::win32_screen::{
@@ -214,30 +214,35 @@ impl FrameDriftDetector {
 // -- Dual-Tower SigLIP2 CPU ONNX zero-shot semantic vision (0 MiB VRAM) -------
 
 pub struct OnDemandVisionGate {
-    sees_screen: bool,
+    policy: Arc<PolicyAuthority>,
     cooldown: Duration,
     last_capture: Mutex<Option<Instant>>,
 }
 
 impl OnDemandVisionGate {
-    pub fn new(sees_screen: bool, cooldown_secs: f32) -> Self {
+    pub fn with_policy_authority(policy: Arc<PolicyAuthority>, cooldown_secs: f32) -> Self {
         Self {
-            sees_screen,
+            policy,
             cooldown: Duration::from_secs_f32(cooldown_secs.max(0.0)),
             last_capture: Mutex::new(None),
         }
     }
 
-    pub fn set_sees_screen(&mut self, enabled: bool) {
-        self.sees_screen = enabled;
+    pub fn new(sees_screen: bool, cooldown_secs: f32) -> Self {
+        let mut hw = wife_mind::policy::HardwareMasterPolicy::default();
+        hw.sees_screen = sees_screen;
+        Self::with_policy_authority(
+            Arc::new(PolicyAuthority::new(hw, Default::default())),
+            cooldown_secs,
+        )
     }
 
     pub fn sees_screen(&self) -> bool {
-        self.sees_screen
+        self.policy.snapshot().preferences.sees_screen
     }
 
     pub fn should_attach_screen(&self, explicit_request: bool) -> bool {
-        if !self.sees_screen {
+        if !self.sees_screen() {
             return false;
         }
         if explicit_request {
@@ -546,6 +551,9 @@ impl VisionPipeline {
             }
         };
         let Some((rect, frame)) = self.capturer.capture_foreground()? else {
+            self.drift.reset();
+            self.delta.reset();
+            self.ocr_dirty.reset();
             return Ok(VisionGlance::skipped("no_window"));
         };
         // Tabs or focus may switch during GDI capture; do not even retain the thumbnail if re-verification fails.
@@ -807,7 +815,7 @@ pub type ForegroundProvider = Arc<dyn Fn() -> ForegroundSnapshot + Send + Sync>;
 
 /// Typed configuration for `ScreenSense::with_config` (<= 5 fields, zero positional bools).
 pub struct ScreenSenseConfig {
-    pub policy: Option<Arc<RwLock<PreferencePolicy>>>,
+    pub policy: Option<Arc<PolicyAuthority>>,
     pub poll_interval: Duration,
     pub is_busy: Option<Arc<AtomicBool>>,
     pub foreground_provider: Option<ForegroundProvider>,
@@ -835,7 +843,7 @@ struct ScreenCore {
     pipeline: Arc<Mutex<VisionPipeline>>,
     vlm: Option<Arc<dyn ImageSemantic>>,
     condenser: Option<Arc<dyn TextCondenser>>,
-    policy: Option<Arc<RwLock<PreferencePolicy>>>,
+    policy: Arc<PolicyAuthority>,
     is_busy: Option<Arc<AtomicBool>>,
     foreground_provider: ForegroundProvider,
     poll_interval: Duration,
@@ -861,12 +869,21 @@ impl ScreenCore {
     }
 
     fn effective_policy(&self) -> PreferencePolicy {
-        if let Some(ref p) = self.policy {
-            p.read().clone()
-        } else {
-            let mut p = PreferencePolicy::default();
-            p.sees_screen = self.pipeline.lock().gate.sees_screen();
-            p
+        self.policy.snapshot().preferences.clone()
+    }
+
+    fn on_policy_update(&self, effective: &EffectivePolicy) {
+        let p = &effective.preferences;
+        if !p.sees_screen {
+            self.clear_stale_screen_state();
+            return;
+        }
+        if !p.screen_text_enabled {
+            self.world.clear_sense_slot(SenseSlotId::ScreenOcr);
+        }
+        let fg = (self.foreground_provider)();
+        if p.blocks_window(&fg.process, &fg.title) {
+            self.clear_stale_screen_state();
         }
     }
 
@@ -889,7 +906,7 @@ impl ScreenCore {
             .pipeline
             .lock()
             .glance(policy, &snap.process, &snap.title, explicit_request)
-            .inspect_err(|_| self.world.clear_latest_screen_frame())?;
+            .inspect_err(|_| self.clear_stale_screen_state())?;
         if let Some(reason) = glance.skipped_reason {
             if reason == "static_frame" {
                 if self.world.is_user_active(at) {
@@ -1080,12 +1097,15 @@ impl ScreenSense {
             CapabilityHealth::unavailable("screen ImageSemantic VLM unavailable")
         };
         world.set_health("sense.screen", health.clone());
+        let policy = config
+            .policy
+            .unwrap_or_else(|| Arc::clone(&pipeline.lock().gate.policy));
         let core = Arc::new(ScreenCore {
             world,
             pipeline,
             vlm,
             condenser: config.condenser,
-            policy: config.policy,
+            policy,
             is_busy: config.is_busy,
             foreground_provider: config
                 .foreground_provider
@@ -1109,6 +1129,11 @@ impl ScreenSense {
 
     pub fn pipeline(&self) -> &Arc<Mutex<VisionPipeline>> {
         &self.core.pipeline
+    }
+
+    /// Active revocation handler invoked whenever `PolicyAuthority` updates.
+    pub fn on_policy_update(&self, effective: &EffectivePolicy) {
+        self.core.on_policy_update(effective);
     }
 
     /// Wake the background vision worker immediately for an on-demand explicit glance.
@@ -1241,12 +1266,16 @@ mod tests {
             h: 12,
             score: 0.99,
         }]));
-        let mut policy_val = PreferencePolicy::default();
-        policy_val.sees_screen = true;
-        policy_val.screen_text_enabled = true;
-        let policy = Arc::new(RwLock::new(policy_val));
+        let policy = Arc::new(PolicyAuthority::new(
+            wife_mind::policy::HardwareMasterPolicy {
+                sees_screen: true,
+                screen_text_enabled: true,
+                ..Default::default()
+            },
+            Default::default(),
+        ));
 
-        let gate = OnDemandVisionGate::new(true, 0.0);
+        let gate = OnDemandVisionGate::with_policy_authority(Arc::clone(&policy), 0.0);
         let pipe = Arc::new(Mutex::new(VisionPipeline::new(cap, gate, Some(ocr), None)));
         let sense = ScreenSense::with_config(
             Arc::clone(&world),
@@ -1281,7 +1310,10 @@ mod tests {
         assert!(world.latest_screen_frame(10.0, now).is_some());
 
         // Turn sees_screen OFF -> worker must clear stale screen slots & frame!
-        policy.write().sees_screen = false;
+        let mut hw = policy.snapshot().hardware.clone();
+        hw.sees_screen = false;
+        policy.update_hardware(hw);
+        sense.on_policy_update(&policy.snapshot());
         sense.request_glance();
         let deadline2 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline2 {

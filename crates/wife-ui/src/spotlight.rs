@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use wife_i18n::UiKey;
-use wife_services::vision::exclude_window_from_capture;
+use wife_services::drivers::win32_screen::exclude_window_from_capture;
 
 /// Duration to keep desktop subtitles visible after audio finishes (default 2 seconds).
 pub const SUBTITLE_HOLD_AFTER_AUDIO: Duration = Duration::from_secs(2);

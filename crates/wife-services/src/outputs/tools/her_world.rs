@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wife_core::config::{resolve_project_path, WifeConfig};
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority};
 
 pub const DEFAULT_STOP_WAIT_SECS: u64 = 120;
 pub const DEFAULT_BACKUPS_KEPT: usize = 5;
@@ -237,7 +237,7 @@ fn copy_dir_skip_lock(src: &Path, dst: &Path) -> Result<()> {
 
 pub struct HerWorld {
     pub config: HerWorldConfig,
-    policy: Arc<Mutex<PreferencePolicy>>,
+    policy: Arc<PolicyAuthority>,
     launcher: Box<dyn WorldLauncher>,
     process: Mutex<Option<Box<dyn WorldProcessHandle>>>,
 }
@@ -247,17 +247,13 @@ impl HerWorld {
         &self.config.addon_id
     }
 
-    pub fn new(config: HerWorldConfig, policy: PreferencePolicy) -> Self {
-        Self::with_launcher(
-            config,
-            Arc::new(Mutex::new(policy)),
-            Box::new(RealWorldLauncher),
-        )
+    pub fn new(config: HerWorldConfig, policy: Arc<PolicyAuthority>) -> Self {
+        Self::with_launcher(config, policy, Box::new(RealWorldLauncher))
     }
 
     pub fn with_launcher(
         config: HerWorldConfig,
-        policy: Arc<Mutex<PreferencePolicy>>,
+        policy: Arc<PolicyAuthority>,
         launcher: Box<dyn WorldLauncher>,
     ) -> Self {
         Self {
@@ -268,10 +264,8 @@ impl HerWorld {
         }
     }
 
-    pub fn set_policy(&self, policy: PreferencePolicy) {
-        let allowed = policy.her_life_enabled;
-        *self.policy.lock() = policy;
-        if !allowed {
+    pub fn on_policy_update(&self, effective: &EffectivePolicy) {
+        if !effective.preferences.her_life_enabled {
             let _ = self.stop(10);
         }
     }
@@ -309,7 +303,7 @@ impl HerWorld {
             _ => (false, None),
         };
         HerWorldStatus {
-            allowed: self.policy.lock().her_life_enabled,
+            allowed: self.policy.snapshot().preferences.her_life_enabled,
             eula_accepted: self.eula_accepted(),
             ready: self.ready(),
             running,
@@ -401,7 +395,7 @@ impl HerWorld {
     }
 
     pub fn start(&self) -> Result<u32> {
-        if !self.policy.lock().her_life_enabled {
+        if !self.policy.snapshot().preferences.her_life_enabled {
             bail!("{}", wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcWorldLifeDisabled));
         }
         if let Some(ref p) = *self.process.lock() {
@@ -630,6 +624,7 @@ fn discover_world_addon_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wife_mind::policy::HardwareMasterPolicy;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -716,11 +711,12 @@ mod tests {
 
         let spawned = Arc::new(Mutex::new(Vec::new()));
         let stdin_cmds = Arc::new(Mutex::new(Vec::new()));
-        let mut pol = PreferencePolicy::default();
-        pol.her_life_enabled = false;
+        let mut hw = HardwareMasterPolicy::default();
+        hw.her_life_enabled = false;
+        let auth = Arc::new(PolicyAuthority::new(hw, Default::default()));
         let world = HerWorld::with_launcher(
             cfg,
-            Arc::new(Mutex::new(pol)),
+            Arc::clone(&auth),
             Box::new(MockWorldLauncher {
                 spawned_args: spawned.clone(),
                 stdin_cmds: stdin_cmds.clone(),
@@ -731,7 +727,8 @@ mod tests {
         assert!(world.start().is_err());
 
         // Enable policy and start
-        world.set_policy(PreferencePolicy::default());
+        let eff = auth.update_hardware(HardwareMasterPolicy::default());
+        world.on_policy_update(&eff);
         let pid = world.start().unwrap();
         assert_eq!(pid, 4242);
         assert!(world.running());

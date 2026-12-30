@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::PolicyAuthority;
 
 use crate::outputs::addons::auth::AddonAuth;
 use crate::outputs::addons::frame::{
@@ -178,14 +178,14 @@ struct PendingActionCall {
 }
 
 pub struct AddonActions {
-    policy: Arc<RwLock<PreferencePolicy>>,
+    policy: Arc<PolicyAuthority>,
     tools: RwLock<HashMap<u64, PeerTools>>,
     calls: RwLock<HashMap<String, PendingActionCall>>,
     call_seq: AtomicU64,
 }
 
 impl AddonActions {
-    pub fn new(policy: Arc<RwLock<PreferencePolicy>>) -> Self {
+    pub fn new(policy: Arc<PolicyAuthority>) -> Self {
         Self {
             policy,
             tools: RwLock::new(HashMap::new()),
@@ -353,7 +353,7 @@ impl AddonActions {
             timeout_override,
         } = req;
         // Hard host policy gate: refuse before touching the peer when disabled.
-        if !self.policy.read().addons_acting_allowed {
+        if !self.policy.snapshot().preferences.addons_acting_allowed {
             return ActionResult::build(
                 what,
                 ActionStatus::Denied,

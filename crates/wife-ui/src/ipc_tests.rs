@@ -1,0 +1,549 @@
+use super::*;
+use crate::commands::{DesktopProjection, RuntimeCommand};
+use std::collections::{BTreeMap, HashSet};
+use tokio::sync::{mpsc, watch};
+use wife_core::output_bus::OutputBus;
+use wife_services::models::gpu_mem::{
+    normalize_exe_path, DgpuProcessUsage, LiveGpuProcessSnapshot,
+};
+use wife_services::models::catalog::BrainShelfItem;
+
+struct IpcHarness {
+    state: Arc<Mutex<WifeUiState>>,
+    cmd_rx: mpsc::UnboundedReceiver<RuntimeCommand>,
+    desktop_tx: watch::Sender<Arc<DesktopProjection>>,
+}
+
+fn open_ipc_harness(root: &Path) -> IpcHarness {
+    let (state, cmd_rx, desktop_tx) = WifeUiState::open_headless_with_channels(
+        root.to_path_buf(),
+        root.join("Wife.exe"),
+        None,
+        OutputBus::new(),
+        None,
+    )
+    .unwrap();
+    IpcHarness {
+        state: Arc::new(Mutex::new(state)),
+        cmd_rx,
+        desktop_tx,
+    }
+}
+
+fn drain_cmds(rx: &mut mpsc::UnboundedReceiver<RuntimeCommand>) -> Vec<RuntimeCommand> {
+    let mut out = Vec::new();
+    while let Ok(c) = rx.try_recv() {
+        out.push(c);
+    }
+    out
+}
+
+#[test]
+fn ipc_command_roundtrip_theme_appearance_modal_and_voiceprint() {
+    let ws = wife_core::TestWorkspace::new("ipc_roundtrip");
+    let root = ws.path();
+    let mut h = open_ipc_harness(&root);
+
+    // 1. Empty folder boots straight into FirstLaunch modal (missing models)
+    assert_eq!(h.state.lock().modal_mode, ModalMode::FirstLaunch);
+    let modal_snap = build_modal_snapshot(&h.state.lock(), true);
+    assert_eq!(modal_snap["mode"], "wizard");
+    assert_eq!(modal_snap["wizard"]["step"], "models");
+    assert_eq!(modal_snap["models"]["has_missing"], true);
+    assert_eq!(modal_snap["wizard"]["voiceprint"]["total"], 10);
+    assert!(modal_snap["i18n"]["onboarding.title"].is_string());
+
+    // 2. Theme switch updates UI state and emits config patch
+    let fx_theme = handle_ui_command(
+        &h.state,
+        UiCommand::SetThemeMode {
+            mode: "light".into(),
+        },
+        false,
+    );
+    assert!(fx_theme.theme_changed);
+    assert_eq!(h.state.lock().theme_pref, ThemePreference::Light);
+
+    // 3. Appearance sliders & mouse-invisible ghost mode update and emit config patch
+    assert!(h.state.lock().spotlight.appearance.mouse_invisible);
+    assert!(h.state.lock().spotlight.effective_click_through());
+    let fx_ap = handle_ui_command(
+        &h.state,
+        UiCommand::SetGlassAppearance {
+            idle_opacity: Some(0.55),
+            active_opacity: Some(0.92),
+            her_text_opacity: Some(0.99),
+            glass_blur: Some(28),
+            collapse_delay_secs: Some(20),
+            avatar_size: Some(64.0),
+            mouse_invisible: Some(true),
+        },
+        false,
+    );
+    assert!(fx_ap.click_through_changed);
+    {
+        let st = h.state.lock();
+        assert!((st.spotlight.appearance.idle_opacity - 0.55).abs() < 0.001);
+        assert_eq!(st.spotlight.appearance.glass_blur, 28);
+        assert_eq!(st.spotlight.appearance.collapse_delay_secs, 20);
+        assert!(st.spotlight.appearance.mouse_invisible);
+    }
+
+    // 3b. Reposition mode temporarily unlocks click-through and restores it on lock
+    let fx_repo_on = handle_ui_command(
+        &h.state,
+        UiCommand::SetRepositionMode { active: true },
+        false,
+    );
+    assert!(fx_repo_on.click_through_changed);
+    assert!(fx_repo_on.focus_capsule);
+    assert!(!h.state.lock().spotlight.effective_click_through());
+    let fx_repo_off = handle_ui_command(
+        &h.state,
+        UiCommand::SetRepositionMode { active: false },
+        false,
+    );
+    assert!(fx_repo_off.click_through_changed);
+    assert!(h.state.lock().spotlight.effective_click_through());
+
+    // 4. Capsule typing submit routes SendText command and auto-hides typing box
+    let _ = drain_cmds(&mut h.cmd_rx);
+    handle_ui_command(&h.state, UiCommand::SetCapsuleTyping { open: true }, false);
+    assert!(h.state.lock().spotlight.typing_open);
+    handle_ui_command(
+        &h.state,
+        UiCommand::SubmitText {
+            text: "hello from webview".into(),
+        },
+        false,
+    );
+    let sent_cmds = drain_cmds(&mut h.cmd_rx);
+    assert!(sent_cmds.iter().any(|c| matches!(
+        c,
+        RuntimeCommand::SendText(m) if m.text == "hello from webview"
+    )));
+    assert!(!h.state.lock().spotlight.typing_open);
+
+    // 5. Completing wizard closes modal back to pure Zero-UI
+    let fx_done = handle_ui_command(&h.state, UiCommand::CompleteWizard, false);
+    assert!(fx_done.close_modal);
+    assert_eq!(h.state.lock().modal_mode, ModalMode::Closed);
+    assert!(h.state.lock().spotlight.visible);
+
+    // 6. Avatar PNG data URL upload emits UploadAvatar command to host
+    let mut tiny_png = std::io::Cursor::new(Vec::new());
+    let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([235, 137, 173, 255]));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut tiny_png, image::ImageFormat::Png)
+        .unwrap();
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(tiny_png.into_inner())
+    );
+    handle_ui_command(
+        &h.state,
+        UiCommand::UploadAvatarDataUrl {
+            data_url: data_url.clone(),
+            target: "active".into(),
+        },
+        false,
+    );
+    let av_cmds = drain_cmds(&mut h.cmd_rx);
+    assert!(av_cmds.iter().any(|c| matches!(
+        c,
+        RuntimeCommand::UploadAvatar { target, .. } if target == "active"
+    )));
+
+    let cap_snap = build_capsule_snapshot(&h.state.lock(), false);
+    assert_eq!(cap_snap["appearance"]["mouse_invisible"], true);
+    assert_eq!(cap_snap["live"]["effective_click_through"], true);
+    assert_eq!(cap_snap["live"]["reposition_mode"], false);
+    assert!(cap_snap.get("carrier").is_none());
+    assert!(modal_snap["character"].get("carrier").is_none());
+}
+
+#[test]
+fn ipc_character_create_edit_import_and_wizard_session_commands() {
+    let ws = wife_core::TestWorkspace::new("ipc_card_lifecycle");
+    let root = ws.path();
+    let mut h = open_ipc_harness(&root);
+
+    handle_ui_command(
+        &h.state,
+        UiCommand::CreateCharacter {
+            name: "Sora".into(),
+            address: "partner".into(),
+            personality: "Playful and affectionate".into(),
+            scenario: "Warm everyday company".into(),
+            avatar_data_url: None,
+        },
+        false,
+    );
+    handle_ui_command(
+        &h.state,
+        UiCommand::UpdateCharacterProfile {
+            name: "Sora".into(),
+            address: "partner".into(),
+            personality: "Playful, affectionate, slightly teasing".into(),
+            scenario: "Warm everyday company".into(),
+        },
+        false,
+    );
+    let full_card = wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON.to_string();
+    handle_ui_command(
+        &h.state,
+        UiCommand::ImportCharacterCard {
+            card_json: full_card.clone(),
+            replace_active: false,
+            avatar_data_url: None,
+        },
+        false,
+    );
+    let cmds = drain_cmds(&mut h.cmd_rx);
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, RuntimeCommand::CreateCharacter(req) if req.name == "Sora")));
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, RuntimeCommand::SaveCharacterProfile(req) if req.name == "Sora")));
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, RuntimeCommand::ImportCharacterCard { replace_active: false, .. })));
+
+    // Wizard session_id advances monotonically across close/reopen & modal transitions.
+    let sid0 = h.state.lock().wizard_session_id;
+    handle_ui_command(&h.state, UiCommand::CloseModal, false);
+    handle_ui_command(
+        &h.state,
+        UiCommand::OpenModal {
+            mode: "wizard".into(),
+            tab: None,
+            step: Some("walkthrough".into()),
+        },
+        false,
+    );
+    let snap_reopen = build_modal_snapshot(&h.state.lock(), true);
+    assert_eq!(snap_reopen["wizard"]["draft"]["created"], false);
+    assert_eq!(snap_reopen["wizard"]["draft"]["name"], "");
+    let sid1 = snap_reopen["wizard"]["session_id"].as_u64().unwrap();
+    assert!(sid1 > sid0);
+
+    handle_ui_command(
+        &h.state,
+        UiCommand::OpenModal {
+            mode: "inspector".into(),
+            tab: None,
+            step: None,
+        },
+        false,
+    );
+    assert!(!h.state.lock().first_launch.open);
+    assert!(h.state.lock().wizard_session_id > sid1);
+}
+
+#[test]
+fn ipc_wires_recap_snapshot_commands_and_live_igpu_status() {
+    let ws = wife_core::TestWorkspace::new("ipc_recap_and_igpu");
+    let root = ws.path();
+    let h = open_ipc_harness(&root);
+
+    {
+        let mut st = h.state.lock();
+        st.spotlight.push_recap_turn(
+            crate::spotlight::RecapSpeaker::User,
+            "are you awake",
+            None,
+        );
+        st.spotlight.push_recap_turn(
+            crate::spotlight::RecapSpeaker::Companion,
+            "always right here",
+            Some(42),
+        );
+    }
+    let cap0 = build_capsule_snapshot(&h.state.lock(), true);
+    assert_eq!(cap0["character_id"], h.state.lock().character.id);
+    assert_eq!(cap0["live"]["recap_open"], false);
+    assert_eq!(cap0["live"]["hotkey_toggle_recap"], "alt+r");
+    assert_eq!(cap0["live"]["recent_turns"].as_array().unwrap().len(), 2);
+
+    let fx_open = handle_ui_command(&h.state, UiCommand::SetCapsuleRecap { open: true }, false);
+    assert!(fx_open.focus_capsule);
+    assert!(fx_open.click_through_changed);
+    assert!(fx_open.sync_capsule);
+    assert!(h.state.lock().spotlight.recap_open);
+    assert!(!h.state.lock().spotlight.effective_click_through());
+
+    let before_touch = h.state.lock().spotlight.recap_last_activity;
+    let fx_touch = handle_ui_command(&h.state, UiCommand::TouchCapsuleRecap, false);
+    assert!(!fx_touch.sync_capsule);
+    assert!(h.state.lock().spotlight.recap_last_activity >= before_touch);
+
+    let fx_close = handle_ui_command(&h.state, UiCommand::SetCapsuleRecap { open: false }, false);
+    assert!(fx_close.click_through_changed);
+    assert!(!h.state.lock().spotlight.recap_open);
+    assert!(h.state.lock().spotlight.effective_click_through());
+
+    const MIB: u64 = 1024 * 1024;
+    {
+        let mut st = h.state.lock();
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let discord = r"C:\Apps\Discord\Discord.exe";
+        let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let mut running = HashSet::new();
+        running.insert(normalize_exe_path(chrome));
+        running.insert(normalize_exe_path(discord));
+        running.insert(normalize_exe_path(edge));
+        st.devices.igpu_snapshot = LiveGpuProcessSnapshot {
+            dgpu_processes: vec![
+                DgpuProcessUsage {
+                    name: "chrome.exe".into(),
+                    path: chrome.into(),
+                    dgpu_bytes: 412 * MIB,
+                    dgpu_mib: 412,
+                },
+                DgpuProcessUsage {
+                    name: "Discord.exe".into(),
+                    path: discord.into(),
+                    dgpu_bytes: 180 * MIB,
+                    dgpu_mib: 180,
+                },
+            ],
+            running_exe_paths: running,
+        };
+        st.devices.gpu_status.clear();
+        st.devices.gpu_status.insert(discord.into(), true);
+        st.devices.gpu_status.insert(edge.into(), true);
+    }
+    let mod_snap = build_modal_snapshot(&h.state.lock(), true);
+    let cands = mod_snap["brain"]["igpu_candidates"].as_array().unwrap();
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0]["name"], "chrome.exe");
+    assert_eq!(cands[0]["dgpu_mib"], 412);
+
+    let assigned = mod_snap["brain"]["igpu_assigned"].as_array().unwrap();
+    assert_eq!(assigned.len(), 2);
+    let discord_row = assigned.iter().find(|r| r["name"] == "Discord.exe").unwrap();
+    assert_eq!(discord_row["state"], "running_dgpu");
+    let edge_row = assigned.iter().find(|r| r["name"] == "msedge.exe").unwrap();
+    assert_eq!(edge_row["state"], "running_igpu");
+
+    let fx_refresh = handle_ui_command(&h.state, UiCommand::RefreshIgpuProcesses, false);
+    assert!(fx_refresh.sync_modal);
+}
+
+#[test]
+fn ipc_settings_toggles_tray_toggles_and_reposition_emit_host_patches() {
+    let ws = wife_core::TestWorkspace::new("ipc_ux_dedup_persist");
+    let root = ws.path();
+    let mut h = open_ipc_harness(&root);
+
+    {
+        let mut st = h.state.lock();
+        st.handle_tray_command(crate::tray::TrayCommand::ChatWithHer, None);
+        assert!(st.spotlight.typing_open);
+        st.handle_tray_command(crate::tray::TrayCommand::ChatWithHer, None);
+        assert!(!st.spotlight.typing_open);
+        st.handle_tray_command(crate::tray::TrayCommand::ToggleRecap, None);
+        assert!(st.spotlight.recap_open);
+        st.handle_tray_command(crate::tray::TrayCommand::ToggleRecap, None);
+        assert!(!st.spotlight.recap_open);
+        st.handle_tray_command(crate::tray::TrayCommand::ToggleRepositionMode, None);
+        assert!(st.spotlight.reposition_mode);
+        st.handle_tray_command(crate::tray::TrayCommand::ToggleMouseInvisible(true), None);
+        assert!(!st.spotlight.reposition_mode);
+        assert!(st.spotlight.effective_click_through());
+    }
+
+    let _ = drain_cmds(&mut h.cmd_rx);
+    for (key, val) in [
+        ("her_life_enabled", false),
+        ("her_pc_enabled", false),
+        ("his_pc_control_allowed", false),
+        ("her_sandbox_install_allowed", false),
+        ("addons_acting_allowed", false),
+        ("window_title_redacted", true),
+    ] {
+        handle_ui_command(
+            &h.state,
+            UiCommand::SetSenseToggle {
+                key: key.into(),
+                value: val,
+            },
+            false,
+        );
+    }
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetSubtitles {
+            show_thought: Some(false),
+            reply_subtitles: Some(false),
+            voice_subtitles: Some(false),
+        },
+        false,
+    );
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetAudioDevices {
+            input_device: None,
+            output_device: None,
+            volume_percent: None,
+            bt_keep_alive: None,
+            voice_confirm: Some(true),
+            backchannels: Some(false),
+        },
+        false,
+    );
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetHotkeys {
+            type_focus: "alt+space".into(),
+            toggle_window: "rctrl".into(),
+            toggle_recap: Some("ctrl+alt+h".into()),
+            toggle_mic: String::new(),
+            push_to_talk: String::new(),
+            spotlight_pinned: true,
+        },
+        false,
+    );
+
+    let cmds = drain_cmds(&mut h.cmd_rx);
+    let merged: serde_json::Map<String, Value> = cmds
+        .into_iter()
+        .filter_map(|c| match c {
+            RuntimeCommand::UpdateConfigPatch { patch, .. } => Some(patch),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(merged["her_life_enabled"], json!(false));
+    assert_eq!(merged["her_pc"], json!(false));
+    assert_eq!(merged["his_pc_control"], json!(false));
+    assert_eq!(merged["addons_acting_allowed"], json!(false));
+    assert_eq!(merged["window_title_redacted"], json!(true));
+    assert_eq!(merged["reply_subtitles"], json!(false));
+    assert_eq!(merged["voice_confirm_before_send"], json!(true));
+    assert_eq!(merged["backchannels_enabled"], json!(false));
+    assert_eq!(merged["hotkey_toggle_recap"], json!("ctrl+alt+h"));
+
+    // Verify DesktopProjection applies updated policy cleanly into UI state.
+    let mut proj = (*h.desktop_tx.borrow()).as_ref().clone();
+    proj.revision += 1;
+    proj.policy.her_life_enabled = false;
+    proj.policy.reply_subtitles = false;
+    let _ = h.desktop_tx.send(Arc::new(proj));
+    assert!(h.state.lock().sync_from_projection());
+    assert!(!h.state.lock().policy.her_life_enabled);
+    assert!(!h.state.lock().policy.reply_subtitles);
+}
+
+#[test]
+fn ipc_dedicated_ctx_menu_commands_and_snapshot_never_resize_capsule() {
+    let ws = wife_core::TestWorkspace::new("ipc_ctx_popup");
+    let root = ws.path();
+    let h = open_ipc_harness(&root);
+
+    let fx_ghost = handle_ui_command(&h.state, UiCommand::ToggleCtxMenu, false);
+    assert!(!fx_ghost.toggle_ctx_menu);
+    assert!(fx_ghost.close_ctx_menu);
+    assert!(fx_ghost.resize_capsule.is_none());
+
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetGlassAppearance {
+            idle_opacity: None,
+            active_opacity: None,
+            her_text_opacity: None,
+            glass_blur: None,
+            collapse_delay_secs: None,
+            avatar_size: None,
+            mouse_invisible: Some(false),
+        },
+        false,
+    );
+    let fx_open = handle_ui_command(&h.state, UiCommand::ToggleCtxMenu, false);
+    assert!(fx_open.toggle_ctx_menu);
+    assert!(fx_open.sync_ctx_menu);
+    assert!(fx_open.resize_capsule.is_none());
+
+    let fx_sz = handle_ui_command(
+        &h.state,
+        UiCommand::ResizeCtxMenu {
+            width: 248.0,
+            height: 220.0,
+        },
+        false,
+    );
+    assert_eq!(fx_sz.resize_ctx_menu, Some((248.0, 220.0)));
+    assert!(fx_sz.resize_capsule.is_none());
+
+    let snap = build_ctx_menu_snapshot(&h.state.lock(), true);
+    assert_eq!(snap["theme"], "dark");
+    assert_eq!(snap["shadow_pad"], CTX_MENU_SHADOW_PAD);
+    assert!(snap["i18n"].is_object());
+
+    let fx_ready = handle_ui_command(
+        &h.state,
+        UiCommand::Ready {
+            view: "ctx_menu".into(),
+        },
+        false,
+    );
+    assert!(fx_ready.sync_ctx_menu);
+    assert!(!fx_ready.sync_capsule);
+}
+
+#[test]
+fn ipc_brain_config_is_strictly_local_only() {
+    let ws = wife_core::TestWorkspace::new("ipc_local_brain_only");
+    let root = ws.path();
+    let h = open_ipc_harness(&root);
+
+    let abs_manifest = root
+        .join("models")
+        .join("brains")
+        .join("qwen4_brain")
+        .join("manifest.json");
+    {
+        let mut st = h.state.lock();
+        st.devices.brains.push(BrainShelfItem {
+            manifest_path: abs_manifest,
+            display_name: "Qwen4 Local".into(),
+            model: "qwen4_brain".into(),
+            title: "Qwen4 Local".into(),
+            resource_profile: "daily".into(),
+            input_layout: "w4m_v2".into(),
+            startable: true,
+            layout_error: None,
+            capabilities: vec!["text".into()],
+            control_vector_count: 0,
+            registered_sha256: BTreeMap::new(),
+        });
+    }
+
+    let snap0 = build_modal_snapshot(&h.state.lock(), true);
+    let brain0 = snap0["brain"].as_object().expect("brain snapshot object");
+    assert!(!brain0.contains_key("selected_manifest"));
+    let brains = brain0["brains"].as_array().expect("brains array");
+    assert_eq!(brains.len(), 1);
+    let item = brains[0].as_object().expect("brain item object");
+    let mut item_keys: Vec<&str> = item.keys().map(String::as_str).collect();
+    item_keys.sort_unstable();
+    assert_eq!(item_keys, vec!["folder", "title"]);
+    let folder = item["folder"].as_str().expect("folder string").to_string();
+    assert_eq!(folder, "qwen4_brain");
+
+    let fx = handle_ui_command(
+        &h.state,
+        UiCommand::SetBrainConfig {
+            active_brain: Some(folder.clone()),
+            vram_mode: Some("low".into()),
+        },
+        false,
+    );
+    assert!(fx.sync_modal);
+
+    let snap = build_modal_snapshot(&h.state.lock(), true);
+    let brain = snap["brain"].as_object().expect("brain snapshot object");
+    assert_eq!(brain["active_brain"], folder);
+    assert_eq!(brain["vram_mode"], "low");
+}

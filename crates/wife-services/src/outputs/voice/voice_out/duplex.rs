@@ -2,6 +2,7 @@
 
 use crate::models::tts_zonos3::AudioChunk;
 use crate::outputs::voice::cue_manifest::CueAudioCache;
+pub use crate::drivers::wasapi_in::DuckLease;
 
 pub(super) const FIRST_SOFT_MIN_CHARS: usize = 8;
 pub(super) const FIRST_STRONG_MIN_CHARS: usize = 3;

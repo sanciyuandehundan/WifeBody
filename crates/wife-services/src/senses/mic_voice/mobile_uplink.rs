@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use anyhow::{bail, Result};
 use wife_mind::brain::TurnRoute;
 
-use crate::drivers::wasapi_in::audio_dbfs;
+use crate::drivers::wasapi_in::{audio_dbfs, DuckLease};
 use crate::models::turn_sense::{
     EndpointReason, PcmSpan, StreamingTurnTracker, TurnTrackerEvent,
 };
@@ -75,6 +75,7 @@ struct MobileUplinkStreamState {
     barge_triggered: bool,
     sustained_barge: SustainedBargeInProbe,
     backchannel_gate: BackchannelDuckGate,
+    active_duck: Option<DuckLease>,
     early_probe: EarlyTurnProbeState,
 }
 
@@ -246,6 +247,7 @@ impl MicVoiceCore {
             ASR_SAMPLE_RATE as u32,
             Some(asr_out.text.chars().count()),
         );
+        let ser_prosody = self.recognize_ser_hot_path(&req.pcm_16k);
         let transcript = asr_out.text.clone();
         let unsure = asr_out.unsure;
         let refine_lang = asr_out
@@ -258,6 +260,7 @@ impl MicVoiceCore {
             alt_hint: asr_out.alt_hint,
             unsure,
             prosody: Some(report.prosody),
+            ser_prosody,
             route: req.route,
             at: req.at,
         });
@@ -286,21 +289,8 @@ impl MicVoiceCore {
             match cmd {
                 MobileUplinkCmd::ClearPeer { peer_id } => {
                     // Dropping stream entries naturally drops each stream's isolated VAD state
-                    // without ever touching or resetting desktop `core.engines.vad`.
-                    let mut cleared_duck = false;
-                    streams.retain(|&(pid, _), entry| {
-                        if pid == peer_id {
-                            if entry.backchannel_gate.is_ducking() {
-                                cleared_duck = true;
-                            }
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    if cleared_duck {
-                        core.set_tts_duck_active(false);
-                    }
+                    // and its RAII `DuckLease` without ever clobbering desktop or sibling streams.
+                    streams.retain(|&(pid, _), _| pid != peer_id);
                     core.mobile_stream_count
                         .store(streams.len(), Ordering::Release);
                 }
@@ -316,7 +306,7 @@ impl MicVoiceCore {
                         let end_dec = entry
                             .backchannel_gate
                             .finish_on_utterance_end(&core.tuning.backchannel);
-                        core.set_tts_duck_active(false);
+                        entry.active_duck = None;
                         let suppress_backchannel =
                             end_dec == BackchannelDecision::FinishBackchannelReleaseDuck;
                         let samples = match entry.tracker.stop_utterance() {
@@ -363,6 +353,7 @@ impl MicVoiceCore {
                                 vp_barge: BargeInProbe::default(),
                                 sustained_barge: SustainedBargeInProbe::default(),
                                 backchannel_gate: BackchannelDuckGate::default(),
+                                active_duck: None,
                                 barge_triggered: false,
                                 flushed_any: false,
                                 early_probe: EarlyTurnProbeState::default(),
@@ -398,7 +389,7 @@ impl MicVoiceCore {
                             // so frame 0 is never erased by the post-frame `SpeechStarted` arm.
                             if matches!(ev, TurnTrackerEvent::SpeechStarted { .. }) {
                                 entry.backchannel_gate.reset();
-                                core.set_tts_duck_active(false);
+                                entry.active_duck = None;
                             }
                             let bc_decision = entry.backchannel_gate.on_frame(
                                 BackchannelFrameInput {
@@ -414,17 +405,17 @@ impl MicVoiceCore {
                             let mut suppressed_backchannel_end = false;
                             match bc_decision {
                                 BackchannelDecision::SoftDuck => {
-                                    core.set_tts_duck_active(true);
+                                    if entry.active_duck.is_none() {
+                                        entry.active_duck = core.acquire_duck_lease();
+                                    }
                                 }
                                 BackchannelDecision::FinishBackchannelReleaseDuck => {
-                                    core.set_tts_duck_active(false);
+                                    entry.active_duck = None;
                                     suppressed_backchannel_end = true;
                                 }
-                                BackchannelDecision::ReleaseDuck => {
-                                    core.set_tts_duck_active(false);
-                                }
-                                BackchannelDecision::EscalateBargeIn => {
-                                    core.set_tts_duck_active(false);
+                                BackchannelDecision::ReleaseDuck
+                                | BackchannelDecision::EscalateBargeIn => {
+                                    entry.active_duck = None;
                                 }
                                 BackchannelDecision::Idle => {}
                             }
@@ -446,7 +437,7 @@ impl MicVoiceCore {
                                         let tail = entry.tracker.utterance_tail(win);
                                         if core.verify_phone_barge_in_tail(&tail, chunk.at) {
                                             entry.barge_triggered = true;
-                                            core.set_tts_duck_active(false);
+                                            entry.active_duck = None;
                                             core.world.emit_pulse(SensoryPulse::BargeIn {
                                                 source: "mobile_call".into(),
                                                 verified: true,
@@ -458,7 +449,7 @@ impl MicVoiceCore {
                                     let snr_est = (audio_dbfs(frame) + 60.0).max(0.0);
                                     if entry.sustained_barge.push_frame(vad_prob, snr_est, rms) {
                                         entry.barge_triggered = true;
-                                        core.set_tts_duck_active(false);
+                                        entry.active_duck = None;
                                         core.world.emit_pulse(SensoryPulse::BargeIn {
                                             source: "mobile_call".into(),
                                             verified: false,
@@ -543,7 +534,7 @@ impl MicVoiceCore {
                                         let end_dec = entry
                                             .backchannel_gate
                                             .finish_on_utterance_end(&core.tuning.backchannel);
-                                        core.set_tts_duck_active(false);
+                                        entry.active_duck = None;
                                         if end_dec
                                             == BackchannelDecision::FinishBackchannelReleaseDuck
                                         {
@@ -567,7 +558,7 @@ impl MicVoiceCore {
                                     if end_dec == BackchannelDecision::FinishBackchannelReleaseDuck {
                                         suppressed_backchannel_end = true;
                                     }
-                                    core.set_tts_duck_active(false);
+                                    entry.active_duck = None;
                                     entry.vp_barge.reset();
                                     entry.sustained_barge.reset();
                                     entry.barge_triggered = false;
@@ -609,7 +600,6 @@ impl MicVoiceCore {
             }
         }
         streams.clear();
-        core.set_tts_duck_active(false);
         core.mobile_stream_count.store(0, Ordering::Release);
     }
 }

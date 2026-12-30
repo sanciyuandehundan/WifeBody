@@ -69,13 +69,14 @@ mod tests {
         let backend = MockInputBackend::default();
         *backend.fg_process.lock() = "notepad.exe".into();
         *backend.fg_title.lock() = "notes.txt".into();
-        let ctrl = PcController::with_policy(
-            Box::new(backend),
-            wife_mind::preference_policy::PreferencePolicy {
-                his_pc_control_allowed: true,
+        let policy = Arc::new(wife_mind::policy::PolicyAuthority::new(
+            wife_mind::policy::HardwareMasterPolicy {
+                his_pc_control: true,
                 ..Default::default()
             },
-        );
+            wife_mind::policy::CharacterPolicyOverrides::default(),
+        ));
+        let ctrl = PcController::with_policy_authority(Box::new(backend), policy);
         assert!(ctrl.press_key("a", false).is_ok());
         assert!(ctrl.press_combo(&["alt", "f4"]).is_err());
     }
@@ -373,9 +374,18 @@ mod tests {
     #[test]
     fn test_on_demand_vision_gate_zero_idle() {
         use crate::senses::screen::OnDemandVisionGate;
-        let mut gate = OnDemandVisionGate::new(false, 30.0);
+        let policy = Arc::new(wife_mind::policy::PolicyAuthority::new(
+            wife_mind::policy::HardwareMasterPolicy {
+                sees_screen: false,
+                ..Default::default()
+            },
+            Default::default(),
+        ));
+        let gate = OnDemandVisionGate::with_policy_authority(Arc::clone(&policy), 30.0);
         assert!(!gate.should_attach_screen(true));
-        gate.set_sees_screen(true);
+        let mut hw = policy.snapshot().hardware.clone();
+        hw.sees_screen = true;
+        policy.update_hardware(hw);
         assert!(gate.should_attach_screen(true));
     }
 }

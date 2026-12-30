@@ -6,7 +6,61 @@ use serde_json::json;
 use wife_infer::arch7_seka::GdnDeltaSConfig;
 use wife_infer::sampler::SamplerRng;
 use wife_infer::w4m::{ActiveUnionPlan, TaskFamily, TaskId, TaskMaskTable};
-use wife_mind::brain::{BrainClient, TurnRequest};
+use wife_mind::brain::{AuxRequest, BrainClient, TurnRequest};
+use wife_mind::capability::{BodyCapabilityGate, BodyGateFlags, CapabilitySet};
+use wife_mind::context_epoch::{ContextEpochState, ContextTier, HistoryTurn, HistoryTurnInput};
+use wife_mind::input_assembler::{AssembledBrainInput, InputAssembleRequest, InputAssembler};
+use wife_mind::slots::SenseSlotStore;
+use wife_mind::snapshot::{BeatMode, CharacterCardV6View, CurrentTurnInput};
+
+fn test_assembled_input(user_text: &str, history: &[(String, String)]) -> AssembledBrainInput {
+    let locale = wife_i18n::LocaleContext::new(Lang::Zh);
+    let her = locale.her();
+    let caps = CapabilitySet::new(
+        [false; 19],
+        BodyCapabilityGate::from_flags(BodyGateFlags::default()),
+    );
+    let slots = SenseSlotStore::from_capabilities(&caps);
+    let mut epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-30".into());
+    for pair in history.chunks(2) {
+        if pair.len() == 2 {
+            epoch.append_turn(HistoryTurn::new(HistoryTurnInput {
+                event_id: None,
+                ts: 90.0,
+                user_msg_content: pair[0].1.clone(),
+                assistant_raw_json: pair[1].1.clone(),
+                memory_ids: vec![],
+                approx_tokens: 32,
+                is_topic_boundary: false,
+                is_epoch_head: false,
+            }));
+        }
+    }
+    let card = CharacterCardV6View::default();
+    let revs = std::collections::HashMap::new();
+    let turn = CurrentTurnInput {
+        user_text,
+        recalled_memories: &[],
+        beat_mode: BeatMode::Single,
+        now: 100.0,
+    };
+    InputAssembler::assemble(&InputAssembleRequest {
+        her: &her,
+        his_lang: Lang::Zh,
+        caps: &caps,
+        slots: &slots,
+        epoch: &epoch,
+        card: &card,
+        user_understanding: &[],
+        requirements_her_text: &[],
+        relationship_stage: 2,
+        lived_attitudes: &[],
+        self_narrative: &[],
+        turn: &turn,
+        last_sense_revisions: &revs,
+        foreground_allowlist: None,
+    })
+}
 
 use super::assets::is_foreground_dialogue_task;
 use super::aux_branch::screen_schema;
@@ -406,9 +460,7 @@ summary = pack_w4m(
 
     // 2. stream_turn + live mid-turn atomic emotion edit
     let req = TurnRequest {
-        cloud_scope: None,
-        messages: vec![("user".into(), "ok".into())],
-        schema: None,
+        input: test_assembled_input("ok", &[]),
         max_tokens: 4,
         think: false,
         think_budget: None,
@@ -471,13 +523,17 @@ summary = pack_w4m(
         "additionalProperties": false,
         "properties": { "action": { "enum": ["add", "skip"] } }
     });
-    let aux_req = TurnRequest {
+    let aux_req = AuxRequest {
+        messages: vec![("user".into(), "ok".into())],
         schema: Some(aux_schema.clone()),
         adapter: "act".into(),
         task_id: "act".into(),
         control_vectors: Vec::new(),
-        max_tokens:64,
-        ..req.clone()
+        max_tokens: 64,
+        think: false,
+        think_budget: None,
+        sampling: SamplingParams::greedy(),
+        images: Vec::new(),
     };
     let aux_out = kernel.adapter_call(&aux_req, &cancel).unwrap();
     let first = kernel.vram_telemetry().unwrap().unwrap();
@@ -496,7 +552,7 @@ summary = pack_w4m(
         "additionalProperties": false,
         "properties": { "zh": { "type": "string", "minLength": 1, "maxLength": 4 } }
     });
-    let sub_req = TurnRequest {
+    let sub_req = AuxRequest {
         schema: Some(sub_schema.clone()),
         task_id: "subtitle".into(),
         ..aux_req.clone()
@@ -512,10 +568,7 @@ summary = pack_w4m(
     // retire_owner clears stale pin while prime_system keeps it armed).
     let pf_prefix = wife_mind::protocol::BeatMode::Single.assistant_prefill();
     let pf_req = TurnRequest {
-        messages: vec![
-            ("system".into(), "system rules for dialogue".into()),
-            ("user".into(), "ok".into()),
-        ],
+        input: test_assembled_input("ok", &[]),
         assistant_prefill: Some(pf_prefix.to_string()),
         ..req.clone()
     };
@@ -804,12 +857,11 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
     let _g = P4_GPU_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let kernel = shelf_kernel().expect("explicit shelf fixture");
     let cache = kernel.speech_prefix_cache().unwrap();
-    let system = wife_i18n::LocaleContext::new(Lang::Zh).her()
-        .text(wife_i18n::PromptKey::CoreJsonContract).into_string();
+    let assembled = test_assembled_input("Hello", &[]);
+    let system = assembled.messages()[0].1.clone();
     let req = TurnRequest {
-        cloud_scope: None,
-        messages: vec![("system".into(), system.clone()), ("user".into(), "Hello".into())],
-        schema: None, max_tokens: 8, think: true, think_budget: None,
+        input: assembled,
+        max_tokens: 8, think: true, think_budget: None,
         sampling: SamplingParams::greedy(), adapter: "speech".into(),
         control_vectors: vec![ControlVectorScale { id: 0, scale: 0.75 }],
         task_id: "speech_ja".into(), images: vec![], epoch_checkpoint_id: Some(7), assistant_prefill: None,
@@ -852,8 +904,13 @@ fn real_shelf_initial_speech_prefix_is_exact_and_private() {
     kernel.speculative_prefill_asr("");
     assert_eq!(kernel.exact_token_count(), Some(committed));
     let mut continued = req.clone();
-    continued.messages.push(("assistant".into(), cold.0.clone()));
-    continued.messages.push(("user".into(), "Next".into()));
+    continued.input = test_assembled_input(
+        "Next",
+        &[
+            ("user".into(), req.input.current_user_content().to_string()),
+            ("assistant".into(), cold.0.clone()),
+        ],
+    );
     let continue_turn = || {
         let mut reply = String::new();
         kernel.stream_turn(&continued, &AtomicBool::new(false), &mut |s| reply.push_str(s)).unwrap();
@@ -1019,12 +1076,10 @@ fn real_game_spill_replay_before_archive_commit() {
         assert_eq!(retained, GAME_SLOT_CTX);
         notified.store(spilled, Ordering::Release);
     }));
-    let mut request = TurnRequest {
-        cloud_scope: None,
-        messages: vec![("user".into(), "0".repeat(GAME_SLOT_CTX + 512))],
-        schema: Some(json!({"type":"object","required":["id"],"additionalProperties":false,
-            "properties":{"id":{"enum":["a"]}}})),
-        max_tokens: wife_mind::brain::RUNAWAY_MAX_TOKENS,
+    let mut text = "0".repeat(GAME_SLOT_CTX + 512);
+    let make_spill_req = |body: &str| TurnRequest {
+        input: test_assembled_input(body, &[]),
+        max_tokens: 8,
         think: false,
         think_budget: None,
         sampling: SamplingParams { temperature: 0.0, ..Default::default() },
@@ -1035,10 +1090,11 @@ fn real_game_spill_replay_before_archive_commit() {
         epoch_checkpoint_id: Some(1),
         assistant_prefill: None,
     };
+    let request = make_spill_req(&text);
     let run = |req: &TurnRequest| {
         let mut output = String::new();
         kernel.stream_turn(req, &AtomicBool::new(false), &mut |p| output.push_str(p)).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), json!({"id":"a"}));
+        assert!(!output.is_empty());
         let living = kernel.brain.lock();
         let runner = living.gpu_runner.as_ref().unwrap();
         assert_eq!(runner.seq_pos, living.stream.exact_token_count());
@@ -1049,8 +1105,9 @@ fn real_game_spill_replay_before_archive_commit() {
     kernel.set_vram_mode(true).unwrap();
     let ticket = kernel.pending_episodic_spill().unwrap();
     assert_eq!(callback.load(Ordering::Acquire), daily - GAME_SLOT_CTX);
-    request.messages[0].1.push_str("1234");
-    let prompt = kernel.count_messages_tokens(&request.messages);
+    text.push_str("1234");
+    let mut request = make_spill_req(&text);
+    let prompt = kernel.count_messages_tokens(request.messages());
     assert!(prompt > GAME_SLOT_CTX);
     assert!(run(&request) > prompt);
     assert_eq!(kernel.reused_prompt_tokens.load(Ordering::Acquire), 0);
@@ -1059,7 +1116,7 @@ fn real_game_spill_replay_before_archive_commit() {
     assert!(stats.spill_d2h_bytes > 0);
     assert_eq!(kernel.brain.lock().gpu_runner.as_ref().unwrap().context_limit(),
         prompt + request.max_tokens);
-    request.messages[0].1 = "1".into();
+    request.input = test_assembled_input("1", &[]);
     request.epoch_checkpoint_id = Some(2);
     assert!(run(&request) < GAME_SLOT_CTX);
     assert_eq!(kernel.pending_episodic_spill(), Some(ticket));
@@ -1148,25 +1205,30 @@ fn real_shelf_foreground_during_subtitle() {
     let _g = P4_GPU_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let kernel = shelf_kernel().expect("explicit shelf");
     let fixture: Value = serde_json::from_str(include_str!("../../../tests/fixtures/brain_native_cjk.json")).unwrap();
-    let request = |task: &str, prefix: &str, schema: Option<Value>| TurnRequest {
-        cloud_scope: None,
-        messages: vec![
-            ("system".into(), fixture[format!("{prefix}_system")].as_str().unwrap().into()),
-            ("user".into(), fixture[format!("{prefix}_user")].as_str().unwrap().into()),
-        ],
-        schema,
+    let speech = TurnRequest {
+        input: test_assembled_input(fixture["ja_daily_user"].as_str().unwrap(), &[]),
         max_tokens: wife_mind::brain::RUNAWAY_MAX_TOKENS,
         think: false, think_budget: None,
-        sampling: SamplingParams::for_task(task),
-        adapter: if task == "subtitle" { "subtitle" } else { "speech" }.into(),
-        control_vectors: vec![],
-        task_id: task.into(), images: vec![], epoch_checkpoint_id: None, assistant_prefill: None,
+        sampling: SamplingParams::for_task("speech_ja"),
+        adapter: "speech".into(),
+        control_vectors: vec![ControlVectorScale { id: 0, scale: 0.5 }],
+        task_id: "speech_ja".into(), images: vec![], epoch_checkpoint_id: None, assistant_prefill: None,
     };
-    let mut speech = request("speech_ja", "ja_daily", None);
-    speech.control_vectors.push(ControlVectorScale { id: 0, scale: 0.5 });
     let schema = json!({"type":"object","required":["text"],"additionalProperties":false,
         "properties":{"text":{"type":"string","minLength":1}}});
-    let subtitle = request("subtitle", "sub", Some(schema.clone()));
+    let subtitle = AuxRequest {
+        messages: vec![
+            ("system".into(), fixture["sub_system"].as_str().unwrap().into()),
+            ("user".into(), fixture["sub_user"].as_str().unwrap().into()),
+        ],
+        schema: Some(schema.clone()),
+        max_tokens: wife_mind::brain::RUNAWAY_MAX_TOKENS,
+        think: false, think_budget: None,
+        sampling: SamplingParams::for_task("subtitle"),
+        adapter: "subtitle".into(),
+        control_vectors: vec![],
+        task_id: "subtitle".into(), images: vec![],
+    };
     let cancel = AtomicBool::new(false);
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     let mut sender = Some(tx);
@@ -1180,7 +1242,7 @@ fn real_shelf_foreground_during_subtitle() {
             rx.recv().expect("no visible speech stream");
             brain.subtitle_call(&subtitle, &AtomicBool::new(false)).expect("subtitle branch")
         });
-        let result = crate::timing::with_model_turn(37, || kernel.stream_turn(&speech, &cancel, &mut |piece| {
+        let result = crate::models::timing::with_model_turn(37, || kernel.stream_turn(&speech, &cancel, &mut |piece| {
             if !piece.is_empty() {
                 pieces += 1;
                 if let Some(tx) = sender.take() {
@@ -1311,10 +1373,8 @@ fn real_shelf_e2e() {
         r.reset_state().unwrap();
     }
 
-    let make_speech_req = |task_id: &str, sys: &str, user: &str| TurnRequest {
-        cloud_scope: None,
-        messages: vec![("system".into(), sys.into()), ("user".into(), user.into())],
-        schema: None,
+    let make_speech_req = |task_id: &str, _sys: &str, user: &str| TurnRequest {
+        input: test_assembled_input(user, &[]),
         max_tokens: wife_mind::brain::RUNAWAY_MAX_TOKENS,
         think: false,
         think_budget: None,
@@ -1357,11 +1417,18 @@ fn real_shelf_e2e() {
     kernel.commit_delivered_text(&ja_daily_out, ja_daily_out.trim_end());
     let expected = kernel.core().lock().stream.exact_token_count();
     let mut continued = ja_req.clone();
-    continued.messages.push(("assistant".into(), ja_daily_out.clone()));
-    continued.messages.push(("user".into(), fx["ja_game_user"].as_str().unwrap().into()));
+    let prev_user = ja_req
+        .messages()
+        .last()
+        .map(|(_, c)| c.clone())
+        .unwrap_or_default();
+    continued.input = test_assembled_input(
+        fx["ja_game_user"].as_str().unwrap(),
+        &[(prev_user, ja_daily_out.clone())],
+    );
     {
         let living = kernel.brain.lock();
-        let ids = living.tokenizer.as_ref().unwrap().encode(&flatten_messages(&continued.messages));
+        let ids = living.tokenizer.as_ref().unwrap().encode(&flatten_messages(continued.messages()));
         let actual = living.stream.flattened_tokens();
         let common = ids.iter().zip(&actual).take_while(|(a, b)| a == b).count();
         let cursor = living.gpu_runner.as_ref().unwrap().seq_pos;
@@ -1458,23 +1525,19 @@ fn real_shelf_e2e() {
 
     // Exercise the actual Game turn. The greedy warm/cold replay above is
     // deterministic, while free dialogue uses the production sampling policy.
-    use wife_mind::capability::{BodyCapabilityGate, BodyGateFlags, CapabilitySet};
-    use wife_mind::context_epoch::{ContextEpochState, ContextTier};
-    use wife_mind::snapshot::{
-        assemble_5layer_messages, Assemble5LayerRequest, BeatMode, CharacterCardV6View,
-        CurrentTurnInput,
-    };
     let locale = wife_i18n::LocaleContext::new(Lang::Zh);
     let caps = CapabilitySet::new(
         [false; 19],
         BodyCapabilityGate::from_flags(BodyGateFlags::default()),
     );
+    let slots = SenseSlotStore::from_capabilities(&caps);
     let epoch = ContextEpochState::new(ContextTier::Game32K, "2026-12-23".into());
-    let game = assemble_5layer_messages(&Assemble5LayerRequest {
+    let revs = std::collections::HashMap::new();
+    let game = InputAssembler::assemble(&InputAssembleRequest {
         her: &locale.her(),
         his_lang: Lang::Zh,
         caps: &caps,
-        slots: &Default::default(),
+        slots: &slots,
         epoch: &epoch,
         card: &CharacterCardV6View::default(),
         user_understanding: &[],
@@ -1485,18 +1548,14 @@ fn real_shelf_e2e() {
         turn: &CurrentTurnInput {
             user_text: fx["ja_game_user"].as_str().unwrap(),
             recalled_memories: &[],
-            transient_events: &[],
-            time_anchor: None,
             beat_mode: BeatMode::Single,
-            trigger_note: None,
-            intimacy_mutual: false,
             now: 100.0,
         },
-        attention_focus_slots: None,
-        spatiotemporal_cues: Vec::new(),
+        last_sense_revisions: &revs,
+        foreground_allowlist: None,
     });
     let ja_game_req = TurnRequest {
-        messages: game.messages,
+        input: game,
         sampling: SamplingParams::for_task("speech_ja"),
         ..ja_req.clone()
     };
@@ -1545,8 +1604,7 @@ fn real_shelf_e2e() {
             "text": { "type": "string", "minLength": 1 }
         }
     });
-    let sub_req = TurnRequest {
-        cloud_scope: None,
+    let sub_req = AuxRequest {
         messages: vec![
             ("system".into(), fx["sub_system"].as_str().unwrap().into()),
             ("user".into(), fx["sub_user"].as_str().unwrap().into()),
@@ -1563,8 +1621,6 @@ fn real_shelf_e2e() {
         control_vectors: Vec::new(),
         task_id: "subtitle".into(),
         images: Vec::new(),
-        epoch_checkpoint_id: None,
-        assistant_prefill: None,
     };
     let t_sub = Instant::now();
     let sub_out = kernel.subtitle_call(&sub_req, &cancel).expect("subtitle_call failed");
@@ -1588,8 +1644,7 @@ fn real_shelf_e2e() {
             "emotion": { "type": "string", "minLength": 1 }
         }
     });
-    let listen_req = TurnRequest {
-        cloud_scope: None,
+    let listen_req = AuxRequest {
         messages: vec![
             ("system".into(), fx["listen_system"].as_str().unwrap().into()),
             ("user".into(), fx["listen_user"].as_str().unwrap().into()),
@@ -1606,8 +1661,6 @@ fn real_shelf_e2e() {
         control_vectors: Vec::new(),
         task_id: "listen".into(),
         images: Vec::new(),
-        epoch_checkpoint_id: None,
-        assistant_prefill: None,
     };
     let t_lis = Instant::now();
     let listen_out = kernel.adapter_call(&listen_req, &cancel).expect("listen adapter_call failed");
@@ -1881,10 +1934,8 @@ fn arch7_passthrough_and_lockfree_gdn_surprise_drift_work_without_gpu_contention
 fn i1_prefill4_dialogue_guard_and_speech_contract_roundtrip() {
     use wife_mind::protocol::{BeatMode, BodyLimits, SpeechContract, SpeechContractOptions};
 
-    let mut base = TurnRequest {
-        cloud_scope: None,
-        messages: vec![],
-        schema: None,
+    let base = TurnRequest {
+        input: test_assembled_input("hi", &[]),
         max_tokens: 64,
         think: false,
         think_budget: None,
@@ -1906,8 +1957,6 @@ fn i1_prefill4_dialogue_guard_and_speech_contract_roundtrip() {
     for aux_task in ["listen", "act", "calculator", "subtitle", "reflect", "profile", "episodic_bridge"] {
         assert_eq!(effective_assistant_prefill(&base, aux_task), None);
     }
-    base.schema = Some(json!({"type": "object"}));
-    assert_eq!(effective_assistant_prefill(&base, "speech_ja"), None);
 
     let opts = SpeechContractOptions {
         mobile: false,

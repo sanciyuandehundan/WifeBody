@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 use wife_core::character::{avatar_picture, default_address, load_character, Character, CHARACTER_SCHEMA_VERSION};
 use wife_core::config::{portable_project_path, write_text_atomic, WifeConfig};
-use wife_mind::brain::{production_max_tokens, BrainClient, SamplingParams, TurnRequest};
+use wife_mind::brain::{production_max_tokens, AuxRequest, BrainClient, SamplingParams};
 use wife_mind::emotions::FeelingId;
 
 pub const REFERENCE_MIN_SECONDS: f64 = 3.0;
@@ -1067,9 +1067,9 @@ fn card_compile_seed(profile: &Value) -> CardCompileSeed {
     }
 }
 
-/// Builds a structured `TurnRequest` instructing the active brain to compile user notes
+/// Builds a structured `AuxRequest` instructing the active brain to compile user notes
 /// into a pure-Japanese Schema v6 character card.
-pub fn build_card_compile_request(profile: &Value) -> TurnRequest {
+pub fn build_card_compile_request(profile: &Value) -> AuxRequest {
     let her = wife_i18n::global().her();
     let system = her.fmt_aux_onboarding(wife_i18n::Lang::Ja).into_string();
 
@@ -1082,8 +1082,7 @@ pub fn build_card_compile_request(profile: &Value) -> TurnRequest {
     });
     let user = serde_json::to_string_pretty(&seed).unwrap_or_else(|_| seed.to_string());
 
-    TurnRequest {
-        cloud_scope: None,
+    AuxRequest {
         messages: vec![("system".to_string(), system), ("user".to_string(), user)],
         schema: Some(compiled_card_schema()),
         max_tokens: production_max_tokens("onboarding"),
@@ -1100,8 +1099,6 @@ pub fn build_card_compile_request(profile: &Value) -> TurnRequest {
         control_vectors: Vec::new(),
         task_id: "onboarding".to_string(),
         images: Vec::new(),
-        epoch_checkpoint_id: None,
-        assistant_prefill: None,
     }
 }
 
@@ -1781,17 +1778,17 @@ mod tests {
     impl BrainClient for MockCompileBrain {
         fn stream_turn(
             &self,
-            _req: &TurnRequest,
+            _req: &wife_mind::brain::TurnRequest,
             _cancel: &AtomicBool,
             _on_piece: &mut dyn FnMut(&str),
         ) -> std::result::Result<(), String> {
             Ok(())
         }
-        fn adapter_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
+        fn adapter_call(&self, _req: &AuxRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.reply.clone())
         }
-        fn base_call(&self, req: &TurnRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
+        fn base_call(&self, req: &AuxRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             assert_eq!(req.task_id, "onboarding");
             assert!(req.schema.is_some());
@@ -1939,16 +1936,16 @@ mod tests {
         impl BrainClient for ConcurrentEditBrain {
             fn stream_turn(
                 &self,
-                _req: &TurnRequest,
+                _req: &wife_mind::brain::TurnRequest,
                 _cancel: &AtomicBool,
                 _on_piece: &mut dyn FnMut(&str),
             ) -> std::result::Result<(), String> {
                 Ok(())
             }
-            fn adapter_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
+            fn adapter_call(&self, _req: &AuxRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
                 Ok(String::new())
             }
-            fn base_call(&self, req: &TurnRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
+            fn base_call(&self, req: &AuxRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
                 let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut card = sample_compiled_card_json();
                 if n == 0 {

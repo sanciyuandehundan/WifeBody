@@ -12,6 +12,7 @@ pub mod camera;
 pub mod cerebellum;
 pub mod desktop_os;
 pub mod game_world;
+pub mod inbound;
 pub mod mic_voice;
 pub mod mobile;
 pub mod pc_audio;

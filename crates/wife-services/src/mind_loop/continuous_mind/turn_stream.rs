@@ -12,18 +12,20 @@ use wife_core::output_bus::{
     OutputBus, OutputEvent, OutputRoute, ResolvedBodyDirective, TurnOutputControl,
 };
 use wife_i18n::{Lang, LocaleContext};
-use wife_mind::brain::{BrainClient, CloudScope, Mind, SamplingParams, Turn, TurnRequest};
+use wife_mind::brain::{AuxRequest, BrainClient, Mind, SamplingParams, Turn};
 use wife_mind::context_epoch::{HistoryTurn, HistoryTurnInput};
 use wife_mind::daily_slices;
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::PolicyAuthority;
 use wife_mind::protocol::DecoderEvent;
 use wife_mind::relationship::RelationshipState;
 use wife_mind::slots::{PostureKind, SenseSlotId};
 use wife_mind::snapshot::BeatMode;
 
-use crate::models::turn_livekit::LiveKitTurnOrt;
+use crate::mind_loop::affective_kernel::AffectiveKernel;
 use crate::mind_loop::external_attention::ExternalAttention;
-use crate::outputs::tools::tool_dispatcher::{ToolContext, ToolExecutorBackend};
+use crate::mind_loop::proactive_arbiter::ProactiveArbiter;
+use crate::models::turn_livekit::LiveKitTurnOrt;
+use crate::outputs::tools::registry::ToolRegistry;
 use crate::outputs::voice::spatial_presence::BodyPlanInput;
 use crate::outputs::voice::voice_out::{PlaybackSettlement, TranslationCommit};
 use crate::senses::cerebellum::MindPhase;
@@ -48,7 +50,6 @@ pub struct SubtitleRequestInput<'a> {
     pub role_address: &'a str,
     pub recent_ctx: &'a [String],
     pub voice_text: &'a str,
-    pub cloud_scope: Option<CloudScope>,
 }
 
 struct BodyDirectiveInput<'a> {
@@ -115,12 +116,14 @@ pub(super) struct PendingDeliveryCommit {
     pub(super) brain: Arc<dyn BrainClient>,
     pub(super) state: Arc<Mutex<MindLoopState>>,
     pub(super) world: Arc<LiveWorld>,
+    pub(super) policy: Arc<PolicyAuthority>,
+    pub(super) affective: Arc<AffectiveKernel>,
+    pub(super) proactive_arbiter: Arc<ProactiveArbiter>,
     pub(super) external_attention: Arc<ExternalAttention>,
     pub(super) livekit_turn: Option<Arc<LiveKitTurnOrt>>,
     pub(super) epoch_counter: Arc<AtomicU64>,
     pub(super) post_turn: PostTurnExecutor,
-    pub(super) tools: Arc<dyn ToolExecutorBackend>,
-    pub(super) tool_ctx: ToolContext,
+    pub(super) tool_registry: Arc<ToolRegistry>,
     pub(super) output_bus: OutputBus,
     pub(super) his_lang: Lang,
     pub(super) turn_id: i64,
@@ -136,6 +139,7 @@ pub(super) struct PendingDeliveryCommit {
     pub(super) due_thread_id: Option<i64>,
     pub(super) approx_total_tokens: usize,
     pub(super) is_proactive: bool,
+    pub(super) is_addon_interaction: bool,
     pub(super) first_event_id: Option<i64>,
     pub(super) now: f64,
     pub(super) progress: Mutex<DeliveryCommitState>,
@@ -406,8 +410,10 @@ impl PendingDeliveryCommit {
             submit_post_turn_job(PostTurnJob {
                 post_turn: &self.post_turn,
                 brain: Arc::clone(&self.brain),
-                tools: Arc::clone(&self.tools),
-                tool_ctx: self.tool_ctx.clone(),
+                policy: Arc::clone(&self.policy),
+                affective: Arc::clone(&self.affective),
+                proactive_arbiter: Arc::clone(&self.proactive_arbiter),
+                tool_registry: Arc::clone(&self.tool_registry),
                 output_bus: self.output_bus.clone(),
                 world: Arc::clone(&self.world),
                 his_lang: self.his_lang,
@@ -418,6 +424,7 @@ impl PendingDeliveryCommit {
                     user_event_id: self.user_event_id,
                     user_text: self.user_text.clone(),
                     her_reply: confirmed.to_string(),
+                    is_addon_interaction: self.is_addon_interaction,
                     now: self.now,
                 },
             });
@@ -449,7 +456,7 @@ impl ContinuousMind {
         if let Some(tid) = active_id {
             self.output_bus.abort_turn(tid, "interrupted");
         }
-        if let Some(cb) = self.clinging_breath.read().as_ref() {
+        if let Some(cb) = self.clinging_breath.as_ref() {
             cb.cancel_body_sfx();
         }
         if let Some(held) = self.voice_out.interrupt_with_held_back() {
@@ -466,8 +473,7 @@ impl ContinuousMind {
 
     /// General `her_lang -> his_lang` subtitle translation request via `wife-i18n` using an explicit
     /// `LocaleContext` so `wife-render --locales-dir` and live runtime share the exact same contract.
-    pub fn build_subtitle_request_with_locale(req: &SubtitleRequestInput<'_>) -> TurnRequest {
-        let _ = &req.cloud_scope;
+    pub fn build_subtitle_request_with_locale(req: &SubtitleRequestInput<'_>) -> AuxRequest {
         let her = req.locale_ctx.for_lang(req.her_lang);
         let system = her
             .fmt_aux_subtitle(req.her_lang, req.his_lang)
@@ -484,8 +490,7 @@ impl ContinuousMind {
         user.push_str("[target]\n");
         user.push_str(req.voice_text.trim());
         user.push_str("\n[/target]");
-        TurnRequest {
-            cloud_scope: None,
+        AuxRequest {
             messages: vec![("system".to_string(), system), ("user".to_string(), user)],
             schema: Some(json!({
                 "type": "object",
@@ -506,13 +511,11 @@ impl ContinuousMind {
             control_vectors: Vec::new(),
             task_id: "subtitle".to_string(),
             images: Vec::new(),
-            epoch_checkpoint_id: None,
-            assistant_prefill: None,
         }
     }
 
     fn cancel_pending_body_sfx(&self) {
-        if let Some(cb) = self.clinging_breath.read().as_ref() {
+        if let Some(cb) = self.clinging_breath.as_ref() {
             cb.cancel_body_sfx();
         }
     }
@@ -525,7 +528,8 @@ impl ContinuousMind {
             body_limits,
             first_body,
         } = input;
-        let policy = PreferencePolicy::from_db(&mind.db);
+        let eff = self.policy.snapshot();
+        let policy = &eff.preferences;
         let str_field = |k: &str| {
             body.get(k)
                 .and_then(Value::as_str)
@@ -579,7 +583,7 @@ impl ContinuousMind {
             || motion.head != motion.from
             || motion.pursue.as_deref() == Some("chase");
         let dispatched_pre_utterance_sfx = if has_sfx {
-            if let Some(cb) = self.clinging_breath.read().as_ref() {
+            if let Some(cb) = self.clinging_breath.as_ref() {
                 let vdir = {
                     let v = self.voice_out.voice_dir();
                     (!v.trim().is_empty()).then(|| PathBuf::from(v))
@@ -643,7 +647,7 @@ impl ContinuousMind {
         });
 
         if sleep_mode {
-            if let Some(runner) = self.sleep_runner.read().as_ref() {
+            if let Some(runner) = self.sleep_runner.as_ref() {
                 runner.ambience.set_playing(true);
                 runner.ensure_playing();
             }
@@ -777,6 +781,7 @@ impl ContinuousMind {
             due_thread_id,
             approx_total_tokens,
             is_proactive,
+            is_addon_interaction,
         } = prep;
 
         // Keep st.active_cancel & st.active_turn_id alive across stream_turn AND follow_beat
@@ -1180,12 +1185,14 @@ impl ContinuousMind {
                 brain: Arc::clone(&brain),
                 state: Arc::clone(&self.state),
                 world: Arc::clone(&self.world),
+                policy: Arc::clone(&self.policy),
+                affective: Arc::clone(&self.affective),
+                proactive_arbiter: Arc::clone(&self.proactive_arbiter),
                 external_attention: Arc::clone(&self.external_attention),
-                livekit_turn: self.livekit_turn.read().clone(),
+                livekit_turn: self.livekit_turn.clone(),
                 epoch_counter: Arc::clone(&self.epoch_counter),
                 post_turn: self.post_turn.clone(),
-                tools: Arc::clone(&self.tools.read()),
-                tool_ctx: self.tool_ctx.read().clone(),
+                tool_registry: Arc::clone(&self.tool_registry),
                 output_bus: self.output_bus.clone(),
                 his_lang,
                 turn_id: turn.id,
@@ -1201,6 +1208,7 @@ impl ContinuousMind {
                 due_thread_id,
                 approx_total_tokens,
                 is_proactive,
+                is_addon_interaction,
                 first_event_id: first_eid,
                 now,
                 progress: Mutex::new(DeliveryCommitState {
@@ -1244,7 +1252,7 @@ impl ContinuousMind {
                     .db
                     .add_event("self", &delivered_display, "self", Some(now), self_meta)
                     .ok();
-                if let Some(ref lk) = *self.livekit_turn.read() {
+                if let Some(ref lk) = self.livekit_turn {
                     lk.set_last_assistant_utterance(Some(&full_spoken));
                 }
                 consume_delivery_cooldowns(&DeliveryCooldowns {
@@ -1284,6 +1292,7 @@ impl ContinuousMind {
                         user_event_id,
                         user_text: turn.text.clone(),
                         her_reply: delivered_display.clone(),
+                        is_addon_interaction,
                         now,
                     });
                 }
@@ -1370,7 +1379,6 @@ impl ContinuousMind {
             role_address: &mind.character.address,
             recent_ctx: &[],
             voice_text,
-            cloud_scope: None,
         });
         let owner_c = Arc::clone(owner);
         let brain_c = Arc::clone(brain);

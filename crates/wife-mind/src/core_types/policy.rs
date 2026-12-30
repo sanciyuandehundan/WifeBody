@@ -1109,7 +1109,7 @@ impl PolicyAuthority {
             st.hardware.clone(),
             &st.overrides,
         ));
-        let _ = self.tx.send(Arc::clone(&next));
+        self.tx.send_replace(Arc::clone(&next));
         next
     }
 
@@ -1126,7 +1126,7 @@ impl PolicyAuthority {
             st.hardware.clone(),
             &st.overrides,
         ));
-        let _ = self.tx.send(Arc::clone(&next));
+        self.tx.send_replace(Arc::clone(&next));
         next
     }
 

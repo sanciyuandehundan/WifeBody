@@ -10,38 +10,37 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use wife_i18n::{Lang, LocaleContext};
-use wife_mind::acting::{self, ActRenderRequest};
-use wife_mind::brain::{BrainClient, Mind, SamplingParams, TurnRequest};
+use wife_mind::acting::{self, ActRenderRequest, ToolMode};
+use wife_mind::brain::{AuxRequest, BrainClient, Mind, SamplingParams};
 use wife_mind::consolidation::{
-    apply_consolidation_output, apply_deterministic_maintenance, build_consolidation_plan,
-    consolidation_schema, parse_consolidation_output, ConsolidationApplyRequest,
-    ConsolidationReport,
+    apply_deterministic_maintenance, consolidation_aux_request, episodic_bridge_aux_request,
+    parse_consolidation_output, ConsolidationApplyRequest, ConsolidationReport, SleepConsolidator,
 };
 use wife_mind::context_epoch::{ContextEpochState, StageArchiveInput};
 use wife_mind::core_types::spec::MindSpec;
-use wife_mind::listening::{self, ListenApplyRequest};
+use wife_mind::listening::{self, extract_online_turn_signals, ListenApplyRequest};
 use wife_mind::lived_attitudes::{record_exposure, ExposureInput};
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority};
 use wife_mind::reflection::{
     self, ApplyReflectionRequest, ProfileApplyRequest, ProfilePromptRequest,
 };
 use wife_mind::relationship::RelationshipState;
 use wife_mind::slots::SenseSlotId;
 
+use crate::mind_loop::affective_kernel::AffectiveKernel;
+use crate::mind_loop::proactive_arbiter::{ProactiveArbiter, WakeCandidate, WakeSource};
 use crate::models::traits::ServicesSpec;
-use crate::outputs::tools::tool_dispatcher::{
-    ToolContext, ToolExecutorBackend, ToolInvocation,
-};
+use crate::outputs::tools::registry::ToolRegistry;
+use crate::outputs::tools::tool_dispatcher::ToolInvocation;
 use crate::outputs::{OutputBus, OutputEvent};
 use crate::senses::world_state::{Activation, LiveWorld};
 
-use super::tools_schema::build_declared_tools;
 use super::{format_time_anchor, ContinuousMind, MindLoopState};
 
-/// Aligned blocking helper executing a mind-scoped brain call without stale-character leakage.
+/// Aligned blocking helper executing a mind-scoped auxiliary brain call without stale-character leakage.
 pub fn aligned_mind_call(
     brain: &dyn BrainClient,
-    req: &TurnRequest,
+    req: &AuxRequest,
     cancel: &AtomicBool,
 ) -> Result<String> {
     if cancel.load(Ordering::Acquire) {
@@ -69,6 +68,10 @@ pub struct PostTurnExecutor {
 
 impl PostTurnExecutor {
     pub fn new(rt: tokio::runtime::Handle) -> Self {
+        Self::new_with_mode(rt, false)
+    }
+
+    pub fn new_with_mode(rt: tokio::runtime::Handle, sync_mode: bool) -> Self {
         let cap = ServicesSpec::global()
             .mind_loop
             .post_turn_max_concurrency
@@ -76,16 +79,17 @@ impl PostTurnExecutor {
         Self {
             rt,
             permits: Arc::new(Semaphore::new(cap)),
-            sync_mode: Arc::new(AtomicBool::new(false)),
+            sync_mode: Arc::new(AtomicBool::new(sync_mode)),
         }
-    }
-
-    pub fn set_sync_mode(&self, sync_mode: bool) {
-        self.sync_mode.store(sync_mode, Ordering::Release);
     }
 
     pub fn is_sync_mode(&self) -> bool {
         self.sync_mode.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sync_mode(&self, sync: bool) {
+        self.sync_mode.store(sync, Ordering::Release);
     }
 
     pub fn submit<F>(&self, task: F)
@@ -120,6 +124,7 @@ pub(super) struct PostTurnPayload {
     pub(super) user_event_id: Option<i64>,
     pub(super) user_text: String,
     pub(super) her_reply: String,
+    pub(super) is_addon_interaction: bool,
     pub(super) now: f64,
 }
 
@@ -137,8 +142,10 @@ pub(super) struct EpochCompactionJob<'a> {
 pub(super) struct PostTurnJob<'a> {
     pub(super) post_turn: &'a PostTurnExecutor,
     pub(super) brain: Arc<dyn BrainClient>,
-    pub(super) tools: Arc<dyn ToolExecutorBackend>,
-    pub(super) tool_ctx: ToolContext,
+    pub(super) policy: Arc<PolicyAuthority>,
+    pub(super) affective: Arc<AffectiveKernel>,
+    pub(super) proactive_arbiter: Arc<ProactiveArbiter>,
+    pub(super) tool_registry: Arc<ToolRegistry>,
     pub(super) output_bus: OutputBus,
     pub(super) world: Arc<LiveWorld>,
     pub(super) his_lang: Lang,
@@ -148,16 +155,23 @@ pub(super) struct PostTurnJob<'a> {
 struct ActingLoopInput<'a> {
     mind: &'a Arc<Mind>,
     brain: &'a Arc<dyn BrainClient>,
-    tools: &'a Arc<dyn ToolExecutorBackend>,
-    tool_ctx: &'a ToolContext,
+    tool_registry: &'a Arc<ToolRegistry>,
     output_bus: &'a OutputBus,
+    world: &'a Arc<LiveWorld>,
     her: &'a wife_i18n::HerLocale<'a>,
-    policy: &'a PreferencePolicy,
+    effective: &'a EffectivePolicy,
     turn_id: i64,
     user_text: &'a str,
     action_need: &'a str,
+    allow_his_pc_control: bool,
+    mode_filter: Option<ToolMode>,
     now: f64,
     cancel: &'a AtomicBool,
+}
+
+struct ActingLoopOutcome {
+    share: bool,
+    summary: String,
 }
 
 struct ConsolidationRunInput<'a> {
@@ -183,7 +197,7 @@ impl ContinuousMind {
             state_arc: Arc::clone(&self.state),
             epoch_counter: Arc::clone(&self.epoch_counter),
             post_turn: &self.post_turn,
-            his_lang: *self.his_lang.read(),
+            his_lang: self.his_lang(),
             now,
         });
     }
@@ -192,13 +206,54 @@ impl ContinuousMind {
         submit_post_turn_job(PostTurnJob {
             post_turn: &self.post_turn,
             brain: self.brain(),
-            tools: Arc::clone(&self.tools.read()),
-            tool_ctx: self.tool_ctx.read().clone(),
+            policy: Arc::clone(&self.policy),
+            affective: Arc::clone(&self.affective),
+            proactive_arbiter: Arc::clone(&self.proactive_arbiter),
+            tool_registry: Arc::clone(&self.tool_registry),
             output_bus: self.output_bus.clone(),
             world: Arc::clone(&self.world),
-            his_lang: *self.his_lang.read(),
+            his_lang: self.his_lang(),
             payload,
         });
+    }
+
+    /// Execute an autonomous `AsyncErrand` pass during `her_life` idle ticks, writing live
+    /// activity into `SenseSlotId::HerActivity` and submitting a `WakeCandidate` to
+    /// `ProactiveArbiter` when `share == true`.
+    pub fn run_autonomous_errand_tick(&self, trigger: &str, now: f64) -> Option<String> {
+        let (owner, mind) = self.active_snapshot();
+        if !owner.is_current() {
+            return None;
+        }
+        let eff = self.policy.snapshot();
+        let locale_ctx = LocaleContext::new(self.his_lang());
+        let her = locale_ctx.her();
+        let outcome = run_acting_loop(&ActingLoopInput {
+            mind: &mind,
+            brain: &self.brain,
+            tool_registry: &self.tool_registry,
+            output_bus: &self.output_bus,
+            world: &self.world,
+            her: &her,
+            effective: &eff,
+            turn_id: 0,
+            user_text: "",
+            action_need: trigger,
+            allow_his_pc_control: false,
+            mode_filter: Some(ToolMode::AsyncErrand),
+            now,
+            cancel: &owner.cancelled,
+        })?;
+        if outcome.share && !outcome.summary.is_empty() && owner.is_current() {
+            let local_hour = self.local_hour_at(now);
+            let mut candidate =
+                WakeCandidate::new(WakeSource::AsyncErrand, outcome.summary.clone(), 0.85);
+            candidate.expected_owner = Some(owner);
+            let _ = self
+                .proactive_arbiter
+                .try_dispatch(self, candidate, local_hour, now);
+        }
+        Some(outcome.summary)
     }
 
     /// Execute one real `reflection` pass over unreflected dialogue (`reflection::talks` -> brain
@@ -212,7 +267,7 @@ impl ContinuousMind {
             .get_kv("last_reflected_event_id")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        let talk_groups = reflection::talks(&mind.db, last_id, now);
+        let talk_groups = reflection::talks(&mind.db, &self.policy.snapshot(), last_id, now);
         if talk_groups.is_empty() {
             return Ok(0);
         }
@@ -243,8 +298,7 @@ impl ContinuousMind {
                     &known,
                     &lines,
                 );
-                let req = TurnRequest {
-                    cloud_scope: None,
+                let req = AuxRequest {
                     messages: vec![
                         ("system".into(), reflection::system_prompt(&her)),
                         ("user".into(), prompt),
@@ -258,8 +312,6 @@ impl ContinuousMind {
                     control_vectors: Vec::new(),
                     task_id: "reflect".into(),
                     images: Vec::new(),
-                    epoch_checkpoint_id: None,
-                    assistant_prefill: None,
                 };
                 if let Ok(raw) = brain.adapter_call(&req, &owner.cancelled) {
                     let Ok(_commit) = owner.commit() else {
@@ -331,14 +383,13 @@ impl ContinuousMind {
             return Ok(0);
         }
 
-        let locale_ctx = LocaleContext::new(wife_i18n::global().his().lang());
+        let locale_ctx = LocaleContext::new(self.his_lang());
         let her = locale_ctx.her();
-        let policy = PreferencePolicy::from_db(&mind.db);
+        let eff = self.policy.snapshot();
         let stage = RelationshipState::load(&mind.db)
-            .effective_stage(policy.relationship_stage_override);
+            .effective_stage(eff.preferences.relationship_stage_override);
 
-        let req = TurnRequest {
-            cloud_scope: None,
+        let req = AuxRequest {
             messages: vec![
                 ("system".into(), reflection::profile_single_pass_prompt(&her)),
                 ("user".into(), batch.prompt.clone()),
@@ -352,8 +403,6 @@ impl ContinuousMind {
             control_vectors: Vec::new(),
             task_id: "profile".into(),
             images: Vec::new(),
-            epoch_checkpoint_id: None,
-            assistant_prefill: None,
         };
         let raw = brain
             .adapter_call(&req, &owner.cancelled)
@@ -461,22 +510,7 @@ pub(super) fn schedule_epoch_compaction_with(job: EpochCompactionJob<'_>) {
             .collect::<Vec<_>>()
             .join("\n---\n");
         let locale_ctx = LocaleContext::new(his_lang);
-        let sys_prompt = reflection::system_prompt(&locale_ctx.her());
-        let req = TurnRequest {
-            cloud_scope: None,
-            messages: vec![("system".into(), sys_prompt), ("user".into(), transcript)],
-            schema: Some(ContextEpochState::bridge_json_schema()),
-            max_tokens: wife_mind::brain::production_max_tokens("reflect"),
-            think: false,
-            think_budget: None,
-            sampling: SamplingParams::for_task("reflect"),
-            adapter: "reflect".into(),
-            control_vectors: Vec::new(),
-            task_id: "reflect".into(),
-            images: Vec::new(),
-            epoch_checkpoint_id: None,
-            assistant_prefill: None,
-        };
+        let req = episodic_bridge_aux_request(&locale_ctx.her(), &transcript);
         let raw_res = brain.adapter_call(&req, &owner.cancelled);
         let Ok(_commit) = owner.commit() else {
             return;
@@ -513,8 +547,10 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
     let PostTurnJob {
         post_turn,
         brain,
-        tools,
-        tool_ctx,
+        policy,
+        affective,
+        proactive_arbiter: _proactive_arbiter,
+        tool_registry,
         output_bus,
         world,
         his_lang,
@@ -528,6 +564,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
             user_event_id,
             user_text,
             her_reply,
+            is_addon_interaction,
             now,
         } = payload;
         if !owner.is_current() {
@@ -535,12 +572,14 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
         }
         let tz = mind.tz;
         let tz_offset = tz.local_minus_utc();
-        let policy = PreferencePolicy::from_db(&mind.db);
+        let eff = policy.snapshot();
         let locale_ctx = LocaleContext::new(his_lang);
         let her = locale_ctx.her();
 
         let mut action_need = String::from("none");
-        if !user_text.trim().is_empty() {
+        // Provenance isolation seal: third-party AddonInteraction NEVER runs owner listening
+        // mutations (`user_profile`, `preferences`, owner-fact `memories`, or `lived_attitudes`)!
+        if !is_addon_interaction && !user_text.trim().is_empty() {
             let prefs: Vec<String> = mind
                 .db
                 .active_preferences()
@@ -560,8 +599,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                 rendered,
                 world.get_sense_value(SenseSlotId::IntimatePhase, now).is_some(),
             );
-            let req = TurnRequest {
-                cloud_scope: None,
+            let req = AuxRequest {
                 messages: listen_msgs,
                 schema: Some(listening::schema()),
                 max_tokens: wife_mind::brain::production_max_tokens("listen"),
@@ -572,8 +610,6 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                 control_vectors: Vec::new(),
                 task_id: "listen".into(),
                 images: Vec::new(),
-                epoch_checkpoint_id: None,
-                assistant_prefill: None,
             };
             if let Ok(raw) = brain.adapter_call(&req, &owner.cancelled) {
                 let Ok(_commit) = owner.commit() else {
@@ -586,7 +622,11 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                     if let Some(eid) = user_event_id {
                         let _ = listening::record_turn_signals(&mind.db, eid, &obj);
                     }
-                    let hands = policy.his_pc_control_allowed || policy.her_pc_enabled;
+                    let online = extract_online_turn_signals(&obj);
+                    if online.stop_requested {
+                        affective.set_stop_lock(true, now);
+                    }
+                    let hands = eff.preferences.his_pc_control_allowed || eff.preferences.her_pc_enabled;
                     listening::apply(&ListenApplyRequest {
                         db: &mind.db,
                         memory: &mind.memory,
@@ -599,6 +639,18 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                         now: Some(now),
                         hands,
                     });
+                    // Immediately push any newly saved owner preferences through PolicyAuthority
+                    // so UI, Addons (`sensory_gates`), Mobile (`HostStateSnapshot`), and active
+                    // revocation hooks converge without waiting for a restart!
+                    policy.reload_overrides_from_store(mind.db.as_ref());
+                    // Sync updated baseline emotions strictly through AffectiveKernel.
+                    let emo_pairs: Vec<(String, f64)> = mind
+                        .emotions
+                        .values(None)
+                        .into_iter()
+                        .collect();
+                    affective.sync_baseline_emotions(&emo_pairs, now);
+
                     if let Some(need) = obj.get("action_need").and_then(Value::as_str) {
                         action_need = need.to_string();
                     }
@@ -637,66 +689,71 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
         }
 
         if owner.is_current() && action_need != "none" && !action_need.trim().is_empty() {
-            run_acting_loop(&ActingLoopInput {
+            let latest_eff = policy.snapshot();
+            let _ = run_acting_loop(&ActingLoopInput {
                 mind: &mind,
                 brain: &brain,
-                tools: &tools,
-                tool_ctx: &tool_ctx,
+                tool_registry: &tool_registry,
                 output_bus: &output_bus,
+                world: &world,
                 her: &her,
-                policy: &policy,
+                effective: &latest_eff,
                 turn_id,
                 user_text: &user_text,
                 action_need: &action_need,
+                allow_his_pc_control: !is_addon_interaction,
+                mode_filter: None,
                 now,
                 cancel: &owner.cancelled,
             });
         }
-
-        if let Ok(_commit) = owner.commit() {
-            let _ = execute_consolidation_with_brain(&ConsolidationRunInput {
-                mind: &mind,
-                brain: &brain,
-                tz,
-                now,
-                force: false,
-                cancel: &owner.cancelled,
-            });
-        };
+        // NOTE: Offline SleepConsolidator runs strictly on OfflineMemoryScheduler (NEVER
+        // duplicated inline at the end of every post-turn job!).
     });
 }
 
-fn run_acting_loop(input: &ActingLoopInput<'_>) {
+fn run_acting_loop(input: &ActingLoopInput<'_>) -> Option<ActingLoopOutcome> {
     let ActingLoopInput {
         mind,
         brain,
-        tools,
-        tool_ctx,
+        tool_registry,
         output_bus,
+        world,
         her,
-        policy,
+        effective,
         turn_id,
         user_text,
         action_need,
+        allow_his_pc_control,
+        mode_filter,
         now,
         cancel,
     } = *input;
-    let addon_tools = tools.declared_addon_tools();
-    let declared = build_declared_tools(tool_ctx, policy, &addon_tools);
-    if declared.is_empty() {
-        return;
+    let mut descriptors = tool_registry.active_descriptors(effective, mode_filter);
+    if !allow_his_pc_control {
+        descriptors.retain(|d| !d.name.starts_with("pc_"));
     }
-    let Ok(tool_specs) = acting::tools_from_locale(her, &declared) else {
-        tracing::warn!(turn_id, "missing i18n PromptKey for declared acting tool; aborting act turn");
-        return;
-    };
+    if descriptors.is_empty() {
+        return None;
+    }
+    let declared: Vec<Value> = descriptors
+        .iter()
+        .map(|d| d.to_declared_json(her))
+        .collect();
+    let tool_specs = acting::tools_from_descriptors(her, &descriptors);
     let catalog = acting::format_tool_catalog(her, &tool_specs);
     let sys_base = acting::system_prompt(her, &catalog);
     let sys_prompt = acting::who_she_is_with_locale(&sys_base, &mind.character, her);
-    let schema = acting::schema(&declared);
+    let schema = acting::schema_for_descriptors(&descriptors);
     let mut rounds: Vec<Value> = Vec::new();
-    let trigger = format!("{action_need}: {user_text}");
+    let trigger = if user_text.trim().is_empty() {
+        action_need.to_string()
+    } else {
+        format!("{action_need}: {user_text}")
+    };
     let state_val = json!({ "at": now, "action_need": action_need });
+    let mut last_summary = String::new();
+    let mut share = false;
 
     for _step in 0..acting::STEPS {
         if cancel.load(Ordering::Acquire) {
@@ -715,8 +772,7 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) {
             notes_map: None,
             state_label: "live",
         });
-        let act_req = TurnRequest {
-            cloud_scope: None,
+        let act_req = AuxRequest {
             messages: acting::messages(sys_prompt.clone(), rendered),
             schema: Some(schema.clone()),
             max_tokens: wife_mind::brain::production_max_tokens("act"),
@@ -727,29 +783,45 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) {
             control_vectors: Vec::new(),
             task_id: "act".into(),
             images: Vec::new(),
-            epoch_checkpoint_id: None,
-            assistant_prefill: None,
         };
         let Ok(raw) = brain.adapter_call(&act_req, cancel) else {
             break;
         };
-        let Some(plan) = acting::parse_plan(&raw, &declared) else {
+        let Some(plan) = acting::parse_plan_for_descriptors(&raw, &descriptors) else {
             break;
         };
+        if plan.get("share").and_then(Value::as_bool).unwrap_or(false) {
+            share = true;
+        }
         let Some(action) = plan.get("action").and_then(Value::as_str) else {
             break;
         };
+        if !allow_his_pc_control && action.starts_with("pc_") {
+            tracing::warn!(turn_id, tool = action, "blocked his_pc_control tool for AddonInteraction");
+            break;
+        }
         if cancel.load(Ordering::Acquire) {
             break;
         }
         let args = plan.get("args").cloned().unwrap_or_else(|| json!({}));
-        match tools.execute(&ToolInvocation {
+        match tool_registry.execute(&ToolInvocation {
             tool_name: action.to_string(),
             args: args.clone(),
             turn_id,
-            policy: policy.clone(),
+            policy: effective.preferences.clone(),
         }) {
             Ok(out) => {
+                if !out.summary.trim().is_empty() {
+                    last_summary = out.summary.clone();
+                    if out.tool_name == "calculate" {
+                        world.record_calculation(out.summary.clone(), now);
+                    } else {
+                        world.record_her_activity(
+                            format!("{}: {}", out.tool_name, out.summary),
+                            now,
+                        );
+                    }
+                }
                 rounds.push(json!({
                     "action": out.tool_name,
                     "ok": out.ok,
@@ -775,6 +847,10 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) {
             break;
         }
     }
+    (!last_summary.is_empty()).then_some(ActingLoopOutcome {
+        share,
+        summary: last_summary,
+    })
 }
 
 fn execute_consolidation_with_brain(
@@ -789,7 +865,7 @@ fn execute_consolidation_with_brain(
         cancel,
     } = *input;
     let spec = &MindSpec::global().consolidation;
-    let Some(plan) = build_consolidation_plan(&mind.db, tz, now) else {
+    let Some(plan) = SleepConsolidator::build_plan(&mind.db, tz, now) else {
         if force {
             let maint = apply_deterministic_maintenance(&mind.db, now);
             return Ok(Some(maint));
@@ -804,25 +880,7 @@ fn execute_consolidation_with_brain(
     }
 
     let locale_ctx = LocaleContext::new(wife_i18n::global().his().lang());
-    let sys_prompt = reflection::system_prompt(&locale_ctx.her());
-    let req = TurnRequest {
-        cloud_scope: None,
-        messages: vec![
-            ("system".into(), sys_prompt),
-            ("user".into(), plan.prompt.clone()),
-        ],
-        schema: Some(consolidation_schema()),
-        max_tokens: wife_mind::brain::production_max_tokens("reflect"),
-        think: false,
-        think_budget: None,
-        sampling: SamplingParams::for_task("reflect"),
-        adapter: "reflect".into(),
-        control_vectors: Vec::new(),
-        task_id: "reflect".into(),
-        images: Vec::new(),
-        epoch_checkpoint_id: None,
-        assistant_prefill: None,
-    };
+    let req = consolidation_aux_request(&locale_ctx.her(), &plan);
     let raw = brain
         .adapter_call(&req, cancel)
         .map_err(|e| anyhow!("consolidation brain call failed: {e}"))?;
@@ -830,7 +888,7 @@ fn execute_consolidation_with_brain(
         let maint = apply_deterministic_maintenance(&mind.db, now);
         return Ok(Some(maint));
     };
-    let report = apply_consolidation_output(&ConsolidationApplyRequest {
+    let report = SleepConsolidator::apply(&ConsolidationApplyRequest {
         db: &mind.db,
         memory: &mind.memory,
         plan: &plan,

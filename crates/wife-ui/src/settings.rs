@@ -2,30 +2,25 @@
 //! iGPU offload registry control, Windows Sandbox setup, and policy persistence.
 //! Zero `egui` dependency.
 
+use crate::commands::RuntimeCommand;
 use crate::state::WifeUiState;
 use anyhow::{ensure, Result};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     process::Command,
 };
-use wife_core::{
-    autostart::{AutoStartBackend, GPU_PREFERENCES},
-    config::WifeConfig,
-};
+use wife_core::autostart::{AutoStartBackend, GPU_PREFERENCES};
 use wife_i18n::{his, ErrKey, UiKey};
 use wife_services::{
-    gpu_mem::{
+    models::gpu_mem::{
         exe_file_name, is_excluded_igpu_candidate, normalize_exe_path, sample_live_gpu_processes,
         LiveGpuProcessSnapshot,
     },
-    her_sandbox::{
-        launch_enable_windows_sandbox_elevated, prepare_her_sandbox_dirs_with_memory,
-        sandbox_feature_status,
-    },
-    her_world::HerWorldConfig,
-    models_shelf,
+    models::catalog as models_shelf,
+    outputs::tools::her_sandbox::sandbox_feature_status,
+    outputs::tools::her_world::HerWorldConfig,
 };
 
 const GPU_VALUE: &str = "GpuPreference=1;";
@@ -236,99 +231,43 @@ pub fn refresh(st: &mut WifeUiState) {
     refresh_igpu_processes(st);
 }
 
-pub(crate) fn gpu(
-    cfg: &mut WifeConfig,
-    reg: &dyn AutoStartBackend,
-    path: &str,
-    enable: bool,
-) -> Result<()> {
-    ensure!(
-        Path::new(path).is_absolute() && path.to_ascii_lowercase().ends_with(".exe"),
-        "{}",
-        his().error(ErrKey::ErrorSelectExe)
-    );
-    let mut paths = cfg.get_string_list("igpu_offload_programs");
+pub fn toggle_igpu_app(st: &mut WifeUiState, path: &str, enable: bool) {
+    let mut paths = st.config.get_string_list("igpu_offload_programs");
     paths.retain(|p| !p.eq_ignore_ascii_case(path));
     if enable {
-        reg.set(path, GPU_VALUE)?;
-        ensure!(
-            reg.query(path)?.as_deref() == Some(GPU_VALUE),
-            "{}",
-            his().error(ErrKey::ErrorGpuPrefNotSaved)
-        );
         paths.push(path.to_owned());
-    } else {
-        reg.delete(path)?;
     }
-    cfg.values
+    st.config
+        .values
         .insert("igpu_offload_programs".into(), json!(paths));
-    cfg.save()
-}
-
-pub fn toggle_igpu_app(st: &mut WifeUiState, path: &str, enable: bool) {
-    match gpu(&mut st.config, &GPU_PREFERENCES, path, enable) {
-        Ok(()) => {
-            refresh_igpu_processes(st);
-        }
-        Err(e) => {
-            st.status_message = his()
-                .fmt_settings_igpu_update_fail(&e.to_string())
-                .into_string();
-        }
-    }
+    st.send_command(RuntimeCommand::ToggleIgpuApp {
+        path: path.to_owned(),
+        enable,
+    });
+    refresh_igpu_processes(st);
 }
 
 pub fn toggle_sandbox(st: &mut WifeUiState, enabled: bool) {
     st.config
         .values
         .insert("her_sandbox_enabled".into(), json!(enabled));
-    if enabled {
-        let sandbox_root = st.project_root.join("data").join("her_sandbox");
-        let configured_mem = st
-            .config
-            .values
-            .get("her_sandbox_memory_mb")
-            .and_then(|v| v.as_u64())
-            .and_then(|m| u32::try_from(m).ok());
-        match prepare_her_sandbox_dirs_with_memory(&st.project_root, &sandbox_root, configured_mem) {
-            Ok(wsb) => {
-                st.status_message = his()
-                    .fmt_settings_sandbox_ready(&display_path(&wsb))
-                    .into_string();
-            }
-            Err(e) => {
-                st.status_message = his()
-                    .fmt_settings_sandbox_init_fail(&e.to_string())
-                    .into_string();
-            }
-        }
-    }
+    st.send_command(RuntimeCommand::ToggleSandbox { enabled });
     save_policy(st);
 }
 
 pub fn launch_enable_sandbox(st: &mut WifeUiState) {
-    match launch_enable_windows_sandbox_elevated() {
-        Ok(()) => {
-            st.status_message = his()
-                .text(UiKey::SettingsSandboxElevatedStarted)
-                .into_string();
-        }
-        Err(e) => {
-            st.status_message = his()
-                .fmt_settings_sandbox_elevated_fail(&e.to_string())
-                .into_string();
-        }
-    }
+    st.send_command(RuntimeCommand::EnableSandboxElevated);
+    st.status_message = his()
+        .text(UiKey::SettingsSandboxElevatedStarted)
+        .into_string();
 }
 
 pub(crate) fn save_policy(st: &mut WifeUiState) {
-    if let Err(err) = st.config.save() {
-        tracing::warn!(context = "save_policy", error = %err, "failed to persist wife config");
-        st.status_message = his().fmt_error_config_save(&err.to_string()).into_string();
-        return;
-    }
-    st.refresh_requirements();
-    st.notify_policy_updated();
+    let patch: Map<String, Value> = st.config.values.clone();
+    st.send_command(RuntimeCommand::UpdateConfigPatch {
+        patch,
+        reload_policy: true,
+    });
 }
 
 #[cfg(test)]
@@ -338,7 +277,7 @@ mod tests {
     #[test]
     fn igpu_candidates_filter_self_shell_and_assigned_and_assigned_reports_all_4_states() {
         use std::collections::HashSet;
-        use wife_services::gpu_mem::DgpuProcessUsage;
+        use wife_services::models::gpu_mem::DgpuProcessUsage;
 
         const MIB: u64 = 1024 * 1024;
         let self_exe = Path::new(r"C:\Apps\Wife\Wife.exe");

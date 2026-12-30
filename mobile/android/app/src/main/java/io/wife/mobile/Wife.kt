@@ -69,9 +69,14 @@ data class Screen(
     val lockLiveNotificationEnabled: Boolean = true,
     val sleepSenseEnabled: Boolean = true,
     val heartRateSenseEnabled: Boolean = true,
-    val stepsSenseEnabled: Boolean = false,
+    val stepsSenseEnabled: Boolean = true,
     val batteryScreenSenseEnabled: Boolean = true,
     val locationSenseEnabled: Boolean = false,
+    val cameraSenseEnabled: Boolean = false,
+    val hostSessionEpoch: Long = 0L,
+    val hostPolicyVersion: Long = 0L,
+    val hostHerLang: String = "",
+    val hostSensoryGates: Map<String, Boolean> = emptyMap(),
     val seaBurstToken: Int = 0,
     val seaBurstAmount: Float = 0f,
 ) {
@@ -83,12 +88,15 @@ data class Screen(
     val cachedAvatarId: String get() = if (avatar == null) "" else avatarId
     val isStreamingReply: Boolean get() = typing.isNotEmpty()
     val latestHerLine: String get() = typing.ifEmpty { items.lastOrNull { !it.his && it.text.isNotEmpty() }?.text ?: "" }
+    fun hostAllows(gate: String): Boolean =
+        connected && awake == true && (hostSensoryGates[gate] == true)
     val enabledSensorCount: Int get() = listOf(
-        sleepSenseEnabled,
-        heartRateSenseEnabled,
-        stepsSenseEnabled,
-        batteryScreenSenseEnabled,
-        locationSenseEnabled,
+        sleepSenseEnabled && hostAllows("health_sleep"),
+        heartRateSenseEnabled && hostAllows("heart_rate"),
+        stepsSenseEnabled && hostAllows("motion_activity"),
+        batteryScreenSenseEnabled && hostAllows("device_state"),
+        locationSenseEnabled && hostAllows("location"),
+        cameraSenseEnabled && hostAllows("camera"),
     ).count { it }
 }
 
@@ -173,16 +181,18 @@ object Wife {
         shown()
     }
 
+    fun hostAllows(gate: String): Boolean = screen.value.hostAllows(gate)
+
     private fun syncSensors() {
         val s = screen.value
         sensors?.configure(
             spatialAudio = s.spatialAudioEnabled,
             haptics = s.hapticsEnabled,
-            sleep = s.sleepSenseEnabled,
-            heartRate = s.heartRateSenseEnabled,
-            steps = s.stepsSenseEnabled,
-            deviceState = s.batteryScreenSenseEnabled,
-            location = s.locationSenseEnabled,
+            sleep = s.sleepSenseEnabled && s.hostAllows("health_sleep"),
+            heartRate = s.heartRateSenseEnabled && s.hostAllows("heart_rate"),
+            steps = s.stepsSenseEnabled && s.hostAllows("motion_activity"),
+            deviceState = s.batteryScreenSenseEnabled && s.hostAllows("device_state"),
+            location = s.locationSenseEnabled && s.hostAllows("location"),
         )
     }
 
@@ -217,9 +227,10 @@ object Wife {
                 lockLiveNotificationEnabled = prefs.getBoolean("lockLiveNotificationEnabled", true),
                 sleepSenseEnabled = prefs.getBoolean("sleepSenseEnabled", true),
                 heartRateSenseEnabled = prefs.getBoolean("heartRateSenseEnabled", true),
-                stepsSenseEnabled = prefs.getBoolean("stepsSenseEnabled", false),
+                stepsSenseEnabled = prefs.getBoolean("stepsSenseEnabled", true),
                 batteryScreenSenseEnabled = prefs.getBoolean("batteryScreenSenseEnabled", true),
                 locationSenseEnabled = prefs.getBoolean("locationSenseEnabled", false),
+                cameraSenseEnabled = prefs.getBoolean("cameraSenseEnabled", false),
             )
         }
     }
@@ -439,6 +450,10 @@ object Wife {
                     editor.putBoolean("locationSenseEnabled", on)
                     cur.copy(locationSenseEnabled = on)
                 }
+                "camera" -> {
+                    editor.putBoolean("cameraSenseEnabled", on)
+                    cur.copy(cameraSenseEnabled = on)
+                }
                 else -> cur
             }
         }
@@ -454,6 +469,7 @@ object Wife {
                 .put("heart_rate", s.heartRateSenseEnabled)
                 .put("motion_activity", s.stepsSenseEnabled)
                 .put("location_enabled", s.locationSenseEnabled)
+                .put("camera", s.cameraSenseEnabled)
                 .put("spatial_audio", s.spatialAudioEnabled),
         )
     }
@@ -475,12 +491,17 @@ object Wife {
                 connected = false,
                 connecting = false,
                 awake = null,
+                hostSessionEpoch = 0L,
+                hostPolicyVersion = 0L,
+                hostHerLang = "",
+                hostSensoryGates = emptyMap(),
                 computer = "",
                 avatar = null,
                 avatarId = "",
                 note = str(R.string.note_unpaired),
             )
         }
+        syncSensors()
     }
 
     private fun shown() = screen.update { it.copy(items = chat.items) }
@@ -528,11 +549,16 @@ object Wife {
                 it.copy(
                     connected = false,
                     awake = null,
+                    hostSessionEpoch = 0L,
+                    hostPolicyVersion = 0L,
+                    hostHerLang = "",
+                    hostSensoryGates = emptyMap(),
                     panProtected = null,
                     sleepAvailable = false,
                     typing = "",
                 )
             }
+            syncSensors()
         }
     }
 
@@ -575,18 +601,39 @@ object Wife {
                 if (syncedLang.isNotEmpty()) {
                     applyHostUiLang(syncedLang)
                 }
+                val parsedGates = mutableMapOf<String, Boolean>()
+                val gatesObj = message.optJSONObject("sensory_gates")
+                if (gatesObj != null) {
+                    val keys = gatesObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        parsedGates[k] = gatesObj.optBoolean(k, false)
+                    }
+                }
+                val sessionEpoch = message.optLong("session_epoch", screen.value.hostSessionEpoch)
+                val policyVersion = message.optLong("policy_version", screen.value.hostPolicyVersion)
+                val herLang = message.optString("her_lang", screen.value.hostHerLang)
                 rememberRole(message)
-                if (screen.value.awake != true || !message.optBoolean("awake")) replyOrder = ReplyOrder()
+                val isAwake = message.optBoolean("awake")
+                if (screen.value.awake != true || !isAwake) replyOrder = ReplyOrder()
                 screen.update {
                     it.copy(
-                        awake = message.optBoolean("awake"),
+                        awake = isAwake,
                         away = message.optBoolean("away"),
-                        typing = if (message.optBoolean("awake")) it.typing else "",
+                        typing = if (isAwake) it.typing else "",
                         panProtected = message.opt("bt_pan_protected") as? Boolean,
                         sleepAvailable = message.optBoolean("sleep"),
+                        hostSessionEpoch = sessionEpoch,
+                        hostPolicyVersion = policyVersion,
+                        hostHerLang = herLang,
+                        hostSensoryGates = parsedGates,
                     )
                 }
-                if (message.optBoolean("awake")) resend()
+                if (screen.value.call && !hostAllows("mic")) {
+                    stopCall(tell = true)
+                }
+                syncSensors()
+                if (isAwake) resend()
             }
             "avatar" -> {
                 val id = message.optString("id")
@@ -732,6 +779,7 @@ object Wife {
 
     @Synchronized
     fun sendVoice(recording: ByteArray, ms: Int, owner: Chat) {
+        if (!hostAllows("mic")) return
         val sent = System.currentTimeMillis()
         if (post(Item(newId(), true, sent, "voice", "", ms, pending = true), voice = recording, owner = owner)) {
             lastVoiceSent = sent
@@ -741,6 +789,7 @@ object Wife {
 
     fun sendPhoto(data: ByteArray, owner: Chat) {
         if (owner !== chat) return note(str(R.string.note_role_switched_photo))
+        if (screen.value.cameraSenseEnabled && !hostAllows("camera")) return
         scope.launch(Dispatchers.IO) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
@@ -846,6 +895,7 @@ object Wife {
 
     fun call(context: Context) {
         if (screen.value.sleeping) return note(str(R.string.note_stop_sleep_before_call))
+        if (!hostAllows("mic")) return
         val s = session ?: run {
             note(str(R.string.note_connect_before_call))
             connectNow()

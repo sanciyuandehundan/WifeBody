@@ -148,6 +148,10 @@ impl ListenLease {
         self.current_holder().is_some()
     }
 
+    pub fn holder_peer_id(&self) -> Option<u64> {
+        self.current_holder().map(|h| h.peer_id)
+    }
+
     /// Returns `true` when an active add-on holds the mic/ASR lease so desktop mic yields.
     pub fn host_mic_blocked(&self) -> bool {
         self.is_held()

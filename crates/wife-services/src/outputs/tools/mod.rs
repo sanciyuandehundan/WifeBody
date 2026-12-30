@@ -9,4 +9,5 @@ pub mod her_sandbox;
 pub mod her_sandbox_roguelike;
 pub mod her_world;
 pub mod lookup;
+pub mod registry;
 pub mod tool_dispatcher;

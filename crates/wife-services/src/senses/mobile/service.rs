@@ -6,24 +6,445 @@
 use crate::drivers::wasapi_in::{
     AudioCaptureSource, LoopbackConfig, LoopbackMode, ProcessLoopbackCapture,
 };
+use crate::senses::inbound::{InboundSenseSink, MobileAudioUplinkChunk};
+use crate::senses::mobile::{MobileSense, DEFAULT_MOBILE_HEARTBEAT_TTL_SECS};
 use anyhow::{anyhow, bail, Result};
-use serde_json::Value;
+use parking_lot::RwLock;
+use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
-use wife_mobile::relay::RelayBoxFuture;
+use wife_mind::policy::PolicyAuthority;
+use wife_mobile::relay::{RelayBoxFuture, RelayLeaseRequest};
 use wife_mobile::{
-    HostStateSnapshot, MobileBridgeConfig, MobileBridgeHandle, MobileBridgeService, MobileHostSink,
-    RelayAudioSource, RelayCaptureFactory,
+    CameraFrameInput, HostStateSnapshot, MobileBridgeConfig, MobileBridgeHandle,
+    MobileBridgeService, MobileHostSink, RelayAudioSource, RelayCaptureFactory, SttResult,
+    UserMessageInput, UserMessageReply,
 };
 
 const RELAY_SAMPLE_RATE: u32 = 48_000;
 const RELAY_CHANNELS: u16 = 2;
 const RELAY_SILENCE_HEARTBEAT_MS: u64 = 15;
 const SHUTDOWN_WAIT_TIMEOUT_SECS: u64 = 2;
+const MOBILE_CHANNEL_NAME: &str = "wife-mobile";
+
+fn service_unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn peer_id_from_session_hex(session_hex: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    session_hex.hash(&mut h);
+    h.finish()
+}
+
+/// Transport admission policy for mobile audio relay leases (honors non-USB transports,
+/// ZERO USB-only hardcode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MobileRelayPolicy {
+    pub allow_usb: bool,
+    pub allow_wifi: bool,
+    pub allow_bluetooth: bool,
+    pub allow_cellular: bool,
+}
+
+impl Default for MobileRelayPolicy {
+    fn default() -> Self {
+        Self {
+            allow_usb: true,
+            allow_wifi: true,
+            allow_bluetooth: true,
+            allow_cellular: false,
+        }
+    }
+}
+
+impl MobileRelayPolicy {
+    pub fn allows(&self, network: &str, metered: bool) -> bool {
+        let net = network.trim().to_ascii_lowercase();
+        if metered && !self.allow_cellular {
+            return false;
+        }
+        match net.as_str() {
+            "usb" => self.allow_usb,
+            "wifi" | "lan" | "wireless" => self.allow_wifi,
+            "bluetooth" | "ble" | "bt" => self.allow_bluetooth,
+            "cellular" | "wwan" | "4g" | "5g" => self.allow_cellular,
+            "" => self.allow_usb || self.allow_wifi,
+            _ => self.allow_wifi && !metered,
+        }
+    }
+}
+
+/// Metadata required to build a versioned `HostStateSnapshot` pushed to paired phones.
+#[derive(Debug, Clone, Default)]
+pub struct HostSnapshotMeta {
+    pub name: String,
+    pub character: String,
+    pub session_epoch: u64,
+    pub awake: bool,
+    pub away: bool,
+    pub avatar_id: String,
+    pub avatar_jpeg_b64: Option<String>,
+    pub sleep_supported: bool,
+    pub her_lang: String,
+    pub ui_lang: String,
+}
+
+/// Direct in-process `MobileHostSink` backed by `Arc<RwLock<Option<Arc<dyn InboundSenseSink>>>>`,
+/// `MobileSense` (`SharedListenerHeadPose`), `PolicyAuthority`, and `MobileRelayPolicy`.
+/// Eliminates 100% of localhost WebSocket loopback hops for mobile voice/camera/telemetry/chat.
+pub struct DirectMobileHostSink {
+    inbound: Arc<RwLock<Option<Arc<dyn InboundSenseSink>>>>,
+    mobile_sense: RwLock<Option<Arc<MobileSense>>>,
+    policy: RwLock<Option<Arc<PolicyAuthority>>>,
+    relay_policy: RwLock<MobileRelayPolicy>,
+    bridge_handle: RwLock<Option<MobileBridgeHandle>>,
+    last_meta: RwLock<HostSnapshotMeta>,
+}
+
+impl Default for DirectMobileHostSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirectMobileHostSink {
+    pub fn new() -> Self {
+        Self {
+            inbound: Arc::new(RwLock::new(None)),
+            mobile_sense: RwLock::new(None),
+            policy: RwLock::new(None),
+            relay_policy: RwLock::new(MobileRelayPolicy::default()),
+            bridge_handle: RwLock::new(None),
+            last_meta: RwLock::new(HostSnapshotMeta::default()),
+        }
+    }
+
+    pub fn inbound_slot(&self) -> Arc<RwLock<Option<Arc<dyn InboundSenseSink>>>> {
+        Arc::clone(&self.inbound)
+    }
+
+    pub fn bind_session(
+        &self,
+        inbound: Option<Arc<dyn InboundSenseSink>>,
+        mobile_sense: Option<Arc<MobileSense>>,
+        policy: Option<Arc<PolicyAuthority>>,
+    ) {
+        *self.inbound.write() = inbound;
+        *self.mobile_sense.write() = mobile_sense;
+        *self.policy.write() = policy;
+    }
+
+    pub fn clear_session(&self) {
+        *self.inbound.write() = None;
+        *self.mobile_sense.write() = None;
+        *self.policy.write() = None;
+    }
+
+    pub fn set_relay_policy(&self, policy: MobileRelayPolicy) {
+        *self.relay_policy.write() = policy;
+    }
+
+    pub fn relay_policy(&self) -> MobileRelayPolicy {
+        *self.relay_policy.read()
+    }
+
+    pub fn bind_bridge_handle(&self, handle: MobileBridgeHandle) {
+        *self.bridge_handle.write() = Some(handle);
+    }
+
+    pub fn build_host_snapshot(&self, meta: &HostSnapshotMeta) -> HostStateSnapshot {
+        let (policy_version, sensory_gates) = if let Some(ref pol) = *self.policy.read() {
+            let eff = pol.snapshot();
+            (eff.version, eff.to_sensory_gates_map().into_iter().collect())
+        } else {
+            (0, HostStateSnapshot::default().sensory_gates)
+        };
+        HostStateSnapshot {
+            name: meta.name.clone(),
+            character: meta.character.clone(),
+            session_epoch: meta.session_epoch,
+            policy_version,
+            awake: meta.awake,
+            away: meta.away,
+            avatar_id: meta.avatar_id.clone(),
+            avatar_jpeg_b64: meta.avatar_jpeg_b64.clone(),
+            sleep_supported: meta.sleep_supported,
+            sensory_gates,
+            her_lang: if meta.her_lang.is_empty() {
+                "ja".to_owned()
+            } else {
+                meta.her_lang.clone()
+            },
+            ui_lang: meta.ui_lang.clone(),
+        }
+    }
+
+    /// Push a fresh versioned `HostStateSnapshot` to all connected phones immediately.
+    pub fn push_host_state(&self, meta: HostSnapshotMeta) -> HostStateSnapshot {
+        *self.last_meta.write() = meta.clone();
+        let snap = self.build_host_snapshot(&meta);
+        if let Some(ref handle) = *self.bridge_handle.read() {
+            handle.push_host_state(snap.clone());
+        }
+        snap
+    }
+
+    /// Re-build and broadcast the latest `HostStateSnapshot` whenever `PolicyAuthority` changes.
+    pub fn notify_policy_changed(&self) -> HostStateSnapshot {
+        let meta = self.last_meta.read().clone();
+        self.push_host_state(meta)
+    }
+
+    /// Cleanly clear mobile slots and mobile camera frames on peer disconnect (preserving desktop frames).
+    pub fn on_peer_disconnected(&self, session_hex: &str) {
+        let peer_id = peer_id_from_session_hex(session_hex);
+        if let Some(ref sense) = *self.mobile_sense.read() {
+            sense.on_peer_disconnected(peer_id);
+        }
+        if let Some(ref sink) = *self.inbound.read() {
+            sink.on_mobile_peer_disconnected(peer_id);
+        }
+    }
+
+    /// Expire stale mobile telemetry slots past `DEFAULT_MOBILE_HEARTBEAT_TTL_SECS`.
+    pub fn expire_stale_slots(&self, now: f64) -> bool {
+        self.mobile_sense
+            .read()
+            .as_ref()
+            .is_some_and(|s| s.expire_stale_slots(now, DEFAULT_MOBILE_HEARTBEAT_TTL_SECS))
+    }
+
+    fn require_inbound(&self) -> Result<Arc<dyn InboundSenseSink>> {
+        self.inbound
+            .read()
+            .clone()
+            .ok_or_else(|| anyhow!("mobile host session unavailable"))
+    }
+}
+
+impl MobileHostSink for DirectMobileHostSink {
+    fn on_user_message<'a>(
+        &'a self,
+        input: UserMessageInput,
+    ) -> RelayBoxFuture<'a, Result<UserMessageReply>> {
+        Box::pin(async move {
+            let sink = self.require_inbound()?;
+            let mut body = json!({
+                "session": input.session_hex,
+                "msg_id": input.msg_id,
+                "character": input.character,
+                "input_type": input.input_type,
+                "text": input.text,
+                "present": input.present,
+                "wants_voice": input.wants_voice,
+                "verified_mobile": true,
+            });
+            if let Some(ts) = input.timestamp_ms {
+                body["timestamp_ms"] = Value::from(ts);
+            }
+            let res = if let Some(jpeg) = input.jpeg {
+                tokio::task::spawn_blocking(move || {
+                    sink.on_mobile_photo(MOBILE_CHANNEL_NAME, jpeg, &body)
+                })
+                .await
+                .map_err(|e| anyhow!("mobile photo task panicked: {e}"))?
+            } else {
+                tokio::task::spawn_blocking(move || sink.on_user_message(MOBILE_CHANNEL_NAME, &body))
+                    .await
+                    .map_err(|e| anyhow!("mobile message task panicked: {e}"))?
+            };
+            let val = res.map_err(|(code, msg)| anyhow!("mobile turn failed ({code}): {msg}"))?;
+            Ok(UserMessageReply {
+                accepted: val.get("accepted").and_then(Value::as_bool).unwrap_or(true),
+                turn_id: val.get("turn_id").and_then(Value::as_i64),
+                reply: val
+                    .get("reply")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                emotion: val
+                    .get("emotion")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                voice_allowed: val
+                    .get("voice_allowed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(input.wants_voice),
+                cancelled: val.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+                sleep_active: val.get("sleep_active").and_then(Value::as_bool),
+            })
+        })
+    }
+
+    fn on_stt<'a>(
+        &'a self,
+        session_hex: String,
+        character: String,
+        wav_bytes: Vec<u8>,
+    ) -> RelayBoxFuture<'a, Result<SttResult>> {
+        Box::pin(async move {
+            let sink = self.require_inbound()?;
+            let body = json!({
+                "session": session_hex,
+                "character": character,
+                "verified_mobile": true,
+            });
+            let res = tokio::task::spawn_blocking(move || {
+                sink.on_stt(MOBILE_CHANNEL_NAME, wav_bytes, &body)
+            })
+            .await
+            .map_err(|e| anyhow!("mobile stt task panicked: {e}"))?
+            .map_err(|(code, msg)| anyhow!("mobile stt failed ({code}): {msg}"))?;
+            Ok(SttResult {
+                master: res.get("master").and_then(Value::as_bool).unwrap_or(true),
+                text: res
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                reason: res
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        })
+    }
+
+    fn on_camera_frame<'a>(
+        &'a self,
+        frame: CameraFrameInput,
+    ) -> RelayBoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if let Some(ref pol) = *self.policy.read() {
+                if !pol.snapshot().preferences.camera_enabled {
+                    return Ok(());
+                }
+            }
+            let sink = self.require_inbound()?;
+            let peer_id = peer_id_from_session_hex(&frame.session_hex);
+            let body = json!({
+                "session": frame.session_hex,
+                "peer_id": peer_id,
+                "character": frame.character,
+                "timestamp": frame.ts_secs,
+                "trigger": frame.trigger,
+                "facing": frame.facing,
+            });
+            tokio::task::spawn_blocking(move || sink.on_mobile_camera_frame(frame.jpeg, &body))
+                .await
+                .map_err(|e| anyhow!("mobile camera task panicked: {e}"))?
+                .map_err(|(code, msg)| anyhow!("mobile camera failed ({code}): {msg}"))?;
+            Ok(())
+        })
+    }
+
+    fn on_call_audio_uplink(&self, stream_id: u32, pcm_16k_mono_le: Vec<u8>) {
+        if let Some(ref sink) = *self.inbound.read() {
+            sink.on_mobile_audio_uplink(MobileAudioUplinkChunk {
+                peer_id: 1,
+                stream_id: stream_id as u64,
+                addon_id: MOBILE_CHANNEL_NAME.to_owned(),
+                session: "direct".to_owned(),
+                pcm: pcm_16k_mono_le,
+            });
+        }
+    }
+
+    fn on_telemetry(
+        &self,
+        session_hex: String,
+        kind: &'static str,
+        payload: Value,
+    ) -> RelayBoxFuture<'_, Result<Value>> {
+        Box::pin(async move {
+            let now = service_unix_now();
+            if let Some(ref sense) = *self.mobile_sense.read() {
+                let _ = sense.ingest_telemetry_json(kind, &payload, now);
+            }
+            if let Some(sink) = self.inbound.read().clone() {
+                let mut body = payload.clone();
+                if let Some(obj) = body.as_object_mut() {
+                    obj.entry("session".to_owned())
+                        .or_insert_with(|| Value::from(session_hex));
+                }
+                let _ = sink.on_mobile_telemetry(kind, &body);
+            }
+            Ok(json!({ "ok": true }))
+        })
+    }
+
+    fn on_head_pose(
+        &self,
+        _session_hex: String,
+        yaw_deg: f32,
+        pitch_deg: f32,
+        roll_deg: f32,
+        ts_ms: u64,
+    ) {
+        if let Some(ref sense) = *self.mobile_sense.read() {
+            let _ = sense.ingest(crate::senses::mobile::MobileTelemetryEvent::ListenerHeadPose {
+                yaw_deg,
+                pitch_deg,
+                roll_deg,
+                at_ms: ts_ms,
+            });
+        }
+    }
+
+    fn on_sleep_toggle<'a>(
+        &'a self,
+        session_hex: String,
+        on: bool,
+    ) -> RelayBoxFuture<'a, Result<Value>> {
+        Box::pin(async move {
+            if let Some(ref sink) = *self.inbound.read() {
+                sink.sync_mobile_sleep(&session_hex, on);
+            }
+            Ok(json!({ "ok": true, "sleep_active": on }))
+        })
+    }
+
+    fn on_relay_lease<'a>(&'a self, req: RelayLeaseRequest) -> RelayBoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            if !req.ready {
+                return Ok(true);
+            }
+            let relay_pol = *self.relay_policy.read();
+            Ok(relay_pol.allows(&req.network, req.metered))
+        })
+    }
+
+    fn on_tts_request<'a>(
+        &'a self,
+        text: String,
+        emotion: Option<String>,
+        turn_id: Option<i64>,
+    ) -> RelayBoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let sink = self.require_inbound()?;
+            let body = json!({
+                "text": text,
+                "emotion": emotion,
+                "turn_id": turn_id,
+            });
+            tokio::task::spawn_blocking(move || sink.on_tts(MOBILE_CHANNEL_NAME, &body))
+                .await
+                .map_err(|e| anyhow!("mobile tts task panicked: {e}"))?
+                .map_err(|(code, msg)| anyhow!("mobile tts failed ({code}): {msg}"))
+        })
+    }
+}
 
 /// Direct in-process handle to the embedded `wife-mobile` bridge.
 #[derive(Clone)]
@@ -116,6 +537,30 @@ impl MobileService {
             stopped: AtomicBool::new(false),
             rt,
         })
+    }
+
+    /// Start `MobileService` directly with an in-process `DirectMobileHostSink` (ZERO localhost WS hop!)
+    /// and bind the live `MobileBridgeHandle` into the sink for immediate `HostStateSnapshot` pushes.
+    pub fn start_direct(
+        data_dir: PathBuf,
+        link_port: Option<u16>,
+        enabled: bool,
+        direct_sink: Arc<DirectMobileHostSink>,
+        rt: tokio::runtime::Handle,
+    ) -> Result<Self> {
+        let svc = Self::start_with_sink(
+            data_dir,
+            link_port,
+            enabled,
+            Arc::clone(&direct_sink) as Arc<dyn MobileHostSink>,
+            rt,
+        )?;
+        direct_sink.bind_bridge_handle(svc.client.handle().clone());
+        Ok(svc)
+    }
+
+    pub fn push_host_state(&self, snapshot: HostStateSnapshot) {
+        self.client.handle().push_host_state(snapshot);
     }
 
     pub fn client(&self) -> MobileClient {

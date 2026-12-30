@@ -48,13 +48,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use parking_lot::{Mutex, RwLock};
 use wife_mind::brain::TurnRoute;
-use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::{InputKind, SenseSlotId, SlotValue};
+use wife_mind::policy::PolicyAuthority;
+use wife_mind::slots::{InputKind, ProsodyKind, SenseSlotId, SlotValue};
 
 use crate::drivers::wasapi_in::{
     audio_dbfs, mix_and_resample_mono, AdaptiveAudioGain, AdaptiveAudioGainConfig,
-    AudioCaptureSource, SpeakerCalibrationConfig, SpeakerThresholdCalibrator, UtteranceProsody,
-    UtteranceProsodyAnalyzer, VoiceInputGate, WasapiMicCapture,
+    AudioCaptureSource, DuckLease, SpeakerCalibrationConfig, SpeakerThresholdCalibrator,
+    UtteranceProsody, UtteranceProsodyAnalyzer, VoiceInputGate, WasapiMicCapture,
     PHONE_SPEAKER_THRESHOLD_STATE_FILE, SPEAKER_THRESHOLD_STATE_FILE,
 };
 use crate::models::asr_guard::{judge_transcript_with, AsrGuardConfig, SpeechEvidence};
@@ -133,24 +133,75 @@ pub struct VoiceUtteranceEvent {
     pub alt_hint: String,
     pub unsure: bool,
     pub prosody: Option<UtteranceProsody>,
+    pub ser_prosody: Option<ProsodyKind>,
     pub route: TurnRoute,
     pub at: f64,
 }
 
-/// Pluggable engine bundle for `MicVoiceSense`.
+/// Unified ASR backend slot (concrete `SenseVoiceOrt` fast-path OR generic `AsrEngine`).
+pub enum AsrBackend {
+    SenseVoice(Arc<SenseVoiceOrt>),
+    Generic(Arc<dyn AsrEngine>),
+}
+
+impl From<Arc<SenseVoiceOrt>> for AsrBackend {
+    fn from(v: Arc<SenseVoiceOrt>) -> Self {
+        Self::SenseVoice(v)
+    }
+}
+
+impl From<Arc<dyn AsrEngine>> for AsrBackend {
+    fn from(v: Arc<dyn AsrEngine>) -> Self {
+        Self::Generic(v)
+    }
+}
+
+/// Unified turn-endpoint backend slot (concrete `TurnSenseOrt` OR generic `TurnEndpointEngine`).
+pub enum TurnEndpointBackend {
+    TurnSense(Arc<TurnSenseOrt>),
+    Generic(Arc<dyn TurnEndpointEngine>),
+}
+
+impl From<Arc<TurnSenseOrt>> for TurnEndpointBackend {
+    fn from(v: Arc<TurnSenseOrt>) -> Self {
+        Self::TurnSense(v)
+    }
+}
+
+impl From<Arc<dyn TurnEndpointEngine>> for TurnEndpointBackend {
+    fn from(v: Arc<dyn TurnEndpointEngine>) -> Self {
+        Self::Generic(v)
+    }
+}
+
+/// Unified speaker embedding backend slot (concrete `CamPlusPlusOrt` OR generic `SpeakerEmbedder`).
+pub enum SpeakerBackend {
+    CamPlusPlus(Arc<CamPlusPlusOrt>),
+    Generic(Arc<dyn SpeakerEmbedder>),
+}
+
+impl From<Arc<CamPlusPlusOrt>> for SpeakerBackend {
+    fn from(v: Arc<CamPlusPlusOrt>) -> Self {
+        Self::CamPlusPlus(v)
+    }
+}
+
+impl From<Arc<dyn SpeakerEmbedder>> for SpeakerBackend {
+    fn from(v: Arc<dyn SpeakerEmbedder>) -> Self {
+        Self::Generic(v)
+    }
+}
+
+/// Pluggable engine bundle for `MicVoiceSense` (zero duplicate trait+concrete handles).
 #[derive(Default)]
 pub struct MicVoiceEngines {
     pub vad: Option<Arc<Mutex<dyn VadEngine>>>,
-    pub endpoint: Option<Arc<dyn TurnEndpointEngine>>,
+    pub endpoint: Option<TurnEndpointBackend>,
     pub semantic_turn: Option<Arc<dyn SemanticTurnEngine>>,
-    pub asr: Option<Arc<dyn AsrEngine>>,
-    pub speaker: Option<Arc<dyn SpeakerEmbedder>>,
+    pub asr: Option<AsrBackend>,
+    pub speaker: Option<SpeakerBackend>,
     pub ser: Option<Arc<dyn SpeechEmotionRecognizer>>,
-    pub secondary_asr: Option<Arc<dyn AsrEngine>>,
-    pub turn_sense: Option<Arc<TurnSenseOrt>>,
-    pub sensevoice: Option<Arc<SenseVoiceOrt>>,
     pub high_accuracy_asr: Option<Arc<dyn HighAccuracyAsrEngine>>,
-    pub campplus: Option<Arc<CamPlusPlusOrt>>,
 }
 
 /// Typed runtime & calibration paths for `MicVoiceConfig`.
@@ -229,9 +280,13 @@ pub struct MicVoiceConfig {
 #[derive(Default)]
 pub struct MicVoiceGates {
     pub voice_in_gate: Option<Arc<RwLock<VoiceInputGate>>>,
-    pub policy: Option<Arc<RwLock<PreferencePolicy>>>,
+    pub policy: Option<Arc<PolicyAuthority>>,
     pub tts_speaking: Option<Arc<AtomicBool>>,
     pub enrollment: Option<Arc<VoiceprintEnrollmentHandle>>,
+    /// Returns true while an Addon v2 client holds an exclusive `ListenLease` blocking host mic.
+    pub host_mic_blocked: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Optional observer forwarding finalized `(transcript, lang)` to Addon v2 `voice.final` lease holder.
+    pub on_voice_final: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>,
 }
 
 fn default_mic_factory(preferred_device: Option<&str>) -> Result<Box<dyn AudioCaptureSource>> {
@@ -261,7 +316,7 @@ struct MicVoiceCore {
     paths: MicVoicePaths,
     tuning: MicVoiceTuning,
     gates: MicVoiceGates,
-    tts_duck_active: RwLock<Option<Arc<AtomicBool>>>,
+    tts_duck_counter: RwLock<Option<Arc<AtomicUsize>>>,
     ambient_sink: Option<MicAmbientForwarder>,
     source_factory: MicSourceFactory,
     enrollment: Arc<VoiceprintEnrollmentHandle>,
@@ -289,8 +344,6 @@ impl MicVoiceCore {
 
     fn has_any_asr(&self) -> bool {
         self.engines.asr.is_some()
-            || self.engines.sensevoice.is_some()
-            || self.engines.secondary_asr.is_some()
     }
 
     fn run_dual_asr(
@@ -313,55 +366,41 @@ impl MicVoiceCore {
         let mut unsure = false;
         let mut detected_language: Option<String> = None;
 
-        if let Some(ref sv) = self.engines.sensevoice {
-            match local_result.unwrap_or_else(|| {
-                sv.transcribe_span(samples_16k, lang, true, span, &|| false)
-            }) {
-                Ok(res) => {
-                    if res.no_speech {
-                        return Ok(None);
+        match self.engines.asr.as_ref() {
+            Some(AsrBackend::SenseVoice(sv)) => {
+                match local_result.unwrap_or_else(|| {
+                    sv.transcribe_span(samples_16k, lang, true, span, &|| false)
+                }) {
+                    Ok(res) => {
+                        if res.no_speech {
+                            return Ok(None);
+                        }
+                        if res.speech_noise || !res.low_conf_candidates.is_empty() {
+                            unsure = true;
+                        }
+                        if !res.low_conf_candidates.is_empty() {
+                            alt_parts.push(res.low_conf_candidates.join(", "));
+                        }
+                        let lang_tag = res.language.trim().to_ascii_lowercase();
+                        if !lang_tag.is_empty() && !matches!(lang_tag.as_str(), "unknown" | "noise")
+                        {
+                            detected_language = Some(normalize_turn_lang(&lang_tag));
+                        }
+                        primary_text = res.text;
                     }
-                    if res.speech_noise || !res.low_conf_candidates.is_empty() {
-                        unsure = true;
+                    Err(e) => {
+                        tracing::debug!("SenseVoice transcribe failed: {e}");
                     }
-                    if !res.low_conf_candidates.is_empty() {
-                        alt_parts.push(res.low_conf_candidates.join(", "));
-                    }
-                    let lang_tag = res.language.trim().to_ascii_lowercase();
-                    if !lang_tag.is_empty() && !matches!(lang_tag.as_str(), "unknown" | "noise") {
-                        detected_language = Some(normalize_turn_lang(&lang_tag));
-                    }
-                    primary_text = res.text;
-                }
-                Err(e) => {
-                    tracing::debug!("SenseVoice transcribe failed: {e}");
                 }
             }
-        } else if let Some(ref asr) = self.engines.asr {
-            primary_text = asr.transcribe_pcm16k(samples_16k)?;
+            Some(AsrBackend::Generic(asr)) => {
+                primary_text = asr.transcribe_pcm16k(samples_16k)?;
+            }
+            None => {}
         }
 
-        // Keep interactive hot path strictly under 500 ms: never block on Qwen3-ASR here.
-        let mut secondary_text = String::new();
-        if let Some(ref sec) = self.engines.secondary_asr {
-            if let Ok(t) = sec.transcribe_pcm16k(samples_16k) {
-                secondary_text = t;
-            }
-        }
-
-        let clean_primary = clean_sensor_line(&primary_text);
-        let clean_secondary = clean_sensor_line(&secondary_text);
-
-        let chosen = match (clean_primary, clean_secondary) {
-            (Some(p), Some(s)) => {
-                if !p.eq_ignore_ascii_case(&s) {
-                    alt_parts.push(s);
-                }
-                p
-            }
-            (Some(p), None) => p,
-            (None, Some(s)) => s,
-            (None, None) => return Ok(None),
+        let Some(chosen) = clean_sensor_line(&primary_text) else {
+            return Ok(None);
         };
 
         Ok(Some(DualAsrTranscript {
@@ -373,14 +412,14 @@ impl MicVoiceCore {
     }
 
     fn current_asr_language(&self) -> String {
-        if let Some(ref gate) = self.gates.voice_in_gate {
-            let l = gate.read().speech_language.clone();
+        if let Some(ref pol) = self.gates.policy {
+            let l = pol.snapshot().preferences.asr_language.clone();
             if !l.is_empty() {
                 return l;
             }
         }
-        if let Some(ref pol) = self.gates.policy {
-            let l = pol.read().asr_language.clone();
+        if let Some(ref gate) = self.gates.voice_in_gate {
+            let l = gate.read().speech_language.clone();
             if !l.is_empty() {
                 return l;
             }
@@ -389,21 +428,31 @@ impl MicVoiceCore {
     }
 
     fn voiceprint_check_enabled(&self) -> bool {
+        if let Some(ref pol) = self.gates.policy {
+            return pol.snapshot().preferences.voiceprint_check;
+        }
         if let Some(ref gate) = self.gates.voice_in_gate {
             return gate.read().voiceprint_enabled;
-        }
-        if let Some(ref pol) = self.gates.policy {
-            return pol.read().voiceprint_check;
         }
         false
     }
 
     fn mic_capture_allowed(&self) -> bool {
-        if let Some(ref gate) = self.gates.voice_in_gate {
-            return gate.read().can_capture_mic();
+        if self
+            .gates
+            .host_mic_blocked
+            .as_ref()
+            .is_some_and(|blocked| blocked())
+        {
+            return false;
         }
         if let Some(ref pol) = self.gates.policy {
-            return pol.read().mic_enabled;
+            if !pol.snapshot().preferences.mic_enabled {
+                return false;
+            }
+        }
+        if let Some(ref gate) = self.gates.voice_in_gate {
+            return gate.read().can_capture_mic();
         }
         true
     }
@@ -436,10 +485,11 @@ impl MicVoiceCore {
         });
     }
 
-    fn set_tts_duck_active(&self, active: bool) {
-        if let Some(ref flag) = *self.tts_duck_active.read() {
-            flag.store(active, Ordering::Release);
-        }
+    pub(super) fn acquire_duck_lease(&self) -> Option<DuckLease> {
+        self.tts_duck_counter
+            .read()
+            .as_ref()
+            .map(|c| DuckLease::acquire(Arc::clone(c)))
     }
 
     fn publish_utterance(&self, ev: VoiceUtteranceEvent) -> u64 {
@@ -458,7 +508,16 @@ impl MicVoiceCore {
         } else {
             self.world.clear_sense_slot(SenseSlotId::AsrUnsure);
         }
-        let prosody_label = if let Some(ref p) = ev.prosody {
+        let prosody_label = if let Some(ser_pk) = ev.ser_prosody {
+            self.world.set_sense_value(
+                SenseSlotId::VoiceProsody,
+                SlotValue::VoiceProsody(ser_pk),
+                ev.at,
+            );
+            ev.prosody
+                .and_then(|p| p.natural_cue())
+                .unwrap_or_default()
+        } else if let Some(ref p) = ev.prosody {
             let pk = map_prosody_kind(*p);
             self.world
                 .set_sense_value(SenseSlotId::VoiceProsody, SlotValue::VoiceProsody(pk), ev.at);
@@ -466,6 +525,10 @@ impl MicVoiceCore {
         } else {
             String::new()
         };
+        if let Some(ref on_final) = self.gates.on_voice_final {
+            let lang = self.current_asr_language();
+            on_final(&ev.transcript, &lang);
+        }
         self.world.emit_pulse(SensoryPulse::UserVoice {
             timing: ev.timing.map(VoiceTiming::enqueue),
             text: ev.transcript,
@@ -540,6 +603,10 @@ impl MicVoiceCore {
             None
         };
 
+        // Run emotion2vec+ SER on the EOU pre-dispatch hot path so `SenseSlotId::VoiceProsody`
+        // feeds the CURRENT utterance's turn instead of arriving post-turn for the next turn.
+        let ser_prosody = self.recognize_ser_hot_path(samples_16k);
+
         let draft_text = asr_out.text.clone();
         let unsure = asr_out.unsure;
         let refine_lang = asr_out
@@ -552,6 +619,7 @@ impl MicVoiceCore {
             alt_hint: asr_out.alt_hint,
             unsure,
             prosody,
+            ser_prosody,
             route: TurnRoute::default(),
             at,
         });
@@ -586,9 +654,7 @@ impl MicVoiceSense {
         engines: MicVoiceEngines,
         config: MicVoiceConfig,
     ) -> Self {
-        let has_asr = engines.asr.is_some()
-            || engines.sensevoice.is_some()
-            || engines.secondary_asr.is_some();
+        let has_asr = engines.asr.is_some();
         let health = if has_asr {
             CapabilityHealth::Active
         } else {
@@ -641,7 +707,7 @@ impl MicVoiceSense {
             paths: config.paths,
             tuning: config.tuning,
             gates: config.gates,
-            tts_duck_active: RwLock::new(None),
+            tts_duck_counter: RwLock::new(None),
             ambient_sink: config.ambient_sink,
             source_factory: config
                 .source_factory
@@ -670,9 +736,9 @@ impl MicVoiceSense {
         }
     }
 
-    /// Attach a shared smooth -10 dB backchannel soft-ducking flag owned by `VoiceOutPipeline`.
-    pub fn with_tts_duck_flag(self, flag: Arc<AtomicBool>) -> Self {
-        *self.core.tts_duck_active.write() = Some(flag);
+    /// Attach the shared ref-counted RAII soft-ducking counter owned by `VoiceOutPipeline`.
+    pub fn with_tts_duck_counter(self, counter: Arc<AtomicUsize>) -> Self {
+        *self.core.tts_duck_counter.write() = Some(counter);
         self
     }
 
@@ -721,6 +787,7 @@ impl MicVoiceSense {
             ASR_SAMPLE_RATE as u32,
             Some(asr_out.text.chars().count()),
         );
+        let ser_prosody = self.core.recognize_ser_hot_path(samples_16k);
         let transcript = asr_out.text.clone();
         self.publish_utterance(VoiceUtteranceEvent {
             timing,
@@ -728,6 +795,7 @@ impl MicVoiceSense {
             alt_hint: asr_out.alt_hint,
             unsure: asr_out.unsure,
             prosody: Some(report.prosody),
+            ser_prosody,
             route,
             at,
         });
@@ -746,7 +814,7 @@ impl MicVoiceSense {
     }
 
     pub fn has_endpoint(&self) -> bool {
-        self.core.engines.endpoint.is_some() || self.core.engines.turn_sense.is_some()
+        self.core.engines.endpoint.is_some()
     }
 }
 
@@ -792,6 +860,7 @@ impl SenseSocket for MicVoiceSense {
                 let mut vp_barge = BargeInProbe::default();
                 let mut sustained_barge = SustainedBargeInProbe::default();
                 let mut backchannel_gate = BackchannelDuckGate::default();
+                let mut active_duck: Option<DuckLease> = None;
                 let mut barge_triggered_for_utt = false;
                 let mut early_probe = EarlyTurnProbeState::default();
 
@@ -809,7 +878,7 @@ impl SenseSocket for MicVoiceSense {
                         pending_i16.clear();
                         utt_pre_agc.clear();
                         backchannel_gate.reset();
-                        core.set_tts_duck_active(false);
+                        active_duck = None;
                         early_probe.reset();
                         let _ = tracker.stop_utterance();
                         sleep_interruptible(&core.running, &wake, Duration::from_millis(80));
@@ -931,7 +1000,7 @@ impl SenseSocket for MicVoiceSense {
                                 // so frame 0 is never erased or flickered by `SpeechStarted`.
                                 if matches!(ev, TurnTrackerEvent::SpeechStarted { .. }) {
                                     backchannel_gate.reset();
-                                    core.set_tts_duck_active(false);
+                                    active_duck = None;
                                 }
                                 let bc_decision = backchannel_gate.on_frame(
                                     BackchannelFrameInput {
@@ -950,17 +1019,17 @@ impl SenseSocket for MicVoiceSense {
                                 let mut suppressed_backchannel_end = false;
                                 match bc_decision {
                                     BackchannelDecision::SoftDuck => {
-                                        core.set_tts_duck_active(true);
+                                        if active_duck.is_none() {
+                                            active_duck = core.acquire_duck_lease();
+                                        }
                                     }
                                     BackchannelDecision::FinishBackchannelReleaseDuck => {
-                                        core.set_tts_duck_active(false);
+                                        active_duck = None;
                                         suppressed_backchannel_end = true;
                                     }
-                                    BackchannelDecision::ReleaseDuck => {
-                                        core.set_tts_duck_active(false);
-                                    }
-                                    BackchannelDecision::EscalateBargeIn => {
-                                        core.set_tts_duck_active(false);
+                                    BackchannelDecision::ReleaseDuck
+                                    | BackchannelDecision::EscalateBargeIn => {
+                                        active_duck = None;
                                     }
                                     BackchannelDecision::Idle => {}
                                 }
@@ -986,7 +1055,7 @@ impl SenseSocket for MicVoiceSense {
                                             let tail = tracker.utterance_tail(win);
                                             if core.verify_barge_in_tail(&tail, now) {
                                                 barge_triggered_for_utt = true;
-                                                core.set_tts_duck_active(false);
+                                                active_duck = None;
                                                 core.world.emit_pulse(SensoryPulse::BargeIn {
                                                     source: "desktop_mic".into(),
                                                     verified: true,
@@ -1001,7 +1070,7 @@ impl SenseSocket for MicVoiceSense {
                                             rms,
                                         ) {
                                             barge_triggered_for_utt = true;
-                                            core.set_tts_duck_active(false);
+                                            active_duck = None;
                                             core.world.emit_pulse(SensoryPulse::BargeIn {
                                                 source: "desktop_mic".into(),
                                                 verified: false,
@@ -1082,7 +1151,7 @@ impl SenseSocket for MicVoiceSense {
                                                         .finish_on_utterance_end(
                                                             &core.tuning.backchannel,
                                                         );
-                                                    core.set_tts_duck_active(false);
+                                                    active_duck = None;
                                                     let suppress = suppressed_backchannel_end
                                                         || bc_end
                                                             == BackchannelDecision::FinishBackchannelReleaseDuck;
@@ -1183,7 +1252,7 @@ impl SenseSocket for MicVoiceSense {
                                                         .finish_on_utterance_end(
                                                             &core.tuning.backchannel,
                                                         );
-                                                    core.set_tts_duck_active(false);
+                                                    active_duck = None;
                                                     let suppress = suppressed_backchannel_end
                                                         || bc_end
                                                             == BackchannelDecision::FinishBackchannelReleaseDuck;
@@ -1215,7 +1284,7 @@ impl SenseSocket for MicVoiceSense {
                                             let pre = std::mem::take(&mut utt_pre_agc);
                                             let bc_end = backchannel_gate
                                                 .finish_on_utterance_end(&core.tuning.backchannel);
-                                            core.set_tts_duck_active(false);
+                                            active_duck = None;
                                             let suppress = suppressed_backchannel_end
                                                 || bc_end
                                                     == BackchannelDecision::FinishBackchannelReleaseDuck;
@@ -1249,7 +1318,7 @@ impl SenseSocket for MicVoiceSense {
                         Err(e) => {
                             tracing::debug!("mic capture read ended: {e}");
                             backchannel_gate.reset();
-                            core.set_tts_duck_active(false);
+                            active_duck = None;
                             if let Some(mut old) = capture.take() {
                                 old.stop();
                             }
@@ -1261,7 +1330,7 @@ impl SenseSocket for MicVoiceSense {
                 if let Some(mut c) = capture.take() {
                     c.stop();
                 }
-                core.set_tts_duck_active(false);
+                drop(active_duck);
             })?;
         *guard = Some(handle);
         Ok(())
@@ -1279,7 +1348,6 @@ impl SenseSocket for MicVoiceSense {
                 let _ = t.join();
             }
         }
-        self.core.set_tts_duck_active(false);
         self.core.shutdown_post_turn_worker();
         self.core.world.clear_sense_slot(SenseSlotId::VoiceProsody);
         self.core.world.clear_sense_slot(SenseSlotId::AsrUnsure);

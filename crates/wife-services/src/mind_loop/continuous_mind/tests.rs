@@ -5,7 +5,7 @@ use super::turn_stream::{DeliveryCommitState, PendingDeliveryCommit};
 use crate::outputs::voice::spatial_presence::BodyPlanInput;
 use crate::outputs::voice::voice_out::PlaybackSettlement;
 use wife_core::output_bus::{OutputBus, OutputEvent, OutputEventKind, OutputId, OutputSink};
-use wife_mind::brain::TurnRequest;
+use wife_mind::brain::{AuxRequest, TurnRequest};
 use wife_mind::context_epoch::{HistoryTurn, HistoryTurnInput};
 use crate::drivers::waveout_sink::NullAudioSink;
 use crate::models::tts_zonos3::{AudioChunk, TTSClient};
@@ -41,14 +41,25 @@ fn make_test_mind(dir: &std::path::Path, id: &str, name: &str) -> Arc<Mind> {
         voice_dir: dir.join("voice"),
         primary_language: "en".into(),
     };
+    let policy = Arc::new(wife_mind::policy::PolicyAuthority::new(
+        Default::default(),
+        wife_mind::policy::CharacterPolicyOverrides::from_store(db.as_ref()),
+    ));
     Arc::new(Mind {
         character,
         db,
+        policy,
         memory,
         emotions,
         threads,
         tz,
     })
+}
+
+fn set_test_ui_lang(cm: &ContinuousMind, lang: Lang) {
+    let mut hw = cm.policy_authority().snapshot().hardware.clone();
+    hw.ui_language = lang;
+    cm.policy_authority().update_hardware(hw);
 }
 
 struct FollowBeatBrain {
@@ -68,7 +79,7 @@ impl BrainClient for FollowBeatBrain {
 
     fn adapter_call(
         &self,
-        _req: &TurnRequest,
+        _req: &AuxRequest,
         _cancel: &AtomicBool,
     ) -> std::result::Result<String, String> {
         Ok("{}".into())
@@ -76,7 +87,7 @@ impl BrainClient for FollowBeatBrain {
 
     fn base_call(
         &self,
-        _req: &TurnRequest,
+        _req: &AuxRequest,
         _cancel: &AtomicBool,
     ) -> std::result::Result<String, String> {
         Ok("{}".into())
@@ -102,10 +113,10 @@ impl BrainClient for BlockingCompactionBrain {
 
     fn adapter_call(
         &self,
-        req: &TurnRequest,
+        req: &AuxRequest,
         _cancel: &AtomicBool,
     ) -> std::result::Result<String, String> {
-        if req.task_id == "reflect" {
+        if req.task_id == "episodic_bridge" {
             if let Some(tx) = self.entered_tx.lock().take() {
                 let _ = tx.send(());
             }
@@ -127,7 +138,7 @@ impl BrainClient for BlockingCompactionBrain {
 
     fn base_call(
         &self,
-        _req: &TurnRequest,
+        _req: &AuxRequest,
         _cancel: &AtomicBool,
     ) -> std::result::Result<String, String> {
         Ok("{}".into())
@@ -189,7 +200,7 @@ fn wave_d_p1_2_follow_beat_calls_begin_follow_beat_and_preserves_echo_suppressio
         bus.clone(),
         rt.handle().clone(),
     );
-    cm.set_his_lang(Lang::En);
+    set_test_ui_lang(&cm, Lang::En);
     cm.post_turn.set_sync_mode(true);
 
     let mut opts = UserInputOptions::default();
@@ -270,8 +281,8 @@ fn wave_d_p1_4_async_epoch_compaction_guarded_against_switch_character_race() {
     }));
     let cm = ContinuousMind::with_client(
         Arc::clone(&mind_a),
-        brain,
-        voice_out,
+        Arc::clone(&brain) as Arc<dyn BrainClient>,
+        Arc::clone(&voice_out),
         bus.clone(),
         rt.handle().clone(),
     );
@@ -309,14 +320,21 @@ fn wave_d_p1_4_async_epoch_compaction_guarded_against_switch_character_race() {
         .recv_timeout(std::time::Duration::from_secs(3))
         .expect("Character A compaction must enter adapter_call");
 
-    // Switch active character to Character B BEFORE Character A's compaction finishes!
-    cm.set_mind(Arc::clone(&mind_b));
+    // Switch active character to Character B by creating a fresh immutable Character B ContinuousMind
+    // (Domain 5 2-scope lifecycle: zero in-place set_mind mutation!).
+    let cm_b = ContinuousMind::with_client(
+        Arc::clone(&mind_b),
+        Arc::clone(&brain) as Arc<dyn BrainClient>,
+        Arc::clone(&voice_out),
+        bus.clone(),
+        rt.handle().clone(),
+    );
     {
-        let st = cm.state.lock();
+        let st = cm_b.state.lock();
         assert_eq!(st.mind.character.id, "char_b");
         assert!(
             !st.archiving,
-            "P1-4: set_mind must reset st.archiving = false for the newly active character"
+            "fresh Character B session must start with st.archiving = false"
         );
         assert_eq!(st.epoch.epoch_id, 1);
         assert!(st.epoch.episodic_bridge.is_empty());
@@ -332,20 +350,20 @@ fn wave_d_p1_4_async_epoch_compaction_guarded_against_switch_character_race() {
 
     // Character B's live epoch and archiving flag must remain 100% untouched!
     {
-        let st = cm.state.lock();
+        let st = cm_b.state.lock();
         assert_eq!(st.mind.character.id, "char_b");
         assert!(!st.archiving);
         assert_eq!(
             st.epoch.epoch_id, 1,
-            "P1-4: Character A compaction must NOT bump Character B's epoch_id"
+            "Character A compaction must NOT bump Character B's epoch_id"
         );
         assert!(
             st.epoch.episodic_bridge.is_empty(),
-            "P1-4: Character A compaction must NOT write episodic_bridge into Character B's epoch"
+            "Character A compaction must NOT write episodic_bridge into Character B's epoch"
         );
         assert!(
             st.epoch.pending_archive.is_none(),
-            "P1-4: Character A compaction must NOT stage pending_archive on Character B"
+            "Character A compaction must NOT stage pending_archive on Character B"
         );
     }
 
@@ -389,7 +407,7 @@ impl BrainClient for RecordingFollowBeatBrain {
 
     fn adapter_call(
         &self,
-        req: &TurnRequest,
+        req: &AuxRequest,
         _cancel: &AtomicBool,
     ) -> std::result::Result<String, String> {
         if req.adapter == "listen" {
@@ -408,7 +426,7 @@ impl BrainClient for RecordingFollowBeatBrain {
 
     fn base_call(
         &self,
-        _req: &TurnRequest,
+        _req: &AuxRequest,
         _cancel: &AtomicBool,
     ) -> std::result::Result<String, String> {
         Ok("{}".into())
@@ -490,7 +508,7 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
             bus.clone(),
             rt.handle().clone(),
         ));
-        cm.set_his_lang(Lang::En);
+        set_test_ui_lang(&cm, Lang::En);
         cm.post_turn.set_sync_mode(true);
 
         let recorded_events = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
@@ -660,7 +678,7 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
             bus.clone(),
             rt.handle().clone(),
         ));
-        cm.set_his_lang(Lang::En);
+        set_test_ui_lang(&cm, Lang::En);
         cm.post_turn.set_sync_mode(true);
 
         let recorded_events = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
@@ -750,13 +768,13 @@ fn pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_override
             }
             Ok(())
         }
-        fn adapter_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
+        fn adapter_call(&self, _req: &AuxRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
             Ok("{}".into())
         }
-        fn base_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
+        fn base_call(&self, _req: &AuxRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
             Ok("{}".into())
         }
-        fn subtitle_call(&self, req: &TurnRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
+        fn subtitle_call(&self, req: &AuxRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
             let user_msg = req.messages.last().map(|(_, c)| c.clone()).unwrap_or_default();
             self.seen_subtitles.lock().push(user_msg);
             Ok(r#"{"subtitle":"translated subtitle"}"#.into())
@@ -805,6 +823,7 @@ fn pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_override
         let mind = Arc::new(Mind {
             character: ch,
             db: Arc::clone(&db),
+            policy: Arc::new(wife_mind::policy::PolicyAuthority::default()),
             memory: Arc::new(wife_mind::memory::Memory::new(Arc::clone(&db), None, true)),
             emotions,
             threads: Arc::new(wife_mind::threads::Threads::new(Arc::clone(&db), 0)),
@@ -855,7 +874,7 @@ fn pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_override
             bus.clone(),
             rt.handle().clone(),
         ));
-        cm.set_his_lang(Lang::Zh);
+        set_test_ui_lang(&cm, Lang::Zh);
         cm.post_turn.set_sync_mode(true);
 
         let mut opts = UserInputOptions::default();
@@ -897,7 +916,7 @@ fn pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_override
         );
 
         // P1-3: JA-her / JA-his uses `voice` + optional `voice_kana` with ZERO subtitle_call!
-        cm.set_his_lang(Lang::Ja);
+        set_test_ui_lang(&cm, Lang::Ja);
         let mut opts_ja_ja = UserInputOptions::default();
         opts_ja_ja.voice = true;
         opts_ja_ja.input_kind = InputKind::Voice;
@@ -931,10 +950,10 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
             on_piece(&self.raw.lock().clone());
             Ok(())
         }
-        fn adapter_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
+        fn adapter_call(&self, _req: &AuxRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
             Ok("{}".into())
         }
-        fn base_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
+        fn base_call(&self, _req: &AuxRequest, _cancel: &AtomicBool) -> std::result::Result<String, String> {
             Ok("{}".into())
         }
     }
@@ -980,23 +999,25 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
                 r#"{"inner_thought":"daily check","body":{"mood":"aroused"},"voice":"hi"}"#.into(),
             ),
         });
-        let cm = ContinuousMind::with_client(
-            Arc::clone(&mind),
-            Arc::clone(&brain_rec) as Arc<dyn BrainClient>,
-            Arc::clone(&voice_out),
-            bus.clone(),
-            rt.handle().clone(),
-        );
-        cm.set_his_lang(Lang::En);
-        cm.post_turn.set_sync_mode(true);
-
-        // Attach ClingingBreathPlayer (not started, so pending_sfx queue is directly observable via enqueue/cancel).
+        // Construct ClingingBreathPlayer up front via single-pass immutable ContinuousMindExtras.
         let cb = Arc::new(ClingingBreathPlayer::new(
             Arc::new(crate::drivers::waveout_sink::NullAudioSink::new()),
             crate::outputs::voice::FoleyAssetPool::empty(),
             Arc::new(crate::outputs::voice::companionship_beds::ClingingBreathContext::default),
         ));
-        cm.attach_clinging_breath(Arc::clone(&cb));
+        let cm = ContinuousMind::with_client_and_extras(
+            Arc::clone(&mind),
+            Arc::clone(&brain_rec) as Arc<dyn BrainClient>,
+            Arc::clone(&voice_out),
+            bus.clone(),
+            rt.handle().clone(),
+            ContinuousMindExtras {
+                clinging_breath: Some(Arc::clone(&cb)),
+                ..Default::default()
+            },
+        );
+        set_test_ui_lang(&cm, Lang::En);
+        cm.post_turn.set_sync_mode(true);
 
         // 1. P1-4 + P1-2: Live SpeechContract rejects daily mood="aroused" AND legacy post-utterance body!
         let mut opts = UserInputOptions::default();
@@ -1090,6 +1111,7 @@ fn card_compile_reload_preserves_expected_owner_in_handle_input_for() {
     let mind = Arc::new(Mind {
         character,
         db: Arc::clone(&db),
+        policy: Arc::new(wife_mind::policy::PolicyAuthority::default()),
         memory,
         emotions,
         threads,
@@ -1109,14 +1131,14 @@ fn card_compile_reload_preserves_expected_owner_in_handle_input_for() {
         }
         fn adapter_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok(r#"{"intent":"other","note_kind":"none","action_need":"none"}"#.into())
         }
         fn base_call(
             &self,
-            req: &TurnRequest,
+            req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             if req.task_id == "onboarding" {
@@ -1168,7 +1190,7 @@ fn card_compile_reload_preserves_expected_owner_in_handle_input_for() {
         bus.clone(),
         rt.handle().clone(),
     );
-    cm.set_his_lang(Lang::En);
+    set_test_ui_lang(&cm, Lang::En);
     cm.post_turn.set_sync_mode(true);
 
     // Snapshot owner BEFORE handle_input_for (matching wife-app main.rs on_send_text).
@@ -1194,6 +1216,7 @@ fn card_compile_reload_preserves_expected_owner_in_handle_input_for() {
     let switched_owner = Arc::new(Mind {
         character: active_after.character.clone(),
         db: fresh_db,
+        policy: Arc::clone(&active_after.policy),
         memory: Arc::clone(&active_after.memory),
         emotions: Arc::clone(&active_after.emotions),
         threads: Arc::clone(&active_after.threads),
@@ -1263,10 +1286,10 @@ fn p0_3_rejected_playback_does_not_commit_shared_experience_or_care() {
             }
             Ok(())
         }
-        fn adapter_call(&self, _: &TurnRequest, _: &AtomicBool) -> Result<String, String> {
+        fn adapter_call(&self, _: &AuxRequest, _: &AtomicBool) -> Result<String, String> {
             Ok("{}".into())
         }
-        fn base_call(&self, _: &TurnRequest, _: &AtomicBool) -> Result<String, String> {
+        fn base_call(&self, _: &AuxRequest, _: &AtomicBool) -> Result<String, String> {
             Ok("{}".into())
         }
     }
@@ -1278,7 +1301,7 @@ fn p0_3_rejected_playback_does_not_commit_shared_experience_or_care() {
         bus.clone(),
         rt.handle().clone(),
     );
-    cm.set_his_lang(Lang::Ja);
+    set_test_ui_lang(&cm, Lang::Ja);
 
     // Seed a pinned daily care item that must remain unconsumed if playback fails.
     let now = unix_now();
@@ -1311,7 +1334,7 @@ fn p0_3_rejected_playback_does_not_commit_shared_experience_or_care() {
 
     // 2. Proactive care turn with rejected sink: pinned_care must remain unconsumed for retry.
     let care_out = cm
-        .run_proactive_turn(ProactiveTurnRequest {
+        .run_proactive_turn_internal(ProactiveTurnRequest {
             beat_mode: BeatMode::Proactive,
             trigger_note: care.text.clone(),
             reason: "pinned_care".into(),
@@ -1398,7 +1421,7 @@ fn p0_3_remote_receipt_promotes_once_and_never_regresses() {
         bus.clone(),
         rt.handle().clone(),
     );
-    cm.set_his_lang(Lang::Ja);
+    set_test_ui_lang(&cm, Lang::Ja);
 
     let opts = UserInputOptions {
         voice: true,
@@ -1537,7 +1560,7 @@ fn p0_3_due_thread_marked_asked_only_after_confirmed_delivery() {
         bus.clone(),
         rt.handle().clone(),
     );
-    cm.set_his_lang(Lang::Ja);
+    set_test_ui_lang(&cm, Lang::Ja);
 
     let now = unix_now();
     mind.threads.apply(
@@ -1556,7 +1579,7 @@ fn p0_3_due_thread_marked_asked_only_after_confirmed_delivery() {
 
     // 1. Rejected playback must NOT mark the thread as asked.
     let fail_out = cm
-        .run_proactive_turn(ProactiveTurnRequest {
+        .run_proactive_turn_internal(ProactiveTurnRequest {
             beat_mode: BeatMode::Proactive,
             trigger_note: "due interview".into(),
             reason: "due_thread".into(),
@@ -1576,7 +1599,7 @@ fn p0_3_due_thread_marked_asked_only_after_confirmed_delivery() {
     // 2. Forwarded audio stays un-asked until remote confirmation arrives.
     sink.0.store(true, Ordering::Release);
     let fwd_out = cm
-        .run_proactive_turn(ProactiveTurnRequest {
+        .run_proactive_turn_internal(ProactiveTurnRequest {
             beat_mode: BeatMode::Proactive,
             trigger_note: "due interview".into(),
             reason: "due_thread".into(),
@@ -1696,26 +1719,43 @@ fn p1_2_async_delivery_commit_during_turn2_prep_never_loses_turn1_epoch() {
         release_rx: Mutex::new(Some(release_rx)),
     });
     let world = Arc::new(LiveWorld::new());
-    let sub = Arc::new(SubconsciousAttention::new(
+    let policy = Arc::new(PolicyAuthority::new(
+        Default::default(),
+        CharacterPolicyOverrides::from_store(mind.db.as_ref()),
+    ));
+    let affective = Arc::new(AffectiveKernel::new(
         Arc::clone(&world),
         brain.clone() as Arc<dyn BrainClient>,
+    ));
+    let proactive_arbiter = Arc::new(ProactiveArbiter::new(
+        Arc::clone(&policy),
+        Arc::clone(&world),
+        60.0,
+    ));
+    let sub = Arc::new(SubconsciousAttention::new(
+        Arc::clone(&world),
+        Arc::clone(&affective),
         Some(embedder.clone() as Arc<dyn crate::models::traits::MultimodalEmbedder>),
         None,
     ));
     let tool_ctx = ToolContext::default();
-    let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
+    let tools = Arc::new(ToolDispatcher::new(tool_ctx));
+    let tool_registry = Arc::new(ToolRegistry::new(tools, Arc::clone(&policy)));
     let cm = Arc::new(ContinuousMind::new(ContinuousMindConfig {
         mind: mind.clone(),
         brain: brain.clone() as Arc<dyn BrainClient>,
         world: Arc::clone(&world),
+        policy,
+        affective,
+        proactive_arbiter,
         subconscious: sub,
         output_bus: bus.clone(),
         voice_out: voice.clone(),
-        tools,
-        tool_ctx,
+        tool_registry,
         rt_handle: rt.handle().clone(),
+        extras: ContinuousMindExtras::default(),
     }));
-    cm.set_his_lang(Lang::Ja);
+    set_test_ui_lang(&cm, Lang::Ja);
 
     // Turn 1: voiced forwarded turn (pending remote receipt, epoch still empty).
     let out1 = cm
@@ -1835,26 +1875,43 @@ fn p1_2_set_context_tier_during_offlock_prep_is_never_overwritten() {
         release_rx: Mutex::new(Some(release_rx)),
     });
     let world = Arc::new(LiveWorld::new());
-    let sub = Arc::new(SubconsciousAttention::new(
+    let policy = Arc::new(PolicyAuthority::new(
+        Default::default(),
+        CharacterPolicyOverrides::from_store(mind.db.as_ref()),
+    ));
+    let affective = Arc::new(AffectiveKernel::new(
         Arc::clone(&world),
         brain.clone() as Arc<dyn BrainClient>,
+    ));
+    let proactive_arbiter = Arc::new(ProactiveArbiter::new(
+        Arc::clone(&policy),
+        Arc::clone(&world),
+        60.0,
+    ));
+    let sub = Arc::new(SubconsciousAttention::new(
+        Arc::clone(&world),
+        Arc::clone(&affective),
         Some(embedder.clone() as Arc<dyn crate::models::traits::MultimodalEmbedder>),
         None,
     ));
     let tool_ctx = ToolContext::default();
-    let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
+    let tools = Arc::new(ToolDispatcher::new(tool_ctx));
+    let tool_registry = Arc::new(ToolRegistry::new(tools, Arc::clone(&policy)));
     let cm = Arc::new(ContinuousMind::new(ContinuousMindConfig {
         mind: mind.clone(),
         brain: brain.clone() as Arc<dyn BrainClient>,
         world: Arc::clone(&world),
+        policy,
+        affective,
+        proactive_arbiter,
         subconscious: sub,
         output_bus: bus.clone(),
         voice_out: voice,
-        tools,
-        tool_ctx,
+        tool_registry,
         rt_handle: rt.handle().clone(),
+        extras: ContinuousMindExtras::default(),
     }));
-    cm.set_his_lang(Lang::Ja);
+    set_test_ui_lang(&cm, Lang::Ja);
     assert_eq!(cm.context_tier(), ContextTier::Daily131K);
 
     let cm_turn = Arc::clone(&cm);
@@ -1875,7 +1932,7 @@ fn p1_2_set_context_tier_during_offlock_prep_is_never_overwritten() {
         .expect("turn must enter off-lock ExternalAttention preparation");
 
     // Trigger async VRAM tier switch while turn is preparing outside self.state.lock().
-    cm.set_context_tier(true);
+    cm.apply_context_tier(true);
     assert_eq!(cm.context_tier(), ContextTier::Game32K);
 
     let _ = release_tx.send(());
@@ -1920,12 +1977,12 @@ fn p1_2_final_voice_queue_delivers_reliably_and_drops_stale_epoch() {
     });
     let cm = Arc::new(ContinuousMind::with_client(
         mind_a.clone(),
-        brain,
-        voice,
+        Arc::clone(&brain) as Arc<dyn BrainClient>,
+        Arc::clone(&voice),
         bus.clone(),
         rt.handle().clone(),
     ));
-    cm.set_his_lang(Lang::Ja);
+    set_test_ui_lang(&cm, Lang::Ja);
     let world = cm.world();
     let sub = cm.subconscious();
     let pump = crate::mind_loop::schedulers::SubconsciousPump::start(
@@ -1955,15 +2012,33 @@ fn p1_2_final_voice_queue_delivers_reliably_and_drops_stale_epoch() {
     }
     assert_eq!(mind_a.db.events(Some(&["user"]), 0, 0.0, 10, None).len(), 1);
 
-    // Switch A -> B -> A: epoch advances monotonically; pulses bound to old owner_a are dropped.
+    // Switch A -> B -> A via fresh immutable sessions: epoch advances monotonically; stale owner_a pulses are dropped.
     let epoch_a1 = owner_a.character_activation_epoch;
-    cm.set_mind(mind_b.clone());
-    let epoch_b = cm.activation().character_activation_epoch;
-    cm.set_mind(mind_a.clone());
-    let epoch_a2 = cm.activation().character_activation_epoch;
+    let cm_b = Arc::new(ContinuousMind::with_client(
+        mind_b.clone(),
+        Arc::clone(&brain) as Arc<dyn BrainClient>,
+        Arc::clone(&voice),
+        bus.clone(),
+        rt.handle().clone(),
+    ));
+    let epoch_b = cm_b.activation().character_activation_epoch;
+    let cm_a2 = Arc::new(ContinuousMind::with_client(
+        mind_a.clone(),
+        Arc::clone(&brain) as Arc<dyn BrainClient>,
+        Arc::clone(&voice),
+        bus.clone(),
+        rt.handle().clone(),
+    ));
+    let epoch_a2 = cm_a2.activation().character_activation_epoch;
     assert!(epoch_a1 < epoch_b && epoch_b < epoch_a2);
+    let pump_a2 = crate::mind_loop::schedulers::SubconsciousPump::start(
+        Arc::clone(cm_a2.world()),
+        Arc::clone(cm_a2.subconscious()),
+        Arc::clone(&cm_a2),
+        rt.handle(),
+    );
 
-    world.emit_owned(
+    cm_a2.world().emit_owned(
         owner_a,
         crate::senses::world_state::SensoryPulse::UserVoice {
             timing: None,
@@ -1980,6 +2055,8 @@ fn p1_2_final_voice_queue_delivers_reliably_and_drops_stale_epoch() {
         1,
         "stale activation voice pulse must be dropped after A -> B -> A"
     );
+
+    pump_a2.stop();
 
     pump.stop();
     bus.stop();
@@ -2033,7 +2110,7 @@ fn arch7_stage1_speculative_prefill_uses_hot_recall_without_db_mutation() {
         bus.clone(),
         rt.handle().clone(),
     ));
-    cm.set_his_lang(Lang::Ja);
+    set_test_ui_lang(&cm, Lang::Ja);
 
     let epoch = cm.activation().character_activation_epoch;
     mind.memory.rebuild_hot_index(epoch, Some(now)).unwrap();
@@ -2088,7 +2165,7 @@ fn arch8_policy_suppressed_vocal_replan_never_sticks_mind_phase_in_replanning() 
     let mind = make_test_mind(&tmp.join("char_a"), "char_a", "Aoi");
 
     // Disable proactive speech so `run_proactive_turn` exits early via `suppressed_by_policy`.
-    let settings = wife_mind::preference_policy::Settings::parse(
+    let settings = wife_mind::policy::Settings::parse(
         serde_json::json!({ "proactive_enabled": false }),
     )
     .unwrap();
@@ -2099,7 +2176,7 @@ fn arch8_policy_suppressed_vocal_replan_never_sticks_mind_phase_in_replanning() 
         None,
         Some(&settings),
     ));
-    assert!(!PreferencePolicy::from_db(&mind.db).proactive_enabled);
+    assert!(!PreferencePolicy::from_requirements(&mind.db.active_preferences()).proactive_enabled);
 
     let bus = OutputBus::new();
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
@@ -2140,7 +2217,7 @@ fn arch8_policy_suppressed_vocal_replan_never_sticks_mind_phase_in_replanning() 
     );
 
     let outcome = cm
-        .run_proactive_turn(ProactiveTurnRequest {
+        .run_proactive_turn_internal(ProactiveTurnRequest {
             beat_mode: BeatMode::Continue,
             trigger_note: "vocal: cough".into(),
             reason: "vocal: cough".into(),
@@ -2176,14 +2253,14 @@ fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_ep
         }
         fn adapter_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok("{}".into())
         }
         fn base_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok("{}".into())
@@ -2232,12 +2309,14 @@ fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_ep
         brain: brain_dyn,
         state: Arc::clone(&cm.state),
         world: Arc::clone(&cm.world),
+        policy: Arc::clone(&cm.policy),
+        affective: Arc::clone(&cm.affective),
+        proactive_arbiter: Arc::clone(&cm.proactive_arbiter),
         external_attention: Arc::clone(&cm.external_attention),
         livekit_turn: None,
         epoch_counter: Arc::clone(&cm.epoch_counter),
         post_turn: cm.post_turn.clone(),
-        tools: Arc::clone(&cm.tools.read()),
-        tool_ctx: cm.tool_ctx.read().clone(),
+        tool_registry: Arc::clone(&cm.tool_registry),
         output_bus: cm.output_bus().clone(),
         his_lang: Lang::En,
         turn_id: 77,
@@ -2253,6 +2332,7 @@ fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_ep
         due_thread_id: None,
         approx_total_tokens: 64,
         is_proactive: false,
+        is_addon_interaction: false,
         first_event_id: None,
         now: 1_770_000_000.0,
         progress: Mutex::new(DeliveryCommitState {

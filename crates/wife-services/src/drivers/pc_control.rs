@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority, PreferencePolicy};
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -534,23 +534,17 @@ struct HeldKey {
 /// exclusions, and blocked high-risk hotkeys.
 pub struct PcController {
     backend: Box<dyn InputBackend>,
-    policy: Arc<Mutex<PreferencePolicy>>,
+    policy: Arc<PolicyAuthority>,
     held_keys: Mutex<HashSet<HeldKey>>,
     held_buttons: Mutex<HashSet<MouseButton>>,
     release_gen: AtomicU64,
 }
 
 impl PcController {
-    /// Primary policy-guarded constructor. When `policy.his_pc_control_allowed == false`, every
-    /// control action is hard-blocked.
-    pub fn with_policy(backend: Box<dyn InputBackend>, policy: PreferencePolicy) -> Self {
-        Self::with_shared_policy(backend, Arc::new(Mutex::new(policy)))
-    }
-
-    /// Constructor sharing a live `PreferencePolicy` updated by the runtime.
-    pub fn with_shared_policy(
+    /// Primary `PolicyAuthority`-guarded constructor. Reads live `Arc<EffectivePolicy>` on every call.
+    pub fn with_policy_authority(
         backend: Box<dyn InputBackend>,
-        policy: Arc<Mutex<PreferencePolicy>>,
+        policy: Arc<PolicyAuthority>,
     ) -> Self {
         Self {
             backend,
@@ -561,20 +555,19 @@ impl PcController {
         }
     }
 
-    pub fn set_policy(&self, policy: PreferencePolicy) {
-        let disallow = !policy.his_pc_control_allowed;
-        *self.policy.lock() = policy;
-        if disallow {
+    /// Active revocation handler invoked whenever `PolicyAuthority` publishes a new policy.
+    pub fn on_policy_update(&self, effective: &EffectivePolicy) {
+        if !effective.preferences.his_pc_control_allowed {
             self.safe_release();
         }
     }
 
     pub fn policy(&self) -> PreferencePolicy {
-        self.policy.lock().clone()
+        self.policy.snapshot().preferences.clone()
     }
 
     fn ensure_policy_allowed(&self) -> Result<PreferencePolicy> {
-        let pol = self.policy.lock().clone();
+        let pol = self.policy.snapshot().preferences.clone();
         if !pol.his_pc_control_allowed {
             self.safe_release();
             bail!("{}", wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcPcNotAllowed));
@@ -1064,6 +1057,7 @@ impl HerWindowRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wife_mind::policy::HardwareMasterPolicy;
 
     struct SharedMock(Arc<MockInputBackend>);
 
@@ -1094,10 +1088,33 @@ mod tests {
         }
     }
 
-    fn allowed_policy() -> PreferencePolicy {
-        let mut p = PreferencePolicy::default();
-        p.his_pc_control_allowed = true;
-        p
+    fn allowed_authority() -> Arc<PolicyAuthority> {
+        let mut hw = HardwareMasterPolicy::default();
+        hw.his_pc_control = true;
+        Arc::new(PolicyAuthority::new(hw, Default::default()))
+    }
+
+    fn authority_with_blocklist(blocked: &[&str]) -> Arc<PolicyAuthority> {
+        let auth = allowed_authority();
+        let row = wife_mind::policy::PreferenceRow {
+            id: 1,
+            kind: "preference".into(),
+            content: "block".into(),
+            her_text: String::new(),
+            settings: Some(
+                wife_mind::policy::Settings::parse(serde_json::json!({"block_processes": blocked}))
+                    .unwrap(),
+            ),
+            settings_state: wife_mind::policy::SettingsState::Ready,
+            proposal: None,
+            settings_at: None,
+            source_ids: vec![],
+            active: true,
+            created_at: 1.0,
+            source_event_id: None,
+        };
+        auth.update_overrides(wife_mind::policy::CharacterPolicyOverrides::from_rows(vec![row]));
+        auth
     }
 
     #[test]
@@ -1111,10 +1128,10 @@ mod tests {
             process: "notepad.exe".into(),
         });
 
-        let ctrl = PcController::with_policy(
-            Box::new(SharedMock(mock.clone())),
-            PreferencePolicy { his_pc_control_allowed: false, ..Default::default() },
-        );
+        let mut hw = HardwareMasterPolicy::default();
+        hw.his_pc_control = false;
+        let auth = Arc::new(PolicyAuthority::new(hw, Default::default()));
+        let ctrl = PcController::with_policy_authority(Box::new(SharedMock(mock.clone())), auth);
         assert!(ctrl.press_key("w", false).is_err());
         assert!(ctrl.hold_key("w", 100, true).is_err());
         assert!(ctrl.move_mouse_to(10, 20).is_err());
@@ -1132,11 +1149,8 @@ mod tests {
     #[test]
     fn game_exit_only_closes_the_original_verified_foreground() {
         let mock = Arc::new(MockInputBackend::default());
-        let mut pol = allowed_policy();
-        wife_mind::preference_policy::Settings::parse(serde_json::json!({"block_processes": ["1password.exe"]}))
-            .unwrap()
-            .apply(&mut pol);
-        let ctrl = PcController::with_policy(Box::new(SharedMock(mock.clone())), pol);
+        let auth = authority_with_blocklist(&["1password.exe"]);
+        let ctrl = PcController::with_policy_authority(Box::new(SharedMock(mock.clone())), auth);
         let game = crate::drivers::win32_window::ForegroundSnapshot::new("sim-win64-shipping.exe", "Game", true);
         *mock.fg_process.lock() = game.process.clone();
         *mock.fg_title.lock() = game.title.clone();
@@ -1159,9 +1173,10 @@ mod tests {
         *mock.fg_title.lock() = "Arena".into();
 
         {
-            let ctrl = PcController::with_policy(
+            let auth = allowed_authority();
+            let ctrl = PcController::with_policy_authority(
                 Box::new(SharedMock(mock.clone())),
-                allowed_policy(),
+                Arc::clone(&auth),
             );
             let msg = ctrl.hold_key("shift+w", 80, true).unwrap();
             assert!(msg.contains("shift+w"));
@@ -1177,11 +1192,15 @@ mod tests {
             ctrl.key_down("a", true).unwrap();
             ctrl.mouse_down("left").unwrap();
             assert_eq!(ctrl.held_count(), 2);
-            ctrl.set_policy(PreferencePolicy { his_pc_control_allowed: false, ..Default::default() }); // revoking permission auto-releases!
+            let mut hw_off = HardwareMasterPolicy::default();
+            hw_off.his_pc_control = false;
+            let eff = auth.update_hardware(hw_off);
+            ctrl.on_policy_update(&eff); // revoking permission auto-releases!
             assert_eq!(ctrl.held_count(), 0);
 
             // Re-enable and leave a held key to verify Drop releases it
-            ctrl.set_policy(allowed_policy());
+            let eff_on = auth.update_hardware(HardwareMasterPolicy::default());
+            ctrl.on_policy_update(&eff_on);
             ctrl.key_down("d", true).unwrap();
             assert_eq!(ctrl.held_count(), 1);
         }
@@ -1208,11 +1227,8 @@ mod tests {
             },
         ]);
 
-        let mut pol = allowed_policy();
-        wife_mind::preference_policy::Settings::parse(serde_json::json!({"block_processes": ["1password.exe"]}))
-            .unwrap()
-            .apply(&mut pol);
-        let ctrl = PcController::with_policy(Box::new(SharedMock(mock.clone())), pol);
+        let auth = authority_with_blocklist(&["1password.exe"]);
+        let ctrl = PcController::with_policy_authority(Box::new(SharedMock(mock.clone())), auth);
         assert!(ctrl.press_key("a", false).is_err());
         assert!(ctrl.mouse_click("left", Some(100), Some(200)).is_err());
         assert!(ctrl.focus_window("1password").is_err());

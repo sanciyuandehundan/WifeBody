@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use wife_i18n::Lang;
 use wife_infer::qwen4_runner::Qwen4GpuRunner;
 use wife_infer::w4m::{ActiveUnionPlan, TaskFamily, TaskId, TaskMaskTable, W4mFile};
-use wife_mind::brain::TurnRequest;
+use wife_mind::brain::{AuxRequest, TurnRequest};
 
 use crate::models::catalog::BrainManifest;
 
@@ -142,9 +142,9 @@ impl WifeBrainKernel {
         Ok(())
     }
 
-    pub(super) fn resolve_task_name<'a>(&self, req: &'a TurnRequest, default_task: &'a str) -> String {
-        if !req.task_id.trim().is_empty() {
-            return req.task_id.trim().to_string();
+    pub(super) fn resolve_task_name<'a>(&self, task_id: &'a str, default_task: &'a str) -> String {
+        if !task_id.trim().is_empty() {
+            return task_id.trim().to_string();
         }
         if default_task == "speech" {
             return format!("speech_{}", self.current_lang.read().code());
@@ -191,6 +191,10 @@ impl WifeBrainKernel {
     }
 
     pub(super) fn lora_scales(&self, req: &TurnRequest, task: &str) -> [f32; 4] {
+        self.lora_scales_for_task(&req.adapter, task)
+    }
+
+    pub(super) fn lora_scales_aux(&self, req: &AuxRequest, task: &str) -> [f32; 4] {
         self.lora_scales_for_task(&req.adapter, task)
     }
 }

@@ -3,7 +3,9 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -12,7 +14,7 @@ use libloading::{Library, Symbol};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use wife_core::config::{write_text_atomic, WifeConfig};
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::PreferencePolicy;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
     CloseHandle, E_FAIL, E_NOINTERFACE, E_POINTER, HANDLE, RPC_E_CHANGED_MODE, S_OK, WAIT_OBJECT_0,
@@ -32,6 +34,37 @@ use crate::drivers::wasapi_endpoint::{
     resolve_endpoint, wait_interruptible_with_flags, AudioErrorKind,
     EndpointDirection, HotSwapBackoff, HotSwapBackoffConfig,
 };
+
+/// RAII ref-counted backchannel soft-ducking lease shared between `VoiceOutPipeline` and
+/// `MicVoiceSense` (desktop capture + per-stream mobile uplink).
+/// Holding at least one `DuckLease` engages smooth -10 dB soft-ducking on ongoing TTS;
+/// dropping the lease atomically decrements the refcount so cross-thread clobbering and
+/// permanent ducking leaks are impossible by construction.
+#[derive(Debug)]
+pub struct DuckLease {
+    counter: Arc<AtomicUsize>,
+}
+
+impl DuckLease {
+    pub fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.counter.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for DuckLease {
+    fn drop(&mut self) {
+        let _ = self
+            .counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+}
 
 // Microphone auto-gain and PCM processing.
 
@@ -449,7 +482,7 @@ pub enum AudioFocusMode {
     AllExcludingSelf,
 }
 
-/// Hard host gate compiled from `wife_mind::preference_policy::PreferencePolicy`.
+/// Hard host gate compiled from `wife_mind::policy::PreferencePolicy`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceInputGate {
     pub mic_enabled: bool,
@@ -3764,7 +3797,7 @@ mod tests {
     #[test]
     fn test_mock_audio_pipeline_and_preference_policy_hard_gates() {
         let mut policy = PreferencePolicy::default();
-        wife_mind::preference_policy::Settings::parse(serde_json::json!({"asr_language":"zh","voiceprint_check":true,"mic_recordings_enabled":false,"block_processes":["Discord"]})).unwrap().apply(&mut policy);
+        wife_mind::policy::Settings::parse(serde_json::json!({"asr_language":"zh","voiceprint_check":true,"mic_recordings_enabled":false,"block_processes":["Discord"]})).unwrap().apply(&mut policy);
         assert!(policy.mic_enabled);
         assert!(policy.voiceprint_check);
         assert!(!policy.mic_recordings_enabled);
@@ -3804,7 +3837,7 @@ mod tests {
         assert!(!tmp.exists());
 
         // Enabling recordings allows writing valid RIFF WAV
-        wife_mind::preference_policy::Settings::parse(serde_json::json!({"mic_recordings_enabled":true})).unwrap().apply(&mut policy);
+        wife_mind::policy::Settings::parse(serde_json::json!({"mic_recordings_enabled":true})).unwrap().apply(&mut policy);
         pipe.update_policy(&policy);
         let saved = pipe
             .save_recording_if_allowed(&tmp, "allowed.wav", &f1.pcm_i16)
@@ -3816,7 +3849,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
 
         // Disabling mic hard-blocks both frame capture AND recording
-        wife_mind::preference_policy::Settings::parse(serde_json::json!({"mic_enabled":false})).unwrap().apply(&mut policy);
+        wife_mind::policy::Settings::parse(serde_json::json!({"mic_enabled":false})).unwrap().apply(&mut policy);
         pipe.update_policy(&policy);
         assert!(!pipe.gate().can_capture_mic());
         assert!(pipe.poll_frame().unwrap().is_none());

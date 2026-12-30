@@ -4,15 +4,15 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_ADDON_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ADDON_PORT: u16 = 18765;
-pub const ADDON_PROTOCOL_VERSION: u32 = 1;
-pub const ADDON_WS_PATH: &str = "/v1/addon";
+pub const ADDON_PROTOCOL_VERSION: u32 = 2;
+pub const ADDON_WS_PATH: &str = "/v2/addon";
 pub const ADDON_MANIFEST_NAME: &str = "wife-addon.json";
 pub const ADDON_BINDING_NAME: &str = "wife-binding.json";
 pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -22,7 +22,6 @@ pub const PROTOCOL_MAX_METADATA_CHARS: usize = 4_096;
 pub const PROTOCOL_MAX_IDENTIFIER_CHARS: usize = 256;
 pub const PROTOCOL_MAX_ABILITIES: usize = 16;
 pub(crate) const PEER_OUTBOX_CAP: usize = 512;
-pub(crate) const RELAY_LEASE_SECS: u64 = 5;
 
 /// Reads the canonical default addon port from embedded `protocol_contract.json`.
 pub fn protocol_default_port() -> u16 {
@@ -184,85 +183,7 @@ pub fn analyze_pcm16_cue(pcm: &[u8], channels: u16) -> AudioCueMetrics {
     }
 }
 
-/// 3D spatial source metadata attached to downlink audio streams and live expression updates.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SpatialAudioMeta {
-    pub mode: String,
-    pub channels: u16,
-    pub position: [f64; 3],
-    pub distance_m: f64,
-    pub zone: String,
-    pub hrtf: bool,
-    pub attenuation: String,
-}
-
-impl SpatialAudioMeta {
-    pub fn from_context(channels: u16, mind: Option<&wife_mind::brain::Mind>) -> Self {
-        let (distance_m, zone) = mind
-            .map(|m| m.emotions.spatial_proximity(None))
-            .unwrap_or((1.0, "beside"));
-        let hrtf = channels >= 2;
-        let mode = if hrtf { "binaural" } else { "mono" }.to_string();
-        let attenuation = if hrtf { "hrtf" } else { "positional_3d" }.to_string();
-        Self {
-            mode,
-            channels: channels.max(1),
-            position: [0.0, 0.0, -distance_m],
-            distance_m,
-            zone: zone.to_string(),
-            hrtf,
-            attenuation,
-        }
-    }
-}
-
-/// Live character expression/mood snapshot attached to audio streams and pushed to add-ons.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExpressionSnapshot {
-    pub mood: String,
-    pub intensity: f64,
-    pub voice_emotion: String,
-    pub active_feelings: Value,
-}
-
-impl Default for ExpressionSnapshot {
-    fn default() -> Self {
-        Self::from_mind(None)
-    }
-}
-
-impl ExpressionSnapshot {
-    pub fn from_mind(mind: Option<&wife_mind::brain::Mind>) -> Self {
-        let Some(mind) = mind else {
-            return Self {
-                mood: "neutral".to_string(),
-                intensity: 0.0,
-                voice_emotion: "general".to_string(),
-                active_feelings: json!({}),
-            };
-        };
-        let values = mind.emotions.values(None);
-        let mut dominant_name = "neutral".to_string();
-        let mut dominant_val = 0.0f64;
-        let mut active = Map::new();
-        for (name, val) in values {
-            if val.is_finite() && val > 0.05 {
-                let rounded = (val * 1000.0).round() / 1000.0;
-                active.insert(name.clone(), json!(rounded));
-                if val > dominant_val {
-                    dominant_val = val;
-                    dominant_name = name;
-                }
-            }
-        }
-        Self {
-            mood: dominant_name,
-            intensity: (dominant_val * 1000.0).round() / 1000.0,
-            voice_emotion: mind.emotions.voice(None).to_string(),
-            active_feelings: Value::Object(active),
-        }
-    }
-}
+pub use crate::senses::inbound::{ExpressionSnapshot, SpatialAudioMeta};
 
 /// Optional callback for raw uplink audio PCM/Opus frames from WifeLink.
 pub type MobileAudioUplinkHandler = Arc<dyn Fn(&str, u64, &[u8]) + Send + Sync>;
@@ -299,12 +220,14 @@ pub type MobileVoiceprintHandler =
 pub type AsrReadyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 // -----------------------------------------------------------------------------
-// Wire framing (AddonSDKWife v1, frame kind lives in `type`)
+// Wire framing (Addon Wire Protocol v2)
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddonFrame {
     #[serde(default, rename = "type")]
+    pub frame_type: String,
+    #[serde(default)]
     pub event: String,
     #[serde(default)]
     pub body: Value,
@@ -315,19 +238,34 @@ pub struct AddonFrame {
 pub fn parse_addon_frame(raw: &str) -> Option<AddonFrame> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let obj = val.as_object()?;
-    let event = obj
+    let frame_type = obj
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let event = obj
+        .get("event")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&frame_type)
+        .to_string();
     let body = obj.get("body").cloned().unwrap_or(Value::Null);
     let id = obj.get("id").cloned();
-    Some(AddonFrame { event, body, id })
+    Some(AddonFrame {
+        frame_type,
+        event,
+        body,
+        id,
+    })
 }
 
-/// Encodes a host->addon event frame (AddonSDKWife v1 `type`).
+/// Encodes a host->addon v2 push event envelope: `{"type":"event","event":"<name>","body":{...}}`.
 pub fn encode_addon_event(event: &str, body: Value) -> String {
-    json!({"type": event, "body": body}).to_string()
+    json!({"type": "event", "event": event, "body": body}).to_string()
+}
+
+/// Encodes a v2 binary framing control message (`binary.start`, `binary.end`, `binary.cancel`).
+pub fn encode_binary_control(kind: &str, body: Value) -> String {
+    json!({"type": kind, "body": body}).to_string()
 }
 
 pub fn encode_addon_response(request_id: &str, ok: bool, body: Value) -> String {

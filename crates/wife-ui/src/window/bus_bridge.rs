@@ -1,6 +1,7 @@
 //! Event Bus topic listeners, global hotkey bindings, and lock-safe host callback dispatch.
 
 use super::UiEvent;
+use crate::commands::RuntimeCommand;
 use crate::hotkeys::{resolve_recap_hotkey, HotkeyCallback, HotkeyManager, DEFAULT_HOTKEY_TOGGLE_RECAP};
 use crate::state::WifeUiState;
 use parking_lot::Mutex;
@@ -11,22 +12,7 @@ use std::time::Instant;
 use tao::event_loop::EventLoopProxy;
 use wife_core::output_bus::{OutputEvent, OutputEventKind};
 use wife_i18n::{his, UiKey};
-use wife_services::her_pc::HerPcActionRecord;
-
-/// Drains and dispatches all pending host callback actions outside the `WifeUiState` mutex lock.
-/// Prevents self-deadlock when callbacks re-enter `ui_state.lock()` on non-reentrant `parking_lot::Mutex`.
-pub fn drain_and_dispatch_host_actions(state: &Arc<Mutex<WifeUiState>>) {
-    for _ in 0..16 {
-        let (callbacks, actions) = {
-            let mut st = state.lock();
-            st.take_pending_host_actions()
-        };
-        if actions.is_empty() {
-            break;
-        }
-        WifeUiState::dispatch_host_actions(&callbacks, actions);
-    }
-}
+use wife_services::outputs::tools::her_pc::HerPcActionRecord;
 
 /// Builds global hotkey bindings (summon typing box, toggle floating strip, toggle microphone).
 pub fn build_hotkey_bindings(
@@ -100,7 +86,6 @@ fn build_hotkey_bindings_ex(
                     .insert("microphone_enabled".into(), json!(enabled));
                 crate::settings::save_policy(&mut st);
                 drop(st);
-                drain_and_dispatch_host_actions(&st_hk);
                 if let Some(ref r) = notify {
                     r();
                 }
@@ -172,12 +157,15 @@ pub(super) fn spawn_hotkey_manager(
         bindings.push(recap_binding);
     }
     let mut manager = HotkeyManager::new(bindings);
-    let st = state.lock();
-    if let Some(cb) = st.callbacks.on_push_to_talk.clone() {
+    let (ptt_hotkey, cmd_tx) = {
+        let st = state.lock();
+        (st.devices.hotkey_push_to_talk.clone(), st.cmd_tx.clone())
+    };
+    if !ptt_hotkey.trim().is_empty() {
         manager.bind_hold(
-            &st.devices.hotkey_push_to_talk,
+            &ptt_hotkey,
             Arc::new(move |down| {
-                cb(down);
+                cmd_tx.send(RuntimeCommand::PushToTalk(down));
                 let _ = p_ptt.send_event(UiEvent::SyncAll);
             }),
         );
@@ -360,7 +348,7 @@ fn handle_output_event(
                 return;
             }
             if *is_final {
-                st.mark_db_dirty();
+                st.request_projection_refresh();
             }
             if !st.policy.reply_subtitles || st.hide_desktop_captions {
                 return;
@@ -390,7 +378,7 @@ fn handle_output_event(
             if !st.spotlight.accept_turn(*turn_id) {
                 return;
             }
-            st.mark_db_dirty();
+            st.request_projection_refresh();
             if *subtitle_pending {
                 return;
             }
@@ -422,7 +410,7 @@ fn handle_output_event(
             }
             let mut st = state.lock();
             st.spotlight.on_reply_audio_done(*turn_id, Instant::now());
-            st.mark_db_dirty();
+            st.request_projection_refresh();
         }
         OutputEvent::AiSpeaking { speaking, turn_id } => {
             let mut st = state.lock();
@@ -457,7 +445,7 @@ fn handle_output_event(
                 return;
             }
             st.spotlight.her_inner_thought = full_thought;
-            st.mark_db_dirty();
+            st.request_projection_refresh();
         }
         OutputEvent::VoicePartial {
             utterance_id,
@@ -465,26 +453,19 @@ fn handle_output_event(
             is_final,
             character_id,
         } => {
-            let mut accepted_final = false;
-            {
-                let mut st = state.lock();
-                if !character_id.is_empty() && character_id != &st.character.id {
-                    return;
-                }
-                if st.policy.voice_subtitles && !st.hide_desktop_transcripts {
-                    st.spotlight.set_voice_partial(text);
-                }
-                if *is_final {
-                    let uid = (*utterance_id > 0).then_some(*utterance_id as i64);
-                    if st.policy.voiceprint_check && st.cold_start.count_once(uid) {
-                        st.record_user_voice_for_auto_voiceprint(text);
-                    }
-                    st.mark_db_dirty();
-                    accepted_final = true;
-                }
+            let mut st = state.lock();
+            if !character_id.is_empty() && character_id != &st.character.id {
+                return;
             }
-            if accepted_final {
-                drain_and_dispatch_host_actions(state);
+            if st.policy.voice_subtitles && !st.hide_desktop_transcripts {
+                st.spotlight.set_voice_partial(text);
+            }
+            if *is_final {
+                let uid = (*utterance_id > 0).then_some(*utterance_id as i64);
+                if st.policy.voiceprint_check && st.cold_start.count_once(uid) {
+                    st.record_user_voice_for_auto_voiceprint(text);
+                }
+                st.request_projection_refresh();
             }
         }
         OutputEvent::VoicePendingConfirm {
@@ -505,7 +486,7 @@ fn handle_output_event(
         OutputEvent::TurnAborted { turn_id, .. } => {
             let mut st = state.lock();
             st.spotlight.cancel_reply(*turn_id);
-            st.mark_db_dirty();
+            st.request_projection_refresh();
         }
         OutputEvent::Notify { notice, payload } => {
             handle_notify_event(state, notice, payload);
@@ -529,20 +510,10 @@ fn handle_notify_event(state: &Arc<Mutex<WifeUiState>>, notice: &str, val: &Valu
             "awake" | "ready"
         )
     {
-        {
-            let mut st = state.lock();
-            st.awake = true;
-            if let Ok(reloaded) = wife_core::character::load_character(&st.config) {
-                if reloaded.profile != st.character.profile {
-                    st.character = reloaded;
-                    st.sync_editor_from_character();
-                    st.refresh_characters_list();
-                }
-            }
-            st.trigger_first_meet_greeting_if_needed();
-            st.mark_db_dirty();
-        }
-        drain_and_dispatch_host_actions(state);
+        let mut st = state.lock();
+        st.awake = true;
+        st.trigger_first_meet_greeting_if_needed();
+        st.request_projection_refresh();
         return;
     }
 
@@ -579,11 +550,8 @@ fn handle_notify_event(state: &Arc<Mutex<WifeUiState>>, notice: &str, val: &Valu
                         {
                             st.record_user_voice_for_auto_voiceprint(t);
                         }
-                        st.mark_db_dirty();
+                        st.request_projection_refresh();
                     }
-                }
-                if is_final {
-                    drain_and_dispatch_host_actions(state);
                 }
             }
             return;
@@ -611,11 +579,7 @@ fn handle_notify_event(state: &Arc<Mutex<WifeUiState>>, notice: &str, val: &Valu
             }
             match val.get("status").and_then(|v| v.as_str()) {
                 Some("ready") => {
-                    if let Ok(reloaded) = wife_core::character::load_character(&st.config) {
-                        st.character = reloaded;
-                        st.sync_editor_from_character();
-                        st.refresh_characters_list();
-                    }
+                    st.request_projection_refresh();
                     st.status_message = his().text(UiKey::ProfileCardReady).into_string();
                 }
                 Some("compiling") => {
@@ -634,7 +598,7 @@ fn handle_notify_event(state: &Arc<Mutex<WifeUiState>>, notice: &str, val: &Valu
         }
         "requirement_resolved" => {
             let mut st = state.lock();
-            st.refresh_requirements();
+            st.request_projection_refresh();
             st.status_message = his()
                 .text(if val["ok"] == true {
                     UiKey::MainRulesParsed
@@ -722,7 +686,7 @@ fn handle_notify_event(state: &Arc<Mutex<WifeUiState>>, notice: &str, val: &Valu
             st.voiceprint.sample_count = 0;
             st.cold_start.auto_voiceprint_collected = 0;
             st.cold_start.counted_utterances.clear();
-            st.db.set_kv("auto_voiceprint_collected", &json!(0));
+            st.request_projection_refresh();
             return;
         }
         "vram_mode_changed" => {

@@ -18,8 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
 use parking_lot::{Mutex, RwLock};
-use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::{AmbientSoundKind, AudioKind, SenseSlotId, SlotValue};
+use wife_mind::policy::PolicyAuthority;
+use wife_mind::slots::{AudioKind, SenseSlotId, SlotValue};
 
 use crate::drivers::wasapi_endpoint::{HotSwapBackoff, HotSwapBackoffConfig};
 use crate::drivers::wasapi_in::{
@@ -51,7 +51,7 @@ pub type LoopbackSourceFactory =
 pub struct PcAudioConfig {
     pub asr: Option<Arc<dyn AsrEngine>>,
     pub vad: Option<Arc<Mutex<dyn VadEngine>>>,
-    pub policy: Option<Arc<RwLock<PreferencePolicy>>>,
+    pub policy: Option<Arc<PolicyAuthority>>,
     pub voice_in_gate: Option<Arc<RwLock<VoiceInputGate>>>,
     pub segmentation: LoopbackSegmentConfig,
     pub source_factory: Option<LoopbackSourceFactory>,
@@ -202,7 +202,7 @@ struct PcAudioCore {
     tagger: Option<Arc<dyn AudioTagger>>,
     asr: Option<Arc<dyn AsrEngine>>,
     vad: Option<Arc<Mutex<dyn VadEngine>>>,
-    policy: Option<Arc<RwLock<PreferencePolicy>>>,
+    policy: Option<Arc<PolicyAuthority>>,
     voice_in_gate: Option<Arc<RwLock<VoiceInputGate>>>,
     segmentation: LoopbackSegmentConfig,
     source_factory: Option<LoopbackSourceFactory>,
@@ -377,10 +377,10 @@ impl PcAudioCore {
     }
 
     fn loopback_allowed(&self) -> (bool, Option<LoopbackConfig>) {
-        let policy = self
-            .policy
+        let effective = self.policy.as_ref().map(|p| p.snapshot());
+        let policy = effective
             .as_ref()
-            .map(|p| p.read().clone())
+            .map(|p| p.preferences.clone())
             .unwrap_or_default();
         if !policy.ambient_audio_enabled {
             return (false, None);
@@ -573,8 +573,8 @@ impl PcAudioSense {
         self.core.reset_stream();
     }
 
-    /// Gate raw 16 kHz loopback PCM via `AudioTagger` (CED-Mini) and write `SlotId::AmbientSound`
-    /// / `SlotId::PcAudio` when non-speech ambient audio or music is detected.
+    /// Gate raw 16 kHz loopback PCM via `AudioTagger` (CED-Mini) to classify loopback audio
+    /// into `AudioKind` (owns ONLY `SenseSlotId::PcAudio`, never `SenseSlotId::AmbientSound`).
     pub fn observe_loopback_pcm(&self, samples_16k: &[f32], at: f64) -> Result<AudioKind> {
         self.core.observe_loopback_pcm(samples_16k, at)
     }
@@ -897,10 +897,14 @@ mod tests {
     #[test]
     fn pc_audio_worker_captures_tags_transcribes_and_condenses_gist() {
         let world = Arc::new(LiveWorld::new());
-        let mut pol = PreferencePolicy::default();
-        pol.ambient_audio_enabled = true;
-        pol.system_audio_focus_only = false;
-        let policy = Arc::new(RwLock::new(pol));
+        let policy = Arc::new(PolicyAuthority::new(
+            wife_mind::policy::HardwareMasterPolicy {
+                system_audio_enabled: true,
+                system_audio_focus_only: false,
+                ..Default::default()
+            },
+            Default::default(),
+        ));
 
         let active_i16: Vec<i16> = (0..10_240)
             .map(|i| (6000.0 * (2.0 * PI * 300.0 * i as f32 / 16_000.0).sin()) as i16)
@@ -953,7 +957,7 @@ mod tests {
             }
             other => panic!("expected SlotValue::PcAudio, got {other:?}"),
         }
-        assert!(world.get_sense_value(SenseSlotId::AmbientSound, now).is_some());
+        assert!(world.get_sense_value(SenseSlotId::AmbientSound, now).is_none());
         sense.stop();
         assert_eq!(sense.health(), CapabilityHealth::DisabledByUser);
     }
@@ -1011,10 +1015,14 @@ mod tests {
         }
 
         let world = Arc::new(LiveWorld::new());
-        let mut pol = PreferencePolicy::default();
-        pol.ambient_audio_enabled = true;
-        pol.system_audio_focus_only = false;
-        let policy = Arc::new(RwLock::new(pol));
+        let policy = Arc::new(PolicyAuthority::new(
+            wife_mind::policy::HardwareMasterPolicy {
+                system_audio_enabled: true,
+                system_audio_focus_only: false,
+                ..Default::default()
+            },
+            Default::default(),
+        ));
         let ring = Arc::new(AecReferenceRing::new());
         let opens = Arc::new(AtomicUsize::new(0));
         let opens_c = Arc::clone(&opens);

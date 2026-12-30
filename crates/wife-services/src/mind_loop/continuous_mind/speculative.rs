@@ -10,15 +10,15 @@ use wife_mind::brain::{Turn, TurnRoute};
 use wife_mind::capability::TurnInputPresence;
 use wife_mind::cognition::input_assembler::{BrainSystemInput, InputAssembler};
 use wife_mind::context_epoch::ContextEpochState;
-use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::slots::SenseSlotId;
 use wife_mind::snapshot::BeatMode;
 
+use crate::mind_loop::proactive_arbiter::{WakeCandidate, WakeSource};
 use crate::senses::mic_voice::DuplexVoiceSpec;
 use crate::senses::world_state::{Activation, FrameSource};
 
 use super::turn_prepare::{AssembleTurnInput, AssembledTurnRequest, SpeechBackground, VisualInput};
-use super::{unix_now, ContinuousMind, ProactiveTurnRequest, TurnOutcome};
+use super::{unix_now, ContinuousMind, TurnOutcome};
 
 /// Observable counters for Voice-Light speculative prefill reuse & atomic rollback.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -420,8 +420,7 @@ impl ContinuousMind {
         }
     }
 
-    /// Continue an interrupted utterance cleanly via `BeatMode::Continue` (`user_text == ""`,
-    /// preserving the unsaid remainder as continuable context without forced verbatim repetition).
+    /// Continue an interrupted utterance cleanly via `BeatMode::Continue` routed through `ProactiveArbiter`.
     pub fn continue_interrupted_thought(
         &self,
         route: Option<TurnRoute>,
@@ -433,16 +432,18 @@ impl ContinuousMind {
         let now = unix_now();
         self.world
             .record_interrupted_unsaid(ctx.unspoken_remainder.clone(), now);
-        let outcome = self.run_proactive_turn(ProactiveTurnRequest {
-            beat_mode: BeatMode::Continue,
-            trigger_note: String::new(),
-            reason: "continue_interrupted".into(),
-            attach_camera: false,
-            attach_screen: false,
-            route,
-            voice: true,
-            ..Default::default()
-        })?;
+        let mut candidate = WakeCandidate::new(WakeSource::GoingOn, String::new(), 0.90);
+        candidate.beat_mode = BeatMode::Continue;
+        candidate.reason = "continue_interrupted".into();
+        candidate.route = route;
+        candidate.priority = 90;
+        let local_hour = self.local_hour_at(now);
+        let Some(outcome) =
+            self.proactive_arbiter
+                .dispatch_with_outcome(self, candidate, local_hour, now)?
+        else {
+            return Ok(None);
+        };
         if !outcome.interrupted {
             self.state.lock().interrupted_thought = None;
             self.world.clear_sense_slot(SenseSlotId::InterruptedUnsaid);
@@ -469,17 +470,17 @@ impl ContinuousMind {
             )
         };
         let now = unix_now();
-        let locale = LocaleContext::new(*self.his_lang.read());
+        let locale = LocaleContext::new(self.his_lang());
         let her = locale.her();
-        let policy = PreferencePolicy::from_db(&mind.db);
+        let policy = &self.policy.snapshot().preferences;
         let inputs = TurnInputPresence {
             photo_now: false,
             screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
-        let caps = self.derive_capability_set(&mind, &policy, inputs, now, true);
+        let caps = self.derive_capability_set(&mind, policy, inputs, now, true);
         let mut slots = self.world.snapshot_sense_slots();
         slots.apply_capabilities(&caps);
-        let bg = SpeechBackground::read(&mind, &policy, &her);
+        let bg = SpeechBackground::read(&mind, policy, &her);
         let system = InputAssembler::render_system(&BrainSystemInput {
             her: &her,
             caps: &caps,

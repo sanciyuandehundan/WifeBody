@@ -9,7 +9,7 @@ mod workers;
 mod tests;
 
 pub use bilingual_sync::TranslationCommit;
-pub use duplex::{BackchannelDuckEnvelope, VoiceDuplexSpec};
+pub use duplex::{BackchannelDuckEnvelope, DuckLease, VoiceDuplexSpec};
 pub use splitter::{clean_tts_text, split_spoken_unspoken, StreamingSplitter};
 pub use workers::{Playback, PlaybackSettlement, RemotePlaybackReceipt};
 pub(crate) use workers::PlaybackNotify;
@@ -32,10 +32,10 @@ use crate::outputs::voice::binaural_physics::{
 };
 use crate::outputs::voice::cue_manifest::CueAudioCache;
 use crate::outputs::voice::sleep_ambience_dsp::SleepAmbience;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use wife_core::output_bus::{
@@ -44,7 +44,7 @@ use wife_core::output_bus::{
 };
 use wife_mind::brain::Turn;
 use wife_mind::db::Database;
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::{PolicyAuthority, PreferencePolicy};
 use wife_mind::protocol::{is_valid_voice_for_language, Control};
 
 static ONESHOT_UTTERANCE: AtomicI64 = AtomicI64::new(900_000);
@@ -62,6 +62,87 @@ pub struct InterruptedUtterance {
 
 pub type HeldBackCallback = Arc<dyn Fn(&InterruptedUtterance) + Send + Sync>;
 pub type UtteranceDoneCallback = Arc<dyn Fn(i64, &str, &str) + Send + Sync>;
+
+/// Explicit lifecycle FSM for an active utterance replacing sticky boolean flags.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UtterancePhase {
+    StreamingMain = 0,
+    BeatGap = 1,
+    StreamingFollow = 2,
+    Draining = 3,
+    Completed = 4,
+    Interrupted = 5,
+}
+
+impl UtterancePhase {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::StreamingMain,
+            1 => Self::BeatGap,
+            2 => Self::StreamingFollow,
+            3 => Self::Draining,
+            4 => Self::Completed,
+            _ => Self::Interrupted,
+        }
+    }
+
+    pub const fn is_follow_beat(self) -> bool {
+        matches!(self, Self::StreamingFollow)
+    }
+
+    pub const fn is_beat_gap(self) -> bool {
+        matches!(self, Self::BeatGap)
+    }
+
+    pub const fn is_stream_ended(self) -> bool {
+        matches!(self, Self::Draining | Self::Completed | Self::Interrupted)
+    }
+
+    pub const fn is_done(self) -> bool {
+        matches!(self, Self::Completed | Self::Interrupted)
+    }
+}
+
+/// Lock-free atomic wrapper for `UtterancePhase` shared between `UtteranceHandle` and playback worker.
+#[derive(Debug)]
+pub(crate) struct AtomicUtterancePhase(AtomicU8);
+
+impl AtomicUtterancePhase {
+    pub(crate) fn new(phase: UtterancePhase) -> Self {
+        Self(AtomicU8::new(phase as u8))
+    }
+
+    pub(crate) fn load(&self) -> UtterancePhase {
+        UtterancePhase::from_u8(self.0.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn store(&self, phase: UtterancePhase) {
+        self.0.store(phase as u8, Ordering::Release);
+    }
+
+    pub(crate) fn swap(&self, phase: UtterancePhase) -> UtterancePhase {
+        UtterancePhase::from_u8(self.0.swap(phase as u8, Ordering::SeqCst))
+    }
+
+    /// Transitions to `Completed` unless already terminal (`Completed` or `Interrupted`).
+    pub(crate) fn mark_completed_if_active(&self) {
+        let _ = self.0.try_update(Ordering::SeqCst, Ordering::Acquire, |cur| {
+            let phase = UtterancePhase::from_u8(cur);
+            if phase.is_done() {
+                None
+            } else {
+                Some(UtterancePhase::Completed as u8)
+            }
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KanaStageState {
+    StreamingDirect,
+    HeldForOverride,
+}
 
 struct UtteranceHandle {
     playback: Arc<Mutex<Playback>>,
@@ -83,32 +164,34 @@ struct UtteranceHandle {
     follow_beat: Option<(u64, String, Option<String>)>,
     follow_beat_voice_kana: Option<String>,
     follow_beat_pre_synth: Option<FollowBeatPreSynth>,
-    follow_beat_active: bool,
     follow_beat_pause_ms: u64,
-    in_beat_gap: Arc<AtomicBool>,
-    stream_ended: bool,
-    audio_done: Arc<AtomicBool>,
+    phase: Arc<AtomicUtterancePhase>,
     enqueued_clauses: usize,
     bilingual_direct: bool,
     bilingual_sync: Arc<BilingualDisplaySync>,
     raw_voice_text: String,
     target_lang: String,
-    kana_stage_held: bool,
+    kana_stage: KanaStageState,
     kana_streamed_bytes: usize,
     kana_streamed_clauses: usize,
 }
 
 impl UtteranceHandle {
+    fn phase(&self) -> UtterancePhase {
+        self.phase.load()
+    }
+
     fn seal_display(&self) {
         let mut g = self.bilingual_sync.state.lock();
-        let main = if self.follow_beat_active { &self.first_beat_text } else { &self.text };
+        let in_follow = self.phase().is_follow_beat();
+        let main = if in_follow { &self.first_beat_text } else { &self.text };
         if g.reply_text.is_empty() && !main.trim().is_empty() {
             g.finish_reply(main.trim());
         }
         if g.originals[0].is_empty() {
             g.originals[0] = self.raw_voice_text.trim().to_owned();
         }
-        if self.follow_beat_active {
+        if in_follow {
             if g.follow_text.is_empty() {
                 g.follow_text = self.text.trim().to_owned();
             }
@@ -122,7 +205,7 @@ impl UtteranceHandle {
     }
 
     fn full_planned_text(&self) -> String {
-        if self.follow_beat_active {
+        if self.phase().is_follow_beat() {
             join_beats(&self.first_beat_text, &self.text)
         } else {
             match &self.follow_beat {
@@ -179,9 +262,75 @@ fn tts_options_from_turn(turn: &Turn, control: &Control) -> TtsOptions {
     opts
 }
 
+/// Blocking reader/writer gate replacing the old 20ms sleep-spin `service_lease()`.
+/// Multiple concurrent playback leases run without spinning; `stop()` blocks exclusively
+/// until every active `ServiceLease` drops.
+#[derive(Default)]
+struct ServiceGateInner {
+    active_leases: usize,
+    stopping: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ServiceGate {
+    state: Mutex<ServiceGateInner>,
+    cv: Condvar,
+}
+
+pub(crate) struct ServiceLease {
+    gate: Arc<ServiceGate>,
+}
+
+impl Drop for ServiceLease {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock();
+        st.active_leases = st.active_leases.saturating_sub(1);
+        if st.active_leases == 0 {
+            self.gate.cv.notify_all();
+        }
+    }
+}
+
+impl ServiceGate {
+    fn acquire_lease(self: &Arc<Self>) -> ServiceLease {
+        let mut st = self.state.lock();
+        while st.stopping {
+            self.cv.wait(&mut st);
+        }
+        st.active_leases += 1;
+        ServiceLease {
+            gate: Arc::clone(self),
+        }
+    }
+
+    fn drain_exclusive(&self) -> ServiceDrainGuard<'_> {
+        let mut st = self.state.lock();
+        while st.stopping {
+            self.cv.wait(&mut st);
+        }
+        st.stopping = true;
+        while st.active_leases > 0 {
+            self.cv.wait(&mut st);
+        }
+        ServiceDrainGuard { gate: self }
+    }
+}
+
+pub(crate) struct ServiceDrainGuard<'a> {
+    gate: &'a ServiceGate,
+}
+
+impl Drop for ServiceDrainGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock();
+        st.stopping = false;
+        self.gate.cv.notify_all();
+    }
+}
+
 /// Real-time clause-level streaming TTS, reflex backchannels, subtitle & confirmation gate (`OutputSink`).
 pub struct VoiceOutPipeline {
-    pub(crate) service_gate: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) service_gate: Arc<ServiceGate>,
     pub output_bus: OutputBus,
     pub tts: Option<TTSClient>,
     pub sink: Arc<dyn AudioSink>,
@@ -192,7 +341,7 @@ pub struct VoiceOutPipeline {
     cue_sink: Mutex<Arc<dyn AudioSink>>,
     cue_cache: Arc<CueAudioCache>,
     cue_cancel: Mutex<Option<Arc<AtomicBool>>>,
-    db: Mutex<Option<Arc<Database>>>,
+    policy: Mutex<Arc<PolicyAuthority>>,
     sleep_ambience: Mutex<Option<Arc<SleepAmbience>>>,
     voice_sidechain: Arc<VoiceSidechainBus>,
     aec_ring: Mutex<Arc<AecReferenceRing>>,
@@ -208,7 +357,7 @@ pub struct VoiceOutPipeline {
     turn_audio_cache: Arc<TurnAudioCache>,
     head_pose: Mutex<Option<Arc<wife_core::config::SharedListenerHeadPose>>>,
     emit_bus_replies: Arc<AtomicBool>,
-    backchannel_duck: Arc<AtomicBool>,
+    backchannel_duck_count: Arc<AtomicUsize>,
 }
 
 /// Typed configuration for constructing `VoiceOutPipeline` (<= 5 params).
@@ -222,11 +371,8 @@ pub struct VoiceOutConfig {
 }
 
 impl VoiceOutPipeline {
-    pub(crate) fn service_lease(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
-        loop {
-            if let Ok(lease) = self.service_gate.clone().try_read_owned() { return lease; }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+    pub(crate) fn service_lease(&self) -> ServiceLease {
+        self.service_gate.acquire_lease()
     }
 
     pub fn from_config(cfg: VoiceOutConfig) -> Self {
@@ -242,18 +388,18 @@ impl VoiceOutPipeline {
         let aec_ring = Arc::clone(global_aec_reference_ring());
         let _ = sink.attach_aec_ring(Arc::clone(&aec_ring));
         Self {
-            service_gate: Arc::new(tokio::sync::RwLock::new(())),
+            service_gate: Arc::new(ServiceGate::default()),
             output_bus,
             tts,
             sink,
-            ref_audio_path: Mutex::new(ref_audio_path.into()),
+            ref_audio_path: Mutex::new(ref_audio_path),
             voice_dir: Mutex::new(String::new()),
             project_root: Mutex::new(None),
             speak_enabled,
             cue_sink: Mutex::new(cue_sink),
             cue_cache: Arc::new(CueAudioCache::new()),
             cue_cancel: Mutex::new(None),
-            db: Mutex::new(None),
+            policy: Mutex::new(Arc::new(PolicyAuthority::default())),
             sleep_ambience: Mutex::new(None),
             voice_sidechain: Arc::new(VoiceSidechainBus::new()),
             aec_ring: Mutex::new(aec_ring),
@@ -269,22 +415,22 @@ impl VoiceOutPipeline {
             turn_audio_cache: Arc::new(TurnAudioCache::default()),
             head_pose: Mutex::new(None),
             emit_bus_replies: Arc::new(AtomicBool::new(true)),
-            backchannel_duck: Arc::new(AtomicBool::new(false)),
+            backchannel_duck_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    /// Shared atomic flag driving smooth -10 dB backchannel soft-ducking during ongoing TTS.
-    pub fn backchannel_duck_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.backchannel_duck)
+    /// Acquires an RAII backchannel soft-ducking lease (-10 dB while held, auto-released on Drop).
+    pub fn acquire_duck_lease(&self) -> DuckLease {
+        DuckLease::acquire(Arc::clone(&self.backchannel_duck_count))
     }
 
-    /// Toggle smooth -10 dB backchannel soft-ducking (smooth attack / smooth release, zero hard cut).
-    pub fn set_backchannel_duck(&self, active: bool) {
-        self.backchannel_duck.store(active, Ordering::Release);
+    /// Shared atomic refcount driving smooth -10 dB backchannel soft-ducking during ongoing TTS.
+    pub fn backchannel_duck_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.backchannel_duck_count)
     }
 
     pub fn is_backchannel_ducked(&self) -> bool {
-        self.backchannel_duck.load(Ordering::Acquire)
+        self.backchannel_duck_count.load(Ordering::Acquire) > 0
     }
 
     pub fn set_head_pose(&self, head_pose: Option<Arc<wife_core::config::SharedListenerHeadPose>>) {
@@ -304,20 +450,37 @@ impl VoiceOutPipeline {
         *self.aec_ring.lock() = ring;
     }
 
-    /// Attach SQLite DB so `PreferencePolicy` is freshly compiled on every output decision.
-    pub fn with_db(self, db: Arc<Database>) -> Self {
-        *self.db.lock() = Some(db);
+    /// Attach the single-source `PolicyAuthority` so every output gate reads live `EffectivePolicy`.
+    pub fn with_policy_authority(self, policy: Arc<PolicyAuthority>) -> Self {
+        *self.policy.lock() = policy;
         self
     }
 
-    pub fn set_db(&self, db: Arc<Database>) {
+    pub fn set_policy_authority(&self, policy: Arc<PolicyAuthority>) {
         self.clear_turn_audio();
-        *self.db.lock() = Some(db);
+        *self.policy.lock() = policy;
+    }
+
+    /// Convenience helper for standalone unit tests: binds a fresh `PolicyAuthority` to `db`
+    /// and forwards requirement updates into it immediately.
+    pub fn with_db(self, db: Arc<Database>) -> Self {
+        let auth = Arc::new(PolicyAuthority::new(
+            Default::default(),
+            wife_mind::policy::CharacterPolicyOverrides::from_store(db.as_ref()),
+        ));
+        let auth_cb = Arc::clone(&auth);
+        let db_cb = Arc::clone(&db);
+        let cb: wife_mind::db::ChangedCallback = Arc::new(move || {
+            auth_cb.reload_overrides_from_store(db_cb.as_ref());
+        });
+        db.set_requirement_changed(Some(Arc::clone(&cb)));
+        db.set_changed(Some(cb));
+        *self.policy.lock() = auth;
+        self
     }
 
     pub(crate) fn clear_turn_audio(&self) {
-        // Stop and character switch also clear motion, side, foley, ducking, and ZONOS3 bridge state.
-        self.backchannel_duck.store(false, Ordering::Release);
+        // Stop and character switch clear motion, side, foley, and ZONOS3 bridge state.
         self.clear_tts_bridge_tail();
         *self.last_tts_options.lock() = TtsOptions::default();
         self.turn_audio_cache.entries.lock().clear();
@@ -516,7 +679,7 @@ impl VoiceOutPipeline {
     /// Only waiting mobile inputs block for translation, after releasing the current turn lock.
     pub fn mobile_reply_text(&self, turn_id: i64) -> Option<String> {
         let sync = self.current.lock().as_ref()
-            .filter(|cur| cur.turn_id == turn_id && cur.stream_ended)
+            .filter(|cur| cur.turn_id == turn_id && cur.phase().is_stream_ended())
             .map(|cur| Arc::clone(&cur.bilingual_sync))?;
         let reply = sync.wait_for_display(std::time::Duration::from_secs(15))?;
         self.turn_audio_cache.remember_voice(turn_id, &reply);
@@ -537,7 +700,7 @@ impl VoiceOutPipeline {
         let Some(ref mut cur) = *guard else {
             return;
         };
-        if cur.turn_id != turn.id || cur.stream_ended {
+        if cur.turn_id != turn.id || cur.phase().is_stream_ended() {
             return;
         }
         cur.bilingual_direct = true;
@@ -561,7 +724,7 @@ impl VoiceOutPipeline {
         let Some(ref mut cur) = *guard else {
             return;
         };
-        if cur.turn_id != turn.id || cur.stream_ended {
+        if cur.turn_id != turn.id || cur.phase().is_stream_ended() {
             return;
         }
         cur.text.push_str(piece);
@@ -577,7 +740,7 @@ impl VoiceOutPipeline {
         let Some(ref mut cur) = *guard else {
             return;
         };
-        if cur.turn_id != turn.id || cur.stream_ended {
+        if cur.turn_id != turn.id || cur.phase().is_stream_ended() {
             return;
         }
         if !full_reply.is_empty() {
@@ -648,6 +811,8 @@ impl VoiceOutPipeline {
                 g.originals[usize::from(follow_beat)] = original.to_owned();
             }
             g.subtitle_unavailable |= fallback;
+            let phase = cur.phase();
+            let in_follow = phase.is_follow_beat();
             if follow_beat {
                 g.follow_text = sub.clone();
                 if let Some((_, ref mut tail, _)) = cur.follow_beat {
@@ -656,12 +821,12 @@ impl VoiceOutPipeline {
                 if let Some(ref mut pre) = cur.follow_beat_pre_synth {
                     pre.display = sub.clone();
                 }
-                if cur.follow_beat_active {
+                if in_follow {
                     cur.text = sub.clone();
                 }
             } else {
                 g.finish_reply(&sub);
-                if cur.follow_beat_active {
+                if in_follow {
                     cur.first_beat_text = sub.clone();
                 } else {
                     cur.text = sub.clone();
@@ -669,9 +834,9 @@ impl VoiceOutPipeline {
             }
             let ready = g.ready_final();
             cur.bilingual_sync.cvar.notify_all();
-            let visible = ready.is_none() && cur.follow_beat_active == follow_beat
+            let visible = ready.is_none() && in_follow == follow_beat
                 && (!cur.voiced || if follow_beat { cur.follow_beat_pre_synth.is_none() } else { g.main_started })
-                && !cur.audio_done.load(Ordering::Acquire);
+                && !phase.is_done();
             g.main_published |= visible && !follow_beat;
             let payload = visible.then(|| OutputEvent::SubtitleDelta {
                 turn_id,
@@ -818,7 +983,7 @@ impl VoiceOutPipeline {
     pub fn update_tts_options(&self, turn_id: i64, update: impl FnOnce(&mut TtsOptions)) {
         let guard = self.current.lock();
         if let Some(ref cur) = *guard {
-            if cur.turn_id == turn_id && !cur.audio_done.load(Ordering::Acquire) {
+            if cur.turn_id == turn_id && !cur.phase().is_done() {
                 let mut opts = cur.tts_opts.lock();
                 update(&mut opts);
                 *self.last_tts_options.lock() = opts.clone();
@@ -901,10 +1066,7 @@ impl VoiceOutPipeline {
     }
 
     pub fn current_policy(&self) -> PreferencePolicy {
-        match self.db.lock().as_ref() {
-            Some(db) => PreferencePolicy::from_db(db),
-            None => PreferencePolicy::default(),
-        }
+        self.policy.lock().snapshot().preferences.clone()
     }
 
     /// Hard host gate: whether this turn should produce TTS speech audio.
@@ -978,7 +1140,7 @@ impl VoiceOutPipeline {
         self.current
             .lock()
             .as_ref()
-            .map(|u| !u.audio_done.load(Ordering::Acquire))
+            .map(|u| !u.phase().is_done())
             .unwrap_or(false)
     }
 
@@ -986,7 +1148,7 @@ impl VoiceOutPipeline {
         self.current
             .lock()
             .as_ref()
-            .filter(|u| !u.audio_done.load(Ordering::Acquire))
+            .filter(|u| !u.phase().is_done())
             .map(|u| u.text.clone())
             .unwrap_or_default()
     }
@@ -1064,7 +1226,7 @@ impl VoiceOutPipeline {
         turn: Option<&Turn>,
         piece: &str,
     ) -> Option<OutputEvent> {
-        if !cur.voiced && cur.show_subtitle.load(Ordering::Acquire) && !cur.follow_beat_active {
+        if !cur.voiced && cur.show_subtitle.load(Ordering::Acquire) && !cur.phase().is_follow_beat() {
             if let Some(t) = turn {
                 t.context
                     .lock()
@@ -1106,7 +1268,7 @@ impl VoiceOutPipeline {
             let Some(ref mut cur) = *guard else {
                 return;
             };
-            if cur.turn_id != turn_id || cur.stream_ended {
+            if cur.turn_id != turn_id || cur.phase().is_stream_ended() {
                 return;
             }
             if !cur.bilingual_direct {
@@ -1123,10 +1285,12 @@ impl VoiceOutPipeline {
                     pending_event = self.prepare_unvoiced_delta_locked(cur, turn, piece);
                 }
             } else {
-                if !cur.kana_stage_held && piece.chars().any(char_needs_kana_guard) {
-                    cur.kana_stage_held = true;
+                if cur.kana_stage == KanaStageState::StreamingDirect
+                    && piece.chars().any(char_needs_kana_guard)
+                {
+                    cur.kana_stage = KanaStageState::HeldForOverride;
                 }
-                if !cur.kana_stage_held {
+                if cur.kana_stage == KanaStageState::StreamingDirect {
                     for raw_s in cur.splitter.feed(piece) {
                         if let Some(rel) = cur.raw_voice_text[cur.kana_streamed_bytes..].find(&raw_s) {
                             cur.kana_streamed_bytes += rel + raw_s.len();
@@ -1199,7 +1363,7 @@ impl VoiceOutPipeline {
             let Some(ref mut cur) = *guard else {
                 return;
             };
-            if cur.turn_id != turn_id || cur.stream_ended {
+            if cur.turn_id != turn_id || cur.phase().is_stream_ended() {
                 return;
             }
             let was_empty = cur.text.is_empty();
@@ -1345,13 +1509,15 @@ impl VoiceOutPipeline {
     /// before entering the beat gap, emitting `AiSpeaking: false`, and pre-synthesizing beat 2 in background.
     pub fn open_beat_gap(&self, turn_id: i64) -> bool {
         let mut flushed = Vec::new();
-        let mut wait_barrier: Option<(mpsc::Receiver<bool>, Arc<AtomicBool>, Arc<AtomicBool>)> = None;
+        let mut wait_barrier: Option<(mpsc::Receiver<bool>, Arc<AtomicBool>, Arc<AtomicUtterancePhase>)> = None;
         let mut post_speaking_false_now = false;
         {
             let mut guard = self.current.lock();
             if guard.as_ref().is_none_or(|cur| {
-                cur.turn_id != turn_id || cur.follow_beat.is_none() || cur.stream_ended
-                    || cur.audio_done.load(Ordering::Acquire) || cur.cancel.load(Ordering::Acquire)
+                cur.turn_id != turn_id
+                    || cur.follow_beat.is_none()
+                    || cur.phase().is_stream_ended()
+                    || cur.cancel.load(Ordering::Acquire)
             }) {
                 return false;
             }
@@ -1378,21 +1544,21 @@ impl VoiceOutPipeline {
                                 cur.pending_display_prefix.push_str(&raw_s);
                             }
                         }
-                        if cur.enqueued_clauses > 0 && !cur.audio_done.load(Ordering::Acquire) {
+                        if cur.enqueued_clauses > 0 && !cur.phase().is_done() {
                             if let Some(ref tx) = cur.sent_tx {
                                 let (b_tx, b_rx) = mpsc::channel();
                                 if tx.send(Some(SynthClause::BeatBarrier(b_tx))).is_ok() {
                                     wait_barrier = Some((
                                         b_rx,
                                         Arc::clone(&cur.cancel),
-                                        Arc::clone(&cur.audio_done),
+                                        Arc::clone(&cur.phase),
                                     ));
                                 }
                             }
                         }
                     }
                     if wait_barrier.is_none() {
-                        cur.in_beat_gap.store(true, Ordering::SeqCst);
+                        cur.phase.store(UtterancePhase::BeatGap);
                         post_speaking_false_now = true;
                         self.start_follow_beat_presynth_locked(cur, &mut flushed);
                     }
@@ -1408,9 +1574,9 @@ impl VoiceOutPipeline {
         if !flushed.is_empty() {
             self.dispatched_tts_clauses.lock().extend(flushed);
         }
-        if let Some((b_rx, cancel, audio_done)) = wait_barrier {
+        if let Some((b_rx, cancel, phase)) = wait_barrier {
             loop {
-                if cancel.load(Ordering::Relaxed) || audio_done.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Relaxed) || phase.load().is_done() {
                     return false;
                 }
                 match b_rx.recv_timeout(std::time::Duration::from_millis(20)) {
@@ -1426,7 +1592,7 @@ impl VoiceOutPipeline {
                     let mut guard = self.current.lock();
                     if let Some(ref mut cur) = *guard {
                         if cur.turn_id == turn_id && !cur.cancel.load(Ordering::Relaxed) {
-                            cur.in_beat_gap.store(true, Ordering::SeqCst);
+                            cur.phase.store(UtterancePhase::BeatGap);
                             post_speaking_false_after_barrier = true;
                             self.start_follow_beat_presynth_locked(cur, &mut presynth_dispatched);
                         }
@@ -1456,15 +1622,11 @@ impl VoiceOutPipeline {
         {
             let mut guard = self.current.lock();
             if let Some(ref mut cur) = *guard {
-                if cur.turn_id == turn_id
-                    && !cur.stream_ended
-                    && !cur.audio_done.load(Ordering::Acquire)
-                {
+                if cur.turn_id == turn_id && !cur.phase().is_stream_ended() {
                     if cur.first_beat_text.is_empty() {
                         cur.first_beat_text = cur.text.clone();
                     }
-                    cur.in_beat_gap.store(false, Ordering::SeqCst);
-                    cur.follow_beat_active = true;
+                    cur.phase.store(UtterancePhase::StreamingFollow);
                     cur.follow_beat_pause_ms = pause_ms;
                     cur.text.clear();
                     cur.pending_display_prefix.clear();
@@ -1501,7 +1663,7 @@ impl VoiceOutPipeline {
             let Some(ref mut cur) = *guard else {
                 return;
             };
-            if cur.turn_id != turn_id || cur.stream_ended {
+            if cur.turn_id != turn_id || cur.phase().is_stream_ended() {
                 return;
             }
             if !cur.voiced || self.tts.is_none() {
@@ -1521,7 +1683,7 @@ impl VoiceOutPipeline {
             {
                 let mut guard = self.current.lock();
                 if let Some(ref mut cur) = *guard {
-                    if cur.turn_id == turn_id && !cur.stream_ended && cur.voiced {
+                    if cur.turn_id == turn_id && !cur.phase().is_stream_ended() && cur.voiced {
                         cur.playback.lock().beat(true, "text");
                         if self.emit_bus_replies.load(Ordering::Acquire) {
                             pending_event = Some(OutputEvent::SubtitleDelta {
@@ -1543,7 +1705,7 @@ impl VoiceOutPipeline {
         {
             let mut guard = self.current.lock();
             if let Some(ref mut cur) = *guard {
-                if cur.turn_id == turn_id && !cur.stream_ended {
+                if cur.turn_id == turn_id && !cur.phase().is_stream_ended() {
                     if let Some(ref tx) = cur.sent_tx {
                         if tx.send(Some(SynthClause::PreSynthedFollowBeat(pre))).is_ok() {
                             cur.enqueued_clauses += 1;
@@ -1639,9 +1801,7 @@ impl VoiceOutPipeline {
     ) -> (bool, Option<InterruptedUtterance>) {
         let current = {
             let mut current = self.current.lock();
-            if gap_only && current.as_ref().is_none_or(|cur| {
-                cur.audio_done.load(Ordering::Acquire) || !cur.in_beat_gap.load(Ordering::SeqCst)
-            }) {
+            if gap_only && current.as_ref().is_none_or(|cur| !cur.phase().is_beat_gap()) {
                 return (false, None);
             }
             if turn.is_some_and(|id| current.as_ref().is_none_or(|c| c.turn_id != id)) {
@@ -1649,8 +1809,12 @@ impl VoiceOutPipeline {
             }
             if let Some((channel, session)) = route {
                 if current.as_ref().is_none_or(|cur| {
-                    cur.channel != channel || cur.session != session || !cur.voiced
-                        || !cur.stream_ended || cur.audio_done.load(Ordering::Acquire)
+                    let phase = cur.phase();
+                    cur.channel != channel
+                        || cur.session != session
+                        || !cur.voiced
+                        || !phase.is_stream_ended()
+                        || phase.is_done()
                         || cur.playback.lock().result.is_some()
                 }) {
                     return (false, None);
@@ -1659,7 +1823,9 @@ impl VoiceOutPipeline {
             current.take().map(|cur| {
                 cur.cancel.store(true, Ordering::SeqCst);
                 cur.wake_cancel.send_replace(());
-                let was_done = cur.audio_done.swap(true, Ordering::SeqCst);
+                let prev_phase = cur.phase.swap(UtterancePhase::Interrupted);
+                let was_done = prev_phase.is_done();
+                let was_in_gap = prev_phase.is_beat_gap();
                 let notify = if !was_done {
                     self.last_cancelled.store(cur.turn_id, Ordering::Release);
                     crate::models::timing::mark(cur.turn_id, "cancel", "");
@@ -1672,11 +1838,11 @@ impl VoiceOutPipeline {
                 // Removal and stop belong to the same output; a late cancel after unlock must not stop the next turn.
                 self.sink.stop();
                 self.aec_ring.lock().clear_source(AecRefSource::VoicePlayback);
-                (cur, was_done, notify)
+                (cur, was_done, was_in_gap, notify)
             })
         };
-        let interrupted_id = current.as_ref().map(|(cur, _, _)| cur.turn_id);
-        let interrupted = if let Some((mut cur, was_done, notify)) = current {
+        let interrupted_id = current.as_ref().map(|(cur, _, _, _)| cur.turn_id);
+        let interrupted = if let Some((mut cur, was_done, was_in_gap, notify)) = current {
             notify.dispatch();
             cur.bilingual_sync.mark_aborted();
             cur.follow_beat_pre_synth.take();
@@ -1687,7 +1853,6 @@ impl VoiceOutPipeline {
             if let Some(tx) = cur.sent_tx.take() {
                 let _ = tx.send(None);
             }
-            let was_in_gap = cur.in_beat_gap.swap(false, Ordering::SeqCst);
             if !was_done {
                 let heard = cur.heard.lock().clone();
                 let original_tail = cur.follow_beat.as_ref()
@@ -1729,9 +1894,7 @@ impl VoiceOutPipeline {
             None
         };
 
-        // Always clear soft-ducking and ZONOS3 cross-clause bridge tail on interrupt/switch,
-        // even when no active utterance handle was present.
-        self.backchannel_duck.store(false, Ordering::Release);
+        // Always clear ZONOS3 cross-clause bridge tail on interrupt/switch.
         self.clear_tts_bridge_tail();
         if let Some(id) = interrupted_id {
             self.voice_sidechain.clear();
@@ -1752,6 +1915,14 @@ impl VoiceOutPipeline {
     pub fn interrupt(&self) {
         let _ = self.interrupt_with_held_back();
     }
+
+    /// Deterministically interrupts active playback/backchannel and drains all in-flight worker
+    /// service leases via the blocking `ServiceGate` (ZERO sleep-spin!).
+    pub fn stop(&self) {
+        self.interrupt();
+        self.interrupt_backchannel();
+        let _drain = self.service_gate.drain_exclusive();
+    }
 }
 
 impl VoiceOutPipeline {
@@ -1771,7 +1942,7 @@ impl VoiceOutPipeline {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let audio_done = Arc::new(AtomicBool::new(false));
+        let phase = Arc::new(AtomicUtterancePhase::new(UtterancePhase::StreamingMain));
         let (wake_cancel, _) = tokio::sync::watch::channel(());
         let playback = Arc::new(Mutex::new(Playback::default()));
         let show_subtitle = Arc::new(AtomicBool::new(policy.reply_subtitles));
@@ -1803,7 +1974,7 @@ impl VoiceOutPipeline {
                 tts_opts: Arc::clone(&tts_opts),
                 cancel: Arc::clone(&cancel),
                 heard: Arc::clone(&heard),
-                audio_done: Arc::clone(&audio_done),
+                phase: Arc::clone(&phase),
                 bilingual_sync: Arc::clone(&bilingual_sync),
             }))
         } else {
@@ -1839,17 +2010,14 @@ impl VoiceOutPipeline {
             follow_beat: None,
             follow_beat_voice_kana: None,
             follow_beat_pre_synth: None,
-            follow_beat_active: false,
             follow_beat_pause_ms: 0,
-            in_beat_gap: Arc::new(AtomicBool::new(false)),
-            stream_ended: false,
-            audio_done,
+            phase,
             enqueued_clauses: 0,
             bilingual_direct: false,
             bilingual_sync,
             raw_voice_text: String::new(),
             target_lang: String::new(),
-            kana_stage_held: false,
+            kana_stage: KanaStageState::StreamingDirect,
             kana_streamed_bytes: 0,
             kana_streamed_clauses: 0,
         });
@@ -1880,7 +2048,7 @@ impl VoiceOutPipeline {
             let Some(ref mut cur) = *guard else {
                 return;
             };
-            if cur.turn_id != turn_id || cur.stream_ended {
+            if cur.turn_id != turn_id || cur.phase().is_stream_ended() {
                 return;
             }
             cur.text.push_str(piece);
@@ -1932,7 +2100,7 @@ impl VoiceOutPipeline {
             let Some(ref mut cur) = *guard else {
                 return;
             };
-            if cur.turn_id != turn_id || cur.stream_ended {
+            if cur.turn_id != turn_id || cur.phase().is_stream_ended() {
                 return;
             }
             let cancelled = cancelled || cur.cancel.load(Ordering::Acquire);
@@ -1970,9 +2138,12 @@ impl VoiceOutPipeline {
                 let _ = tx.send(None);
             }
             cur.follow_beat_pre_synth.take();
-            cur.stream_ended = true;
-            if !defer_done_to_audio {
-                cur.audio_done.store(true, Ordering::SeqCst);
+            if defer_done_to_audio {
+                cur.phase.store(UtterancePhase::Draining);
+            } else if cancelled {
+                cur.phase.store(UtterancePhase::Interrupted);
+            } else {
+                cur.phase.store(UtterancePhase::Completed);
             }
             let immediate_played = if !cur.voiced || cur.enqueued_clauses == 0 {
                 Some("text")
@@ -2021,7 +2192,7 @@ impl VoiceOutPipeline {
         let already_active = {
             let cur = self.current.lock();
             cur.as_ref()
-                .is_some_and(|u| u.turn_id == turn_id && !u.stream_ended)
+                .is_some_and(|u| u.turn_id == turn_id && !u.phase().is_stream_ended())
         };
         if already_active {
             return;

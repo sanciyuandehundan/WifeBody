@@ -11,24 +11,19 @@
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use wife_mind::brain::BrainClient;
 use wife_mind::db::Database;
-use wife_mind::emotion_constants::FeelingId;
 use wife_mind::intuition::SensoryIntuition;
 use wife_mind::lived_attitudes::match_attitudes;
 use wife_mind::memory::{Memory, MemoryQueryChannels, RecallRequest};
-use wife_mind::slots::Degree;
 
+use crate::mind_loop::affective_kernel::{affective_dim_index, AffectiveKernel};
 use crate::models::rgb_frame::RgbFrame;
 use crate::models::traits::{MultimodalEmbedder, ServicesSpec};
 use crate::senses::world_state::{FrameSource, LiveWorld, SensoryPulse};
 
 /// Map canonical emotion name to its 0..15 index in the 16D lock-free `EmotionStateLink`.
 pub fn emotion_dim_index(feeling: &str) -> Option<usize> {
-    let low = feeling.trim().to_ascii_lowercase();
-    FeelingId::ALL
-        .iter()
-        .position(|f| f.as_str() == low)
+    affective_dim_index(feeling)
 }
 
 /// Snapshot of live subconscious attention & privacy state read by `ContinuousMind`.
@@ -50,9 +45,10 @@ impl SubconsciousSnapshot {
 }
 
 /// 0-VRAM always-on Subconscious Attention module sitting between `LiveWorld` and `ContinuousMind`.
+/// Routes 100% of affective updates and acute privacy clamps strictly through `AffectiveKernel`.
 pub struct SubconsciousAttention {
     world: Arc<LiveWorld>,
-    brain: RwLock<Arc<dyn BrainClient>>,
+    affective: Arc<AffectiveKernel>,
     embedder: Option<Arc<dyn MultimodalEmbedder>>,
     intuition: Option<Arc<SensoryIntuition>>,
     state: RwLock<SubconsciousSnapshot>,
@@ -61,25 +57,27 @@ pub struct SubconsciousAttention {
 impl SubconsciousAttention {
     pub fn new(
         world: Arc<LiveWorld>,
-        brain: Arc<dyn BrainClient>,
+        affective: Arc<AffectiveKernel>,
         embedder: Option<Arc<dyn MultimodalEmbedder>>,
         intuition: Option<Arc<SensoryIntuition>>,
     ) -> Self {
         Self {
             world,
-            brain: RwLock::new(brain),
+            affective,
             embedder,
             intuition,
             state: RwLock::new(SubconsciousSnapshot::default()),
         }
     }
 
-    pub fn set_brain(&self, brain: Arc<dyn BrainClient>) {
-        *self.brain.write() = brain;
+    pub fn affective(&self) -> Arc<AffectiveKernel> {
+        Arc::clone(&self.affective)
     }
 
     pub fn snapshot(&self) -> SubconsciousSnapshot {
-        self.state.read().clone()
+        let mut snap = self.state.read().clone();
+        snap.live_emotions = self.affective.snapshot();
+        snap
     }
 
     pub fn embedder(&self) -> Option<Arc<dyn MultimodalEmbedder>> {
@@ -92,10 +90,7 @@ impl SubconsciousAttention {
 
     pub fn reset(&self) {
         *self.state.write() = SubconsciousSnapshot::default();
-        let brain = self.brain.read();
-        for dim in 0..16 {
-            brain.set_live_emotion(dim, 0.0);
-        }
+        self.affective.reset(0.0);
     }
 
     // Reject stale, disabled-source, or superseded visual pulses. The source owns its live frame
@@ -113,22 +108,19 @@ impl SubconsciousAttention {
     fn push_live_emotion(&self, feeling: &str, value: f32, at: f64) {
         let clamped = value.clamp(0.0, 1.0);
         if let Some(dim) = emotion_dim_index(feeling) {
-            self.brain.read().set_live_emotion(dim, clamped);
+            self.affective.apply_subconscious_impulse(feeling, clamped, at);
             let mut st = self.state.write();
-            st.live_emotions[dim] = clamped;
-            st.last_emotion_push = Some((dim, feeling.to_string(), clamped));
-            let fid = FeelingId::ALL[dim];
-            let deg = if clamped >= 0.80 {
-                Degree::Extreme
-            } else if clamped >= 0.60 {
-                Degree::Very
-            } else if clamped >= 0.35 {
-                Degree::Quite
-            } else {
-                Degree::Slight
-            };
-            drop(st);
-            self.world.record_her_mood(vec![(fid, deg)], at);
+            st.live_emotions = self.affective.snapshot();
+            st.last_emotion_push = Some((dim, feeling.to_string(), st.live_emotions[dim]));
+        }
+    }
+
+    fn engage_privacy_clamp(&self, hold_secs: f64, at: f64) {
+        self.affective.engage_third_person_privacy(hold_secs, at);
+        let mut st = self.state.write();
+        st.live_emotions = self.affective.snapshot();
+        if let Some(dim) = emotion_dim_index("shy") {
+            st.last_emotion_push = Some((dim, "shy".to_string(), st.live_emotions[dim]));
         }
     }
 
@@ -176,9 +168,7 @@ impl SubconsciousAttention {
                         st.attention_tension = (st.attention_tension + 0.72).clamp(0.0, 1.0);
                     }
                     // Shift live emotion immediately: suppress aroused, raise shy/anxious privacy awareness.
-                    self.push_live_emotion("aroused", 0.0, *at);
-                    self.push_live_emotion("shy", 0.75, *at);
-                    self.push_live_emotion("anxious", 0.55, *at);
+                    self.engage_privacy_clamp(spec.third_person_privacy_hold_secs, *at);
                 } else {
                     self.evaluate_cue_text(description, Some(frame), db, memory, *at);
                 }
@@ -192,9 +182,7 @@ impl SubconsciousAttention {
                     st.third_person_reason = description.clone();
                     st.attention_tension = (st.attention_tension + 0.75).clamp(0.0, 1.0);
                 }
-                self.push_live_emotion("aroused", 0.0, *at);
-                self.push_live_emotion("shy", 0.75, *at);
-                self.push_live_emotion("anxious", 0.55, *at);
+                self.engage_privacy_clamp(spec.third_person_privacy_hold_secs, *at);
             }
             SensoryPulse::ThirdPersonAudio {
                 speaker_cluster,
@@ -208,8 +196,7 @@ impl SubconsciousAttention {
                     st.third_person_reason = format!("third_person_voice:{speaker_cluster}");
                     st.attention_tension = (st.attention_tension + 0.65).clamp(0.0, 1.0);
                 }
-                self.push_live_emotion("aroused", 0.0, *at);
-                self.push_live_emotion("shy", 0.65, *at);
+                self.engage_privacy_clamp(spec.third_person_privacy_hold_secs, *at);
             }
             SensoryPulse::ScreenFrame {
                 frame,
@@ -252,9 +239,7 @@ impl SubconsciousAttention {
                         st.third_person_reason = description.clone();
                         st.attention_tension = (st.attention_tension + 0.70).clamp(0.0, 1.0);
                     }
-                    self.push_live_emotion("aroused", 0.0, *at);
-                    self.push_live_emotion("shy", 0.75, *at);
-                    self.push_live_emotion("anxious", 0.55, *at);
+                    self.engage_privacy_clamp(spec.third_person_privacy_hold_secs, *at);
                 } else {
                     self.evaluate_cue_text(description, None, db, memory, *at);
                 }
@@ -439,7 +424,7 @@ fn cosine_similarity_f32(a: &[f32], b: &[f32]) -> f32 {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
-    use wife_mind::brain::{TurnRequest, TurnRoute};
+    use wife_mind::brain::{AuxRequest, BrainClient, TurnRequest, TurnRoute};
 
     struct DummyBrain;
     impl BrainClient for DummyBrain {
@@ -453,14 +438,14 @@ mod tests {
         }
         fn adapter_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok("{}".into())
         }
         fn base_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok("{}".into())
@@ -471,7 +456,8 @@ mod tests {
     fn privacy_guarded_syncs_and_clears_on_non_third_person_pulses_after_hold_expires() {
         let world = Arc::new(LiveWorld::new());
         let brain: Arc<dyn BrainClient> = Arc::new(DummyBrain);
-        let sub = SubconsciousAttention::new(Arc::clone(&world), brain, None, None);
+        let affective = Arc::new(AffectiveKernel::new(Arc::clone(&world), brain));
+        let sub = SubconsciousAttention::new(Arc::clone(&world), affective, None, None);
         let hold_secs = ServicesSpec::global().subconscious.third_person_privacy_hold_secs;
         let t0 = 1_750_000_000.0;
 

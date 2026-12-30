@@ -28,19 +28,21 @@ pub const MAX_TEXT_CHARS: usize = 8000;
 pub struct HostStateSnapshot {
     pub name: String,
     pub character: String,
-    pub character_activation_epoch: Option<u64>,
+    pub session_epoch: u64,
+    pub policy_version: u64,
     pub awake: bool,
     pub away: bool,
     pub avatar_id: String,
     pub avatar_jpeg_b64: Option<String>,
     pub sleep_supported: bool,
-    pub gates: HashMap<String, bool>,
+    pub sensory_gates: HashMap<String, bool>,
+    pub her_lang: String,
     pub ui_lang: String,
 }
 
 impl Default for HostStateSnapshot {
     fn default() -> Self {
-        let mut gates = HashMap::new();
+        let mut sensory_gates = HashMap::new();
         for k in [
             "camera",
             "heart_rate",
@@ -48,19 +50,22 @@ impl Default for HostStateSnapshot {
             "motion_activity",
             "device_state",
             "location",
+            "mic",
         ] {
-            gates.insert(k.to_owned(), false);
+            sensory_gates.insert(k.to_owned(), false);
         }
         Self {
             name: String::new(),
             character: String::new(),
-            character_activation_epoch: None,
+            session_epoch: 0,
+            policy_version: 0,
             awake: false,
             away: false,
             avatar_id: String::new(),
             avatar_jpeg_b64: None,
             sleep_supported: false,
-            gates,
+            sensory_gates,
+            her_lang: "ja".to_owned(),
             ui_lang: String::new(),
         }
     }
@@ -629,7 +634,7 @@ impl MobileBridgeService {
     }
 
     fn state_message_locked(st: &BridgeState) -> Value {
-        let mut gates = Map::new();
+        let mut sensory_gates = Map::new();
         for k in [
             "camera",
             "heart_rate",
@@ -637,20 +642,26 @@ impl MobileBridgeService {
             "motion_activity",
             "device_state",
             "location",
+            "mic",
         ] {
-            let allow = st.host.awake && st.host.gates.get(k).copied().unwrap_or(false);
-            gates.insert(k.to_owned(), Value::from(allow));
+            let allow = st.host.awake && st.host.sensory_gates.get(k).copied().unwrap_or(false);
+            sensory_gates.insert(k.to_owned(), Value::from(allow));
         }
         let mut obj = Map::new();
         obj.insert("type".to_owned(), Value::from("state"));
         obj.insert("name".to_owned(), Value::from(st.host.name.clone()));
         obj.insert("character".to_owned(), Value::from(st.host.character.clone()));
+        obj.insert("session_epoch".to_owned(), Value::from(st.host.session_epoch));
+        obj.insert("policy_version".to_owned(), Value::from(st.host.policy_version));
         obj.insert("awake".to_owned(), Value::from(st.host.awake));
         obj.insert("away".to_owned(), Value::from(st.host.away));
         obj.insert("avatar_id".to_owned(), Value::from(st.host.avatar_id.clone()));
         obj.insert("voiceprint".to_owned(), Value::from(0));
         obj.insert("sleep".to_owned(), Value::from(st.host.sleep_supported));
-        obj.insert("gates".to_owned(), Value::Object(gates));
+        obj.insert("sensory_gates".to_owned(), Value::Object(sensory_gates));
+        if !st.host.her_lang.is_empty() {
+            obj.insert("her_lang".to_owned(), Value::from(st.host.her_lang.clone()));
+        }
         if !st.host.ui_lang.is_empty() {
             obj.insert("ui_lang".to_owned(), Value::from(st.host.ui_lang.clone()));
         }
@@ -824,7 +835,7 @@ impl MobileBridgeService {
             {
                 let mut st = self.state.lock();
                 let gate_on = st.host.awake
-                    && st.host.gates.get("device_state").copied().unwrap_or(false);
+                    && st.host.sensory_gates.get("device_state").copied().unwrap_or(false);
                 let send_init = if let Some(phone) = st.phones.get_mut(&dev) {
                     let prev_disc = phone.ble_disconnected_at.take();
                     phone.bluetooth = Some(Arc::clone(&wire));

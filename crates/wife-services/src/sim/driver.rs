@@ -24,7 +24,8 @@ use wife_i18n::{HerLocale, Lang};
 use wife_infer::w4m::{DialogueVisual, RouterStatsDumpBuilder, TaskId};
 use wife_mind::acting::{self, ActRenderRequest};
 use wife_mind::brain::{
-    production_max_tokens, BrainClient, BrainImageRef, Mind, SamplingParams, TurnRequest,
+    production_max_tokens, AuxRequest, BrainClient, BrainImageRef, Mind, SamplingParams,
+    TurnRequest,
 };
 use wife_mind::capability::{BodyCapabilityGate, BodyGateFlags, CapabilityId, CapabilitySet};
 use wife_mind::cognition::input_assembler::{InputAssembleRequest, InputAssembler};
@@ -42,8 +43,8 @@ use wife_mind::reflection;
 use wife_mind::sandbox;
 use wife_mind::sanitize::approx_token_count;
 use wife_mind::slots::{
-    AmbientSoundKind, AudioKind, ExpressionKind, ExternalSourceKind, FrameChangeKind, HrLevel,
-    InputKind as SlotInputKind, OffReason, ProsodyKind, SensePayload, SenseSlotId, SlotPowerState,
+    AmbientSoundKind, AudioKind, ExpressionKind, FrameChangeKind, HrLevel,
+    InputKind as SlotInputKind, OffReason, ProsodyKind, SenseSlotId, SlotPowerState,
     SlotValue, VocalKind, SENSE_LIST,
 };
 use wife_mind::threads::Threads;
@@ -947,16 +948,19 @@ impl SenseSimDriver {
                     .unwrap_or("")
                     .trim();
                 if !delta.is_empty()
-                    && self.world.set_sense_value(
-                        SenseSlotId::ExternalContext,
-                        SlotValue::ExternalContext {
-                            source: ExternalSourceKind::Addon,
-                            content: delta.to_string(),
+                    && self.world.push_addon_event(
+                        wife_mind::slots::AddonEventItem {
+                            addon_id: "sim_game".to_string(),
+                            kind: "delta".to_string(),
+                            text: delta.to_string(),
+                            at: ts,
+                            ttl_secs: wife_mind::slots::DEFAULT_ADDON_EVENT_TTL_SECS,
+                            trust: wife_mind::provenance::TrustLevel::AppFact,
                         },
                         ts,
                     ) > 0
                 {
-                    updated_slots.push("external_context".into());
+                    updated_slots.push("addon_events".into());
                 }
             }
             "mobile" | "slot" => {
@@ -1171,16 +1175,9 @@ impl SenseSimDriver {
 
     fn execute_dialogue_turn(&mut self, exec: DialogueTurnExec) -> Result<SimResponse> {
         let her = wife_i18n::global().her();
-        let store = self.world.snapshot_sense_slots();
+        let mut store = self.world.snapshot_sense_slots();
         let card = CharacterCardV6View::from_character(&self.mind.character);
         let time_anchor = format_sim_time_anchor(exec.now, self.clock.fixed_offset());
-        let intimacy_mutual = matches!(
-            store.slot(SenseSlotId::IntimatePhase).payload.as_ref(),
-            Some(SensePayload::Value(SlotValue::IntimatePhase {
-                phase: wife_mind::slots::IntimacyPhaseKind::Mutual,
-                ..
-            }))
-        );
         let recalled_memories: Vec<(i64, String)> = if exec.user_text.trim().is_empty() {
             Vec::new()
         } else {
@@ -1205,14 +1202,28 @@ impl SenseSimDriver {
                 .collect()
         };
 
+        if !time_anchor.is_empty() {
+            store.set_payload(
+                SenseSlotId::TimeAnchor,
+                wife_mind::slots::SensePayload::Value(SlotValue::TimeAnchor {
+                    anchor: time_anchor.clone(),
+                }),
+                exec.now,
+            );
+        }
+        if let Some(note) = exec.trigger_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            store.set_payload(
+                SenseSlotId::ProactiveTrigger,
+                wife_mind::slots::SensePayload::Value(SlotValue::ProactiveTrigger {
+                    reason: note.to_string(),
+                }),
+                exec.now,
+            );
+        }
         let turn_input = CurrentTurnInput {
             user_text: &exec.user_text,
             recalled_memories: &recalled_memories,
-            transient_events: &[],
-            time_anchor: Some(&time_anchor),
             beat_mode: exec.beat_mode,
-            trigger_note: exec.trigger_note.as_deref(),
-            intimacy_mutual,
             now: exec.now,
         };
         let assemble_once = |epoch: &ContextEpochState, last_revs: &HashMap<SenseSlotId, u64>| {
@@ -1238,8 +1249,8 @@ impl SenseSimDriver {
         let assembled = if self
             .epoch
             .check_external_bump(
-                initial_assembled.capabilities_hash,
-                initial_assembled.l3_hash,
+                initial_assembled.capabilities_hash(),
+                initial_assembled.l3_hash(),
                 &day_key,
             )
             .is_some()
@@ -1263,19 +1274,22 @@ impl SenseSimDriver {
             .into_iter()
             .map(|t| t.into_string())
             .collect();
+        let emitted_revisions = assembled.emitted_revisions().to_vec();
+        let emitted_memory_ids = assembled.emitted_memory_ids().to_vec();
+        let current_user_content = assembled.current_user_content().to_string();
+        let is_epoch_head = assembled.is_epoch_head();
         let assembled_snap = SimAssembledSnapshot {
-            messages: assembled.messages.clone(),
-            sense_block: assembled.sense_block.joined_lines(),
-            state_anchor: assembled.state_anchor.clone(),
-            emitted_revisions: assembled
-                .emitted_revisions
+            messages: assembled.messages().to_vec(),
+            sense_block: assembled.sense_block().joined_lines(),
+            state_anchor: assembled.state_anchor().to_string(),
+            emitted_revisions: emitted_revisions
                 .iter()
                 .map(|(id, rev)| (format!("{id:?}"), *rev))
                 .collect(),
-            approx_total_tokens: assembled.approx_total_tokens,
-            l1_tokens: approx_token_count(&assembled.system_l1),
+            approx_total_tokens: assembled.approx_total_tokens(),
+            l1_tokens: approx_token_count(assembled.system_l1()),
             l2_off_lines,
-            is_epoch_head: assembled.is_epoch_head,
+            is_epoch_head,
         };
 
         self.output_bus.emit(&OutputEvent::TurnStarted {
@@ -1292,7 +1306,7 @@ impl SenseSimDriver {
         let beat_label = beat_mode_str(exec.beat_mode).to_string();
 
         if self.options.render_only {
-            for (slot_id, rev) in &assembled.emitted_revisions {
+            for (slot_id, rev) in &emitted_revisions {
                 self.last_sense_revisions.insert(*slot_id, *rev);
                 self.epoch.record_emitted_sense_rev(*slot_id, *rev);
             }
@@ -1341,13 +1355,7 @@ impl SenseSimDriver {
         let mut sampling = SamplingParams::for_task(&task_id);
         sampling.seed = Some(self.options.seed);
         let req = TurnRequest {
-            cloud_scope: None,
-            messages: assembled.messages.clone(),
-            schema: if self.options.use_schema_for_speech {
-                Some(contract.schema())
-            } else {
-                None
-            },
+            input: assembled,
             max_tokens: production_max_tokens(&task_id),
             think: self.options.think,
             think_budget: None,
@@ -1478,7 +1486,7 @@ impl SenseSimDriver {
             subtitle_pending: false,
         });
 
-        for (slot_id, rev) in &assembled.emitted_revisions {
+        for (slot_id, rev) in &emitted_revisions {
             self.last_sense_revisions.insert(*slot_id, *rev);
             self.epoch.record_emitted_sense_rev(*slot_id, *rev);
         }
@@ -1502,17 +1510,17 @@ impl SenseSimDriver {
                 serde_json::Map::new(),
             )
             .ok();
-        let approx_turn_toks = approx_token_count(&assembled.current_user_content)
+        let approx_turn_toks = approx_token_count(&current_user_content)
             + approx_token_count(&raw_output);
         self.epoch.append_turn(HistoryTurn::new(HistoryTurnInput {
             event_id: self_event_id,
             ts: exec.now,
-            user_msg_content: assembled.current_user_content.clone(),
+            user_msg_content: current_user_content,
             assistant_raw_json: raw_output.clone(),
-            memory_ids: assembled.emitted_memory_ids.clone(),
+            memory_ids: emitted_memory_ids,
             approx_tokens: approx_turn_toks,
             is_topic_boundary: false,
-            is_epoch_head: assembled.is_epoch_head,
+            is_epoch_head,
         }));
         self.last_turn_full_spoken = Some((exec.turn_id, full_spoken));
         self.last_turn_beat_mode = exec.beat_mode;
@@ -1629,8 +1637,7 @@ impl SenseSimDriver {
         let make_aux_req = |task: &str, messages: Vec<(String, String)>, schema: Value| {
             let mut sampling = SamplingParams::for_task(task);
             sampling.seed = Some(self.options.seed);
-            TurnRequest {
-                cloud_scope: None,
+            AuxRequest {
                 messages,
                 schema: Some(schema),
                 max_tokens: production_max_tokens(task),
@@ -1641,8 +1648,6 @@ impl SenseSimDriver {
                 control_vectors: Vec::new(),
                 task_id: task.to_string(),
                 images: Vec::new(),
-                epoch_checkpoint_id: None,
-                assistant_prefill: None,
             }
         };
 
@@ -1671,7 +1676,6 @@ impl SenseSimDriver {
                     role_address: his_addr,
                     recent_ctx: &recent_ctx,
                     voice_text,
-                    cloud_scope: None,
                 });
                 r.sampling = SamplingParams::for_task("subtitle");
                 r.sampling.seed = Some(self.options.seed);
@@ -1872,8 +1876,7 @@ impl SenseSimDriver {
                     .unwrap_or("raw_probe");
                 let mut sampling = SamplingParams::for_task(task_id);
                 sampling.seed = Some(self.options.seed);
-                TurnRequest {
-                    cloud_scope: None,
+                AuxRequest {
                     messages,
                     schema: None,
                     max_tokens: payload
@@ -1888,8 +1891,6 @@ impl SenseSimDriver {
                     control_vectors: Vec::new(),
                     task_id: task_id.to_string(),
                     images: Vec::new(),
-                    epoch_checkpoint_id: None,
-                    assistant_prefill: None,
                 }
             }
             other => anyhow::bail!("unsupported aux_kind: {other}"),
@@ -2355,9 +2356,14 @@ fn build_sim_mind(
             primary_language: "ja".into(),
         },
     };
+    let policy = Arc::new(wife_mind::policy::PolicyAuthority::new(
+        Default::default(),
+        wife_mind::policy::CharacterPolicyOverrides::from_store(db.as_ref()),
+    ));
     Ok(Arc::new(Mind {
         character,
         db,
+        policy,
         memory,
         emotions,
         threads,
@@ -2615,14 +2621,20 @@ fn parse_slot_value(slot_id: SenseSlotId, val: &Value) -> Result<SlotValue> {
                 .unwrap_or("")
                 .to_string(),
         }),
-        SenseSlotId::ExternalContext => Ok(SlotValue::ExternalContext {
-            source: ExternalSourceKind::Addon,
-            content: val
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-        }),
+        SenseSlotId::AddonEvents => Ok(SlotValue::AddonEvents(vec![
+            wife_mind::slots::AddonEventItem {
+                addon_id: "sim".to_string(),
+                kind: "event".to_string(),
+                text: val
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                at: 0.0,
+                ttl_secs: wife_mind::slots::DEFAULT_ADDON_EVENT_TTL_SECS,
+                trust: wife_mind::provenance::TrustLevel::AppFact,
+            },
+        ])),
         _ => Err(anyhow!(
             "unsupported shorthand value for slot {slot_id:?}: {val}"
         )),
@@ -2682,7 +2694,7 @@ mod tests {
 
         fn adapter_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok(json!({"ok": true}).to_string())
@@ -2690,7 +2702,7 @@ mod tests {
 
         fn base_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok("base_probe_output".to_string())
@@ -2698,7 +2710,7 @@ mod tests {
 
         fn subtitle_call(
             &self,
-            _req: &TurnRequest,
+            _req: &AuxRequest,
             _cancel: &AtomicBool,
         ) -> std::result::Result<String, String> {
             Ok(json!({"subtitle": "translated"}).to_string())
@@ -2852,7 +2864,7 @@ mod tests {
         });
         assert!(cq.ok);
         let extra = cq.state.unwrap().extra.unwrap();
-        assert_eq!(extra["slot_count"], json!(47));
+        assert_eq!(extra["slot_count"], json!(56));
     }
 
     #[test]

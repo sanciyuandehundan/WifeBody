@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wife_core::config::write_text_atomic;
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority, PreferencePolicy};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
@@ -443,7 +443,7 @@ pub struct HerSandbox {
     pub games_dir: PathBuf,
     pub policy_dir: PathBuf,
     pub body_root: PathBuf,
-    policy: Arc<Mutex<PreferencePolicy>>,
+    policy: Arc<PolicyAuthority>,
     runner: Box<dyn SandboxRunner>,
     lifecycle: Mutex<()>,
     id: Mutex<String>,
@@ -452,19 +452,14 @@ pub struct HerSandbox {
 }
 
 impl HerSandbox {
-    pub fn new(folder: PathBuf, body_root: PathBuf, policy: PreferencePolicy) -> Self {
-        Self::with_runner(
-            folder,
-            body_root,
-            Arc::new(Mutex::new(policy)),
-            Box::new(Win32SandboxRunner),
-        )
+    pub fn new(folder: PathBuf, body_root: PathBuf, policy: Arc<PolicyAuthority>) -> Self {
+        Self::with_runner(folder, body_root, policy, Box::new(Win32SandboxRunner))
     }
 
     pub fn with_runner(
         folder: PathBuf,
         body_root: PathBuf,
-        policy: Arc<Mutex<PreferencePolicy>>,
+        policy: Arc<PolicyAuthority>,
         runner: Box<dyn SandboxRunner>,
     ) -> Self {
         Self {
@@ -487,13 +482,15 @@ impl HerSandbox {
         self
     }
 
-    pub fn set_policy(&self, policy: PreferencePolicy) {
-        *self.policy.lock() = policy;
+    pub fn on_policy_update(&self, effective: &EffectivePolicy) {
         let _ = self.write_policy_file();
+        if !effective.preferences.her_life_enabled || !effective.preferences.her_pc_enabled {
+            let _ = self.stop();
+        }
     }
 
     pub fn install_allowed(&self) -> bool {
-        self.policy.lock().her_sandbox_install_allowed
+        self.policy.snapshot().preferences.her_sandbox_install_allowed
     }
 
     pub fn available(&self) -> bool {
@@ -541,7 +538,8 @@ impl HerSandbox {
     pub fn start(&self) -> Result<String> {
         let _guard = self.lifecycle.lock();
         {
-            let pol = self.policy.lock();
+            let eff = self.policy.snapshot();
+            let pol = &eff.preferences;
             if !pol.her_life_enabled || !pol.her_pc_enabled {
                 bail!("{}", wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcSandboxLifeOff));
             }
@@ -848,14 +846,15 @@ pub fn evaluate_background_window_wake(
 impl HerSandbox {
     /// Read-only query checking whether current policy allows raising background windows (does not launch the sandbox).
     pub fn can_wake_background_window(&self, req: &BackgroundWindowWakeRequest) -> WindowWakeDecision {
-        let pol = self.policy.lock();
-        evaluate_background_window_wake(&pol, req)
+        let eff = self.policy.snapshot();
+        evaluate_background_window_wake(&eff.preferences, req)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wife_mind::policy::HardwareMasterPolicy;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -920,10 +919,11 @@ mod tests {
             cmds: cmds.clone(),
             moved: moved.clone(),
         };
+        let auth = Arc::new(PolicyAuthority::default());
         let sb = HerSandbox::with_runner(
             sb_dir.clone(),
             body,
-            Arc::new(Mutex::new(PreferencePolicy::default())), // her_sandbox_install_allowed == false
+            Arc::clone(&auth),
             Box::new(runner),
         )
         .with_sign_in_timeout(5);
@@ -955,9 +955,10 @@ mod tests {
         assert_eq!(moved.lock().first().copied(), Some((777, OFF_SCREEN_POS, OFF_SCREEN_POS)));
 
         // Hard gate blocks "install" when her_sandbox_install_allowed == false
-        let mut deny_pol = PreferencePolicy::default();
-        deny_pol.her_sandbox_install_allowed = false;
-        sb.set_policy(deny_pol);
+        let mut deny_hw = HardwareMasterPolicy::default();
+        deny_hw.her_sandbox_install = false;
+        let eff_deny = auth.update_hardware(deny_hw);
+        sb.on_policy_update(&eff_deny);
         assert_eq!(
             std::fs::read_to_string(sb.policy_dir.join("install")).unwrap(),
             "0"
@@ -971,9 +972,8 @@ mod tests {
         );
 
         // Allow install via policy -> policy file flips to "1" and mailbox request goes through
-        let mut allow_pol = PreferencePolicy::default();
-        allow_pol.her_sandbox_install_allowed = true;
-        sb.set_policy(allow_pol);
+        let eff_allow = auth.update_hardware(HardwareMasterPolicy::default());
+        sb.on_policy_update(&eff_allow);
         assert_eq!(
             std::fs::read_to_string(sb.policy_dir.join("install")).unwrap(),
             "1"

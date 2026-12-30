@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use wife_core::config::WifeConfig;
 use wife_i18n::{his, ErrKey, UiKey};
-use wife_services::mobile_service::{MobileClient, MobileService};
+use wife_services::senses::mobile::MobileClient;
 
 /// Visibility and enablement context for polling mobile status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,27 +59,9 @@ pub fn infer_imap_from_email(email: &str) -> Option<(&'static str, u16)> {
 }
 
 impl WifeUiState {
-    pub fn start_mobile_service(
-        &mut self,
-        port: u16,
-        rt: tokio::runtime::Handle,
-    ) -> Option<MobileService> {
-        self.mobile.rt_handle = Some(rt.clone());
-        match MobileService::start(
-            &self.project_root,
-            port,
-            self.config.get_bool("mobile_enabled", true),
-            rt,
-        ) {
-            Ok(service) => {
-                self.mobile.client = Some(service.client());
-                Some(service)
-            }
-            Err(e) => {
-                self.mobile.error = e.to_string();
-                None
-            }
-        }
+    pub fn attach_mobile_client(&mut self, client: Option<MobileClient>, rt: tokio::runtime::Handle) {
+        self.mobile.rt_handle = Some(rt);
+        self.mobile.client = client;
     }
 }
 
@@ -481,9 +463,16 @@ mod tests {
             .unwrap();
             st.config.values.insert("mobile_enabled".into(), json!(false));
 
-            let mut service = st
-                .start_mobile_service(0, handle)
-                .expect("start_mobile_service must succeed outside Tokio runtime");
+            let mut service = wife_services::senses::mobile::MobileService::start_direct(
+                root.join("data/mobile"),
+                None,
+                false,
+                Arc::new(wife_services::senses::mobile::DirectMobileHostSink::new()),
+                handle.clone(),
+            )
+            .expect("MobileService::start_direct must succeed outside Tokio runtime");
+            st.mobile.client = Some(service.client());
+            st.mobile.rt_handle = Some(handle);
             assert!(st.mobile.client.is_some());
             assert!(st.mobile.rt_handle.is_some());
 

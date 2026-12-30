@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
-use wife_mind::brain::TurnRequest;
+use wife_mind::brain::{AuxRequest, TurnRequest};
 
 pub const SERVICES_SPEC_TOML: &str = include_str!("../../../../resources/runtime_spec.toml");
 
@@ -320,7 +320,7 @@ pub trait TextLlm: Send + Sync {
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<()>;
 
-    fn generate_text(&self, req: &TurnRequest, cancel: &AtomicBool) -> Result<String>;
+    fn generate_text(&self, req: &AuxRequest, cancel: &AtomicBool) -> Result<String>;
 }
 
 /// Lightweight text condensation capability (e.g., rolling PC audio semantic gist) and

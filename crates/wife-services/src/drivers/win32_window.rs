@@ -10,7 +10,7 @@ pub use wife_core::config::{
     current_listener_head_pose, shared_listener_head_pose, update_listener_head_pose,
     ListenerHeadPose, SharedListenerHeadPose,
 };
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::PreferencePolicy;
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -201,11 +201,10 @@ impl NativeProcessClassifier {
         Self { brain }
     }
 
-    pub fn build_turn_request(process: &str, exe_path: &str, title: &str) -> wife_mind::brain::TurnRequest {
+    pub fn build_aux_request(process: &str, exe_path: &str, title: &str) -> wife_mind::brain::AuxRequest {
         let user_msg = json!({"process": process, "path": exe_path, "title": title}).to_string();
         let her = wife_i18n::global().her();
-        wife_mind::brain::TurnRequest {
-            cloud_scope: None,
+        wife_mind::brain::AuxRequest {
             messages: vec![
                 ("system".to_string(), process_classifier_system_prompt(&her)),
                 ("user".to_string(), user_msg),
@@ -219,15 +218,13 @@ impl NativeProcessClassifier {
             control_vectors: Vec::new(),
             task_id: "act".to_string(),
             images: Vec::new(),
-            epoch_checkpoint_id: None,
-            assistant_prefill: None,
         }
     }
 }
 
 impl ProcessClassifierBackend for NativeProcessClassifier {
     fn classify(&self, process: &str, exe_path: &str, title: &str) -> Option<ProcessClassification> {
-        let req = Self::build_turn_request(process, exe_path, title);
+        let req = Self::build_aux_request(process, exe_path, title);
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let content = self.brain.base_call(&req, &cancel).ok()?;
         parse_process_classification_json(&content)

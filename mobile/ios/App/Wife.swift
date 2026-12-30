@@ -301,6 +301,9 @@ final class Wife: ObservableObject {
     private let lifeStateMonitor = LifeStateMonitor(headPose: .shared)
     private let locationMonitor = LocationMonitor()
     @Published private var hostGates: [String: Bool] = [:]
+    @Published var hostSessionEpoch: UInt64 = 0
+    @Published var hostPolicyVersion: UInt64 = 0
+    @Published var hostHerLang: String = ""
     lazy var link: WifeLink.Link = {
         let link = WifeLink.Link(keep: keep)
         link.onHere = { [weak self] _ in DispatchQueue.main.async { self?.refresh() } }
@@ -737,8 +740,10 @@ final class Wife: ObservableObject {
             if !inCall {
                 flushAllBufferedText()
             }
-            if !hostGates.isEmpty {
+            if !hostGates.isEmpty || hostSessionEpoch != 0 || hostPolicyVersion != 0 {
                 hostGates.removeAll()
+                hostSessionEpoch = 0
+                hostPolicyVersion = 0
             }
             updateSensors()
         }
@@ -883,13 +888,25 @@ final class Wife: ObservableObject {
             away = message["away"] as? Bool ?? false
             sleepAvailable = message["sleep"] as? Bool ?? false
             pcBtPanProtected = message["bt_pan_protected"] as? Bool
+            if let rawHerLang = message["her_lang"] as? String, !rawHerLang.isEmpty {
+                hostHerLang = rawHerLang
+            }
+            if let epoch = (message["session_epoch"] as? NSNumber)?.uint64Value {
+                hostSessionEpoch = epoch
+            }
+            if let pver = (message["policy_version"] as? NSNumber)?.uint64Value {
+                hostPolicyVersion = pver
+            }
             if let sleepSched = message["sleep_schedule"] as? [String: Any] {
                 SleepSchedule.shared.updateFromHost(sleepSched)
             }
-            let gates = message["gates"] as? [String: Bool] ?? [:]
+            let gates = message["sensory_gates"] as? [String: Bool] ?? [:]
             if awake != true && inCall { clearCaption() }
             if gates != hostGates || awake != wasAwake {
                 hostGates = gates
+                if inCall && !hostAllows("mic") {
+                    stopCall(tell: true)
+                }
                 updateSensors()
                 if awake == true {
                     lifeStateMonitor.reportBedtimeSnapshot()
@@ -1517,6 +1534,10 @@ final class Wife: ObservableObject {
     }
 
     func sendVoice(_ recording: Data, ms: Int) {
+        guard hostAllows("mic") else {
+            note = L("call.mic_denied")
+            return
+        }
         if cameraEnabled && hostAllows("camera") { cameraSampler.captureNow(trigger: "speech") }
         post(Item(id: Crypto.b64(Crypto.bytes(8)), his: true, t: Crypto.now(), kind: .voice, text: "", ms: ms, pending: true),
              voice: recording)
@@ -1822,9 +1843,13 @@ final class Wife: ObservableObject {
             note = L("call.stop_sleep_first")
             return
         }
+        guard hostAllows("mic") else {
+            note = L("call.mic_denied")
+            return
+        }
         AVCaptureDevice.requestAccess(for: .audio) { granted in
             DispatchQueue.main.async {
-                guard granted else {
+                guard granted, self.hostAllows("mic") else {
                     self.note = L("call.mic_denied")
                     return
                 }

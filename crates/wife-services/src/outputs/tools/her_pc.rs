@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority};
 
 pub const BROWSER_EXECUTABLES: &[&str] = &[
     "msedge.exe",
@@ -474,20 +474,20 @@ impl Default for HerPcInner {
 
 pub struct HerPc {
     folder: PathBuf,
-    policy: Arc<Mutex<PreferencePolicy>>,
+    policy: Arc<PolicyAuthority>,
     launcher: Box<dyn HerPcLauncher>,
     search_base: Mutex<Option<String>>,
     inner: Mutex<HerPcInner>,
 }
 
 impl HerPc {
-    pub fn new(folder: PathBuf, policy: PreferencePolicy) -> Self {
-        Self::with_launcher(folder, Arc::new(Mutex::new(policy)), Box::new(BrowserLauncher))
+    pub fn new(folder: PathBuf, policy: Arc<PolicyAuthority>) -> Self {
+        Self::with_launcher(folder, policy, Box::new(BrowserLauncher))
     }
 
     pub fn with_launcher(
         folder: PathBuf,
-        policy: Arc<Mutex<PreferencePolicy>>,
+        policy: Arc<PolicyAuthority>,
         launcher: Box<dyn HerPcLauncher>,
     ) -> Self {
         Self {
@@ -503,25 +503,24 @@ impl HerPc {
         *self.search_base.lock() = base.filter(|s| !s.trim().is_empty());
     }
 
-    pub fn set_policy(&self, policy: PreferencePolicy) {
-        let allowed = policy.her_life_enabled && policy.her_pc_enabled;
-        *self.policy.lock() = policy;
-        if !allowed {
+    /// Active revocation handler invoked whenever `PolicyAuthority` publishes a new policy.
+    pub fn on_policy_update(&self, effective: &EffectivePolicy) {
+        if !effective.preferences.her_life_enabled || !effective.preferences.her_pc_enabled {
             self.stop();
         }
     }
 
     pub fn is_allowed(&self) -> bool {
-        let pol = self.policy.lock();
-        pol.her_life_enabled && pol.her_pc_enabled
+        let pol = self.policy.snapshot();
+        pol.preferences.her_life_enabled && pol.preferences.her_pc_enabled
     }
 
     fn ensure_allowed(&self) -> Result<()> {
-        let pol = self.policy.lock();
-        if !pol.her_life_enabled {
+        let pol = self.policy.snapshot();
+        if !pol.preferences.her_life_enabled {
             bail!("{}", wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcHerPcLifeOff));
         }
-        if !pol.her_pc_enabled {
+        if !pol.preferences.her_pc_enabled {
             bail!("{}", wife_i18n::his().error(wife_i18n::ErrKey::ErrorSvcHerPcDisabled));
         }
         Ok(())
@@ -774,6 +773,7 @@ impl Drop for HerPc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wife_mind::policy::HardwareMasterPolicy;
 
     struct MockTab {
         calls: Arc<Mutex<Vec<(String, Value)>>>,
@@ -840,11 +840,12 @@ mod tests {
             }],
         };
 
-        let mut blocked_pol = PreferencePolicy::default();
-        blocked_pol.her_pc_enabled = false;
+        let mut hw = HardwareMasterPolicy::default();
+        hw.her_pc = false;
+        let auth = Arc::new(PolicyAuthority::new(hw, Default::default()));
         let pc = HerPc::with_launcher(
             PathBuf::from("her_pc_mock"),
-            Arc::new(Mutex::new(blocked_pol)),
+            Arc::clone(&auth),
             Box::new(MockLauncher {
                 calls: calls.clone(),
                 page,
@@ -854,7 +855,8 @@ mod tests {
         assert!(calls.lock().is_empty());
 
         // Enable policy and exercise open / describe / click / key
-        pc.set_policy(PreferencePolicy::default());
+        let eff_on = auth.update_hardware(HardwareMasterPolicy::default());
+        pc.on_policy_update(&eff_on);
         assert_eq!(pc.open("example.com").unwrap(), page_title);
         let desc = pc.describe().unwrap();
         let _ = quoted_title;
@@ -866,6 +868,13 @@ mod tests {
         assert!(st.running);
         assert_eq!(st.clickable_count, 1);
         assert!(st.recent_actions.len() >= 3);
+
+        // Active revocation stops headless browser immediately!
+        let mut hw_off = HardwareMasterPolicy::default();
+        hw_off.her_pc = false;
+        let eff_off = auth.update_hardware(hw_off);
+        pc.on_policy_update(&eff_off);
+        assert!(!pc.running());
     }
 
     #[test]

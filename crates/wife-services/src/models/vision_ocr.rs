@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use wife_core::cpu_topology::CpuLane;
 use wife_core::privacy::redact;
 use wife_infer::onnx_simd::{NativeOnnxSession, OnnxInput};
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::PreferencePolicy;
 
 use crate::models::downloader::{catalog_entry, slot_rel_dir};
 use crate::models::rgb_frame::{

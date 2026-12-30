@@ -441,7 +441,7 @@ use wife_mind::slots::{
 use crate::drivers::wasapi_in::{BreathingEnvelopeTracker, BreathingState};
 use crate::models::audio_ced::{CedAudioTagger, CedEventKind};
 use crate::models::traits::{AudioTagger, CapabilityHealth, ServicesSpec, VocalEventKind};
-use crate::senses::spatiotemporal::{AudioSemanticCheckpointInput, SenseDomain};
+use crate::senses::spatiotemporal::SenseDomain;
 use crate::senses::world_state::{LiveWorld, SensoryPulse, SleepCompanionState};
 use crate::senses::{SenseId, SenseSocket};
 
@@ -540,7 +540,6 @@ fn map_vocal_kind(k: VocalEventKind) -> VocalKind {
 struct AmbientCore {
     world: Arc<LiveWorld>,
     tagger: Option<AmbientTaggerBackend>,
-    e4b: Option<Arc<dyn crate::models::traits::AudioUnderstander>>,
     vocal_agg: Mutex<VocalEventWindowAggregator>,
     breathing: Mutex<BreathingEnvelopeTracker>,
     diarizer: Mutex<OnlineSpeakerDiarizer>,
@@ -565,109 +564,56 @@ impl AmbientCore {
     }
 
     fn observe_ced_pcm16k(&self, samples: &[f32], at: f64) -> anyhow::Result<()> {
-        if self.tagger.is_none() && self.e4b.is_none() {
+        let Some(ref tagger) = self.tagger else {
             let reason = "ambient CED-Mini tagger unavailable";
             *self.health.write() = CapabilityHealth::unavailable(reason);
             self.world
                 .set_health("sense.ambient", CapabilityHealth::unavailable(reason));
             anyhow::bail!("{reason}");
-        }
+        };
         let min_prob = ServicesSpec::global().pc_audio.ced_gate_min_prob;
         let mut sounds = Vec::new();
         let mut likely_silence = false;
-        let mut vocal_detected = false;
-        if let Some(ref tagger) = self.tagger {
-            match tagger {
-                AmbientTaggerBackend::Ced(ced) => {
-                    let res = ced.tag_pcm(samples, 5, min_prob)?;
-                    if let Some((vk, _)) = res.strongest_vocal_event(0.30) {
-                        vocal_detected = true;
+        match tagger {
+            AmbientTaggerBackend::Ced(ced) => {
+                let res = ced.tag_pcm(samples, 5, min_prob)?;
+                if let Some((vk, _)) = res.strongest_vocal_event(0.30) {
+                    let _ = self.observe_vocal_event(vk, at);
+                }
+                for &(ev, p) in &res.events {
+                    if p < min_prob {
+                        continue;
+                    }
+                    match ev {
+                        CedEventKind::Rain => sounds.push(AmbientSoundKind::Rain),
+                        CedEventKind::Wind => sounds.push(AmbientSoundKind::Wind),
+                        CedEventKind::Thunder => sounds.push(AmbientSoundKind::Thunder),
+                        CedEventKind::Music => sounds.push(AmbientSoundKind::LightMusic),
+                        _ => {}
+                    }
+                }
+                likely_silence = res.is_likely_silence();
+            }
+            AmbientTaggerBackend::Generic(generic) => {
+                let tags = generic.tag_pcm16k(samples)?;
+                for (label, p) in &tags {
+                    if *p < min_prob {
+                        continue;
+                    }
+                    let low = label.to_ascii_lowercase();
+                    if let Some(vk) = crate::models::audio_gemma4_e4b::vocal_event_from_label(&low) {
                         let _ = self.observe_vocal_event(vk, at);
                     }
-                    for &(ev, p) in &res.events {
-                        if p < min_prob {
-                            continue;
-                        }
-                        match ev {
-                            CedEventKind::Rain => sounds.push(AmbientSoundKind::Rain),
-                            CedEventKind::Wind => sounds.push(AmbientSoundKind::Wind),
-                            CedEventKind::Thunder => sounds.push(AmbientSoundKind::Thunder),
-                            CedEventKind::Music => sounds.push(AmbientSoundKind::LightMusic),
-                            _ => {}
-                        }
-                    }
-                    likely_silence = res.is_likely_silence();
-                }
-                AmbientTaggerBackend::Generic(generic) => {
-                    let tags = generic.tag_pcm16k(samples)?;
-                    for (label, p) in &tags {
-                        if *p < min_prob {
-                            continue;
-                        }
-                        let low = label.to_ascii_lowercase();
-                        if let Some(vk) = crate::models::audio_gemma4_e4b::vocal_event_from_label(&low) {
-                            vocal_detected = true;
-                            let _ = self.observe_vocal_event(vk, at);
-                        }
-                        if low.contains("rain") {
-                            sounds.push(AmbientSoundKind::Rain);
-                        } else if low.contains("wind") {
-                            sounds.push(AmbientSoundKind::Wind);
-                        } else if low.contains("thunder") {
-                            sounds.push(AmbientSoundKind::Thunder);
-                        } else if low.contains("music") {
-                            sounds.push(AmbientSoundKind::LightMusic);
-                        } else if low.contains("silence") {
-                            likely_silence = true;
-                        }
-                    }
-                }
-            }
-        }
-        if !vocal_detected && sounds.is_empty() && !likely_silence {
-            if let Some(ref e4b) = self.e4b {
-                let prompt = crate::models::audio_gemma4_e4b::audio_classification_prompt();
-                if let Ok(raw) = e4b.understand_audio_pcm16k(samples, prompt) {
-                    if let Some(analysis) = crate::models::audio_gemma4_e4b::parse_e4b_content(&raw) {
-                        if let Some(vk) = crate::models::audio_gemma4_e4b::vocal_event_from_label(&analysis.detail)
-                            .or_else(|| crate::models::audio_gemma4_e4b::vocal_event_from_label(&analysis.summary))
-                        {
-                            let _ = self.observe_vocal_event(vk, at);
-                        } else {
-                            match analysis.audio_kind() {
-                                Some(crate::models::audio_gemma4_e4b::AudioKind::Silence) => {
-                                    likely_silence = true;
-                                }
-                                Some(crate::models::audio_gemma4_e4b::AudioKind::Music) => {
-                                    sounds.push(AmbientSoundKind::LightMusic);
-                                }
-                                Some(crate::models::audio_gemma4_e4b::AudioKind::Ambient) => {
-                                    let low = format!("{} {}", analysis.detail, analysis.summary)
-                                        .to_ascii_lowercase();
-                                    if low.contains("rain") {
-                                        sounds.push(AmbientSoundKind::Rain);
-                                    } else if low.contains("wind") {
-                                        sounds.push(AmbientSoundKind::Wind);
-                                    } else if low.contains("thunder") {
-                                        sounds.push(AmbientSoundKind::Thunder);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    } else {
-                        let low = raw.to_ascii_lowercase();
-                        if let Some(vk) = crate::models::audio_gemma4_e4b::vocal_event_from_label(&low) {
-                            let _ = self.observe_vocal_event(vk, at);
-                        } else if low.contains("rain") {
-                            sounds.push(AmbientSoundKind::Rain);
-                        } else if low.contains("wind") {
-                            sounds.push(AmbientSoundKind::Wind);
-                        } else if low.contains("thunder") {
-                            sounds.push(AmbientSoundKind::Thunder);
-                        } else if low.contains("music") {
-                            sounds.push(AmbientSoundKind::LightMusic);
-                        }
+                    if low.contains("rain") {
+                        sounds.push(AmbientSoundKind::Rain);
+                    } else if low.contains("wind") {
+                        sounds.push(AmbientSoundKind::Wind);
+                    } else if low.contains("thunder") {
+                        sounds.push(AmbientSoundKind::Thunder);
+                    } else if low.contains("music") {
+                        sounds.push(AmbientSoundKind::LightMusic);
+                    } else if low.contains("silence") {
+                        likely_silence = true;
                     }
                 }
             }
@@ -675,11 +621,6 @@ impl AmbientCore {
         if !sounds.is_empty() {
             sounds.sort_by_key(|k| *k as u8);
             sounds.dedup();
-            let sound_summary = sounds
-                .iter()
-                .map(|k| format!("{k:?}"))
-                .collect::<Vec<_>>()
-                .join(", ");
             self.world.set_sense_value(
                 SenseSlotId::AmbientSound,
                 SlotValue::AmbientSounds(sounds),
@@ -689,21 +630,6 @@ impl AmbientCore {
                 description: "ambient_detected".into(),
                 at,
             });
-            if let Some(ref e4b) = self.e4b {
-                if let Ok(Some(sem_obs)) = self
-                    .world
-                    .spatiotemporal()
-                    .evaluate_audio_semantic_checkpoint(&AudioSemanticCheckpointInput {
-                        domain: SenseDomain::Ambient,
-                        samples_16k: samples,
-                        current_summary: &sound_summary,
-                        understander: e4b.as_ref(),
-                        at,
-                    })
-                {
-                    self.world.emit_spatiotemporal_observations(vec![sem_obs]);
-                }
-            }
         } else if likely_silence {
             self.world
                 .set_sense_value(SenseSlotId::AmbientSound, SlotValue::AmbientQuiet, at);
@@ -821,28 +747,16 @@ pub struct AmbientSense {
 
 impl AmbientSense {
     pub fn new(world: Arc<LiveWorld>, tagger: Option<Arc<CedAudioTagger>>) -> Self {
-        Self::from_backend(world, tagger.map(AmbientTaggerBackend::Ced), None)
-    }
-
-    pub fn with_ced_and_e4b(
-        world: Arc<LiveWorld>,
-        tagger: Option<Arc<CedAudioTagger>>,
-        e4b: Option<Arc<dyn crate::models::traits::AudioUnderstander>>,
-    ) -> Self {
-        Self::from_backend(world, tagger.map(AmbientTaggerBackend::Ced), e4b)
+        Self::from_backend(world, tagger.map(AmbientTaggerBackend::Ced))
     }
 
     /// Construct `AmbientSense` backed by any Layer-0 `AudioTagger` implementation.
     pub fn with_audio_tagger(world: Arc<LiveWorld>, tagger: Arc<dyn AudioTagger>) -> Self {
-        Self::from_backend(world, Some(AmbientTaggerBackend::Generic(tagger)), None)
+        Self::from_backend(world, Some(AmbientTaggerBackend::Generic(tagger)))
     }
 
-    fn from_backend(
-        world: Arc<LiveWorld>,
-        tagger: Option<AmbientTaggerBackend>,
-        e4b: Option<Arc<dyn crate::models::traits::AudioUnderstander>>,
-    ) -> Self {
-        let health = if tagger.is_some() || e4b.is_some() {
+    fn from_backend(world: Arc<LiveWorld>, tagger: Option<AmbientTaggerBackend>) -> Self {
+        let health = if tagger.is_some() {
             CapabilityHealth::Active
         } else {
             CapabilityHealth::unavailable("ambient CED-Mini tagger unavailable")
@@ -851,7 +765,6 @@ impl AmbientSense {
         let core = Arc::new(AmbientCore {
             world,
             tagger,
-            e4b,
             vocal_agg: Mutex::new(VocalEventWindowAggregator::new()),
             breathing: Mutex::new(BreathingEnvelopeTracker::new(true)),
             diarizer: Mutex::new(OnlineSpeakerDiarizer::new(
@@ -926,7 +839,7 @@ impl SenseSocket for AmbientSense {
     }
 
     fn start(&self) -> anyhow::Result<()> {
-        if self.core.tagger.is_none() && self.core.e4b.is_none() {
+        if self.core.tagger.is_none() {
             let reason = "ambient CED-Mini tagger unavailable";
             *self.core.health.write() = CapabilityHealth::unavailable(reason);
             self.core

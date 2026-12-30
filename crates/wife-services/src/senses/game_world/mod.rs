@@ -1,7 +1,8 @@
-//! Layer 2a (`senses/game_world`): Addon / Minecraft change-only structured delta tracker
-//! with explicit token & character budget from `resources/runtime_spec.toml`.
+//! Layer 2a (`senses/game_world`): Orthogonal Addon v2 world-state, event, and action-receipt
+//! sense writing strictly into `SenseSlotId::{AddonState, AddonEvents, AddonActionReceipts}`.
 //!
-//! Eliminates raw `app_state.to_string()` flooding into L4/L5 context.
+//! Zero cross-addon clobbering: disconnecting one addon removes ONLY its own key from `AddonState`,
+//! while transient events and action receipts live in separate bounded TTL rings.
 //! Strictly Layer 2a: ZERO cross-sense imports, ZERO imports of `outputs/`, `mind_loop/`, or `bootstrap`.
 
 use std::collections::BTreeMap;
@@ -11,13 +12,24 @@ use std::sync::Arc;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
-use wife_mind::slots::{ExternalSourceKind, SenseSlotId, SlotValue};
+use wife_mind::provenance::TrustLevel;
+use wife_mind::slots::{
+    AddonActionReceipt, AddonEventItem, AddonStateEntry, SenseSlotId,
+    DEFAULT_ADDON_EVENT_TTL_SECS, DEFAULT_ADDON_RECEIPT_TTL_SECS,
+};
 
 use crate::models::traits::{CapabilityHealth, ServicesSpec, TextCondenser};
 use crate::senses::spatiotemporal::{SenseDomain, TextSemanticCheckpointInput};
 use crate::senses::text_sanitize::{clamp_chars, sanitize_external_data_field};
 use crate::senses::world_state::{LiveWorld, SensoryPulse};
 use crate::senses::{SenseId, SenseSocket};
+
+fn parse_trust(val: Option<&Value>) -> TrustLevel {
+    match val.and_then(Value::as_str).unwrap_or("") {
+        "app_fact" => TrustLevel::AppFact,
+        _ => TrustLevel::UntrustedExternal,
+    }
+}
 
 fn flatten_json(prefix: &str, val: &Value, out: &mut BTreeMap<String, String>) {
     match val {
@@ -121,7 +133,7 @@ impl GameWorldDeltaTracker {
     }
 }
 
-/// Plug-and-play game/addon world sense writing `SlotId::ExternalContext` strictly on structured deltas.
+/// Plug-and-play Addon v2 world sense writing orthogonal `AddonState`, `AddonEvents`, and `AddonActionReceipts`.
 pub struct GameWorldSense {
     world: Arc<LiveWorld>,
     condenser: Option<Arc<dyn TextCondenser>>,
@@ -152,15 +164,33 @@ impl GameWorldSense {
         }
     }
 
-    /// Ingest structured addon/game state snapshot; writes `SlotId::ExternalContext` ONLY when
-    /// fields changed and strictly within `ServicesSpec::global().game_world` budget.
-    pub fn ingest_state(&self, addon_id: &str, state: &Value, at: f64) -> Option<String> {
+    /// Ingest persistent addon state (`state.set`: `{state, abilities?, ttl_secs?, trust?}`).
+    pub fn ingest_state(&self, addon_id: &str, body: &Value, at: f64) -> Option<String> {
         if !self.running.load(Ordering::Acquire) {
             return None;
         }
+        let state_val = body.get("state").unwrap_or(body);
+        let abilities: Vec<String> = body
+            .get("abilities")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(sanitize_external_data_field)
+                    .filter(|s| !s.is_empty())
+                    .take(16)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ttl_secs = body
+            .get("ttl_secs")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let trust = parse_trust(body.get("trust"));
+
         let mut guard = self.trackers.lock();
         let tracker = guard.entry(addon_id.to_string()).or_default();
-        let Some(delta) = tracker.diff_state(state, at) else {
+        let Some(delta) = tracker.diff_state(state_val, at) else {
             drop(guard);
             let st_events = self.world.spatiotemporal().note_game_unchanged(at);
             if !st_events.is_empty() {
@@ -168,15 +198,20 @@ impl GameWorldSense {
             }
             return None;
         };
-        let formatted = format!("[{addon_id}] {delta}");
-        self.world.set_sense_value(
-            SenseSlotId::ExternalContext,
-            SlotValue::ExternalContext {
-                source: ExternalSourceKind::Addon,
-                content: formatted.clone(),
+        drop(guard);
+
+        self.world.upsert_addon_state(
+            AddonStateEntry {
+                addon_id: addon_id.to_string(),
+                summary: delta.clone(),
+                abilities,
+                updated_at: at,
+                ttl_secs,
+                trust,
             },
             at,
         );
+        let formatted = format!("[{addon_id}] {delta}");
         self.world.emit_pulse(SensoryPulse::GameWorldDelta {
             addon_id: addon_id.to_string(),
             delta: formatted.clone(),
@@ -200,13 +235,117 @@ impl GameWorldSense {
         Some(formatted)
     }
 
+    /// Ingest transient addon events (`event.emit`: `[{kind, text, ttl_secs?, trust?}]`).
+    pub fn ingest_events(&self, addon_id: &str, events: &[Value], at: f64) -> usize {
+        if !self.running.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut accepted = 0usize;
+        for ev in events {
+            let kind = sanitize_external_data_field(
+                ev.get("kind").and_then(Value::as_str).unwrap_or("event"),
+            );
+            let text = sanitize_external_data_field(
+                ev.get("text")
+                    .or_else(|| ev.get("summary"))
+                    .or_else(|| ev.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            if text.is_empty() {
+                continue;
+            }
+            let ttl_secs = ev
+                .get("ttl_secs")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(DEFAULT_ADDON_EVENT_TTL_SECS);
+            let trust = parse_trust(ev.get("trust"));
+            self.world.push_addon_event(
+                AddonEventItem {
+                    addon_id: addon_id.to_string(),
+                    kind,
+                    text: clamp_chars(&text, 240),
+                    at,
+                    ttl_secs,
+                    trust,
+                },
+                at,
+            );
+            accepted += 1;
+        }
+        accepted
+    }
+
+    /// Ingest external action receipts (`action.report`: `{results: [...]}` or single receipt object).
+    pub fn ingest_action_report(&self, addon_id: &str, body: &Value, at: f64) -> usize {
+        if !self.running.load(Ordering::Acquire) {
+            return 0;
+        }
+        let items: Vec<&Value> = if let Some(arr) = body.get("results").and_then(Value::as_array) {
+            arr.iter().collect()
+        } else if body.is_object() {
+            vec![body]
+        } else {
+            Vec::new()
+        };
+        let mut accepted = 0usize;
+        for item in items {
+            let action = sanitize_external_data_field(
+                item.get("action")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("action"),
+            );
+            let ok = item.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            let summary = sanitize_external_data_field(
+                item.get("summary")
+                    .or_else(|| item.get("message"))
+                    .or_else(|| item.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            if summary.is_empty() {
+                continue;
+            }
+            let ttl_secs = item
+                .get("ttl_secs")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(DEFAULT_ADDON_RECEIPT_TTL_SECS);
+            let trust = parse_trust(item.get("trust"));
+            self.world.push_addon_receipt(
+                AddonActionReceipt {
+                    addon_id: addon_id.to_string(),
+                    action,
+                    ok,
+                    summary: clamp_chars(&summary, 240),
+                    at,
+                    ttl_secs,
+                    trust,
+                },
+                at,
+            );
+            accepted += 1;
+        }
+        accepted
+    }
+
     pub fn disconnect_addon(&self, addon_id: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        self.disconnect_addon_at(addon_id, now);
+    }
+
+    pub fn disconnect_addon_at(&self, addon_id: &str, now: f64) {
         let mut guard = self.trackers.lock();
         guard.remove(addon_id);
         let empty = guard.is_empty();
         drop(guard);
+        self.world.remove_addon_state(addon_id, now);
         if empty {
-            self.world.clear_sense_slot(SenseSlotId::ExternalContext);
             self.world.clear_sense_slot(SenseSlotId::GameWorldTrend);
             self.world
                 .spatiotemporal()
@@ -240,7 +379,9 @@ impl SenseSocket for GameWorldSense {
         self.cancel.store(true, Ordering::Release);
         self.running.store(false, Ordering::Release);
         self.trackers.lock().clear();
-        self.world.clear_sense_slot(SenseSlotId::ExternalContext);
+        self.world.clear_sense_slot(SenseSlotId::AddonState);
+        self.world.clear_sense_slot(SenseSlotId::AddonEvents);
+        self.world.clear_sense_slot(SenseSlotId::AddonActionReceipts);
         self.world.clear_sense_slot(SenseSlotId::GameWorldTrend);
         self.world.spatiotemporal().clear_domain(SenseDomain::GameWorld);
         *self.health.write() = CapabilityHealth::DisabledByUser;
@@ -291,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn game_world_wires_text_semantic_checkpoint_and_clears_on_disconnect() {
+    fn game_world_isolates_per_addon_state_events_and_receipts() {
         let world = Arc::new(LiveWorld::new());
         let mut rx = world.subscribe();
         let condenser = Arc::new(GameCheckpointCondenser {
@@ -303,12 +444,30 @@ mod tests {
             Some(Arc::clone(&condenser) as Arc<dyn TextCondenser>),
         );
 
-        // First delta seeds anchor at t=100; second delta at t=4300 triggers semantic checkpoint!
         assert!(sense
-            .ingest_state("mc", &json!({"zone": "boss_room", "attempt": 1}), 100.0)
+            .ingest_state("mc", &json!({"state": {"zone": "boss_room", "attempt": 1}}), 100.0)
             .is_some());
         assert!(sense
-            .ingest_state("mc", &json!({"zone": "boss_room", "attempt": 12}), 4300.0)
+            .ingest_state("other", &json!({"state": {"room": "studio"}}), 105.0)
+            .is_some());
+        assert_eq!(
+            sense.ingest_events(
+                "mc",
+                &[json!({"kind": "combat", "text": "dragon landed", "ttl_secs": 45.0})],
+                106.0
+            ),
+            1
+        );
+        assert_eq!(
+            sense.ingest_action_report(
+                "mc",
+                &json!({"results": [{"action": "wave", "ok": true, "summary": "waved hand"}]}),
+                107.0
+            ),
+            1
+        );
+        assert!(sense
+            .ingest_state("mc", &json!({"state": {"zone": "boss_room", "attempt": 12}}), 4300.0)
             .is_some());
         assert_eq!(condenser.calls.load(Ordering::SeqCst), 1);
         assert!(!condenser.saw_camera_prompt.load(Ordering::SeqCst));
@@ -322,11 +481,23 @@ mod tests {
             }
         }
         assert!(saw_game_st, "expected GameWorld SpatiotemporalChange pulse");
-        assert!(world.get_sense_value(SenseSlotId::ExternalContext, 4300.0).is_some());
+        assert!(world.get_sense_value(SenseSlotId::AddonState, 4300.0).is_some());
+        assert!(world.get_sense_value(SenseSlotId::AddonEvents, 110.0).is_some());
+        assert!(world.get_sense_value(SenseSlotId::AddonActionReceipts, 110.0).is_some());
 
-        // Disconnecting the last addon clears both ExternalContext and GameWorld spatiotemporal state.
-        sense.disconnect_addon("mc");
-        assert!(world.get_sense_value(SenseSlotId::ExternalContext, 4301.0).is_none());
-        assert!(world.spatiotemporal().active_observations(4301.0).is_empty());
+        // Disconnecting "mc" keeps "other" intact!
+        sense.disconnect_addon_at("mc", 4301.0);
+        match world.get_sense_value(SenseSlotId::AddonState, 4301.0) {
+            Some(wife_mind::slots::SlotValue::AddonState(map)) => {
+                assert!(!map.contains_key("mc"));
+                assert!(map.contains_key("other"));
+            }
+            other => panic!("expected AddonState with 'other' intact, got {other:?}"),
+        }
+
+        // Disconnecting last addon clears AddonState & GameWorldTrend.
+        sense.disconnect_addon_at("other", 4302.0);
+        assert!(world.get_sense_value(SenseSlotId::AddonState, 4302.0).is_none());
+        assert!(world.spatiotemporal().active_observations(4302.0).is_empty());
     }
 }

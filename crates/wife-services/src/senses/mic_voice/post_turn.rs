@@ -1,11 +1,11 @@
-//! Bounded off-hot-path post-turn worker (`emotion2vec+ Large` SER + gated cancellable
-//! `Qwen3-ASR` refinement) and prosody/SER label mapping.
+//! EOU hot-path SER (`emotion2vec+ Large`) + bounded off-hot-path post-turn worker
+//! (gated cancellable `Qwen3-ASR` refinement) and prosody/SER label mapping.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 
 use anyhow::Result;
-use wife_mind::slots::{ProsodyKind, SenseSlotId, SlotValue};
+use wife_mind::slots::ProsodyKind;
 
 use crate::drivers::wasapi_in::UtteranceProsody;
 use crate::models::ser_emotion2vec::EMOTION2VEC_MAX_SAMPLES;
@@ -115,10 +115,26 @@ impl<T> LatestSlotQueue<T> {
 }
 
 impl MicVoiceCore {
+    /// Runs `emotion2vec+ Large` SER directly on the EOU pre-dispatch hot path (bounded to
+    /// `EMOTION2VEC_MAX_SAMPLES` tail window) so `SenseSlotId::VoiceProsody` feeds the
+    /// **current** utterance's turn before `SensoryPulse::UserVoice` is published.
+    pub(super) fn recognize_ser_hot_path(&self, samples_16k: &[f32]) -> Option<ProsodyKind> {
+        let ser = self.engines.ser.as_ref()?;
+        if samples_16k.is_empty() {
+            return None;
+        }
+        let tail = if samples_16k.len() > EMOTION2VEC_MAX_SAMPLES {
+            &samples_16k[samples_16k.len() - EMOTION2VEC_MAX_SAMPLES..]
+        } else {
+            samples_16k
+        };
+        ser.recognize_emotion_pcm16k(tail)
+            .ok()
+            .and_then(|score| map_ser_to_prosody_kind(&score))
+    }
+
     fn ensure_post_turn_worker(self: &Arc<Self>) {
-        if (self.engines.ser.is_none() && self.high_accuracy_asr.read().is_none())
-            || !self.running.load(Ordering::Acquire)
-        {
+        if self.high_accuracy_asr.read().is_none() || !self.running.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self.post_turn_worker.lock();
@@ -139,32 +155,8 @@ impl MicVoiceCore {
                     if is_cancelled() {
                         continue;
                     }
-                    // 1. Run `emotion2vec+ Large` first, completely uncontended on
-                    //    `ECoreThreadPool::global()`, on the bounded 3.0 s salient tail window
-                    //    so SER reliably finishes inside `<= 2,000 ms`.
-                    if let Some(ref ser) = core.engines.ser {
-                        let tail = if job.pcm_16k.len() > EMOTION2VEC_MAX_SAMPLES {
-                            &job.pcm_16k[job.pcm_16k.len() - EMOTION2VEC_MAX_SAMPLES..]
-                        } else {
-                            &job.pcm_16k
-                        };
-                        if let Ok(score) = ser.recognize_emotion_pcm16k(tail) {
-                            if !is_cancelled() {
-                                if let Some(pk) = map_ser_to_prosody_kind(&score) {
-                                    core.world.set_sense_value(
-                                        SenseSlotId::VoiceProsody,
-                                        SlotValue::VoiceProsody(pk),
-                                        job.at,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if is_cancelled() {
-                        continue;
-                    }
-                    // 2. Sequentially run gated `Qwen3-ASR` refinement with cooperative
-                    //    mid-decode cancellation so `stop()` and newer turns abort promptly.
+                    // Run gated `Qwen3-ASR` refinement with cooperative mid-decode cancellation
+                    // so `stop()` and newer turns abort promptly.
                     if job.pcm_16k.len() >= ASR_SAMPLE_RATE / 4
                         && should_run_qwen3_refinement(job.unsure, &job.lang)
                     {
@@ -205,28 +197,19 @@ impl MicVoiceCore {
         }
     }
 
-    /// Submits a single bounded latest-wins post-turn job (SER first, then gated cancellable
-    /// Qwen3-ASR refinement) on `wife-post-turn` so SER and Qwen3-ASR never contend on
-    /// `ECoreThreadPool::global()`.
+    /// Submits a single bounded latest-wins off-hot-path `Qwen3-ASR` refinement job on
+    /// `wife-post-turn` when needed (`unsure == true` or Chinese utterance).
     pub(super) fn submit_post_turn_work(self: &Arc<Self>, req: PostTurnSubmission<'_>) {
-        let has_ser = self.engines.ser.is_some();
         let wants_refine = self.high_accuracy_asr.read().is_some()
             && req.samples_16k.len() >= ASR_SAMPLE_RATE / 4
             && should_run_qwen3_refinement(req.unsure, req.lang);
-        if (!has_ser && !wants_refine) || !self.running.load(Ordering::Acquire) {
+        if !wants_refine || !self.running.load(Ordering::Acquire) {
             return;
         }
         self.ensure_post_turn_worker();
-        let pcm = if wants_refine {
-            req.samples_16k.to_vec()
-        } else if req.samples_16k.len() > EMOTION2VEC_MAX_SAMPLES {
-            req.samples_16k[req.samples_16k.len() - EMOTION2VEC_MAX_SAMPLES..].to_vec()
-        } else {
-            req.samples_16k.to_vec()
-        };
         self.post_turn_queue.submit(PostTurnJob {
             generation: req.generation,
-            pcm_16k: pcm,
+            pcm_16k: req.samples_16k.to_vec(),
             draft_text: req.draft_text.to_string(),
             lang: req.lang.to_string(),
             unsure: req.unsure,

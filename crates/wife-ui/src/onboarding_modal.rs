@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use wife_core::home::AppHome;
 use wife_i18n::{his, UiKey};
-use wife_services::asr_native::{VoiceprintCondition, VOICEPRINT_ENROLLMENT_PROMPTS};
-use wife_services::model_downloader::{
+use wife_services::models::downloader::{
     check_catalog_status, embedded_catalog, ModelCatalogEntry, SlotStatus,
 };
+use wife_services::models::speaker_campplus::{VoiceprintCondition, VOICEPRINT_ENROLLMENT_PROMPTS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstLaunchStep {
@@ -763,7 +763,7 @@ mod tests {
         assert_eq!(catalog.ready_count(), 0);
         assert!(catalog.missing_count() >= 10);
         let mut seen_keys = std::collections::HashSet::new();
-        for entry in wife_services::engines::model_downloader::embedded_catalog()
+        for entry in wife_services::models::downloader::embedded_catalog()
             .expect("embedded catalog")
             .entries
             .iter()

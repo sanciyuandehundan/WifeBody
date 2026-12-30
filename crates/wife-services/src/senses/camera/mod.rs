@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::{EffectivePolicy, PolicyAuthority, PreferencePolicy};
 use wife_mind::slots::{ExpressionKind, SenseSlotId, SlotValue};
 
 use crate::models::rgb_frame::RgbFrame;
@@ -18,7 +18,7 @@ use crate::senses::spatiotemporal::{
     CameraPhysicalInput, CameraSemanticCheckpointInput, SenseDomain,
 };
 use crate::senses::text_sanitize::{clean_sensor_line, sanitize_sensor_output};
-use crate::senses::world_state::{CaptureStamp, FrameSource, LiveWorld, SensoryPulse};
+use crate::senses::world_state::{CaptureStamp, FrameOrigin, FrameSource, LiveWorld, SensoryPulse};
 use crate::senses::{SenseId, SenseSocket};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,7 +209,7 @@ pub type ThirdPersonVisualHook = Arc<dyn Fn(&RgbFrame, &str) -> bool + Send + Sy
 
 /// Typed configuration for `CameraSense::with_config` (<= 5 fields, zero positional bools).
 pub struct CameraSenseConfig {
-    pub policy: Option<Arc<RwLock<PreferencePolicy>>>,
+    pub policy: Option<Arc<PolicyAuthority>>,
     pub frame_source: Option<Arc<dyn CameraFrameSource>>,
     pub poll_interval: Duration,
     pub is_busy: Option<Arc<AtomicBool>>,
@@ -234,6 +234,29 @@ pub struct CameraFrameInput {
     pub raw_vlm_json: Option<String>,
     pub third_person_detected: bool,
     pub at: f64,
+    pub origin: FrameOrigin,
+}
+
+impl CameraFrameInput {
+    pub fn desktop(frame: Arc<RgbFrame>, raw_vlm_json: Option<String>, third_person_detected: bool, at: f64) -> Self {
+        Self {
+            frame,
+            raw_vlm_json,
+            third_person_detected,
+            at,
+            origin: FrameOrigin::Desktop,
+        }
+    }
+
+    pub fn mobile(peer_id: u64, frame: Arc<RgbFrame>, raw_vlm_json: Option<String>, at: f64) -> Self {
+        Self {
+            frame,
+            raw_vlm_json,
+            third_person_detected: false,
+            at,
+            origin: FrameOrigin::Mobile(peer_id),
+        }
+    }
 }
 
 struct CameraQueueState {
@@ -244,7 +267,7 @@ struct CameraQueueState {
 struct CameraCore {
     world: Arc<LiveWorld>,
     vlm: Option<Arc<dyn ImageSemantic>>,
-    policy: Option<Arc<RwLock<PreferencePolicy>>>,
+    policy: Arc<PolicyAuthority>,
     frame_source: Option<Arc<dyn CameraFrameSource>>,
     is_busy: Option<Arc<AtomicBool>>,
     third_person_detector: Option<ThirdPersonVisualHook>,
@@ -265,9 +288,13 @@ impl CameraCore {
     }
 
     fn camera_allowed(&self) -> bool {
-        self.policy
-            .as_ref()
-            .map_or(true, |p| p.read().camera_enabled)
+        self.policy.snapshot().preferences.camera_enabled
+    }
+
+    fn on_policy_update(&self, effective: &EffectivePolicy) {
+        if !effective.preferences.camera_enabled {
+            self.clear_stale_camera_state();
+        }
     }
 
     fn observe_frame(&self, stamp: CaptureStamp, input: CameraFrameInput) -> Result<Option<Observation>> {
@@ -317,7 +344,11 @@ impl CameraCore {
                 .as_ref()
                 .is_some_and(|det| det(&input.frame, &desc));
 
-        if !self.camera_allowed() || !self.world.store_frame(stamp, Arc::clone(&input.frame), input.at) {
+        if !self.camera_allowed()
+            || !self
+                .world
+                .store_frame_with_origin(stamp, input.origin, Arc::clone(&input.frame), input.at)
+        {
             return Ok(None);
         }
         if !desc.is_empty() {
@@ -421,12 +452,7 @@ impl CameraCore {
         let at = camera_unix_now();
         match src.capture_frame() {
             Ok(Some(frame)) => {
-                if let Err(e) = self.observe_frame(stamp, CameraFrameInput {
-                    frame,
-                    raw_vlm_json: None,
-                    third_person_detected: false,
-                    at,
-                }) {
+                if let Err(e) = self.observe_frame(stamp, CameraFrameInput::desktop(frame, None, false, at)) {
                     tracing::warn!("camera worker observe_frame failed: {e:#}");
                 }
             }
@@ -473,7 +499,9 @@ impl CameraSense {
         let core = Arc::new(CameraCore {
             world,
             vlm,
-            policy: config.policy,
+            policy: config
+                .policy
+                .unwrap_or_else(|| Arc::new(PolicyAuthority::default())),
             frame_source: config.frame_source,
             is_busy: config.is_busy,
             third_person_detector: config.third_person_detector,
@@ -493,6 +521,11 @@ impl CameraSense {
             )),
             worker: Mutex::new(None),
         }
+    }
+
+    /// Active revocation handler invoked whenever `PolicyAuthority` publishes a new policy.
+    pub fn on_policy_update(&self, effective: &EffectivePolicy) {
+        self.core.on_policy_update(effective);
     }
 
     /// Physical dark-frame check on encoded JPEG/PNG bytes (genuine hardware reality).
@@ -673,9 +706,7 @@ mod tests {
     #[test]
     fn camera_sense_worker_observes_frames_and_clears_on_privacy_disable() {
         let world = Arc::new(LiveWorld::new());
-        let mut pol = PreferencePolicy::default();
-        pol.camera_enabled = true;
-        let policy = Arc::new(RwLock::new(pol));
+        let policy = Arc::new(PolicyAuthority::default());
         let bright = Arc::new(RgbFrame::new(32, 24, vec![160u8; 32 * 24 * 3]).unwrap());
 
         let sense = CameraSense::with_config(
@@ -709,7 +740,10 @@ mod tests {
         assert!(world.latest_camera_frame(10.0, now).is_some());
 
         // Disable camera permission -> clears stale slots and frame cleanly.
-        policy.write().camera_enabled = false;
+        let mut hw = policy.snapshot().hardware.clone();
+        hw.camera = false;
+        policy.update_hardware(hw);
+        sense.on_policy_update(&policy.snapshot());
         sense.request_glance();
         let deadline2 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline2 {
@@ -733,9 +767,7 @@ mod tests {
     fn camera_sense_spatiotemporal_darkening_emits_pulse_and_respects_camera_disabled() {
         let world = Arc::new(LiveWorld::new());
         let mut rx = world.subscribe();
-        let mut pol = PreferencePolicy::default();
-        pol.camera_enabled = true;
-        let policy = Arc::new(RwLock::new(pol));
+        let policy = Arc::new(PolicyAuthority::default());
 
         let sense = CameraSense::with_config(
             Arc::clone(&world),
@@ -754,28 +786,13 @@ mod tests {
 
         // Bright baseline then sustained dim frames while active -> emits SpatiotemporalChange.
         sense
-            .observe_frame(CameraFrameInput {
-                frame: bright,
-                raw_vlm_json: Some(raw.into()),
-                third_person_detected: false,
-                at: 1000.0,
-            })
+            .observe_frame(CameraFrameInput::desktop(bright, Some(raw.into()), false, 1000.0))
             .unwrap();
         sense
-            .observe_frame(CameraFrameInput {
-                frame: Arc::clone(&dim),
-                raw_vlm_json: Some(raw.into()),
-                third_person_detected: false,
-                at: 1100.0,
-            })
+            .observe_frame(CameraFrameInput::desktop(Arc::clone(&dim), Some(raw.into()), false, 1100.0))
             .unwrap();
         sense
-            .observe_frame(CameraFrameInput {
-                frame: Arc::clone(&dim),
-                raw_vlm_json: Some(raw.into()),
-                third_person_detected: false,
-                at: 2500.0,
-            })
+            .observe_frame(CameraFrameInput::desktop(Arc::clone(&dim), Some(raw.into()), false, 2500.0))
             .unwrap();
 
         let mut saw_st_pulse = false;
@@ -788,14 +805,12 @@ mod tests {
         assert!(!world.spatiotemporal().active_observations(2500.0).is_empty());
 
         // Disabling camera privacy gate purges spatiotemporal state and emits zero triggers.
-        policy.write().camera_enabled = false;
+        let mut hw_off = wife_mind::policy::HardwareMasterPolicy::default();
+        hw_off.camera = false;
+        let eff_off = policy.update_hardware(hw_off);
+        sense.on_policy_update(&eff_off);
         let res = sense
-            .observe_frame(CameraFrameInput {
-                frame: dim,
-                raw_vlm_json: Some(raw.into()),
-                third_person_detected: false,
-                at: 2600.0,
-            })
+            .observe_frame(CameraFrameInput::desktop(dim, Some(raw.into()), false, 2600.0))
             .unwrap();
         assert!(res.is_none());
         assert!(world.spatiotemporal().active_observations(2600.0).is_empty());
@@ -812,12 +827,7 @@ mod tests {
         for step in 0..=30 {
             let t = (step * 60) as f64;
             let _ = sense
-                .observe_frame(CameraFrameInput {
-                    frame: Arc::clone(&frame),
-                    raw_vlm_json: Some(seated_json.into()),
-                    third_person_detected: false,
-                    at: t,
-                })
+                .observe_frame(CameraFrameInput::desktop(Arc::clone(&frame), Some(seated_json.into()), false, t))
                 .unwrap();
         }
         assert!(world.spatiotemporal().camera_seated_secs(1800.0) >= 1700.0);
@@ -827,12 +837,7 @@ mod tests {
         // and must NOT write raw JSON into CameraScene.
         for t in [1860.0, 1920.0, 1980.0] {
             let _ = sense
-                .observe_frame(CameraFrameInput {
-                    frame: Arc::clone(&frame),
-                    raw_vlm_json: Some(absent_json.into()),
-                    third_person_detected: false,
-                    at: t,
-                })
+                .observe_frame(CameraFrameInput::desktop(Arc::clone(&frame), Some(absent_json.into()), false, t))
                 .unwrap();
         }
         assert!(

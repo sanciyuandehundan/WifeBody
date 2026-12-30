@@ -583,7 +583,7 @@ pub(crate) fn contrast_inputs() -> Vec<(&'static str, usize)> {
 
 #[cfg(test)]
 fn test_embedding_path() -> PathBuf {
-    let manifest_name = crate::model_downloader::slot_managed_manifest("embedding")
+    let manifest_name = crate::models::downloader::slot_managed_manifest("embedding")
         .expect("embedding managed_manifest in catalog");
     std::env::var_os("WIFE_TEST_MODEL_ROOT")
         .map(PathBuf::from)
@@ -612,7 +612,7 @@ pub(crate) fn intent_cases() -> impl Iterator<Item = (&'static str, usize, &'sta
 pub(crate) fn measure_intent_cpu(_rt: &tokio::runtime::Runtime) -> anyhow::Result<serde_json::Value> {
     use wife_mind::intuition::{Immediate, SensoryIntuition};
     use Immediate::*;
-    let manifest_name = crate::model_downloader::slot_managed_manifest("embedding")
+    let manifest_name = crate::models::downloader::slot_managed_manifest("embedding")
         .ok_or_else(|| anyhow::anyhow!("embedding slot missing managed_manifest in catalog"))?;
     let manifest = std::env::var_os("WIFE_TEST_MODEL_ROOT")
         .map(PathBuf::from)

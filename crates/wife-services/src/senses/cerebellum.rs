@@ -450,11 +450,15 @@ pub struct ExpressionDirectiveEvent {
     pub overdue_surprise: f32,
 }
 
-/// Optional callbacks invoked by the 20Hz ticker when hysteresis thresholds trigger.
+/// Optional callbacks invoked by the 20Hz ticker when hysteresis thresholds trigger
+/// or when smoothed fast emotion deltas are ready for `AffectiveKernel`.
 #[derive(Default, Clone)]
 pub struct ContinuousTickerCallbacks {
     pub on_overdue_silence: Option<Arc<dyn Fn(OverdueSilenceEvent) + Send + Sync>>,
     pub on_expression_directive: Option<Arc<dyn Fn(ExpressionDirectiveEvent) + Send + Sync>>,
+    /// Fast smoothed 16-dim cerebellum emotion output routed strictly into `AffectiveKernel`
+    /// (CerebellumRuntime NEVER writes `BrainClient::set_live_emotion` directly!).
+    pub on_emotion_delta: Option<Arc<dyn Fn(&[f32; NUM_EMOTION_DIMS]) + Send + Sync>>,
 }
 
 /// External lock-free dependencies injected into the 20Hz cerebellum loop.
@@ -475,6 +479,7 @@ pub struct TickerLiveHandles {
     pub output_bus: OutputBus,
     pub initial_speaking: bool,
     pub initial_epoch: u64,
+    pub callbacks: ContinuousTickerCallbacks,
 }
 
 /// Wait-free telemetry snapshot published atomically at the end of every 20Hz tick.
@@ -1513,7 +1518,9 @@ fn run_single_tick(
             let target = snap.live_emotions_16[dim];
             let next = core.smoothed_emotions[dim] + alpha * (target - core.smoothed_emotions[dim]);
             core.smoothed_emotions[dim] = next;
-            deps.brain.set_live_emotion(dim, next);
+        }
+        if let Some(ref on_delta) = deps.callbacks.on_emotion_delta {
+            on_delta(&core.smoothed_emotions);
         }
         if deps.brain.has_cvec_v2_bundle() {
             if let Some(slot) = core.cvec_v2_axes.get_mut(JA_LOCK_AXIS) {
@@ -1820,7 +1827,7 @@ impl CerebellumRuntime {
             brain: handles.brain,
             phase: handles.phase,
             tts_speaking,
-            callbacks: ContinuousTickerCallbacks::default(),
+            callbacks: handles.callbacks,
         };
 
         let core = Box::new(CerebellumCore::new(
@@ -2346,11 +2353,19 @@ mod tests {
             Ok(())
         }
 
-        fn adapter_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> Result<String, String> {
+        fn adapter_call(
+            &self,
+            _req: &wife_mind::brain::AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> Result<String, String> {
             Ok(String::new())
         }
 
-        fn base_call(&self, _req: &TurnRequest, _cancel: &AtomicBool) -> Result<String, String> {
+        fn base_call(
+            &self,
+            _req: &wife_mind::brain::AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> Result<String, String> {
             Ok(String::new())
         }
     }
@@ -2422,6 +2437,8 @@ mod tests {
         cfg.overdue_reset_threshold = 0.25;
         cfg.overdue_cooldown = Duration::from_millis(20);
 
+        let emotion_delta_hits = Arc::new(AtomicUsize::new(0));
+        let emotion_delta_hits_cb = Arc::clone(&emotion_delta_hits);
         assert!(cb
             .start_with_deps(
                 ContinuousTickerDeps {
@@ -2434,6 +2451,10 @@ mod tests {
                             overdue_hits_cb.fetch_add(1, Ordering::AcqRel);
                         })),
                         on_expression_directive: None,
+                        on_emotion_delta: Some(Arc::new(move |vec| {
+                            assert_eq!(vec.len(), NUM_EMOTION_DIMS);
+                            emotion_delta_hits_cb.fetch_add(1, Ordering::AcqRel);
+                        })),
                     },
                 },
                 cfg,
@@ -2446,7 +2467,12 @@ mod tests {
         assert!(tel.tick_count >= 5, "expected >=5 ticks, got {}", tel.tick_count);
         assert!(tel.hazard_survival < 0.30);
         assert!((tel.gdn_surprise_drift - 0.64).abs() < 1e-6);
-        assert!(brain.emotion_writes.load(Ordering::Relaxed) >= 16);
+        assert_eq!(
+            brain.emotion_writes.load(Ordering::Relaxed),
+            0,
+            "CerebellumRuntime must NEVER write BrainClient::set_live_emotion directly"
+        );
+        assert!(emotion_delta_hits.load(Ordering::Acquire) >= 5);
         assert!(brain.cvec_v2_updates.load(Ordering::Relaxed) >= 5);
         assert_eq!(overdue_hits.load(Ordering::Acquire), 1);
 

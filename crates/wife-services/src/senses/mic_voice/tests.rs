@@ -13,7 +13,7 @@ use wife_mind::brain::TurnRoute;
 use wife_mind::slots::{ProsodyKind, SenseSlotId, SlotValue};
 
 use crate::drivers::wasapi_in::{
-    AudioCaptureSource, MockAudioSource, UtteranceProsody, PHONE_SPEAKER_THRESHOLD_STATE_FILE,
+    AudioCaptureSource, MockAudioSource, PHONE_SPEAKER_THRESHOLD_STATE_FILE,
     SPEAKER_THRESHOLD_STATE_FILE,
 };
 use crate::models::speaker_campplus::VoiceprintCondition;
@@ -63,9 +63,11 @@ mod cascade_and_ser_tests {
         let sense = MicVoiceSense::new(
             world,
             MicVoiceEngines {
-                endpoint: Some(Arc::new(MockEndpoint(0.35))),
+                endpoint: Some(TurnEndpointBackend::Generic(Arc::new(MockEndpoint(0.35)))),
                 semantic_turn: Some(Arc::new(MockSemanticTurn(0.92, true))),
-                asr: Some(Arc::new(MockAsr("What time is dinner?"))),
+                asr: Some(AsrBackend::Generic(Arc::new(MockAsr(
+                    "What time is dinner?",
+                )))),
                 ..Default::default()
             },
         );
@@ -118,9 +120,11 @@ mod cascade_and_ser_tests {
             world,
             MicVoiceEngines {
                 // p=0.05 -> incomplete confidence 0.95 >= 0.90 (high confidence incomplete)
-                endpoint: Some(Arc::new(MockEndpoint(0.05))),
+                endpoint: Some(TurnEndpointBackend::Generic(Arc::new(MockEndpoint(0.05)))),
                 semantic_turn: Some(Arc::new(CountingSemantic(Arc::clone(&semantic_calls)))),
-                asr: Some(Arc::new(MockAsr("I was going to say"))),
+                asr: Some(AsrBackend::Generic(Arc::new(MockAsr(
+                    "I was going to say",
+                )))),
                 ..Default::default()
             },
         );
@@ -152,9 +156,11 @@ mod cascade_and_ser_tests {
         let sense = MicVoiceSense::new(
             Arc::clone(&world),
             MicVoiceEngines {
-                endpoint: Some(Arc::new(MockEndpoint(0.35))),
+                endpoint: Some(TurnEndpointBackend::Generic(Arc::new(MockEndpoint(0.35)))),
                 semantic_turn: Some(Arc::new(MockSemanticTurn(0.92, true))),
-                asr: Some(Arc::new(CountingAsr(Arc::clone(&asr_calls)))),
+                asr: Some(AsrBackend::Generic(Arc::new(CountingAsr(Arc::clone(
+                    &asr_calls,
+                ))))),
                 ..Default::default()
             },
         );
@@ -187,19 +193,10 @@ mod cascade_and_ser_tests {
     }
 
     #[test]
-    fn bounded_ser_worker_drops_stale_late_results_after_newer_utterance() {
-        let entered = Arc::new(AtomicBool::new(false));
-        let release = Arc::new(AtomicBool::new(false));
-        struct BlockingSer {
-            entered: Arc<AtomicBool>,
-            release: Arc<AtomicBool>,
-        }
-        impl SpeechEmotionRecognizer for BlockingSer {
+    fn eou_hot_path_ser_populates_voice_prosody_before_user_voice_pulse_fires() {
+        struct AngrySer;
+        impl SpeechEmotionRecognizer for AngrySer {
             fn recognize_emotion_pcm16k(&self, _samples_16k: &[f32]) -> Result<VocalEmotionScore> {
-                self.entered.store(true, Ordering::Release);
-                while !self.release.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
                 Ok(VocalEmotionScore {
                     label: "angry",
                     confidence: 0.95,
@@ -208,59 +205,34 @@ mod cascade_and_ser_tests {
             }
         }
         let world = Arc::new(LiveWorld::new());
+        let mut rx = world.subscribe();
         let sense = MicVoiceSense::new(
             Arc::clone(&world),
             MicVoiceEngines {
-                ser: Some(Arc::new(BlockingSer {
-                    entered: Arc::clone(&entered),
-                    release: Arc::clone(&release),
-                })),
+                asr: Some(AsrBackend::Generic(Arc::new(MockAsr("check now")))),
+                ser: Some(Arc::new(AngrySer)),
                 ..Default::default()
             },
         );
-        let pcm = vec![0.1f32; ASR_SAMPLE_RATE];
-        // Turn 1 starts SER (which would classify as Irritated/angry).
-        let gen1 = sense.core.publish_utterance(VoiceUtteranceEvent {
-            timing: None,
-            transcript: "turn one".into(),
-            alt_hint: String::new(),
-            unsure: false,
-            prosody: Some(UtteranceProsody::Normal),
-            route: TurnRoute::default(),
-            at: 10.0,
-        });
-        sense.core.submit_post_turn_work(PostTurnSubmission {
-            generation: gen1,
-            samples_16k: &pcm,
-            draft_text: "turn one",
-            lang: "en",
-            unsure: false,
-            at: 10.0,
-        });
-        let wait_start = std::time::Instant::now();
-        while !entered.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(entered.load(Ordering::Acquire));
+        let pcm = vec![0.15f32; ASR_SAMPLE_RATE / 2];
+        let span = PcmSpan::from(pcm);
+        sense
+            .core
+            .handle_finalized_desktop_utterance(&span, None, &[], 10.0, None);
 
-        // Turn 2 arrives with WhisperedLow -> ProsodyKind::Low before Turn 1 SER finishes.
-        let _gen2 = sense.core.publish_utterance(VoiceUtteranceEvent {
-            timing: None,
-            transcript: "turn two".into(),
-            alt_hint: String::new(),
-            unsure: false,
-            prosody: Some(UtteranceProsody::WhisperedLow),
-            route: TurnRoute::default(),
-            at: 11.0,
-        });
-        release.store(true, Ordering::Release);
-        std::thread::sleep(Duration::from_millis(60));
-
-        // Turn 1's stale Irritated result MUST NOT overwrite Turn 2's ProsodyKind::Low!
+        // SER must already be stored in VoiceProsody BEFORE the current turn's UserVoice pulse is consumed!
         assert_eq!(
-            world.get_sense_value(SenseSlotId::VoiceProsody, 11.5),
-            Some(SlotValue::VoiceProsody(ProsodyKind::Low))
+            world.get_sense_value(SenseSlotId::VoiceProsody, 10.1),
+            Some(SlotValue::VoiceProsody(ProsodyKind::Irritated))
         );
+        let mut saw_voice = false;
+        while let Ok(p) = rx.try_recv() {
+            if let SensoryPulse::UserVoice { text, .. } = p {
+                assert_eq!(text, "check now");
+                saw_voice = true;
+            }
+        }
+        assert!(saw_voice, "expected UserVoice pulse after hot-path SER");
         sense.stop();
     }
 
@@ -338,6 +310,7 @@ mod cascade_and_ser_tests {
             alt_hint: String::new(),
             unsure: false,
             prosody: None,
+            ser_prosody: None,
             route: TurnRoute::default(),
             at: 19.0,
         });
@@ -363,6 +336,7 @@ mod cascade_and_ser_tests {
             alt_hint: String::new(),
             unsure: true,
             prosody: None,
+            ser_prosody: None,
             route: TurnRoute::default(),
             at: 20.0,
         });
@@ -409,6 +383,7 @@ mod cascade_and_ser_tests {
             alt_hint: String::new(),
             unsure: true,
             prosody: None,
+            ser_prosody: None,
             route: TurnRoute::default(),
             at: 21.0,
         });
@@ -432,6 +407,7 @@ mod cascade_and_ser_tests {
             alt_hint: String::new(),
             unsure: false,
             prosody: None,
+            ser_prosody: None,
             route: TurnRoute::default(),
             at: 22.0,
         });
@@ -469,6 +445,7 @@ mod cascade_and_ser_tests {
             alt_hint: String::new(),
             unsure: true,
             prosody: None,
+            ser_prosody: None,
             route: TurnRoute::default(),
             at: 23.0,
         });
@@ -583,16 +560,13 @@ fn mic_voice_worker_runs_vad_turns_dual_asr_barge_in_enrollment_and_mobile_uplin
 
     let engines = MicVoiceEngines {
         vad: Some(Arc::new(Mutex::new(FakeVad))),
-        endpoint: Some(Arc::new(FakeEndpoint)),
-        asr: Some(Arc::new(FakeAsr {
+        endpoint: Some(TurnEndpointBackend::Generic(Arc::new(FakeEndpoint))),
+        asr: Some(AsrBackend::Generic(Arc::new(FakeAsr {
             text: "good evening".into(),
-        })),
-        secondary_asr: Some(Arc::new(FakeAsr {
-            text: "good evening there".into(),
-        })),
-        speaker: Some(Arc::new(FakeEmbedder {
+        }))),
+        speaker: Some(SpeakerBackend::Generic(Arc::new(FakeEmbedder {
             vec: vec![1.0, 0.0, 0.0, 0.0],
-        })),
+        }))),
         ..Default::default()
     };
 
@@ -610,6 +584,7 @@ fn mic_voice_worker_runs_vad_turns_dual_asr_barge_in_enrollment_and_mobile_uplin
             policy: None,
             tts_speaking: Some(Arc::clone(&tts_speaking)),
             enrollment: Some(Arc::clone(&enroll_handle)),
+            ..Default::default()
         },
         ambient_sink: None,
         source_factory: Some(Arc::new(move |_| {
@@ -631,9 +606,8 @@ fn mic_voice_worker_runs_vad_turns_dual_asr_barge_in_enrollment_and_mobile_uplin
     while std::time::Instant::now() < deadline && !(saw_user_voice && saw_barge_in) {
         while let Ok(p) = pulse_rx.try_recv() {
             match p {
-                SensoryPulse::UserVoice { text, alt_hint, .. } => {
+                SensoryPulse::UserVoice { text, .. } => {
                     assert_eq!(text, "good evening");
-                    assert!(alt_hint.contains("good evening there"));
                     saw_user_voice = true;
                 }
                 SensoryPulse::BargeIn { .. } => {
@@ -709,9 +683,11 @@ fn high_confidence_early_turn_launch_finalizes_at_192ms_and_holds_mid_thought_pa
     let sense_hi = MicVoiceSense::new(
         Arc::new(LiveWorld::new()),
         MicVoiceEngines {
-            endpoint: Some(Arc::new(FixedEndpoint(0.86))),
+            endpoint: Some(TurnEndpointBackend::Generic(Arc::new(FixedEndpoint(0.86)))),
             semantic_turn: Some(Arc::new(FixedSemantic(0.91, true, Arc::clone(&sem_calls)))),
-            asr: Some(Arc::new(FakeAsr { text: "see you tomorrow".into() })),
+            asr: Some(AsrBackend::Generic(Arc::new(FakeAsr {
+                text: "see you tomorrow".into(),
+            }))),
             ..Default::default()
         },
     );
@@ -730,9 +706,11 @@ fn high_confidence_early_turn_launch_finalizes_at_192ms_and_holds_mid_thought_pa
     let sense_mid = MicVoiceSense::new(
         Arc::new(LiveWorld::new()),
         MicVoiceEngines {
-            endpoint: Some(Arc::new(FixedEndpoint(0.90))),
+            endpoint: Some(TurnEndpointBackend::Generic(Arc::new(FixedEndpoint(0.90)))),
             semantic_turn: Some(Arc::new(FixedSemantic(0.35, false, Arc::clone(&sem_calls_mid)))),
-            asr: Some(Arc::new(FakeAsr { text: "I was thinking about".into() })),
+            asr: Some(AsrBackend::Generic(Arc::new(FakeAsr {
+                text: "I was thinking about".into(),
+            }))),
             ..Default::default()
         },
     );
@@ -749,9 +727,11 @@ fn high_confidence_early_turn_launch_finalizes_at_192ms_and_holds_mid_thought_pa
     let sense_mod = MicVoiceSense::new(
         Arc::new(LiveWorld::new()),
         MicVoiceEngines {
-            endpoint: Some(Arc::new(FixedEndpoint(0.70))),
+            endpoint: Some(TurnEndpointBackend::Generic(Arc::new(FixedEndpoint(0.70)))),
             semantic_turn: Some(Arc::new(FixedSemantic(0.95, true, Arc::clone(&sem_calls_mod)))),
-            asr: Some(Arc::new(FakeAsr { text: "maybe later".into() })),
+            asr: Some(AsrBackend::Generic(Arc::new(FakeAsr {
+                text: "maybe later".into(),
+            }))),
             ..Default::default()
         },
     );
@@ -766,9 +746,11 @@ fn high_confidence_early_turn_launch_finalizes_at_192ms_and_holds_mid_thought_pa
     let sense_inc = MicVoiceSense::new(
         Arc::new(LiveWorld::new()),
         MicVoiceEngines {
-            endpoint: Some(Arc::new(FixedEndpoint(0.05))),
+            endpoint: Some(TurnEndpointBackend::Generic(Arc::new(FixedEndpoint(0.05)))),
             semantic_turn: Some(Arc::new(FixedSemantic(0.99, true, Arc::clone(&sem_calls_inc)))),
-            asr: Some(Arc::new(FakeAsr { text: "wait a second".into() })),
+            asr: Some(AsrBackend::Generic(Arc::new(FakeAsr {
+                text: "wait a second".into(),
+            }))),
             ..Default::default()
         },
     );
@@ -895,9 +877,13 @@ fn high_confidence_early_turn_launch_finalizes_at_192ms_and_holds_mid_thought_pa
     let sense_nan = MicVoiceSense::new(
         Arc::new(LiveWorld::new()),
         MicVoiceEngines {
-            endpoint: Some(Arc::new(FixedEndpoint(f32::NAN))),
+            endpoint: Some(TurnEndpointBackend::Generic(Arc::new(FixedEndpoint(
+                f32::NAN,
+            )))),
             semantic_turn: Some(Arc::new(FixedSemantic(0.95, true, Arc::clone(&sem_calls_nan)))),
-            asr: Some(Arc::new(FakeAsr { text: "hello".into() })),
+            asr: Some(AsrBackend::Generic(Arc::new(FakeAsr {
+                text: "hello".into(),
+            }))),
             ..Default::default()
         },
     );
@@ -913,9 +899,11 @@ fn high_confidence_early_turn_launch_finalizes_at_192ms_and_holds_mid_thought_pa
     let sense_nan_cfg = MicVoiceSense::with_config(
         Arc::new(LiveWorld::new()),
         MicVoiceEngines {
-            endpoint: Some(Arc::new(FixedEndpoint(0.70))),
+            endpoint: Some(TurnEndpointBackend::Generic(Arc::new(FixedEndpoint(0.70)))),
             semantic_turn: Some(Arc::new(FixedSemantic(0.95, true, Arc::new(AtomicUsize::new(0))))),
-            asr: Some(Arc::new(FakeAsr { text: "hello".into() })),
+            asr: Some(AsrBackend::Generic(Arc::new(FakeAsr {
+                text: "hello".into(),
+            }))),
             ..Default::default()
         },
         nan_cfg,
@@ -1096,7 +1084,7 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
     let world_m = Arc::new(LiveWorld::new());
     let mut rx_m = world_m.subscribe();
     let tts_speaking_m = Arc::new(AtomicBool::new(true));
-    let duck_flag_m = Arc::new(AtomicBool::new(false));
+    let duck_counter_m = Arc::new(AtomicUsize::new(0));
     let mut tuning_m = MicVoiceTuning::default();
     tuning_m.turn.turn_check_secs = 0.20;
     tuning_m.turn.silence_secs = 0.50;
@@ -1104,8 +1092,10 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
         Arc::clone(&world_m),
         MicVoiceEngines {
             vad: Some(Arc::new(Mutex::new(FakeVad))),
-            endpoint: Some(Arc::new(FakeEndpoint)),
-            asr: Some(Arc::new(FakeAsr { text: "uh huh".into() })),
+            endpoint: Some(TurnEndpointBackend::Generic(Arc::new(FakeEndpoint))),
+            asr: Some(AsrBackend::Generic(Arc::new(FakeAsr {
+                text: "uh huh".into(),
+            }))),
             ..Default::default()
         },
         MicVoiceConfig {
@@ -1115,11 +1105,12 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
                 policy: None,
                 tts_speaking: Some(Arc::clone(&tts_speaking_m)),
                 enrollment: None,
+                ..Default::default()
             },
             ..Default::default()
         },
     )
-    .with_tts_duck_flag(Arc::clone(&duck_flag_m));
+    .with_tts_duck_counter(Arc::clone(&duck_counter_m));
 
     // 6 voiced frames (192 ms) at amp 0.035 -> rms ~0.025 (<= 0.045 backchannel_max_rms).
     let short_soft: Vec<f32> = (0..3_072)
@@ -1135,10 +1126,13 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
         at: 100.0,
     });
     let dl1 = std::time::Instant::now() + Duration::from_secs(2);
-    while !duck_flag_m.load(Ordering::Acquire) && std::time::Instant::now() < dl1 {
+    while duck_counter_m.load(Ordering::Acquire) == 0 && std::time::Instant::now() < dl1 {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(duck_flag_m.load(Ordering::Acquire), "mobile backchannel must engage soft duck");
+    assert!(
+        duck_counter_m.load(Ordering::Acquire) > 0,
+        "mobile backchannel must acquire RAII DuckLease"
+    );
 
     sense_m.push_mobile_uplink_chunk(MobileUplinkStreamChunk {
         peer_id: 7,
@@ -1149,12 +1143,13 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
         at: 100.5,
     });
     let dl2 = std::time::Instant::now() + Duration::from_secs(2);
-    while duck_flag_m.load(Ordering::Acquire) && std::time::Instant::now() < dl2 {
+    while duck_counter_m.load(Ordering::Acquire) > 0 && std::time::Instant::now() < dl2 {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        !duck_flag_m.load(Ordering::Acquire),
-        "mobile PauseCheckNeeded backchannel end must release duck back to 0 dB"
+    assert_eq!(
+        duck_counter_m.load(Ordering::Acquire),
+        0,
+        "mobile PauseCheckNeeded backchannel end must release RAII DuckLease"
     );
     std::thread::sleep(Duration::from_millis(60));
     while let Ok(p) = rx_m.try_recv() {
@@ -1164,7 +1159,8 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
         );
     }
 
-    // ClearPeer mid-duck must also clear duck flag cleanly.
+    // ClearPeer mid-duck must drop the stream's RAII DuckLease without clobbering sibling leases.
+    let sibling_lease = DuckLease::acquire(Arc::clone(&duck_counter_m));
     sense_m.push_mobile_uplink_chunk(MobileUplinkStreamChunk {
         peer_id: 8,
         stream_id: 2,
@@ -1174,20 +1170,26 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
         at: 101.0,
     });
     let dl3 = std::time::Instant::now() + Duration::from_secs(2);
-    while !duck_flag_m.load(Ordering::Acquire) && std::time::Instant::now() < dl3 {
+    while duck_counter_m.load(Ordering::Acquire) < 2 && std::time::Instant::now() < dl3 {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(duck_flag_m.load(Ordering::Acquire));
+    assert_eq!(duck_counter_m.load(Ordering::Acquire), 2);
     sense_m.clear_mobile_uplink_peer(8);
     let dl4 = std::time::Instant::now() + Duration::from_secs(2);
-    while duck_flag_m.load(Ordering::Acquire) && std::time::Instant::now() < dl4 {
+    while duck_counter_m.load(Ordering::Acquire) > 1 && std::time::Instant::now() < dl4 {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(!duck_flag_m.load(Ordering::Acquire), "ClearPeer mid-duck must release duck flag");
+    assert_eq!(
+        duck_counter_m.load(Ordering::Acquire),
+        1,
+        "ClearPeer mid-duck must release only peer 8's lease while preserving sibling lease"
+    );
+    drop(sibling_lease);
+    assert_eq!(duck_counter_m.load(Ordering::Acquire), 0);
     sense_m.stop();
 
     // 2. Desktop capture path: short low-energy backchannel ending via PauseCheckNeeded -> SpeechEnded
-    //    must genuinely engage duck_flag_d = true, then release back to false, and emit ZERO
+    //    must genuinely engage RAII DuckLease, then release back to 0, and emit ZERO
     //    PartialAsr / BargeIn / UserVoice (proving PausePrepare & PauseCheckNeeded both suppress).
     struct SoftBackchannelVad;
     impl VadEngine for SoftBackchannelVad {
@@ -1222,7 +1224,7 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
     let world_d = Arc::new(LiveWorld::new());
     let mut rx_d = world_d.subscribe();
     let tts_speaking_d = Arc::new(AtomicBool::new(true));
-    let duck_flag_d = Arc::new(AtomicBool::new(false));
+    let duck_counter_d = Arc::new(AtomicUsize::new(0));
     let mut tuning_d = MicVoiceTuning::default();
     tuning_d.agc.enabled = false;
     tuning_d.turn.turn_check_secs = 0.20;
@@ -1238,8 +1240,10 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
         Arc::clone(&world_d),
         MicVoiceEngines {
             vad: Some(Arc::new(Mutex::new(SoftBackchannelVad))),
-            endpoint: Some(Arc::new(FakeEndpoint)),
-            asr: Some(Arc::new(FakeAsr { text: "mm".into() })),
+            endpoint: Some(TurnEndpointBackend::Generic(Arc::new(FakeEndpoint))),
+            asr: Some(AsrBackend::Generic(Arc::new(FakeAsr {
+                text: "mm".into(),
+            }))),
             ..Default::default()
         },
         MicVoiceConfig {
@@ -1249,6 +1253,7 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
                 policy: None,
                 tts_speaking: Some(Arc::clone(&tts_speaking_d)),
                 enrollment: None,
+                ..Default::default()
             },
             source_factory: Some(Arc::new(move |_| {
                 let rx = rx_holder
@@ -1260,27 +1265,28 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
             ..Default::default()
         },
     )
-    .with_tts_duck_flag(Arc::clone(&duck_flag_d));
+    .with_tts_duck_counter(Arc::clone(&duck_counter_d));
     sense_d.start().expect("desktop backchannel worker starts");
 
-    frame_tx.send(short_i16).expect("send short low-energy cue");
+    frame_tx.send(short_i16.clone()).expect("send short low-energy cue");
     let dl_on = std::time::Instant::now() + Duration::from_secs(2);
-    while !duck_flag_d.load(Ordering::Acquire) && std::time::Instant::now() < dl_on {
+    while duck_counter_d.load(Ordering::Acquire) == 0 && std::time::Instant::now() < dl_on {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        duck_flag_d.load(Ordering::Acquire),
-        "desktop short low-energy backchannel MUST engage soft duck"
+        duck_counter_d.load(Ordering::Acquire) > 0,
+        "desktop short low-energy backchannel MUST acquire RAII DuckLease"
     );
 
     frame_tx.send(sil_i16).expect("send trailing silence for PauseCheckNeeded");
     let dl_off = std::time::Instant::now() + Duration::from_secs(2);
-    while duck_flag_d.load(Ordering::Acquire) && std::time::Instant::now() < dl_off {
+    while duck_counter_d.load(Ordering::Acquire) > 0 && std::time::Instant::now() < dl_off {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        !duck_flag_d.load(Ordering::Acquire),
-        "desktop PauseCheckNeeded backchannel end must release duck back to 0 dB"
+    assert_eq!(
+        duck_counter_d.load(Ordering::Acquire),
+        0,
+        "desktop PauseCheckNeeded backchannel end must release RAII DuckLease"
     );
     std::thread::sleep(Duration::from_millis(60));
     while let Ok(p) = rx_d.try_recv() {
@@ -1295,11 +1301,17 @@ fn mobile_and_desktop_pause_check_backchannels_release_duck_and_suppress_brain_t
         );
     }
 
-    // MicVoiceSense::stop() must unconditionally clear duck_flag even if stuck true.
-    duck_flag_d.store(true, Ordering::Release);
+    // MicVoiceSense::stop() mid-duck automatically drops the capture thread's active_duck lease!
+    frame_tx.send(short_i16).expect("re-engage duck before stop");
+    let dl_re = std::time::Instant::now() + Duration::from_secs(2);
+    while duck_counter_d.load(Ordering::Acquire) == 0 && std::time::Instant::now() < dl_re {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(duck_counter_d.load(Ordering::Acquire), 1);
     sense_d.stop();
-    assert!(
-        !duck_flag_d.load(Ordering::Acquire),
-        "MicVoiceSense::stop() must unconditionally clear backchannel duck flag"
+    assert_eq!(
+        duck_counter_d.load(Ordering::Acquire),
+        0,
+        "MicVoiceSense::stop() must drop active RAII DuckLease back to 0"
     );
 }

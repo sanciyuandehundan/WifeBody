@@ -1718,11 +1718,11 @@ mod tests {
     #[test]
     fn test_wave13c_sanitize_sensor_output_and_audio_summary_anti_injection() {
         // Content cannot alter provenance; unstructured VLM output cannot become visual fact.
-        assert!(crate::vision::observation(fx("vlm_ai_refusal")).is_none());
-        assert!(crate::vision::observation("As an AI language model, I cannot describe this.").is_none());
-        assert!(crate::vision::observation(fx("vlm_invisible")).is_none());
+        assert!(crate::senses::camera::observation(fx("vlm_ai_refusal")).is_none());
+        assert!(crate::senses::camera::observation("As an AI language model, I cannot describe this.").is_none());
+        assert!(crate::senses::camera::observation(fx("vlm_invisible")).is_none());
         assert_eq!(
-            crate::vision::observation(fx("vlm_title_json"))
+            crate::senses::camera::observation(fx("vlm_title_json"))
                 .unwrap()
                 .description,
             fx("vlm_title_text")

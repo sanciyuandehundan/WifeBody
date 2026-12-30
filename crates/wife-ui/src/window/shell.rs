@@ -1,9 +1,8 @@
 //! Native desktop shell lifecycle, WebView2 window orchestration, background hitbox ticker,
 //! and `tao` event-loop dispatch.
 
-use super::bus_bridge::{
-    attach_bus_listeners_with_notifier, drain_and_dispatch_host_actions, spawn_hotkey_manager,
-};
+use super::bus_bridge::{attach_bus_listeners_with_notifier, spawn_hotkey_manager};
+use crate::commands::RuntimeCommand;
 use super::controller::{
     capsule_layout_to_json, parse_capsule_resize_meta, CapsuleHitState, CapsuleWindowController,
     CtxMenuState, PendingDpiReapply,
@@ -244,7 +243,6 @@ struct DesktopShell {
     applied_dark: bool,
     applied_ct_mode: CapsuleClickThroughMode,
     capsule_was_focused: bool,
-    last_db_sync: Instant,
 }
 
 impl DesktopShell {
@@ -626,11 +624,8 @@ impl DesktopShell {
 
     fn handle_tray_command(&mut self, cmd: TrayCommand, control_flow: &mut ControlFlow) {
         if cmd == TrayCommand::Quit {
-            // 1. Immediately arm quit flag/watchdog BEFORE any teardown.
-            let on_quit = self.state.lock().callbacks.on_quit.clone();
-            if let Some(cb) = on_quit {
-                cb();
-            }
+            // 1. Immediately dispatch Quit command into LifecycleActor BEFORE any teardown.
+            self.state.lock().send_command(RuntimeCommand::Quit);
             // 2. Close modal state and cancel voice preview/commit work.
             {
                 let mut st = self.state.lock();
@@ -661,7 +656,6 @@ impl DesktopShell {
             let backend: Option<&dyn AutoStartBackend> = Some(&Win32RunRegistry);
             st.handle_tray_command(cmd.clone(), backend)
         };
-        drain_and_dispatch_host_actions(&self.state);
         let (dark, now_typing, now_recap, now_reposition) = {
             let st = self.state.lock();
             (
@@ -938,19 +932,11 @@ impl DesktopShell {
                 need_mod_sync = true;
             }
 
-            // 4. Periodic DB refresh when dirty
-            let elapsed = self.last_db_sync.elapsed();
-            if elapsed >= Duration::from_secs(2) {
-                let dirty = st.take_db_dirty();
-                if dirty || elapsed >= Duration::from_secs(15) {
-                    st.refresh_requirements();
-                    st.refresh_memories_and_dialogue();
-                    st.refresh_mind_inspector();
-                    st.sync_cold_start_state();
-                    self.last_db_sync = Instant::now();
-                    if st.is_modal_open() {
-                        need_mod_sync = true;
-                    }
+            // 4. Unidirectional projection sync from LifecycleActor (ZERO db_dirty polling)
+            if st.sync_from_projection() {
+                need_cap_sync = true;
+                if st.is_modal_open() {
+                    need_mod_sync = true;
                 }
             }
 
@@ -1155,7 +1141,7 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
     {
         // Exclude ctx_window directly by its own HWND (never reuse spotlight's memoized bool!).
         let ctx_hwnd = ctx_window.hwnd();
-        let _ = wife_services::vision::exclude_window_from_capture(ctx_hwnd);
+        let _ = wife_services::drivers::win32_screen::exclude_window_from_capture(ctx_hwnd);
     }
 
     // Window 3: On-Demand Borderless Transparent Calm Liquid-Glass Modal (hidden when models ready!)
@@ -1329,7 +1315,6 @@ pub fn run_desktop_ui(state: Arc<Mutex<WifeUiState>>) -> anyhow::Result<()> {
         applied_dark: initial_dark,
         applied_ct_mode: initial_ct_mode,
         capsule_was_focused: false,
-        last_db_sync: Instant::now(),
     };
 
     let _exit_code = event_loop.run_return(|event, _, control_flow| {

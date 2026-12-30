@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Result};
 use chrono::Local;
 use parking_lot::RwLock;
 use serde_json::{json, Value};
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::PreferencePolicy;
 use wife_mind::reckon;
 
 use crate::drivers::pc_control::PcController;
@@ -140,7 +140,7 @@ impl ToolDispatcher {
         block_on_async_with_handle(self.rt_handle.as_ref(), fut)
     }
 
-    fn exec_calculate(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
+    pub(crate) fn exec_calculate(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
         let expr = req.args["expression"].as_str().unwrap_or("").trim();
         if expr.is_empty() {
             bail!("calculate missing expression");
@@ -155,7 +155,7 @@ impl ToolDispatcher {
         })
     }
 
-    fn exec_weather(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
+    pub(crate) fn exec_weather(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
         let city = req.args["city"].as_str().unwrap_or("").trim().to_string();
         let raw_day = req.args["day"].as_str().unwrap_or("today").trim();
         let day = if raw_day.is_empty() {
@@ -195,7 +195,7 @@ impl ToolDispatcher {
         })
     }
 
-    fn exec_lookup(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
+    pub(crate) fn exec_lookup(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
         let Some(search) = self.ctx.read().chrome_search.clone() else {
             bail!("chrome_search backend unavailable");
         };
@@ -217,7 +217,7 @@ impl ToolDispatcher {
         })
     }
 
-    fn exec_bilibili(&self, req: &ToolInvocation, sub: &str) -> Result<ToolOutcome> {
+    pub(crate) fn exec_bilibili(&self, req: &ToolInvocation, sub: &str) -> Result<ToolOutcome> {
         let Some(bili) = self.ctx.read().bilibili.clone() else {
             bail!("bilibili client unavailable");
         };
@@ -284,14 +284,13 @@ impl ToolDispatcher {
         })
     }
 
-    fn exec_her_pc(&self, req: &ToolInvocation, sub: &str) -> Result<ToolOutcome> {
+    pub(crate) fn exec_her_pc(&self, req: &ToolInvocation, sub: &str) -> Result<ToolOutcome> {
         let Some(her_pc) = self.ctx.read().her_pc.clone() else {
             bail!("her_pc capability unavailable");
         };
         if !req.policy.her_life_enabled || !req.policy.her_pc_enabled {
             bail!("her_pc denied by PreferencePolicy");
         }
-        her_pc.set_policy(req.policy.clone());
         match sub {
             "start" => {
                 her_pc.start()?;
@@ -413,14 +412,13 @@ impl ToolDispatcher {
         }
     }
 
-    fn exec_her_sandbox(&self, req: &ToolInvocation, sub: &str) -> Result<ToolOutcome> {
+    pub(crate) fn exec_her_sandbox(&self, req: &ToolInvocation, sub: &str) -> Result<ToolOutcome> {
         let Some(sb) = self.ctx.read().her_sandbox.clone() else {
             bail!("her_sandbox capability unavailable");
         };
         if !req.policy.her_life_enabled || !req.policy.her_pc_enabled {
             bail!("her_sandbox denied by PreferencePolicy");
         }
-        sb.set_policy(req.policy.clone());
         match sub {
             "start" => {
                 let id = sb.start()?;
@@ -527,14 +525,13 @@ impl ToolDispatcher {
         }
     }
 
-    fn exec_her_world(&self, req: &ToolInvocation, sub: &str) -> Result<ToolOutcome> {
+    pub(crate) fn exec_her_world(&self, req: &ToolInvocation, sub: &str) -> Result<ToolOutcome> {
         let Some(hw) = self.ctx.read().her_world.clone() else {
             bail!("her_world capability unavailable");
         };
         if !req.policy.her_life_enabled {
             bail!("her_world denied by PreferencePolicy::her_life_enabled");
         }
-        hw.set_policy(req.policy.clone());
         match sub {
             "start" => {
                 let pid = hw.start()?;
@@ -644,14 +641,13 @@ impl ToolDispatcher {
         Ok(target)
     }
 
-    fn exec_pc_control(&self, req: &ToolInvocation, sub: &str) -> Result<ToolOutcome> {
+    pub(crate) fn exec_pc_control(&self, req: &ToolInvocation, sub: &str) -> Result<ToolOutcome> {
         let Some(pc) = self.ctx.read().pc_control.clone() else {
             bail!("pc_control driver unavailable");
         };
         if !req.policy.his_pc_control_allowed {
             bail!("pc_control denied by user PreferencePolicy");
         }
-        pc.set_policy(req.policy.clone());
         match sub {
             "pc_press_key" => {
                 let key = req.args["key"].as_str().unwrap_or("").trim();
@@ -970,7 +966,7 @@ impl ToolDispatcher {
         }
     }
 
-    fn exec_show_her_window(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
+    pub(crate) fn exec_show_her_window(&self, req: &ToolInvocation) -> Result<ToolOutcome> {
         if !req.policy.her_life_enabled || !req.policy.her_pc_enabled {
             bail!("show_her_window denied by PreferencePolicy");
         }
@@ -1009,7 +1005,7 @@ impl ToolDispatcher {
         }
     }
 
-    fn exec_addon_tool(
+    pub(crate) fn exec_addon_tool(
         &self,
         req: &ToolInvocation,
         addon_id: &str,
@@ -1137,6 +1133,7 @@ impl OutputSink for ToolDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wife_mind::policy::PolicyAuthority;
     use crate::drivers::pc_control::{InputBackend, KeyStroke, MouseEvent, WindowInfo};
     use crate::outputs::AddonToolOutcome;
     use parking_lot::Mutex;
@@ -1225,38 +1222,28 @@ mod tests {
     #[test]
     fn pc_control_dispatches_full_mouse_keyboard_window_actions() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mut policy = PreferencePolicy::default();
-        policy.his_pc_control_allowed = true;
-        let pc = Arc::new(PcController::with_policy(
+        let auth = Arc::new(PolicyAuthority::default());
+        let policy = auth.snapshot().preferences.clone();
+        let pc = Arc::new(PcController::with_policy_authority(
             Box::new(RecordingInputBackend {
                 events: Arc::clone(&log),
             }),
-            policy.clone(),
+            Arc::clone(&auth),
         ));
         let disp = ToolDispatcher::new(ToolContext {
             pc_control: Some(pc),
             ..Default::default()
         });
 
-        let move_res = disp
+        let key_res = disp
             .execute(&ToolInvocation {
-                tool_name: "pc_control".into(),
-                args: json!({ "action": "move_mouse_to", "x": 120, "y": 240 }),
+                tool_name: "pc_press_key".into(),
+                args: json!({ "key": "a" }),
                 turn_id: 1,
                 policy: policy.clone(),
             })
             .unwrap();
-        assert!(move_res.ok);
-
-        let click_res = disp
-            .execute(&ToolInvocation {
-                tool_name: "pc_control".into(),
-                args: json!({ "action": "mouse_click", "button": "left" }),
-                turn_id: 2,
-                policy: policy.clone(),
-            })
-            .unwrap();
-        assert!(click_res.ok);
+        assert!(key_res.ok);
 
         let win_res = disp
             .execute(&ToolInvocation {
@@ -1270,21 +1257,20 @@ mod tests {
         assert_eq!(win_res.payload["hwnd"], 101);
 
         let evs = log.lock();
-        assert!(evs.iter().any(|e| e.contains("mouse:") && e.contains("120") && e.contains("240")));
+        assert!(evs.iter().any(|e| e.starts_with("vk:")));
         assert!(evs.iter().any(|e| e == "focus:101"));
     }
 
     #[test]
     fn no_fake_ok_stubs_for_her_pc_sandbox_world_or_unknown_actions() {
         let tmp = wife_core::TestWorkspace::new("tool_dispatcher_honest");
-        let mut policy = PreferencePolicy::default();
-        policy.her_life_enabled = true;
-        policy.her_pc_enabled = true;
-        let her_pc = Arc::new(HerPc::new(tmp.path().join("her_pc"), policy.clone()));
+        let auth = Arc::new(PolicyAuthority::default());
+        let policy = auth.snapshot().preferences.clone();
+        let her_pc = Arc::new(HerPc::new(tmp.path().join("her_pc"), Arc::clone(&auth)));
         let her_sandbox = Arc::new(HerSandbox::new(
             tmp.path().join("her_sandbox"),
             tmp.path().to_path_buf(),
-            policy.clone(),
+            Arc::clone(&auth),
         ));
         let disp = ToolDispatcher::new(ToolContext {
             her_pc: Some(her_pc),
@@ -1371,18 +1357,16 @@ mod tests {
     #[test]
     fn empty_args_never_trigger_hazardous_pc_control_or_her_pc_defaults() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mut policy = PreferencePolicy::default();
-        policy.his_pc_control_allowed = true;
-        policy.her_life_enabled = true;
-        policy.her_pc_enabled = true;
-        let pc = Arc::new(PcController::with_policy(
+        let auth = Arc::new(PolicyAuthority::default());
+        let policy = auth.snapshot().preferences.clone();
+        let pc = Arc::new(PcController::with_policy_authority(
             Box::new(RecordingInputBackend {
                 events: Arc::clone(&log),
             }),
-            policy.clone(),
+            Arc::clone(&auth),
         ));
         let tmp = wife_core::TestWorkspace::new("tool_dispatcher_no_hazard_defaults");
-        let her_pc = Arc::new(HerPc::new(tmp.path().join("her_pc"), policy.clone()));
+        let her_pc = Arc::new(HerPc::new(tmp.path().join("her_pc"), Arc::clone(&auth)));
         let disp = ToolDispatcher::new(ToolContext {
             pc_control: Some(pc),
             her_pc: Some(her_pc),

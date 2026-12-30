@@ -11,7 +11,7 @@ use wife_infer::types::{
 };
 use wife_infer::w4m::TaskFamily;
 use wife_infer::RepeatLoopBreaker;
-use wife_mind::brain::TurnRequest;
+use wife_mind::brain::AuxRequest;
 
 use super::assets::resolve_mask_key;
 use super::prompt_cache::{image_prompt, task_boundary};
@@ -84,7 +84,7 @@ impl WifeBrainKernel {
 
     pub(super) fn execute_aux_branch(
         &self,
-        req: &TurnRequest,
+        req: &AuxRequest,
         task_name: String,
         preemptible: bool,
         cancel: &AtomicBool,
@@ -129,7 +129,7 @@ impl WifeBrainKernel {
                 progress = BranchProgress::from_program(program.clone(), seed);
             }
             if cancelled() { return Err("cancelled".into()); }
-            let lora = self.lora_scales(req, &task_name);
+            let lora = self.lora_scales_aux(req, &task_name);
             let mask = resolve_mask_key(&core.union_plan, &task_name,
                 self.current_language().code(), self.his_language().code());
             // Zero-Copy Prefix Branching (`with_branch(false)`): when a non-subtitle aux task
@@ -200,7 +200,7 @@ impl WifeBrainKernel {
 
     pub(super) fn execute_aux_branch_free(
         &self,
-        req: &TurnRequest,
+        req: &AuxRequest,
         logical_task: String,
         preemptible: bool,
         cancel: &AtomicBool,
@@ -224,7 +224,7 @@ impl WifeBrainKernel {
         let mut rng = SamplerRng::new(sampling.seed);
         let mut living = self.brain.lock();
         let suffix_tokens = self.aux_prompt_cache.lock().encode(&living, &req.messages);
-        let lora = self.lora_scales(req, &logical_task);
+        let lora = self.lora_scales_aux(req, &logical_task);
         let her = self.current_language().code();
         let his = self.his_language().code();
         let mask_key = resolve_mask_key(&living.union_plan, &logical_task, her, his);

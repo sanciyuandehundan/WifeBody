@@ -1,39 +1,52 @@
-//! Headless state and interaction controller for the Wife desktop UI.
+//! Headless unidirectional view-state projection and intent controller for the Wife desktop UI.
+//!
+//! Strictly ZERO `Arc<Database>`, ZERO direct `WifeConfig::save()` writes, ZERO local
+//! `PreferencePolicy` compilation, ZERO `db_dirty` polling, and ZERO imperative `UiCallbacks`.
+//! All mutations emit typed `RuntimeCommand`s over `RuntimeCommandSender` into `LifecycleActor`;
+//! all state updates flow back in through `watch::Receiver<Arc<UiProjection>>`,
+//! `watch::Receiver<Arc<DesktopProjection>>`, and `OutputBus`.
 
+use crate::commands::{
+    CreateCharacterCommand, DesktopProjection, RuntimeCommand, RuntimeCommandSender,
+    SaveCharacterProfileCommand, UiRuntimeChannels,
+};
 use crate::onboarding_modal::{FirstLaunchModalState, FirstLaunchStep, ModelCatalogUiState};
 use crate::spotlight::{DesktopMessage, GlassAppearanceSettings, SpotlightAction, SpotlightState};
 use crate::theme::ThemePreference;
 use crate::tray::{TrayCommand, TrayMenuModel};
-use wife_core::home::AppHome;
-use wife_services::asr_native::VoiceprintCondition;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Local};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use wife_core::autostart::{is_enabled_with, set_enabled_with, AutoStartBackend, Win32RunRegistry};
-use wife_core::character::{load_character, Character, CHARACTER_SCHEMA_VERSION};
+use tokio::sync::{mpsc, watch};
+use wife_core::autostart::{is_enabled_with, AutoStartBackend, Win32RunRegistry};
+use wife_core::character::{load_character, Character};
 use wife_core::config::WifeConfig;
+use wife_core::home::AppHome;
 use wife_core::output_bus::{OutputBus, OutputEvent};
+use wife_core::projection::UiProjection;
 use wife_i18n::{his, ErrKey, UiKey};
-use wife_mind::db::{now_secs, Database, PreferenceRow};
-use wife_mind::emotions::{leaning, Emotions, Leanings, FEELINGS};
-use wife_mind::preference_policy::{NudgeLevel, PreferencePolicy};
-use wife_mind::threads::{ThreadRecord, Threads};
-use wife_services::addon_api::{AddonManifest};
-use wife_services::characters::{
-    apply_imported_card_to_dir, clear_compile_failure, create_character, default_backchannels,
-    import_character_card, load_profile, save_profile, scan_characters, scan_voice_samples,
-    switch_character as service_switch_character, CharacterSummary, CreateCharacterRequest,
-    VoiceEmotionAsset,
+use wife_mind::emotions::Leanings;
+use wife_mind::policy::{NudgeLevel, PreferencePolicy, PreferenceRow};
+use wife_mind::threads::ThreadRecord;
+use wife_services::models::gpu_mem::LiveGpuProcessSnapshot;
+use wife_services::drivers::wasapi_endpoint::{
+    enumerate_endpoints, same_bluetooth_headset, unique_output, AudioEndpointInfo,
+    EndpointDirection,
 };
-use wife_services::her_pc::{HerPcActionRecord, HerPcStatus};
-use wife_services::voice_in::{enumerate_wasapi_input_devices, AudioInputDevice};
-use wife_services::wasapi_endpoint::{
-    enumerate_endpoints, same_bluetooth_headset, AudioEndpointInfo, EndpointDirection,
+use wife_services::drivers::wasapi_in::{enumerate_wasapi_input_devices, AudioInputDevice};
+use wife_services::mind_loop::characters::{
+    scan_characters, scan_voice_samples, CharacterSummary, VoiceEmotionAsset,
 };
+use wife_services::models::catalog::BrainShelfItem;
+use wife_services::models::speaker_campplus::VoiceprintCondition;
+use wife_services::models::NativeAsrPaths;
+use wife_services::outputs::addons::process_mgr::{
+    desktop_addons, AddonManifest, AddonProcessManager,
+};
+use wife_services::outputs::tools::her_pc::{HerPcActionRecord, HerPcStatus};
 
 /// Target number of natural utterances for automatic voiceprint enrollment during cold start.
 pub const AUTO_VOICEPRINT_TARGET_UTTERANCES: usize = 3;
@@ -506,10 +519,10 @@ impl PolicySummary {
 /// Device settings and auto-discovered capabilities shown on the Settings tab.
 #[derive(Debug, Clone)]
 pub struct DeviceSettings {
-    pub brains: Vec<wife_services::models_shelf::BrainShelfItem>,
-    pub world: Option<(String,String)>,
-    pub igpu_snapshot: wife_services::gpu_mem::LiveGpuProcessSnapshot,
-    pub gpu_status: BTreeMap<String,bool>,
+    pub brains: Vec<BrainShelfItem>,
+    pub world: Option<(String, String)>,
+    pub igpu_snapshot: LiveGpuProcessSnapshot,
+    pub gpu_status: BTreeMap<String, bool>,
     // Audio output
     pub output_devices: Vec<AudioEndpointInfo>,
     pub selected_output_device: String,
@@ -537,8 +550,8 @@ impl Default for DeviceSettings {
     fn default() -> Self {
         Self {
             brains: Vec::new(),
-            world:None,
-            igpu_snapshot: wife_services::gpu_mem::LiveGpuProcessSnapshot::default(),
+            world: None,
+            igpu_snapshot: LiveGpuProcessSnapshot::default(),
             gpu_status: BTreeMap::new(),
             output_devices: Vec::new(),
             selected_output_device: String::new(),
@@ -584,118 +597,41 @@ pub struct VoiceprintStatus {
     pub recording: bool,
 }
 
-/// Optional runtime callbacks injected by the host (empty by default for headless unit tests).
-#[derive(Default, Clone)]
-pub struct UiCallbacks {
-    pub on_policy_changed: Option<Arc<dyn Fn(&PreferencePolicy) + Send + Sync>>,
-    pub on_ui_language_changed: Option<Arc<dyn Fn(wife_i18n::Lang) + Send + Sync>>,
-    pub on_character_switched: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    pub on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub on_first_meet_greet: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub on_rest: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub on_send_text: Option<Arc<dyn Fn(DesktopMessage) + Send + Sync>>,
-    pub on_interrupt: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub on_confirm_voice: Option<Arc<dyn Fn(Option<String>) + Send + Sync>>,
-    pub on_cancel_voice: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub on_push_to_talk: Option<Arc<dyn Fn(bool) + Send + Sync>>,
-    pub on_open_her_pc: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub on_open_clip: Option<Arc<dyn Fn(&Path, &str) + Send + Sync>>,
-    pub on_preview_voice: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
-    pub on_preview_reference_voice: Option<Arc<dyn Fn(&str, &Path) + Send + Sync>>,
-    pub on_preview_draft_clip: Option<Arc<dyn Fn(usize, &Path) + Send + Sync>>,
-    pub on_start_voice_analysis: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
-    pub on_commit_voice_extraction: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
-    pub on_enroll_voiceprint: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub on_enroll_voiceprint_slot: Option<Arc<dyn Fn(usize, VoiceprintCondition) + Send + Sync>>,
-    pub on_clear_voiceprint: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub on_download_model_slot: Option<Arc<dyn Fn(String, Arc<AtomicBool>) + Send + Sync>>,
-    pub on_bluetooth_keepalive_changed: Option<Arc<dyn Fn(bool, &str) + Send + Sync>>,
-    pub on_hotkeys_changed: Option<Arc<dyn Fn(&str, &str, &str) + Send + Sync>>,
-    pub on_quit: Option<Arc<dyn Fn() + Send + Sync>>,
-}
-
-/// Deferred host callback actions dispatched after releasing the `WifeUiState` mutex.
-/// Never invoke `UiCallbacks` while holding `Mutex<WifeUiState>` to avoid non-reentrant self-deadlock.
-#[derive(Debug, Clone)]
-pub enum PendingHostAction {
-    PolicyChanged(PreferencePolicy),
-    UiLanguageChanged(wife_i18n::Lang),
-    CharacterSwitched(String),
-    Wake,
-    FirstMeetGreet,
-    Rest,
-    SendText(DesktopMessage),
-    Interrupt,
-    ConfirmVoice(Option<String>),
-    CancelVoice,
-    OpenHerPc,
-    OpenClip {
-        path: PathBuf,
-        media_type: String,
-    },
-    PreviewVoice(PathBuf),
-    PreviewReferenceVoice {
-        emotion: String,
-        path: PathBuf,
-    },
-    PreviewDraftClip {
-        index: usize,
-        path: PathBuf,
-    },
-    StartVoiceAnalysis(PathBuf),
-    CommitVoiceExtraction(PathBuf),
-    EnrollVoiceprint,
-    EnrollVoiceprintSlot {
-        slot_index: usize,
-        condition: VoiceprintCondition,
-    },
-    ClearVoiceprint,
-    DownloadModelSlot {
-        slot_id: String,
-        cancel: Arc<AtomicBool>,
-    },
-    BluetoothKeepaliveChanged {
-        enabled: bool,
-        device: String,
-    },
-    HotkeysChanged {
-        toggle_window: String,
-        toggle_mic: String,
-        push_to_talk: String,
-    },
-    Quit,
-}
-
-/// Complete headless state machine for the Wife desktop UI.
+/// Complete headless unidirectional view-state projection for the Wife desktop UI.
+///
+/// Holds ZERO `Arc<Database>`, ZERO direct `WifeConfig` file persistence, ZERO local
+/// `PreferencePolicy` compilation, ZERO `db_dirty` polling, and ZERO imperative `UiCallbacks`.
 pub struct WifeUiState {
     pub project_root: PathBuf,
     pub exe_path: PathBuf,
+    /// Read-only projected config snapshot (mutations flow exclusively through `cmd_tx`).
     pub config: WifeConfig,
     pub bus: OutputBus,
-    pub callbacks: UiCallbacks,
-    pending_host_actions: Vec<PendingHostAction>,
-    pub db_dirty: Arc<AtomicBool>,
+    pub cmd_tx: RuntimeCommandSender,
+    pub ui_projection_rx: watch::Receiver<Arc<UiProjection>>,
+    pub desktop_projection_rx: watch::Receiver<Arc<DesktopProjection>>,
+    pub latest_ui_projection: Arc<UiProjection>,
+    pub applied_projection_rev: u64,
 
     // Navigation state
     pub active_tab: MainTab,
     pub who_is_she_tab: WhoIsSheSubTab,
     pub memory_tab: MemorySubTab,
 
-    // Active companion character and memory store
+    // Projected companion character & read-only view snapshots
     pub character: Character,
-    pub db: Arc<Database>,
     pub characters: Vec<CharacterSummary>,
     pub voice_assets: Vec<VoiceEmotionAsset>,
     pub editor: CharacterEditorState,
     pub voiceprint: VoiceprintStatus,
     pub cold_start: ColdStartOnboardingState,
 
-    // Live companionship tab state
+    // Live companionship state
     pub awake: bool,
     pub days_together: u64,
     pub status_message: String,
 
-    // Memories / dialogue / mood / human-readable thought inspector
+    // Projected memories / dialogue / mood / thought inspector views
     pub dialogue: Vec<DialogueItem>,
     pub dialogue_filter: String,
     pub mood_items: Vec<(String, String)>,
@@ -706,7 +642,7 @@ pub struct WifeUiState {
     pub recent_thoughts: Vec<HumanThoughtEntry>,
     pub recent_unsaid: Vec<UnsaidEntry>,
 
-    // User requirements (SQLite preferences -> live PreferencePolicy)
+    // Projected owner requirements & effective policy (compiled solely by PolicyAuthority)
     pub requirements: Vec<PreferenceRow>,
     pub new_requirement_input: String,
     pub editing_requirement_id: Option<i64>,
@@ -718,7 +654,7 @@ pub struct WifeUiState {
     pub focus_inspector: bool,
     pub voice_work: crate::voice::VoiceWork,
     pub(crate) mobile: crate::mobile_panel::MobilePanel,
-    pub addon_processes: wife_services::addon_api::AddonProcessManager,
+    pub addon_processes: AddonProcessManager,
     pub devices: DeviceSettings,
     pub hotkeys_version: u64,
     pub her_pc_preview: HerPcPreviewState,
@@ -735,28 +671,27 @@ pub struct WifeUiState {
 }
 
 impl WifeUiState {
-    /// Headless initializer that skips probing audio devices or registry (for offline use and unit tests).
-    pub fn open_headless(
+    /// Production initializer driven exclusively by unidirectional `UiRuntimeChannels` from
+    /// `LifecycleActor` (ZERO `Database` handle, ZERO direct config writes).
+    pub fn with_channels(
         project_root: PathBuf,
         exe_path: PathBuf,
-        config_override: Option<&Path>,
         bus: OutputBus,
+        channels: UiRuntimeChannels,
         autostart_backend: Option<&dyn AutoStartBackend>,
-    ) -> Result<Self> {
-        let config = WifeConfig::load(&project_root, config_override)?;
-        wife_i18n::global().set_his_lang(config.ui_language());
-        let character = load_or_create_default_character(&config)?;
-        let db = Arc::new(Database::open(character.db_path())?);
-        let mut state = Self::from_parts(WifeUiStateParts {
+    ) -> Self {
+        let initial_ui = Arc::clone(&channels.ui_projection_rx.borrow());
+        let initial_desk = Arc::clone(&channels.desktop_projection_rx.borrow());
+        wife_i18n::global().set_his_lang(initial_desk.config.ui_language());
+        let mut state = Self::from_projection(
             project_root,
             exe_path,
-            config,
-            character,
-            db,
             bus,
-        });
+            channels,
+            initial_ui,
+            initial_desk,
+        );
         state.load_device_settings_from_config(autostart_backend);
-        state.refresh_all();
         state.refresh_model_catalog_status();
         if state.model_catalog.has_missing_models() {
             state.first_launch.open = true;
@@ -766,68 +701,133 @@ impl WifeUiState {
         } else {
             state.modal_mode = ModalMode::Closed;
         }
-        Ok(state)
+        state
     }
 
-    /// Production desktop startup initializer (enumerates live WASAPI audio devices and installed addons).
-    pub fn open_desktop(
+    /// Headless initializer for unit tests: creates an in-memory command channel and watch
+    /// projection without opening SQLite or writing config files.
+    pub fn open_headless(
         project_root: PathBuf,
         exe_path: PathBuf,
         config_override: Option<&Path>,
         bus: OutputBus,
+        autostart_backend: Option<&dyn AutoStartBackend>,
     ) -> Result<Self> {
-        let mut state =
-            Self::open_headless(project_root, exe_path, config_override, bus, Some(&Win32RunRegistry))?;
-        state.refresh_hardware_devices();
-        state.refresh_discovered_addons();
+        let (state, _cmd_rx, _desk_tx) = Self::open_headless_with_channels(
+            project_root,
+            exe_path,
+            config_override,
+            bus,
+            autostart_backend,
+        )?;
         Ok(state)
     }
 
-    fn from_parts(parts: WifeUiStateParts) -> Self {
-        let WifeUiStateParts {
+    /// Headless initializer returning the command receiver and desktop projection sender so tests
+    /// can inspect emitted `RuntimeCommand`s and push new `DesktopProjection` snapshots directly.
+    pub fn open_headless_with_channels(
+        project_root: PathBuf,
+        exe_path: PathBuf,
+        config_override: Option<&Path>,
+        bus: OutputBus,
+        autostart_backend: Option<&dyn AutoStartBackend>,
+    ) -> Result<(
+        Self,
+        mpsc::UnboundedReceiver<RuntimeCommand>,
+        watch::Sender<Arc<DesktopProjection>>,
+    )> {
+        let config = WifeConfig::load(&project_root, config_override)?;
+        wife_i18n::global().set_his_lang(config.ui_language());
+        let character = load_or_default_character(&config);
+        let mut initial = DesktopProjection::minimal(config.clone(), character);
+        let chars_dir = config.data_dir.join("characters");
+        initial.characters = scan_characters(&chars_dir, &project_root).unwrap_or_default();
+        let active_vdir = wife_services::bootstrap::resolve_active_voice_dir(
+            &initial.character.voice_dir,
+            &initial.character.id,
+        );
+        initial.voice_assets = scan_voice_samples(&active_vdir);
+        let (cmd_tx, cmd_rx) = RuntimeCommandSender::channel();
+        let (_ui_tx, ui_projection_rx) = watch::channel(Arc::new(UiProjection::default()));
+        let (desk_tx, desktop_projection_rx) = watch::channel(Arc::new(initial));
+        let state = Self::with_channels(
             project_root,
             exe_path,
-            config,
-            character,
-            db,
             bus,
-        } = parts;
-        Self {
+            UiRuntimeChannels::new(cmd_tx, ui_projection_rx, desktop_projection_rx),
+            autostart_backend,
+        );
+        Ok((state, cmd_rx, desk_tx))
+    }
+
+    /// Production desktop startup initializer bound to `LifecycleActor` channels.
+    pub fn open_desktop_with_channels(
+        project_root: PathBuf,
+        exe_path: PathBuf,
+        bus: OutputBus,
+        channels: UiRuntimeChannels,
+    ) -> Self {
+        let mut state = Self::with_channels(
             project_root,
             exe_path,
-            config,
             bus,
-            callbacks: UiCallbacks::default(),
-            pending_host_actions: Vec::new(),
-            db_dirty: Arc::new(AtomicBool::new(false)),
+            channels,
+            Some(&Win32RunRegistry),
+        );
+        state.refresh_hardware_devices();
+        state.refresh_discovered_addons();
+        state
+    }
+
+    fn from_projection(
+        project_root: PathBuf,
+        exe_path: PathBuf,
+        bus: OutputBus,
+        channels: UiRuntimeChannels,
+        initial_ui: Arc<UiProjection>,
+        initial_desk: Arc<DesktopProjection>,
+    ) -> Self {
+        let policy_summary = PolicySummary::from_policy(&initial_desk.policy);
+        let mut state = Self {
+            project_root,
+            exe_path,
+            config: initial_desk.config.clone(),
+            bus,
+            cmd_tx: channels.cmd_tx,
+            ui_projection_rx: channels.ui_projection_rx,
+            desktop_projection_rx: channels.desktop_projection_rx,
+            latest_ui_projection: initial_ui,
+            applied_projection_rev: initial_desk.revision,
             active_tab: MainTab::Companionship,
             who_is_she_tab: WhoIsSheSubTab::Profile,
             memory_tab: MemorySubTab::Dialogue,
-            character,
-            db,
-            characters: Vec::new(),
-            voice_assets: Vec::new(),
+            character: initial_desk.character.clone(),
+            characters: initial_desk.characters.clone(),
+            voice_assets: initial_desk.voice_assets.clone(),
             editor: CharacterEditorState::default(),
-            voiceprint: VoiceprintStatus::default(),
+            voiceprint: VoiceprintStatus {
+                sample_count: initial_desk.voiceprint_sample_count,
+                recording: false,
+            },
             cold_start: ColdStartOnboardingState::default(),
-            awake: false,
-            days_together: 1,
-            status_message: String::new(),
-            dialogue: Vec::new(),
+            awake: initial_desk.awake,
+            days_together: initial_desk.days_together,
+            status_message: initial_desk.status_message.clone().unwrap_or_default(),
+            dialogue: initial_desk.dialogue.clone(),
             dialogue_filter: String::new(),
-            mood_items: Vec::new(),
-            emotion_values: Vec::new(),
-            leanings: Leanings::default(),
-            memories: Vec::new(),
-            open_threads: Vec::new(),
-            recent_thoughts: Vec::new(),
-            recent_unsaid: Vec::new(),
-            requirements: Vec::new(),
+            mood_items: initial_desk.mood_items.clone(),
+            emotion_values: initial_desk.emotion_values.clone(),
+            leanings: initial_desk.leanings.clone(),
+            memories: initial_desk.memories.clone(),
+            open_threads: initial_desk.open_threads.clone(),
+            recent_thoughts: initial_desk.recent_thoughts.clone(),
+            recent_unsaid: initial_desk.recent_unsaid.clone(),
+            requirements: initial_desk.requirements.clone(),
             new_requirement_input: String::new(),
             editing_requirement_id: None,
             editing_requirement_buf: String::new(),
-            policy: PreferencePolicy::default(),
-            policy_summary: PolicySummary::from_policy(&PreferencePolicy::default()),
+            policy: initial_desk.policy.clone(),
+            policy_summary,
             inspector_open: false,
             focus_inspector: false,
             voice_work: Default::default(),
@@ -835,7 +835,11 @@ impl WifeUiState {
             addon_processes: Default::default(),
             devices: DeviceSettings::default(),
             hotkeys_version: 0,
-            her_pc_preview: HerPcPreviewState::default(),
+            her_pc_preview: HerPcPreviewState {
+                allowed: initial_desk.policy.her_life_enabled
+                    && initial_desk.policy.her_pc_enabled,
+                ..Default::default()
+            },
             preview_request: None,
             spotlight: SpotlightState::default(),
             theme_pref: ThemePreference::System,
@@ -843,211 +847,125 @@ impl WifeUiState {
             first_launch: FirstLaunchModalState::default(),
             wizard_session_id: 0,
             modal_mode: ModalMode::Closed,
-            avatar_revision: 0,
+            avatar_revision: initial_desk.avatar_revision,
             hide_desktop_captions: false,
             hide_desktop_transcripts: false,
+        };
+        state.sync_editor_from_character();
+        state.apply_cold_start_projection(&initial_desk);
+        state
+    }
+
+    /// Dispatches a typed `RuntimeCommand` into `LifecycleActor` (non-blocking, lock-safe).
+    pub fn send_command(&self, cmd: RuntimeCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+
+    /// Requests a fresh read-only `DesktopProjection` from `LifecycleActor`.
+    pub fn request_projection_refresh(&self) {
+        self.send_command(RuntimeCommand::RefreshProjection);
+    }
+
+    /// Pulls any newly published `Arc<UiProjection>` and `Arc<DesktopProjection>` from
+    /// `LifecycleActor` watch channels. Returns `true` when any projected field changed.
+    pub fn sync_from_projection(&mut self) -> bool {
+        let mut changed = false;
+        if self.ui_projection_rx.has_changed().unwrap_or(false) {
+            let next_ui = Arc::clone(&self.ui_projection_rx.borrow_and_update());
+            self.awake = next_ui.host.awake;
+            self.latest_ui_projection = next_ui;
+            changed = true;
         }
+        if self.desktop_projection_rx.has_changed().unwrap_or(false) {
+            let next = Arc::clone(&self.desktop_projection_rx.borrow_and_update());
+            self.apply_desktop_projection(&next);
+            changed = true;
+        }
+        changed
     }
 
-    pub fn set_callbacks(&mut self, callbacks: UiCallbacks) {
-        self.callbacks = callbacks;
+    fn apply_cold_start_projection(&mut self, proj: &DesktopProjection) {
+        let had_any_talk =
+            !proj.dialogue.is_empty() || proj.cold_start_has_first_met || proj.cold_start_has_greeted;
+        self.cold_start.is_first_meet = !had_any_talk;
+        if proj.cold_start_has_greeted || !proj.dialogue.is_empty() {
+            self.cold_start.first_meet_greet_triggered = true;
+        }
+        self.cold_start.auto_voiceprint_collected = self
+            .cold_start
+            .auto_voiceprint_collected
+            .max(proj.cold_start_voiceprint_collected)
+            .max(proj.voiceprint_sample_count)
+            .min(self.cold_start.auto_voiceprint_target);
     }
 
-    /// Marks underlying database/runtime state dirty so the desktop UI refreshes on the next safe tick.
-    pub fn mark_db_dirty(&self) {
-        self.db_dirty.store(true, Ordering::Release);
-    }
-
-    /// Reads and clears the database dirty flag.
-    pub fn take_db_dirty(&self) -> bool {
-        self.db_dirty.swap(false, Ordering::AcqRel)
-    }
-
-    /// Queues a host callback action to be dispatched after releasing `Mutex<WifeUiState>`.
-    pub fn enqueue_host_action(&mut self, action: PendingHostAction) {
-        self.pending_host_actions.push(action);
-    }
-
-    pub fn pending_host_action_count(&self) -> usize {
-        self.pending_host_actions.len()
-    }
-
-    /// Takes all pending host actions and a callback snapshot (release lock before calling `dispatch_host_actions`).
-    pub fn take_pending_host_actions(&mut self) -> (UiCallbacks, Vec<PendingHostAction>) {
-        (
-            self.callbacks.clone(),
-            std::mem::take(&mut self.pending_host_actions),
-        )
-    }
-
-    /// Executes queued host callback actions without holding any `WifeUiState` lock.
-    pub fn dispatch_host_actions(callbacks: &UiCallbacks, actions: Vec<PendingHostAction>) {
-        for action in actions {
-            match action {
-                PendingHostAction::PolicyChanged(policy) => {
-                    if let Some(ref cb) = callbacks.on_policy_changed {
-                        cb(&policy);
-                    }
-                }
-                PendingHostAction::UiLanguageChanged(lang) => {
-                    if let Some(ref cb) = callbacks.on_ui_language_changed {
-                        cb(lang);
-                    }
-                }
-                PendingHostAction::CharacterSwitched(char_id) => {
-                    if let Some(ref cb) = callbacks.on_character_switched {
-                        cb(char_id);
-                    }
-                }
-                PendingHostAction::Wake => {
-                    if let Some(ref cb) = callbacks.on_wake {
-                        cb();
-                    }
-                }
-                PendingHostAction::FirstMeetGreet => {
-                    if let Some(ref cb) = callbacks.on_first_meet_greet {
-                        cb();
-                    }
-                }
-                PendingHostAction::Rest => {
-                    if let Some(ref cb) = callbacks.on_rest {
-                        cb();
-                    }
-                }
-                PendingHostAction::SendText(message) => {
-                    if let Some(ref cb) = callbacks.on_send_text {
-                        cb(message);
-                    }
-                }
-                PendingHostAction::Interrupt => {
-                    if let Some(ref cb) = callbacks.on_interrupt {
-                        cb();
-                    }
-                }
-                PendingHostAction::ConfirmVoice(edited) => {
-                    if let Some(ref cb) = callbacks.on_confirm_voice {
-                        cb(edited);
-                    }
-                }
-                PendingHostAction::CancelVoice => {
-                    if let Some(ref cb) = callbacks.on_cancel_voice {
-                        cb();
-                    }
-                }
-                PendingHostAction::OpenHerPc => {
-                    if let Some(ref cb) = callbacks.on_open_her_pc {
-                        cb();
-                    }
-                }
-                PendingHostAction::OpenClip { path, media_type } => {
-                    if let Some(ref cb) = callbacks.on_open_clip {
-                        cb(&path, &media_type);
-                    }
-                }
-                PendingHostAction::PreviewVoice(path) => {
-                    if let Some(ref cb) = callbacks.on_preview_voice {
-                        cb(&path);
-                    }
-                }
-                PendingHostAction::PreviewReferenceVoice { emotion, path } => {
-                    if let Some(ref cb) = callbacks.on_preview_reference_voice {
-                        cb(&emotion, &path);
-                    }
-                }
-                PendingHostAction::PreviewDraftClip { index, path } => {
-                    if let Some(ref cb) = callbacks.on_preview_draft_clip {
-                        cb(index, &path);
-                    }
-                }
-                PendingHostAction::StartVoiceAnalysis(dir) => {
-                    if let Some(ref cb) = callbacks.on_start_voice_analysis {
-                        cb(&dir);
-                    }
-                }
-                PendingHostAction::CommitVoiceExtraction(dir) => {
-                    if let Some(ref cb) = callbacks.on_commit_voice_extraction {
-                        cb(&dir);
-                    }
-                }
-                PendingHostAction::EnrollVoiceprint => {
-                    if let Some(ref cb) = callbacks.on_enroll_voiceprint {
-                        cb();
-                    }
-                }
-                PendingHostAction::EnrollVoiceprintSlot {
-                    slot_index,
-                    condition,
-                } => {
-                    if let Some(ref cb) = callbacks.on_enroll_voiceprint_slot {
-                        cb(slot_index, condition);
-                    } else if let Some(ref cb) = callbacks.on_enroll_voiceprint {
-                        cb();
-                    }
-                }
-                PendingHostAction::ClearVoiceprint => {
-                    if let Some(ref cb) = callbacks.on_clear_voiceprint {
-                        cb();
-                    }
-                }
-                PendingHostAction::DownloadModelSlot { slot_id, cancel } => {
-                    if let Some(ref cb) = callbacks.on_download_model_slot {
-                        cb(slot_id, cancel);
-                    }
-                }
-                PendingHostAction::BluetoothKeepaliveChanged { enabled, device } => {
-                    if let Some(ref cb) = callbacks.on_bluetooth_keepalive_changed {
-                        cb(enabled, &device);
-                    }
-                }
-                PendingHostAction::HotkeysChanged {
-                    toggle_window,
-                    toggle_mic,
-                    push_to_talk,
-                } => {
-                    if let Some(ref cb) = callbacks.on_hotkeys_changed {
-                        cb(&toggle_window, &toggle_mic, &push_to_talk);
-                    }
-                }
-                PendingHostAction::Quit => {
-                    if let Some(ref cb) = callbacks.on_quit {
-                        cb();
-                    }
-                }
+    /// Applies an authoritative `DesktopProjection` snapshot pushed by `LifecycleActor`.
+    pub fn apply_desktop_projection(&mut self, proj: &DesktopProjection) {
+        let id_changed = self.character.id != proj.character.id;
+        let char_changed = id_changed || self.character.profile != proj.character.profile;
+        self.applied_projection_rev = proj.revision;
+        self.config = proj.config.clone();
+        self.character = proj.character.clone();
+        self.characters = proj.characters.clone();
+        self.voice_assets = proj.voice_assets.clone();
+        self.voiceprint.sample_count = proj.voiceprint_sample_count;
+        self.awake = proj.awake;
+        self.days_together = proj.days_together;
+        if let Some(ref msg) = proj.status_message {
+            if !msg.is_empty() {
+                self.status_message = msg.clone();
             }
         }
-    }
-
-    /// Convenience helper for headless tests holding exclusive `&mut WifeUiState` without a mutex.
-    pub fn drain_and_dispatch_host_actions(&mut self) {
-        let (callbacks, actions) = self.take_pending_host_actions();
-        if !actions.is_empty() {
-            Self::dispatch_host_actions(&callbacks, actions);
+        self.dialogue = proj.dialogue.clone();
+        self.mood_items = proj.mood_items.clone();
+        self.emotion_values = proj.emotion_values.clone();
+        self.leanings = proj.leanings.clone();
+        self.memories = proj.memories.clone();
+        self.open_threads = proj.open_threads.clone();
+        self.recent_thoughts = proj.recent_thoughts.clone();
+        self.recent_unsaid = proj.recent_unsaid.clone();
+        self.requirements = proj.requirements.clone();
+        self.policy = proj.policy.clone();
+        self.policy_summary = PolicySummary::from_policy(&self.policy);
+        self.her_pc_preview.allowed = self.policy.her_life_enabled && self.policy.her_pc_enabled;
+        if proj.avatar_revision > self.avatar_revision {
+            self.avatar_revision = proj.avatar_revision;
+        }
+        self.apply_cold_start_projection(proj);
+        if id_changed {
+            self.new_requirement_input.clear();
+            self.editing_requirement_id = None;
+            self.editing_requirement_buf.clear();
+            self.spotlight.reset_for_character();
+        }
+        if char_changed {
+            self.sync_editor_from_character();
         }
     }
 
     pub fn start_voice_analysis(&mut self) {
         let dir = self.active_voice_dir();
-        self.enqueue_host_action(PendingHostAction::StartVoiceAnalysis(dir));
+        self.send_command(RuntimeCommand::StartVoiceAnalysis(dir));
     }
 
     pub fn commit_voice_extraction(&mut self) {
         let dir = self.active_voice_dir();
-        self.enqueue_host_action(PendingHostAction::CommitVoiceExtraction(dir));
+        self.send_command(RuntimeCommand::CommitVoiceExtraction(dir));
     }
 
     pub fn preview_voice(&mut self, path: &Path) {
-        self.enqueue_host_action(PendingHostAction::PreviewVoice(path.to_path_buf()));
+        self.send_command(RuntimeCommand::PreviewVoice(path.to_path_buf()));
     }
 
     pub fn preview_reference_voice(&mut self, emotion: &str, path: &Path) {
-        self.enqueue_host_action(PendingHostAction::PreviewReferenceVoice {
+        self.send_command(RuntimeCommand::PreviewReferenceVoice {
             emotion: emotion.to_string(),
             path: path.to_path_buf(),
         });
     }
 
     pub fn preview_draft_clip(&mut self, index: usize, path: &Path) {
-        self.enqueue_host_action(PendingHostAction::PreviewDraftClip {
+        self.send_command(RuntimeCommand::PreviewDraftClip {
             index,
             path: path.to_path_buf(),
         });
@@ -1071,31 +989,21 @@ impl WifeUiState {
     }
 
     pub fn apply_ui_language(&mut self, lang: wife_i18n::Lang) -> Result<()> {
-        let mut config = self.config.clone();
-        config.set_ui_language(lang);
-        config.save()?;
-        self.config = config;
+        self.config.set_ui_language(lang);
         wife_i18n::global().set_his_lang(lang);
-        self.enqueue_host_action(PendingHostAction::UiLanguageChanged(lang));
         self.policy_summary = PolicySummary::from_policy(&self.policy);
-        self.refresh_characters_list();
-        self.refresh_memories_and_dialogue();
-        self.refresh_voice_assets();
-        self.refresh_mind_inspector();
+        self.send_command(RuntimeCommand::SetUiLanguage(lang));
         Ok(())
     }
 
-    // -- Sync data from disk and SQLite --
+    // -- Read-only view refreshes (projections come from LifecycleActor) --
 
     pub fn refresh_all(&mut self) {
         self.refresh_characters_list();
         self.sync_editor_from_character();
         self.refresh_voice_assets();
         self.refresh_voiceprint_status();
-        self.refresh_memories_and_dialogue();
-        self.refresh_mind_inspector();
-        self.refresh_requirements();
-        self.sync_cold_start_state();
+        self.request_projection_refresh();
     }
 
     pub fn refresh_characters_list(&mut self) {
@@ -1103,17 +1011,21 @@ impl WifeUiState {
         self.characters = scan_characters(&chars_dir, &self.project_root).unwrap_or_default();
     }
 
-    pub fn active_voice_dir(&self)->PathBuf{
-        wife_services::runtime::resolve_active_voice_dir(&self.character.voice_dir,&self.character.id)
+    pub fn active_voice_dir(&self) -> PathBuf {
+        wife_services::bootstrap::resolve_active_voice_dir(
+            &self.character.voice_dir,
+            &self.character.id,
+        )
     }
+
     pub fn refresh_voice_assets(&mut self) {
         self.voice_assets = scan_voice_samples(&self.active_voice_dir());
     }
 
-    /// Desktop counts and clears only its own templates; phone samples are managed by the paired phone.
+    /// Desktop counts only its own read-only templates; clearing flows via `RuntimeCommand::ClearVoiceprint`.
     fn desktop_voiceprints(&self) -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
-        let native = wife_services::asr_native::NativeAsrPaths::from_base_dir(&self.project_root);
+        let native = NativeAsrPaths::from_base_dir(&self.project_root);
         for dir in [self.voiceprint_dir(), native.speaker_dir] {
             if !dir.is_dir() {
                 continue;
@@ -1122,7 +1034,10 @@ impl WifeUiState {
                 let entry = entry?;
                 let path = entry.path();
                 if entry.file_type()?.is_file()
-                    && path.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("npy"))
+                    && path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("npy"))
                 {
                     paths.push(path);
                 }
@@ -1143,39 +1058,13 @@ impl WifeUiState {
         self.config.data_dir.join("voiceprint")
     }
 
-    /// Syncs cold-start onboarding progress: whether this is the first meeting and how many voiceprint utterances are collected.
-    pub fn sync_cold_start_state(&mut self) {
-        let has_first_met_kv = self.db.get_kv("first_met_at").is_some();
-        let has_greeted_kv = self
-            .db
-            .get_kv("cold_start_first_greeted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let persisted_vp_count = self
-            .db
-            .get_kv("auto_voiceprint_collected")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-
-        let had_any_talk = !self.dialogue.is_empty() || has_first_met_kv || has_greeted_kv;
-        self.cold_start.is_first_meet = !had_any_talk;
-        if has_greeted_kv || !self.dialogue.is_empty() {
-            self.cold_start.first_meet_greet_triggered = true;
-        }
-        self.cold_start.auto_voiceprint_collected = self
-            .cold_start
-            .auto_voiceprint_collected
-            .max(persisted_vp_count)
-            .max(self.voiceprint.sample_count)
-            .min(self.cold_start.auto_voiceprint_target);
-    }
-
     pub fn sync_editor_from_character(&mut self) {
         let p = &self.character.profile;
         let notes = p.get("user_notes");
         self.editor.name = self.character.name.clone();
         self.editor.address = self.character.address.clone();
-        self.editor.primary_language = crate::profile::language(&self.character.primary_language).into();
+        self.editor.primary_language =
+            crate::profile::language(&self.character.primary_language).into();
         self.editor.profile_summary = notes
             .and_then(|n| n.get("personality"))
             .and_then(|v| v.as_str())
@@ -1191,90 +1080,7 @@ impl WifeUiState {
         self.editor.avatar_path_input.clear();
     }
 
-    pub fn refresh_memories_and_dialogue(&mut self) {
-        let base_dir = self.character.state_dir.clone();
-        let evs = self.db.events(Some(&["user", "self"]), 0, 0.0, 200, None);
-        self.dialogue = evs
-            .into_iter()
-            .map(|e| {
-                let (media_type, media_path) = extract_event_media(&e.meta, &base_dir);
-                let display_text = if e.kind == "self" {
-                    e.meta
-                        .get("subtitle")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_string)
-                        .unwrap_or(e.text)
-                } else {
-                    e.text
-                };
-                DialogueItem {
-                    id: e.id,
-                    at: e.at,
-                    time_label: format_timestamp(e.at),
-                    is_user: e.kind == "user",
-                    speaker: if e.kind == "user" {
-                        his().text(UiKey::MainMe).into_string()
-                    } else if !e.speaker.trim().is_empty() && e.speaker != self.character.name {
-                        e.speaker
-                    } else {
-                        self.display_character_name().to_string()
-                    },
-                    text: display_text,
-                    media_type,
-                    media_path,
-                }
-            })
-            .collect();
-
-        self.days_together = compute_days_together(&self.db);
-
-        let lean = leaning(&self.character.profile["runtime_persona"]);
-        self.leanings = lean.clone();
-        let emotions = Emotions::new(
-            Arc::clone(&self.db),
-            Arc::new(|| true),
-            Arc::new(move || lean.clone()),
-        );
-        self.mood_items = emotions.mood(None);
-        let vals = emotions.values(None);
-        let mut sorted: Vec<(String, f64)> = FEELINGS
-            .iter()
-            .map(|&f| (f.to_string(), *vals.get(f).unwrap_or(&0.0)))
-            .collect();
-        sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        self.emotion_values = sorted;
-
-        self.memories = load_active_memories(&self.db, &base_dir, 120);
-
-        let tz_secs = Local::now().offset().local_minus_utc();
-        let threads = Threads::new(Arc::clone(&self.db), tz_secs);
-        self.open_threads = threads.open_threads(30);
-    }
-
-    /// Refreshes the human-readable thought inspector view (newest first, triggers and strategies localized).
-    pub fn refresh_mind_inspector(&mut self) {
-        let rows = self.db.thoughts(12);
-        self.recent_thoughts = rows
-            .into_iter()
-            .rev()
-            .map(|r| HumanThoughtEntry {
-                id: r.id,
-                time_label: format_timestamp(r.at),
-                trigger_label: humanize_thought_trigger(&r.trigger),
-                spoke_label: humanize_speak_strategy(r.speak != 0, &r.strategy),
-                inner_thought: r.inner_thought.trim().to_string(),
-                interpretation: r.interpretation.trim().to_string(),
-                reply_summary: r.reply.trim().to_string(),
-                next_seed: r.next_seed.trim().to_string(),
-                raw: r.raw,
-            })
-            .collect();
-
-        self.recent_unsaid = load_recent_unsaid(&self.db, 8);
-    }
-
-    /// Shows only thoughts from the current turn; database history stays separate in the inspector.
+    /// Shows only thoughts from the current turn; database history arrives via `DesktopProjection`.
     pub fn latest_human_thought_summary(&self) -> Option<String> {
         let thought = self.spotlight.her_inner_thought.trim();
         (!thought.is_empty()).then(|| thought.to_owned())
@@ -1293,95 +1099,67 @@ impl WifeUiState {
             .collect()
     }
 
-    // -- User requirements loop (SQLite preferences -> PreferencePolicy -> Bus/Callback) --
-
-    pub fn refresh_requirements(&mut self) {
-        self.requirements = self.db.active_preferences();
-        self.db.configure_desktop(&self.config);
-        self.policy = PreferencePolicy::from_db(&self.db);
-        self.policy_summary = PolicySummary::from_policy(&self.policy);
-        self.her_pc_preview.allowed = self.policy.her_life_enabled && self.policy.her_pc_enabled;
-    }
-
-    pub(crate) fn notify_policy_updated(&mut self) {
-        self.enqueue_host_action(PendingHostAction::PolicyChanged(self.policy.clone()));
-        if let Ok(val) = serde_json::to_value(&self.policy) {
-            self.bus.post(OutputEvent::Notify {
-                notice: "policy_updated".into(),
-                payload: json!({
-                    "kind": "policy_updated",
-                    "policy": val,
-                }),
-            });
-        }
-    }
+    // -- Owner requirements intents (executed exclusively by LifecycleActor -> PolicyAuthority) --
 
     pub fn add_requirement(&mut self, text: &str) -> bool {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return false;
         }
-        let ok = self.db.add_preference(trimmed, None, None, None);
-        if ok {
-            self.refresh_requirements();
-            self.notify_policy_updated();
-            self.status_message = his().text(UiKey::MainRuleSavedWait).into_string();
-        }
-        ok
+        self.send_command(RuntimeCommand::AddRequirement {
+            text: trimmed.to_string(),
+        });
+        self.status_message = his().text(UiKey::MainRuleSavedWait).into_string();
+        true
     }
 
     pub fn update_requirement(&mut self, id: i64, new_text: &str) -> bool {
-        let ok = self.db.update_preference(id, new_text);
-        if ok {
-            self.editing_requirement_id = None;
-            self.editing_requirement_buf.clear();
-            self.refresh_requirements();
-            self.notify_policy_updated();
-            self.status_message = his().text(UiKey::MainRuleUpdatedWait).into_string();
+        let trimmed = new_text.trim();
+        if trimmed.is_empty() {
+            return false;
         }
-        ok
+        self.editing_requirement_id = None;
+        self.editing_requirement_buf.clear();
+        self.send_command(RuntimeCommand::UpdateRequirement {
+            id,
+            text: trimmed.to_string(),
+        });
+        self.status_message = his().text(UiKey::MainRuleUpdatedWait).into_string();
+        true
     }
 
-    pub fn decide_requirement(&mut self,row:&PreferenceRow,accept:bool){
-        let changed=self.db.decide_settings(row,accept);
-        self.refresh_requirements();
-        if changed{
-            self.notify_policy_updated();
-        }
-        self.status_message=his().text(match (changed,accept){
-            (false,_)=>UiKey::MainRuleChangedNotice,
-            (true,true)=>UiKey::MainRuleConfirmedNotice,
-            (true,false)=>UiKey::MainRuleKeptNotice,
-        }).into_string();
+    pub fn decide_requirement(&mut self, row: &PreferenceRow, accept: bool) {
+        self.send_command(RuntimeCommand::DecideRequirement {
+            id: row.id,
+            accept,
+        });
+        self.status_message = his()
+            .text(if accept {
+                UiKey::MainRuleConfirmedNotice
+            } else {
+                UiKey::MainRuleKeptNotice
+            })
+            .into_string();
     }
 
     pub fn retry_requirement(&mut self, id: i64) {
-        if self.db.retry_requirement(id) {
-            self.refresh_requirements();
-            self.notify_policy_updated();
-            self.status_message = his().text(UiKey::MainRuleRetrySent).into_string();
-        }
+        self.send_command(RuntimeCommand::RetryRequirement { id });
+        self.status_message = his().text(UiKey::MainRuleRetrySent).into_string();
     }
 
     pub fn remove_requirement(&mut self, id: i64) -> bool {
-        let ok = self.db.deactivate_preference(id);
-        if ok {
-            if self.editing_requirement_id == Some(id) {
-                self.editing_requirement_id = None;
-                self.editing_requirement_buf.clear();
-            }
-            self.refresh_requirements();
-            self.notify_policy_updated();
-            self.status_message = his().text(UiKey::MainRuleRemoved).into_string();
+        if self.editing_requirement_id == Some(id) {
+            self.editing_requirement_id = None;
+            self.editing_requirement_buf.clear();
         }
-        ok
+        self.send_command(RuntimeCommand::RemoveRequirement { id });
+        self.status_message = his().text(UiKey::MainRuleRemoved).into_string();
+        true
     }
 
-    // -- Character switching, profile persistence, and voiceprints --
+    // -- Character switching, profile edits & voiceprint intents --
 
     pub fn switch_character(&mut self, char_dir: &Path) -> Result<()> {
-        let switched = service_switch_character(&mut self.config, char_dir)?;
-        let db = Arc::new(Database::open(switched.db_path())?);
         self.voice_work.stop();
         self.voice_work.clear_draft();
         self.voice_work.preview_text.clear();
@@ -1391,26 +1169,12 @@ impl WifeUiState {
         self.editing_requirement_buf.clear();
         self.her_pc_preview = HerPcPreviewState::default();
         self.preview_request = None;
-        self.pending_host_actions.retain(|action| !matches!(action,
-            PendingHostAction::SendText(_) | PendingHostAction::ConfirmVoice(_) | PendingHostAction::CancelVoice |
-            PendingHostAction::Interrupt | PendingHostAction::FirstMeetGreet |
-            PendingHostAction::OpenHerPc | PendingHostAction::OpenClip { .. } |
-            PendingHostAction::PreviewVoice(_) | PendingHostAction::PreviewReferenceVoice { .. } |
-            PendingHostAction::PreviewDraftClip { .. } | PendingHostAction::StartVoiceAnalysis(_) |
-            PendingHostAction::CommitVoiceExtraction(_)
-        ));
-        self.character = switched;
-        self.db = db;
         self.reset_first_launch_draft();
         self.editing_requirement_id = None;
         self.cold_start = ColdStartOnboardingState::default();
-        self.refresh_all();
-        let new_id = self.character.id.clone();
-        self.enqueue_host_action(PendingHostAction::CharacterSwitched(new_id));
-        self.notify_policy_updated();
-        self.status_message = his()
-            .fmt_main_switched_to(self.display_character_name())
-            .into_string();
+        self.send_command(RuntimeCommand::SwitchCharacter {
+            char_dir: char_dir.to_path_buf(),
+        });
         Ok(())
     }
 
@@ -1421,31 +1185,25 @@ impl WifeUiState {
         primary_language: &str,
         profile_text: &str,
         scenario: &str,
-    ) -> Result<CharacterSummary> {
+    ) -> Result<()> {
         if name.trim().is_empty() {
             bail!("{}", his().text(UiKey::ProfileNeedName));
         }
-        let chars_dir = self.config.data_dir.join("characters");
-        let summary = create_character(CreateCharacterRequest {
-            characters_dir: &chars_dir,
-            project_root: &self.project_root,
-            name,
-            husband_address,
-            primary_language,
-            character_profile: profile_text,
-            scenario,
-        })?;
-        self.switch_character(&summary.dir)?;
+        self.send_command(RuntimeCommand::CreateCharacter(CreateCharacterCommand {
+            name: name.trim().to_string(),
+            husband_address: husband_address.trim().to_string(),
+            primary_language: primary_language.trim().to_string(),
+            profile_text: profile_text.trim().to_string(),
+            scenario: scenario.trim().to_string(),
+            avatar_data_url: None,
+        }));
         self.editor.creating_new = false;
         self.editor.new_name.clear();
         self.editor.new_profile.clear();
         self.editor.new_scenario.clear();
-        Ok(summary)
+        Ok(())
     }
 
-    /// Saves the unified 4-field character profile from UI Settings (`Name`, `How she calls you`,
-    /// `Personality & Speech`, `Relationship & Vibe`) without ever calling `PersonaDraft::merge`
-    /// or overwriting compiled pure-Japanese `runtime_persona` fields on disk.
     pub fn save_unified_character_profile(
         &mut self,
         name: &str,
@@ -1458,213 +1216,76 @@ impl WifeUiState {
         self.editor.primary_language = "ja".to_string();
         self.editor.profile_summary = personality.to_string();
         self.editor.scenario = scenario.to_string();
-        self.save_character_edits_inner(false)
-    }
-
-    pub fn save_character_edits(&mut self) -> Result<()> {
-        let persona_modified =
-            self.editor.persona != crate::profile::PersonaDraft::load(&self.character.profile);
-        self.save_character_edits_inner(persona_modified)
-    }
-
-    fn save_character_edits_inner(&mut self, merge_explicit_persona: bool) -> Result<()> {
-        let char_dir = self
-            .character
-            .profile_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.config.data_dir.join("characters").join(&self.character.id));
-        let mut profile = load_profile(&char_dir)?;
-        let Some(obj) = profile.as_object_mut() else {
-            bail!("{}", his().text(UiKey::ProfileCardFormatError));
-        };
-        let prev_personality = obj
-            .get("user_notes")
-            .and_then(|n| n.get("personality"))
-            .and_then(|v| v.as_str())
-            .or_else(|| obj.get("character_profile").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let prev_scenario = obj
-            .get("user_notes")
-            .and_then(|n| n.get("scenario"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let had_user_notes = !prev_personality.is_empty() || !prev_scenario.is_empty();
-        let already_needs_compile = obj
-            .get("needs_card_compile")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let name = self.editor.name.trim();
-        let addr = self.editor.address.trim();
-        let notes_personality = self.editor.profile_summary.trim();
-        let notes_scenario = self.editor.scenario.trim();
-        let lang = crate::profile::language(&self.editor.primary_language);
-
-        obj.insert("schema_version".into(), json!(CHARACTER_SCHEMA_VERSION));
-        obj.insert("her_lang".into(), json!(lang));
-        if lang != self.character.primary_language
-            && obj.get("backchannel_lines") == Some(&json!(default_backchannels(&self.character.primary_language)))
-        {
-            obj.insert("backchannel_lines".into(), json!(default_backchannels(lang)));
-        }
-
-        // Persist user's original editable notes in user_notes only when present or newly written
-        // (preserving handcrafted/imported Schema v6 cards that intentionally have no user_notes).
-        obj.remove("character_profile");
-        let notes_changed = notes_personality != prev_personality || notes_scenario != prev_scenario;
-        if had_user_notes || !notes_personality.is_empty() || !notes_scenario.is_empty() {
-            obj.insert(
-                "user_notes".into(),
-                json!({
-                    "personality": notes_personality,
-                    "scenario": notes_scenario,
-                }),
-            );
-        }
-
-        let identity_changed = (!name.is_empty() && name != self.character.name)
-            || (!addr.is_empty() && addr != self.character.address);
-        // Only trigger LLM card compilation when user notes changed, OR when name/address changed
-        // on a note-driven / not-yet-compiled card (never wiping handcrafted cards on rename-only).
-        if notes_changed || ((had_user_notes || already_needs_compile) && identity_changed) {
-            obj.insert("needs_card_compile".into(), json!(true));
-            clear_compile_failure(&char_dir);
-        }
-
-        if let Some(displays) = obj.get_mut("ui_display").and_then(|v| v.as_object_mut()) {
-            for display in displays.values_mut() {
-                if !name.is_empty() && display["name"] == self.character.name {
-                    display["name"] = json!(name);
-                }
-                if !notes_personality.is_empty() && notes_changed {
-                    display["summary"] = json!(notes_personality);
-                } else if merge_explicit_persona
-                    && display["summary"].is_string()
-                    && display["summary"] == self.character.profile["runtime_persona"]["summary"]
-                {
-                    display["summary"] = json!(self.editor.persona.summary.trim());
-                }
-            }
-        }
-
-        let rp = obj
-            .entry("runtime_persona".to_string())
-            .or_insert_with(|| json!({}));
-        if let Some(rp_obj) = rp.as_object_mut() {
-            if !name.is_empty() {
-                rp_obj.insert("character_name".into(), json!(name));
-            }
-            if !addr.is_empty() && addr != self.character.address {
-                for key in ["initial_address", "intimate_address"] {
-                    if rp_obj.get(key).and_then(|v| v.as_str()) == Some(self.character.address.as_str()) {
-                        rp_obj.insert(key.into(), json!(addr));
-                    }
-                }
-                rp_obj.insert("husband_address".into(), json!(addr));
-            }
-            if merge_explicit_persona {
-                self.editor.persona.merge(rp_obj)?;
-            }
-        } else { bail!("{}", his().text(UiKey::ProfilePersonaFormatError)); }
-
-        let avatar_src = self.editor.avatar_path_input.trim();
-        if !avatar_src.is_empty() {
-            let src_path = PathBuf::from(avatar_src);
-            let dst_path = char_dir.join("state").join("avatar.png");
-            if src_path.is_file() && src_path != dst_path {
-                if let Some(parent) = dst_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                image::open(&src_path)?.save(&dst_path)?;
-            }
-        }
-
-        save_profile(&char_dir, &profile)?;
-        self.character = load_character(&self.config)?;
-        self.refresh_all();
+        self.send_command(RuntimeCommand::SaveCharacterProfile(
+            SaveCharacterProfileCommand {
+                name: name.trim().to_string(),
+                address: address.trim().to_string(),
+                primary_language: "ja".to_string(),
+                personality: personality.trim().to_string(),
+                scenario: scenario.trim().to_string(),
+                persona_patch: None,
+            },
+        ));
         if self.first_launch.draft.created {
             self.first_launch.draft.name = self.editor.name.clone();
             self.first_launch.draft.address = self.editor.address.clone();
             self.first_launch.draft.personality = self.editor.profile_summary.clone();
             self.first_launch.draft.scenario = self.editor.scenario.clone();
         }
-        self.enqueue_host_action(PendingHostAction::CharacterSwitched(self.character.id.clone()));
-        self.notify_policy_updated();
         self.status_message = his().text(UiKey::MainProfileSaved).into_string();
         Ok(())
     }
 
-    /// Imports a Schema v6 JSON card directly (complete pure-JA sets `needs_card_compile = false`;
-    /// incomplete or legacy non-JA stages `user_notes` with `needs_card_compile = true`).
+    pub fn save_character_edits(&mut self) -> Result<()> {
+        let persona_modified =
+            self.editor.persona != crate::profile::PersonaDraft::load(&self.character.profile);
+        let persona_patch = if persona_modified {
+            let mut rp_obj = Map::new();
+            self.editor.persona.merge(&mut rp_obj)?;
+            Some(Value::Object(rp_obj))
+        } else {
+            None
+        };
+        let lang = crate::profile::language(&self.editor.primary_language).to_string();
+        self.send_command(RuntimeCommand::SaveCharacterProfile(
+            SaveCharacterProfileCommand {
+                name: self.editor.name.trim().to_string(),
+                address: self.editor.address.trim().to_string(),
+                primary_language: lang,
+                personality: self.editor.profile_summary.trim().to_string(),
+                scenario: self.editor.scenario.trim().to_string(),
+                persona_patch,
+            },
+        ));
+        self.status_message = his().text(UiKey::MainProfileSaved).into_string();
+        Ok(())
+    }
+
     pub fn import_character_card_json(
         &mut self,
         raw_json: &str,
         replace_active: bool,
         avatar_data_url: Option<&str>,
     ) -> Result<()> {
-        if replace_active {
-            let char_dir = self
-                .character
-                .profile_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.config.data_dir.join("characters").join(&self.character.id));
-            apply_imported_card_to_dir(&char_dir, raw_json)?;
-            if let Some(url) = avatar_data_url.filter(|s| !s.trim().is_empty()) {
-                let _ = self.save_uploaded_avatar_data_url(url, "active");
-            }
-            self.character = load_character(&self.config)?;
-            self.refresh_all();
-            self.enqueue_host_action(PendingHostAction::CharacterSwitched(self.character.id.clone()));
-            self.notify_policy_updated();
-            self.status_message = his().text(UiKey::MainProfileSaved).into_string();
-            return Ok(());
+        let _: Value = serde_json::from_str(raw_json)?;
+        self.send_command(RuntimeCommand::ImportCharacterCard {
+            card_json: raw_json.to_string(),
+            replace_active,
+            avatar_data_url: avatar_data_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        });
+        if !replace_active {
+            self.first_launch.draft.created = true;
         }
-        let chars_dir = self.config.data_dir.join("characters");
-        let summary = import_character_card(&chars_dir, &self.project_root, raw_json)?;
-        let mut saved_avatar_path = String::new();
-        if !self.first_launch.draft.created {
-            let dst = summary.dir.join("state").join("avatar.png");
-            if let Some(url) = avatar_data_url.filter(|s| !s.trim().is_empty()) {
-                if Self::save_data_url_to_avatar_file(url, &dst).is_ok() {
-                    saved_avatar_path = dst.display().to_string();
-                    self.avatar_revision = self.avatar_revision.wrapping_add(1);
-                }
-            } else {
-                let avatar_src = self.first_launch.draft.avatar_path.trim().to_string();
-                if !avatar_src.is_empty() {
-                    let src = PathBuf::from(&avatar_src);
-                    if src.is_file() && src != dst {
-                        if let Some(parent) = dst.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
-                        image::open(&src)?.save(&dst)?;
-                        saved_avatar_path = dst.display().to_string();
-                        self.avatar_revision = self.avatar_revision.wrapping_add(1);
-                    }
-                }
-            }
-        }
-        self.switch_character(&summary.dir)?;
-        self.first_launch.draft.name = self.editor.name.clone();
-        self.first_launch.draft.address = self.editor.address.clone();
-        self.first_launch.draft.primary_language = "ja".to_string();
-        self.first_launch.draft.personality = self.editor.profile_summary.clone();
-        self.first_launch.draft.scenario = self.editor.scenario.clone();
-        self.first_launch.draft.avatar_path = saved_avatar_path;
-        self.first_launch.draft.created = true;
-        self.refresh_characters_list();
+        self.status_message = his().text(UiKey::MainProfileSaved).into_string();
         Ok(())
     }
 
     pub fn enroll_voiceprint(&mut self) {
         self.voiceprint.recording = true;
-        self.enqueue_host_action(PendingHostAction::EnrollVoiceprint);
+        self.send_command(RuntimeCommand::EnrollVoiceprint);
         self.status_message = his().text(UiKey::VoiceUiVoiceprintPrompt).into_string();
     }
 
@@ -1672,7 +1293,7 @@ impl WifeUiState {
         self.first_launch.vp.current_index = slot_index;
         self.first_launch.vp.start_recording_current();
         self.voiceprint.recording = true;
-        self.enqueue_host_action(PendingHostAction::EnrollVoiceprintSlot {
+        self.send_command(RuntimeCommand::EnrollVoiceprintSlot {
             slot_index,
             condition,
         });
@@ -1688,7 +1309,7 @@ impl WifeUiState {
 
     pub fn request_model_download(&mut self, slot_id: &str) {
         if let Some(cancel) = self.model_catalog.mark_downloading(slot_id) {
-            self.enqueue_host_action(PendingHostAction::DownloadModelSlot {
+            self.send_command(RuntimeCommand::DownloadModelSlot {
                 slot_id: slot_id.to_string(),
                 cancel,
             });
@@ -1715,82 +1336,45 @@ impl WifeUiState {
         }
     }
 
-    fn save_data_url_to_avatar_file(data_url: &str, dst: &Path) -> Result<()> {
-        use base64::Engine;
-        let b64 = data_url
-            .split_once(',')
-            .map(|(_, rest)| rest)
-            .unwrap_or(data_url)
-            .trim();
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
-        let img = image::load_from_memory(&bytes)?;
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        img.save(dst)?;
-        Ok(())
-    }
-
     pub fn reset_first_launch_draft(&mut self) {
         self.first_launch.draft = crate::onboarding_modal::BlankCanvasCharacterDraft::blank();
         self.wizard_session_id = self.wizard_session_id.wrapping_add(1);
     }
 
-    /// Creates a new companion from the blank-canvas draft (including copying user-uploaded avatar if chosen).
     pub fn commit_blank_canvas_draft(&mut self) -> Result<()> {
         self.commit_blank_canvas_draft_with_avatar(None)
     }
 
-    /// Creates a new companion from the blank-canvas draft and writes any inline uploaded
-    /// avatar data URL strictly into the newly created character's `state/avatar.png` after
-    /// creation succeeds (never mutating the previous active character's avatar).
     pub fn commit_blank_canvas_draft_with_avatar(
         &mut self,
         avatar_data_url: Option<&str>,
     ) -> Result<()> {
         let draft = self.first_launch.draft.clone();
-        let summary = self.create_and_switch_character(
-            &draft.name,
-            &draft.address,
-            &draft.primary_language,
-            &draft.personality,
-            &draft.scenario,
-        )?;
-        let mut final_avatar_path = String::new();
-        let dst = summary.dir.join("state").join("avatar.png");
-        if let Some(url) = avatar_data_url.filter(|s| !s.trim().is_empty()) {
-            if Self::save_data_url_to_avatar_file(url, &dst).is_ok() {
-                final_avatar_path = dst.display().to_string();
-                self.avatar_revision = self.avatar_revision.wrapping_add(1);
-            }
-        } else if !draft.created {
-            let avatar_src = draft.avatar_path.trim();
-            if !avatar_src.is_empty() {
-                let src = PathBuf::from(avatar_src);
-                if src.is_file() && src != dst {
-                    if let Some(parent) = dst.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    image::open(&src)?.save(&dst)?;
-                    final_avatar_path = dst.display().to_string();
-                    self.avatar_revision = self.avatar_revision.wrapping_add(1);
-                } else if dst.is_file() {
-                    final_avatar_path = dst.display().to_string();
-                }
-            }
+        if draft.name.trim().is_empty() {
+            bail!("{}", his().text(UiKey::ProfileNeedName));
         }
-        self.first_launch.draft = draft;
-        self.first_launch.draft.avatar_path = final_avatar_path;
+        self.send_command(RuntimeCommand::CreateCharacter(CreateCharacterCommand {
+            name: draft.name.trim().to_string(),
+            husband_address: draft.address.trim().to_string(),
+            primary_language: draft.primary_language.trim().to_string(),
+            profile_text: draft.personality.trim().to_string(),
+            scenario: draft.scenario.trim().to_string(),
+            avatar_data_url: avatar_data_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }));
         self.first_launch.draft.created = true;
-        self.refresh_characters_list();
         Ok(())
     }
 
-    pub(crate) fn save_config_logged(&mut self, context: &'static str) {
-        if let Err(err) = self.config.save() {
-            tracing::warn!(context, error = %err, "failed to persist wife config");
-            self.status_message = his().fmt_error_config_save(&err.to_string()).into_string();
-        }
+    /// Emits current projected `config.values` as an async config-patch command to `LifecycleActor`
+    /// (ZERO direct `WifeConfig::save()` disk writes inside `wife-ui`).
+    pub(crate) fn save_config_logged(&mut self, _context: &'static str) {
+        self.send_command(RuntimeCommand::UpdateConfigPatch {
+            patch: self.config.values.clone(),
+            reload_policy: false,
+        });
     }
 
     /// Completes the First-Launch modal and reveals the warm liquid-glass floating avatar strip.
@@ -1816,6 +1400,7 @@ impl WifeUiState {
         self.reset_first_launch_draft();
         self.modal_mode = ModalMode::Settings { tab: t };
         crate::settings::refresh(self);
+        self.request_projection_refresh();
     }
 
     pub fn open_first_launch_modal(&mut self, step: FirstLaunchStep) {
@@ -1838,38 +1423,14 @@ impl WifeUiState {
         !matches!(self.modal_mode, ModalMode::Closed)
     }
 
-    /// Saves a cropped avatar image from a data URL (`data:image/png;base64,...`) directly into
-    /// either the active character's `state/avatar.png` or the blank-canvas wizard draft cache.
+    /// Routes an uploaded avatar data URL to `LifecycleActor` for validated disk persistence.
     pub fn save_uploaded_avatar_data_url(&mut self, data_url: &str, target: &str) -> Result<PathBuf> {
-        use base64::Engine;
-        let b64 = data_url
-            .split_once(',')
-            .map(|(_, rest)| rest)
-            .unwrap_or(data_url)
-            .trim();
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
-        let img = image::load_from_memory(&bytes)?;
-        let dst = if target == "wizard" && !self.first_launch.draft.created {
-            let cache_dir = AppHome::from_root(&self.project_root).cache_dir();
-            std::fs::create_dir_all(&cache_dir)?;
-            let path = cache_dir.join("wizard_avatar_draft.png");
-            img.save(&path)?;
-            self.first_launch.draft.avatar_path = path.display().to_string();
-            path
-        } else {
-            let dst = self.character.state_dir.join("avatar.png");
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            img.save(&dst)?;
-            if target == "wizard" {
-                self.first_launch.draft.avatar_path = dst.display().to_string();
-            }
-            self.refresh_characters_list();
-            dst
-        };
+        self.send_command(RuntimeCommand::UploadAvatar {
+            data_url: data_url.to_string(),
+            target: target.to_string(),
+        });
         self.avatar_revision = self.avatar_revision.wrapping_add(1);
-        Ok(dst)
+        Ok(self.character.state_dir.join("avatar.png"))
     }
 
     pub fn set_theme_preference(&mut self, pref: ThemePreference) {
@@ -1881,36 +1442,25 @@ impl WifeUiState {
     }
 
     pub fn clear_voiceprint(&mut self) -> Result<()> {
-        for path in self.desktop_voiceprints()? {
-            std::fs::remove_file(path)?;
-        }
         self.voiceprint.recording = false;
         self.voiceprint.sample_count = 0;
         self.first_launch.vp.reset();
         self.cold_start.auto_voiceprint_collected = 0;
         self.cold_start.counted_utterances.clear();
-        self.db.set_kv("auto_voiceprint_collected", &json!(0));
-        self.enqueue_host_action(PendingHostAction::ClearVoiceprint);
+        self.send_command(RuntimeCommand::ClearVoiceprint);
         self.status_message = his().text(UiKey::VoiceUiVoiceprintCleared).into_string();
         Ok(())
     }
 
     // -- Cold start: mandatory first-meet greeting + automatic early voiceprint capture --
 
-    /// On first wake (`wake_her` or `OutputEvent::Notify {"status": "awake"}`), records the first-met timestamp
-    /// and emits the proactive first-meet greeting trigger if she has never spoken before.
     pub fn trigger_first_meet_greeting_if_needed(&mut self) -> bool {
         if !self.cold_start.is_first_meet || self.cold_start.first_meet_greet_triggered {
             return false;
         }
         self.cold_start.first_meet_greet_triggered = true;
-        let now = now_secs();
-        if self.db.get_kv("first_met_at").is_none() {
-            self.db.set_kv("first_met_at", &json!(now));
-        }
-        self.db.set_kv("cold_start_first_greeted", &json!(true));
-
-        self.enqueue_host_action(PendingHostAction::FirstMeetGreet);
+        self.send_command(RuntimeCommand::MarkFirstMeetGreeted);
+        self.send_command(RuntimeCommand::FirstMeetGreet);
         self.bus.post(OutputEvent::Notify {
             notice: "cold_start_first_meet_wake".into(),
             payload: json!({
@@ -1925,10 +1475,10 @@ impl WifeUiState {
         true
     }
 
-    /// Auto-enrolls voiceprint from the first 3 valid spoken utterances without entering Settings.
-    /// Never reports completion until a real `.npy` voiceprint template exists on disk.
     pub fn record_user_voice_for_auto_voiceprint(&mut self, utterance: &str) -> bool {
-        if !self.policy.voiceprint_check { return false; }
+        if !self.policy.voiceprint_check {
+            return false;
+        }
         if self.cold_start.voiceprint_ready() {
             return false;
         }
@@ -1939,15 +1489,14 @@ impl WifeUiState {
         let next = (self.cold_start.auto_voiceprint_collected + 1)
             .min(self.cold_start.auto_voiceprint_target);
         self.cold_start.auto_voiceprint_collected = next;
-        self.db.set_kv("auto_voiceprint_collected", &json!(next));
+        self.send_command(RuntimeCommand::RecordAutoVoiceprintUtterance { count: next });
 
         self.refresh_voiceprint_status();
         let real_templates = self.voiceprint.sample_count;
-        // Avoid triggering a redundant 4th manual enroll when the runtime has already persisted `.npy` templates.
         let already_persisted_enough = real_templates >= self.cold_start.auto_voiceprint_target
             || (self.cold_start.voiceprint_ready() && real_templates > 0);
         if !already_persisted_enough {
-            self.enqueue_host_action(PendingHostAction::EnrollVoiceprint);
+            self.send_command(RuntimeCommand::EnrollVoiceprint);
         }
         self.bus.post(OutputEvent::Notify {
             notice: "auto_voiceprint_capture".into(),
@@ -1963,11 +1512,18 @@ impl WifeUiState {
                 .into_string();
         } else if self.cold_start.voiceprint_ready() {
             self.status_message = his()
-                .fmt_main_vp_auto_recognizing(&next.to_string(), &self.cold_start.auto_voiceprint_target.to_string())
+                .fmt_main_vp_auto_recognizing(
+                    &next.to_string(),
+                    &self.cold_start.auto_voiceprint_target.to_string(),
+                )
                 .into_string();
         } else {
             self.status_message = his()
-                .fmt_main_vp_auto_progress(real_templates as u32, &next.to_string(), &self.cold_start.auto_voiceprint_target.to_string())
+                .fmt_main_vp_auto_progress(
+                    real_templates as u32,
+                    &next.to_string(),
+                    &self.cold_start.auto_voiceprint_target.to_string(),
+                )
                 .into_string();
         }
         true
@@ -2040,7 +1596,7 @@ impl WifeUiState {
             &self.devices.selected_input_device,
             &self.devices.selected_output_device,
         );
-        if let Some(ep) = wife_services::wasapi_endpoint::unique_output(&outputs, &self.devices.selected_output_device) {
+        if let Some(ep) = unique_output(&outputs, &self.devices.selected_output_device) {
             self.devices.selected_output_device = ep.id.clone();
         }
         self.devices.output_devices = outputs;
@@ -2048,14 +1604,18 @@ impl WifeUiState {
     }
 
     pub fn refresh_discovered_addons(&mut self) {
-        self.devices.discovered_addons = wife_services::addon_api::desktop_addons(&self.config);
+        self.devices.discovered_addons = desktop_addons(&self.config)
+            .into_iter()
+            .filter(|a| a.addon_id != "wife-mobile")
+            .collect();
         self.addon_processes.set_wife_root(self.project_root.clone());
     }
 
-    /// Writes audio devices, volume, and hotkeys to config.
+    /// Emits audio device, volume, hotkey, and autostart updates into `LifecycleActor`
+    /// (ZERO direct `WifeConfig::save()` writes inside `wife-ui`).
     pub fn save_device_settings(
         &mut self,
-        autostart_backend: Option<&dyn AutoStartBackend>,
+        _autostart_backend: Option<&dyn AutoStartBackend>,
     ) -> Result<()> {
         let old_toggle_win = self.config.get_str("hotkey_toggle_window").trim().to_string();
         let old_type_focus = self.config.get_str("hotkey_type_focus").trim().to_string();
@@ -2122,14 +1682,9 @@ impl WifeUiState {
             json!(self.spotlight.anchor_pos.y),
         );
 
-        self.config.save()?;
         self.spotlight.pinned = dp.spotlight_pinned;
         if hotkeys_changed {
             self.hotkeys_version = self.hotkeys_version.wrapping_add(1);
-        }
-
-        if let Some(backend) = autostart_backend {
-            set_enabled_with(backend, &self.exe_path, dp.auto_start)?;
         }
 
         let bt_enabled = dp.bluetooth_always_listen;
@@ -2137,18 +1692,26 @@ impl WifeUiState {
         let hk_win = dp.hotkey_toggle_window.clone();
         let hk_mic = dp.hotkey_toggle_mic.clone();
         let hk_ptt = dp.hotkey_push_to_talk.clone();
+        let auto_start = dp.auto_start;
+        let exe_path = self.exe_path.clone();
 
-        self.enqueue_host_action(PendingHostAction::BluetoothKeepaliveChanged {
+        self.send_command(RuntimeCommand::UpdateConfigPatch {
+            patch: self.config.values.clone(),
+            reload_policy: true,
+        });
+        self.send_command(RuntimeCommand::SetAutoStart {
+            enabled: auto_start,
+            exe_path,
+        });
+        self.send_command(RuntimeCommand::BluetoothKeepaliveChanged {
             enabled: bt_enabled,
             device: bt_device,
         });
-        self.enqueue_host_action(PendingHostAction::HotkeysChanged {
+        self.send_command(RuntimeCommand::HotkeysChanged {
             toggle_window: hk_win,
             toggle_mic: hk_mic,
             push_to_talk: hk_ptt,
         });
-        self.refresh_requirements();
-        self.notify_policy_updated();
 
         self.status_message = his().text(UiKey::SettingsSavedNeedRewake).into_string();
         Ok(())
@@ -2158,9 +1721,11 @@ impl WifeUiState {
 
     pub fn wake_her(&mut self) {
         self.awake = true;
-        self.enqueue_host_action(PendingHostAction::Wake);
+        self.send_command(RuntimeCommand::Wake);
         if !self.trigger_first_meet_greeting_if_needed() {
-            self.status_message = his().fmt_main_woke_up(self.display_character_name()).into_string();
+            self.status_message = his()
+                .fmt_main_woke_up(self.display_character_name())
+                .into_string();
         }
     }
 
@@ -2169,8 +1734,10 @@ impl WifeUiState {
         self.spotlight.is_speaking = false;
         self.spotlight.audio_playing = false;
         self.spotlight.subtitle_hold_until = None;
-        self.enqueue_host_action(PendingHostAction::Rest);
-        self.status_message = his().fmt_main_went_to_rest(self.display_character_name()).into_string();
+        self.send_command(RuntimeCommand::Rest);
+        self.status_message = his()
+            .fmt_main_went_to_rest(self.display_character_name())
+            .into_string();
     }
 
     pub fn open_chat(&mut self) {
@@ -2181,14 +1748,22 @@ impl WifeUiState {
     pub fn open_mind_inspector(&mut self) {
         self.first_launch.open = false;
         self.reset_first_launch_draft();
-        self.refresh_mind_inspector();
+        self.request_projection_refresh();
         self.inspector_open = true;
         self.focus_inspector = true;
         self.modal_mode = ModalMode::MindInspector;
     }
 
-    pub fn request_her_pc(&mut self, role: &str, until: std::time::Instant) -> Result<std::sync::mpsc::Receiver<bool>> {
-        if role != self.character.id || !self.awake || !self.policy.her_life_enabled || !self.policy.her_pc_enabled {
+    pub fn request_her_pc(
+        &mut self,
+        role: &str,
+        until: std::time::Instant,
+    ) -> Result<std::sync::mpsc::Receiver<bool>> {
+        if role != self.character.id
+            || !self.awake
+            || !self.policy.her_life_enabled
+            || !self.policy.her_pc_enabled
+        {
             bail!("{}", his().error(ErrKey::ErrorPreviewBlocked));
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2203,12 +1778,15 @@ impl WifeUiState {
         self.her_pc_preview.open = true;
         self.her_pc_preview.allowed = self.policy.her_life_enabled && self.policy.her_pc_enabled;
         self.modal_mode = ModalMode::HerPc;
-        if !self.her_pc_preview.polling {self.her_pc_preview.polling=true;self.enqueue_host_action(PendingHostAction::OpenHerPc);}
+        if !self.her_pc_preview.polling {
+            self.her_pc_preview.polling = true;
+            self.send_command(RuntimeCommand::OpenHerPc);
+        }
         self.status_message = self.her_pc_preview.status_summary();
     }
 
     pub fn open_clip(&mut self, path: &Path, media_type: &str) {
-        self.enqueue_host_action(PendingHostAction::OpenClip {
+        self.send_command(RuntimeCommand::OpenClip {
             path: path.to_path_buf(),
             media_type: media_type.to_string(),
         });
@@ -2232,17 +1810,16 @@ impl WifeUiState {
         match action {
             SpotlightAction::SubmitText(text) => {
                 let message = self.spotlight.prepare_message(&self.character.id, text);
-                self.enqueue_host_action(PendingHostAction::SendText(message));
+                self.send_command(RuntimeCommand::SendText(message));
             }
             SpotlightAction::InterruptSpeaking => {
-                self.enqueue_host_action(PendingHostAction::Interrupt);
+                self.send_command(RuntimeCommand::Interrupt);
             }
             SpotlightAction::ConfirmVoice(edited) => {
-                // Editing and confirming text does not create a new recording.
-                self.enqueue_host_action(PendingHostAction::ConfirmVoice(edited));
+                self.send_command(RuntimeCommand::ConfirmVoice(edited));
             }
             SpotlightAction::CancelVoice => {
-                self.enqueue_host_action(PendingHostAction::CancelVoice);
+                self.send_command(RuntimeCommand::CancelVoice);
             }
             SpotlightAction::CloseRequested => {}
             SpotlightAction::OpenSettingsRequested => {
@@ -2252,7 +1829,7 @@ impl WifeUiState {
         }
     }
 
-    /// Persists the current floating core anchor position after dragging or locking position.
+    /// Persists the current floating core anchor position via `LifecycleActor`.
     pub fn save_capsule_anchor(&mut self) {
         self.config
             .values
@@ -2267,7 +1844,7 @@ impl WifeUiState {
     pub fn handle_tray_command(
         &mut self,
         cmd: TrayCommand,
-        autostart_backend: Option<&dyn AutoStartBackend>,
+        _autostart_backend: Option<&dyn AutoStartBackend>,
     ) -> bool {
         match cmd {
             TrayCommand::WakeHer => {
@@ -2324,9 +1901,10 @@ impl WifeUiState {
             }
             TrayCommand::ToggleAutoStart(enable) => {
                 self.devices.auto_start = enable;
-                if let Some(backend) = autostart_backend {
-                    let _ = set_enabled_with(backend, &self.exe_path, enable);
-                }
+                self.send_command(RuntimeCommand::SetAutoStart {
+                    enabled: enable,
+                    exe_path: self.exe_path.clone(),
+                });
                 false
             }
             TrayCommand::ToggleAutoWake(enable) => {
@@ -2336,50 +1914,51 @@ impl WifeUiState {
                 false
             }
             TrayCommand::Quit => {
-                self.enqueue_host_action(PendingHostAction::Quit);
+                self.send_command(RuntimeCommand::Quit);
                 false
             }
         }
     }
 }
 
-// -- Internal helpers --
+// -- Pure formatting helpers shared with LifecycleActor projection builder --
 
-struct WifeUiStateParts {
-    project_root: PathBuf,
-    exe_path: PathBuf,
-    config: WifeConfig,
-    character: Character,
-    db: Arc<Database>,
-    bus: OutputBus,
-}
-
-fn humanize_thought_trigger(trigger: &str) -> String {
+pub fn humanize_thought_trigger(trigger: &str) -> String {
     let his = his();
     let t = trigger.trim().to_ascii_lowercase();
     if t.is_empty() {
         return his.text(UiKey::InspectorLabelsTrigDefault).into_string();
     }
     match t.as_str() {
-        "user" | "voice" | "chat" | "desktop" => his.text(UiKey::InspectorLabelsTrigUser).into_string(),
-        "going_on" | "idle" | "proactive" | "tick" => his.text(UiKey::InspectorLabelsTrigIdle).into_string(),
-        "screen" | "vision" | "screenshot" => his.text(UiKey::InspectorLabelsTrigScreen).into_string(),
+        "user" | "voice" | "chat" | "desktop" => {
+            his.text(UiKey::InspectorLabelsTrigUser).into_string()
+        }
+        "going_on" | "idle" | "proactive" | "tick" => {
+            his.text(UiKey::InspectorLabelsTrigIdle).into_string()
+        }
+        "screen" | "vision" | "screenshot" => {
+            his.text(UiKey::InspectorLabelsTrigScreen).into_string()
+        }
         "audio" | "ambient" | "sound" => his.text(UiKey::InspectorLabelsTrigAudio).into_string(),
-        "cold_start" | "first_meet" | "wake" => his.text(UiKey::InspectorLabelsTrigFirstMeet).into_string(),
+        "cold_start" | "first_meet" | "wake" => {
+            his.text(UiKey::InspectorLabelsTrigFirstMeet).into_string()
+        }
         "phone" | "mobile" => his.text(UiKey::InspectorLabelsTrigPhone).into_string(),
         _ if trigger.chars().any(|c| !c.is_ascii()) => trigger.trim().to_string(),
         _ => his.text(UiKey::InspectorLabelsTrigDefault).into_string(),
     }
 }
 
-fn humanize_speak_strategy(spoke: bool, strategy: &str) -> String {
+pub fn humanize_speak_strategy(spoke: bool, strategy: &str) -> String {
     let his = his();
     let s = strategy.trim();
     let s_low = s.to_ascii_lowercase();
     let mapped = match s_low.as_str() {
         "" => String::new(),
         "say" | "speak" | "reply" => his.text(UiKey::InspectorLabelsStratSay).into_string(),
-        "quiet" | "silent" | "hold" | "wait" => his.text(UiKey::InspectorLabelsStratQuiet).into_string(),
+        "quiet" | "silent" | "hold" | "wait" => {
+            his.text(UiKey::InspectorLabelsStratQuiet).into_string()
+        }
         "gentle" | "soft" => his.text(UiKey::InspectorLabelsStratGentle).into_string(),
         "care" | "warm" => his.text(UiKey::InspectorLabelsStratCare).into_string(),
         "act" | "hands" => his.text(UiKey::InspectorLabelsStratAct).into_string(),
@@ -2394,7 +1973,7 @@ fn humanize_speak_strategy(spoke: bool, strategy: &str) -> String {
     }
 }
 
-fn humanize_unsaid_reason(reason: &str) -> String {
+pub fn humanize_unsaid_reason(reason: &str) -> String {
     let his = his();
     let r = reason.trim();
     match r.to_ascii_lowercase().as_str() {
@@ -2403,48 +1982,31 @@ fn humanize_unsaid_reason(reason: &str) -> String {
         "busy" | "focus" | "coding" => his.text(UiKey::InspectorLabelsUnsaidBusy).into_string(),
         "gaming" => his.text(UiKey::InspectorLabelsUnsaidGaming).into_string(),
         "video" | "watching_video" => his.text(UiKey::InspectorLabelsUnsaidVideo).into_string(),
-        "interrupted" | "user_speaking" => his.text(UiKey::InspectorLabelsUnsaidInterrupted).into_string(),
+        "interrupted" | "user_speaking" => {
+            his.text(UiKey::InspectorLabelsUnsaidInterrupted).into_string()
+        }
         _ if r.chars().any(|c| !c.is_ascii()) => r.to_string(),
         _ => his.text(UiKey::InspectorLabelsUnsaidLater).into_string(),
     }
 }
 
-fn load_recent_unsaid(db: &Database, limit: usize) -> Vec<UnsaidEntry> {
-    db.recent_unsaid(limit)
-        .into_iter()
-        .map(|row| UnsaidEntry {
-            id: row.id,
-            time_label: format_timestamp(row.at),
-            reason_label: humanize_unsaid_reason(&row.reason),
-            text: row.text.trim().to_string(),
-            about: row.about.trim().to_string(),
-        })
-        .filter(|u| !u.text.is_empty() || !u.about.is_empty())
-        .collect()
-}
-
-fn load_or_create_default_character(config: &WifeConfig) -> Result<Character> {
+fn load_or_default_character(config: &WifeConfig) -> Character {
     if let Ok(ch) = load_character(config) {
-        return Ok(ch);
+        return ch;
     }
-    let chars_dir = config.data_dir.join("characters");
-    let default_dir = chars_dir.join("Wife");
-    if !default_dir.join("character_profile.json").is_file() {
-        let his = his();
-        let addr = his.text(UiKey::ProfileDefaultAddress);
-        let summary = his.text(UiKey::ProfileDefaultSummary);
-        let scenario = his.text(UiKey::ProfileDefaultScenario);
-        let _ = create_character(CreateCharacterRequest {
-            characters_dir: &chars_dir,
-            project_root: &config.project_root,
-            name: "Wife",
-            husband_address: addr.as_str(),
-            primary_language: "ja",
-            character_profile: summary.as_str(),
-            scenario: scenario.as_str(),
-        })?;
+    let dir = config.data_dir.join("characters").join("Wife");
+    Character {
+        id: "Wife".into(),
+        name: "Wife".into(),
+        address: his().text(UiKey::ProfileDefaultAddress).into_string(),
+        initial_address: his().text(UiKey::ProfileDefaultAddress).into_string(),
+        intimate_address: his().text(UiKey::ProfileDefaultAddress).into_string(),
+        profile: json!({}),
+        profile_path: dir.join("character_profile.json"),
+        state_dir: dir.join("state"),
+        voice_dir: dir.join("voice"),
+        primary_language: "ja".into(),
     }
-    load_character(config)
 }
 
 fn infer_media_type(explicit: &str, path: &Path) -> String {
@@ -2477,10 +2039,20 @@ fn resolve_media_path(raw: &str, base_dir: &Path) -> Option<PathBuf> {
     }
 }
 
-fn extract_event_media(meta: &serde_json::Value, base_dir: &Path) -> (String, Option<PathBuf>) {
-    let path_str = ["media_path", "audio_path", "clip_path", "screenshot_path", "image_path"]
-        .iter()
-        .find_map(|k| meta.get(*k).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()));
+pub fn extract_event_media(meta: &serde_json::Value, base_dir: &Path) -> (String, Option<PathBuf>) {
+    let path_str = [
+        "media_path",
+        "audio_path",
+        "clip_path",
+        "screenshot_path",
+        "image_path",
+    ]
+    .iter()
+    .find_map(|k| {
+        meta.get(*k)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+    });
     let Some(raw) = path_str else {
         return (String::new(), None);
     };
@@ -2496,995 +2068,12 @@ fn extract_event_media(meta: &serde_json::Value, base_dir: &Path) -> (String, Op
     (mtype, resolved)
 }
 
-fn load_active_memories(db: &Database, base_dir: &Path, limit: usize) -> Vec<MemoryItem> {
-    let now = now_secs();
-    db.list_active_memories(now, limit)
-        .into_iter()
-        .map(|row| {
-            let resolved = resolve_media_path(&row.media_path, base_dir);
-            let media_type = resolved
-                .as_deref()
-                .map(|p| infer_media_type(&row.media_type, p))
-                .unwrap_or_else(|| row.media_type.trim().to_string());
-            MemoryItem {
-                id: row.id,
-                kind: row.kind,
-                content: row.content,
-                updated_at: row.updated_at,
-                source_channel: row.source_channel,
-                media_type,
-                media_path: resolved,
-            }
-        })
-        .collect()
-}
-
-fn compute_days_together(db: &Database) -> u64 {
-    let first_ts: Option<f64> = db
-        .get_kv("first_met_at")
-        .and_then(|v| v.as_f64())
-        .or_else(|| db.earliest_event_timestamp());
-    let Some(ts) = first_ts else {
-        return 1;
-    };
-    let elapsed = (now_secs() - ts).max(0.0);
-    ((elapsed / 86400.0).floor() as u64).saturating_add(1)
-}
-
-fn format_timestamp(ts: f64) -> String {
+pub fn format_timestamp(ts: f64) -> String {
     DateTime::from_timestamp(ts as i64, 0)
         .map(|u| u.with_timezone(&Local).format("%m-%d %H:%M").to_string())
         .unwrap_or_default()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn accept_settings(state:&mut WifeUiState, fields:serde_json::Value) {
-        let row=state.db.active_preferences().into_iter()
-            .find(|r| r.settings_state==wife_mind::db::SettingsState::Pending).unwrap();
-        let patch=wife_mind::preference_policy::Settings::parse(fields).unwrap();
-        assert!(state.db.finish_settings(&row,Some(&patch)));
-        state.refresh_requirements();
-        let updated=state.requirements.iter().find(|r|r.id==row.id).unwrap().clone();
-        if updated.proposal.is_some(){
-            state.decide_requirement(&updated,true);
-        }
-    }
-    use parking_lot::Mutex;
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use wife_mind::memory::Memory;
-
-    #[test]
-    fn desktop_mobile_is_builtin_even_when_its_manifest_is_registered() {
-        let workspace = wife_core::TestWorkspace::new("mobile");
-        let root = workspace.path().join("WifeBody");
-        let mut st = WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None).unwrap();
-        let mobile = root.join("data/mobile");
-        let maid = root.join("addons/maid");
-        for (dir, id) in [(&mobile, "wife-mobile"), (&maid, "touhou-little-maid")] {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join("wife-addon.json"), json!({
-                "addon_id": id, "name": id, "background": {"entrypoint":"main.py"}
-            }).to_string()).unwrap();
-        }
-        st.config.values.insert("registered_addons".into(), json!([mobile]));
-        st.config.values.insert("disabled_addons".into(), json!(["wife-mobile"]));
-        st.refresh_discovered_addons();
-        assert!(st.config.get_bool("mobile_enabled", false));
-        assert_eq!(st.devices.discovered_addons.len(), 1);
-        assert_eq!(st.devices.discovered_addons[0].addon_id, "touhou-little-maid");
-        st.config.values.insert("mobile_enabled".into(), json!(false));
-        st.config.save().unwrap();
-        assert!(!WifeConfig::load(&root, None).unwrap().get_bool("mobile_enabled", true));
-    }
-
-    fn fx(key: &str) -> &'static str {
-        static FX: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
-        let val = FX.get_or_init(|| {
-            serde_json::from_str(include_str!("../tests/fixtures/state.json"))
-                .expect("valid state fixture json")
-        });
-        val[key].as_str().expect(key)
-    }
-
-    #[derive(Default)]
-    struct MockAutoStart {
-        entries: Mutex<HashMap<String, String>>,
-    }
-
-    impl AutoStartBackend for MockAutoStart {
-        fn query(&self, name: &str) -> Result<Option<String>> {
-            Ok(self.entries.lock().get(name).cloned())
-        }
-        fn set(&self, name: &str, value: &str) -> Result<()> {
-            self.entries.lock().insert(name.to_string(), value.to_string());
-            Ok(())
-        }
-        fn delete(&self, name: &str) -> Result<()> {
-            self.entries.lock().remove(name);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn test_requirements_crud_recompiles_policy_and_summary_in_realtime() {
-        let workspace = wife_core::TestWorkspace::new("reqs");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let bus = OutputBus::new();
-        let bus_hits = Arc::new(AtomicUsize::new(0));
-        let bus_hits_cb = Arc::clone(&bus_hits);
-        bus.subscribe_kinds(
-            &[wife_core::output_bus::OutputEventKind::Notify],
-            Arc::new(move |ev| {
-                if let OutputEvent::Notify { notice, payload } = ev {
-                    if notice == "policy_updated"
-                        || payload.get("kind").and_then(|v| v.as_str()) == Some("policy_updated")
-                    {
-                        bus_hits_cb.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-            }),
-        );
-
-        let mut state = WifeUiState::open_headless(root.clone(), exe, None, bus, None).unwrap();
-        let cb_hits = Arc::new(AtomicUsize::new(0));
-        let cb_hits_c = Arc::clone(&cb_hits);
-        state.set_callbacks(UiCallbacks {
-            on_policy_changed: Some(Arc::new(move |_| {
-                cb_hits_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        });
-
-        assert!(state.add_requirement(fx("req_dnd")));
-        accept_settings(&mut state,serde_json::json!({"dnd_range":[23,8]}));
-        assert!(state.add_requirement(fx("req_mute_typing")));
-        accept_settings(&mut state,serde_json::json!({"text_input_voice_reply":false}));
-        assert!(state.add_requirement(fx("req_block_apps")));
-        accept_settings(&mut state,serde_json::json!({"block_processes":["Discord","Taskmgr"]}));
-        assert!(state.add_requirement(fx("req_pc_ctrl")));
-        accept_settings(&mut state,serde_json::json!({"his_pc_control_allowed":true}));
-
-        assert_eq!(state.requirements.len(), 4);
-        assert_eq!(state.policy.dnd_range, Some((23, 8)));
-        assert!(!state.policy.text_input_voice_reply);
-        assert!(state.policy.is_process_blocked("Discord.exe"));
-        assert!(state.policy.is_process_blocked("Taskmgr.exe"));
-        assert!(state.policy.his_pc_control_allowed);
-        state.drain_and_dispatch_host_actions();
-        // Four saves plus one explicit permission confirmation.
-        assert_eq!(cb_hits.load(Ordering::SeqCst),5);
-        assert_eq!(bus_hits.load(Ordering::SeqCst),5);
-
-        let summary_joined: String = state
-            .policy_summary
-            .items
-            .iter()
-            .map(|i| i.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" | ");
-        let his = wife_i18n::his();
-        assert!(summary_joined.contains(fx("summary_dnd_range")));
-        assert!(summary_joined.contains(his.text(wife_i18n::UiKey::PolicyVoiceNoOnText).as_str()));
-        assert!(summary_joined.contains(his.text(wife_i18n::UiKey::PolicyPcCtrlOn).as_str()));
-
-        let dnd_id = state.requirements[0].id;
-        assert!(state.update_requirement(dnd_id, fx("req_cancel_dnd")));
-        accept_settings(&mut state,serde_json::json!({"dnd_range":null}));
-        assert_eq!(state.policy.dnd_range, None);
-
-        let pc_id = state
-            .requirements
-            .iter()
-            .find(|r| r.content.contains(fx("find_pc_ctrl")))
-            .expect("pc control requirement")
-            .id;
-        assert!(state.remove_requirement(pc_id));
-        assert!(state.policy.his_pc_control_allowed);
-
-        let reloaded =
-            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None)
-                .unwrap();
-        assert_eq!(reloaded.requirements.len(), 3);
-        assert!(!reloaded.policy.text_input_voice_reply);
-        assert!(reloaded.policy.is_process_blocked("Discord.exe"));
-        assert!(reloaded.policy.his_pc_control_allowed);
-
-    }
-
-    #[test]
-    fn test_character_switch_memories_dialogue_mood_and_persona() {
-        let workspace = wife_core::TestWorkspace::new("chars");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let mut state = WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap();
-
-        state
-            .db
-            .add_event("user", fx("event_user_rust"), "master", None, Default::default())
-            .unwrap();
-        state
-            .db
-            .add_event("self", fx("event_self_rest"), "Wife", None, Default::default())
-            .unwrap();
-        let mem = Memory::new(Arc::clone(&state.db), None, true);
-        mem.remember(fx("mem_oolong"), "user_statement", None, None, None);
-        let threads = Threads::new(Arc::clone(&state.db), 8 * 3600);
-        threads.apply(
-            &[json!({
-                "operation": "open",
-                "subject_key": fx("thread_key_coffee"),
-                "summary": fx("thread_summary_coffee"),
-                "emotional_weight": 0.7
-            })],
-            None,
-            None,
-        );
-
-        state.refresh_memories_and_dialogue();
-        assert_eq!(state.dialogue.len(), 2);
-        state.dialogue_filter = "Rust".to_string();
-        assert_eq!(state.filtered_dialogue().len(), 1);
-        state.dialogue_filter.clear();
-        assert_eq!(state.memories.len(), 1);
-        assert_eq!(state.open_threads.len(), 1);
-        assert_eq!(state.emotion_values.len(), FEELINGS.len());
-
-        let second = state
-            .create_and_switch_character(
-                fx("char_name_xiaoxue"),
-                fx("char_addr_dear"),
-                "ja",
-                fx("profile_gentle_clingy"),
-                fx("scenario_winter_study"),
-            )
-            .unwrap();
-        assert_eq!(state.character.name, fx("char_name_xiaoxue"));
-        assert_eq!(state.character.address, fx("char_addr_dear"));
-        assert_eq!(state.dialogue.len(), 0);
-        assert!(state.characters.len() >= 2);
-
-        let dir = second.profile_path.parent().unwrap();
-        let mut data = load_profile(dir).unwrap();
-        data["bucket_stats"] = json!({"happy": 3});
-        data["runtime_persona"]["tags"][fx("tag_ext_key")] = json!(fx("tag_ext_val"));
-        save_profile(dir,&data).unwrap();
-        state.editor.name = fx("char_name_xue").into();
-        state.editor.address = fx("char_addr_qinqin").into();
-        state.editor.primary_language = "ja".into();
-        state.editor.persona.baseline_feeling = json!("happy");
-        state.editor.persona.emotion_leanings = json!({"shy": 1.5, "angry": 0.5});
-        state.editor.persona.summary = fx("summary_one_line").into();
-        state.save_character_edits().unwrap();
-        assert_eq!(state.leanings.carries, "happy");
-        let saved = load_profile(dir).unwrap();
-        assert_eq!(saved["bucket_stats"]["happy"],3);
-        assert_eq!(saved["runtime_persona"]["tags"][fx("tag_ext_key")],fx("tag_ext_val"));
-        assert_eq!(saved["runtime_persona"]["summary"],fx("summary_one_line"));
-        assert_eq!(saved["her_lang"], "ja");
-        assert!(saved.get("primary_language").is_none());
-        assert_eq!(saved["ui_display"]["zh"]["name"], fx("char_name_xue"));
-        assert_eq!(saved["runtime_persona"]["baseline_feeling"], "happy");
-        assert_eq!(state.character.primary_language, "ja");
-        assert_eq!(state.character.initial_address, fx("char_addr_qinqin"));
-        assert_eq!(state.character.intimate_address, fx("char_addr_qinqin"));
-        assert_eq!(saved["backchannel_lines"], json!(default_backchannels("ja")));
-        assert_eq!(state.editor.persona.emotion_leanings["shy"], 1.5);
-        assert_eq!(state.leanings.times["angry"], 0.5);
-
-        let first_dir = root.join("data/characters/Wife");
-        state.switch_character(&first_dir).unwrap();
-        assert_eq!(state.memories.len(), 1);
-        assert_eq!(second.name, fx("char_name_xiaoxue"));
-
-    }
-
-    #[test]
-    fn gpu_and_desktop_permissions(){
-        let workspace = wife_core::TestWorkspace::new("desktop_permissions");
-        let root = workspace.path();
-        let reg=MockAutoStart::default();
-        let mut cfg=WifeConfig::load(&root,None).unwrap();
-        let exe=r"D:\test\app.exe";
-        crate::settings::gpu(&mut cfg,&reg,exe,true).unwrap();
-        assert_eq!(reg.query(exe).unwrap().as_deref(),Some("GpuPreference=1;"));
-        assert_eq!(WifeConfig::load(&root,None).unwrap().get_string_list("igpu_offload_programs"),[exe]);
-        crate::settings::gpu(&mut cfg,&reg,exe,false).unwrap();
-        assert!(reg.query(exe).unwrap().is_none());
-        let db = Database::open(":memory:").unwrap();
-        cfg.values.insert("camera".into(), json!(true));
-        cfg.values.insert("microphone_enabled".into(), json!(false));
-        db.configure_desktop(&cfg);
-        let p = PreferencePolicy::from_db(&db);
-        assert!(p.camera_enabled && !p.mic_enabled);
-        let words = vec!["password: abc12345".to_owned()];
-        assert_eq!(wife_services::vision::redact_ocr_words(&words, &p), words[0]);
-        assert!(wife_services::vision::ocr_policy_allowed(&p, "browser.exe", "Bank Sign In"));
-        assert!(!p.system_audio_focus_only);
-        cfg.values.insert("system_audio_focus_only".into(), json!(false));
-        db.configure_desktop(&cfg);
-        assert!(!PreferencePolicy::from_db(&db).system_audio_focus_only);
-        cfg.values.insert("system_audio_focus_only".into(), json!(true));
-        db.configure_desktop(&cfg);
-        assert!(PreferencePolicy::from_db(&db).system_audio_focus_only);
-    }
-
-    #[test]
-    fn test_device_settings_persistence_and_autostart() {
-        let workspace = wife_core::TestWorkspace::new("classb");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let reg = MockAutoStart::default();
-        let mut state =
-            WifeUiState::open_headless(root.clone(), exe.clone(), None, OutputBus::new(), Some(&reg))
-                .unwrap();
-
-        state.devices.selected_output_device = fx("device_headset").into();
-        state.devices.selected_input_device = fx("device_desk_mic").into();
-        state.devices.tts_output_volume_percent = 85;
-        state.devices.bluetooth_always_listen = true;
-        state.devices.auto_start = true;
-        state.devices.auto_wake = true;
-        state.devices.hotkey_toggle_window = "ctrl+shift+r".into();
-        state.devices.spotlight_pinned = true;
-
-        state.config.values.remove("asr_low_volume_max_gain_db");
-        state.save_device_settings(Some(&reg)).unwrap();
-
-        let cfg_raw = std::fs::read_to_string(&state.config.config_file).unwrap();
-        assert!(cfg_raw.contains("AirPods Pro 3"));
-        assert!(cfg_raw.contains("ctrl+shift+r"));
-
-        assert!(is_enabled_with(&reg, &exe));
-
-        state.handle_tray_command(TrayCommand::ToggleAutoStart(false), Some(&reg));
-        assert!(!is_enabled_with(&reg, &exe));
-
-        let saved: serde_json::Value = serde_json::from_str(&cfg_raw).unwrap();
-        assert!(saved.get("proactive_enabled").is_none());
-        assert!(saved.get("asr_low_volume_max_gain_db").is_none());
-    }
-
-    #[test]
-    fn test_switch_character_notifies_runtime_and_refreshes_policy() {
-        let workspace = wife_core::TestWorkspace::new("switch_cb");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let bus = OutputBus::new();
-        let bus_policy_hits = Arc::new(AtomicUsize::new(0));
-        let bus_policy_hits_c = Arc::clone(&bus_policy_hits);
-        bus.subscribe_kinds(
-            &[wife_core::output_bus::OutputEventKind::Notify],
-            Arc::new(move |ev| {
-                if let OutputEvent::Notify { notice, payload } = ev {
-                    if notice == "policy_updated"
-                        || payload.get("kind").and_then(|v| v.as_str()) == Some("policy_updated")
-                    {
-                        bus_policy_hits_c.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-            }),
-        );
-
-        let mut state = WifeUiState::open_headless(root.clone(), exe, None, bus, None).unwrap();
-        assert!(state.add_requirement(fx("req_dnd")));
-        accept_settings(&mut state,serde_json::json!({"dnd_range":[23,8]}));
-
-        let second = state
-            .create_and_switch_character(
-                fx("char_name_xiaoxue"),
-                fx("char_addr_dear"),
-                "ja",
-                fx("profile_gentle"),
-                fx("scenario_study"),
-            )
-            .unwrap();
-        assert!(state.add_requirement(fx("req_mute_typing")));
-        accept_settings(&mut state,serde_json::json!({"text_input_voice_reply":false}));
-        assert!(!state.policy.text_input_voice_reply);
-        assert_eq!(state.policy.dnd_range, None);
-
-        let switched_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let policy_snapshots: Arc<Mutex<Vec<(Option<(u8, u8)>, bool)>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        state.drain_and_dispatch_host_actions();
-        let sw_c = Arc::clone(&switched_ids);
-        let pol_c = Arc::clone(&policy_snapshots);
-        state.set_callbacks(UiCallbacks {
-            on_character_switched: Some(Arc::new(move |id| {
-                sw_c.lock().push(id);
-            })),
-            on_policy_changed: Some(Arc::new(move |p| {
-                pol_c.lock().push((p.dnd_range, p.text_input_voice_reply));
-            })),
-            ..Default::default()
-        });
-        let hits_before = bus_policy_hits.load(Ordering::SeqCst);
-
-        let first_dir = root.join("data/characters/Wife");
-        state.switch_character(&first_dir).unwrap();
-        state.drain_and_dispatch_host_actions();
-        assert_eq!(*switched_ids.lock(), vec![state.character.id.clone()]);
-        assert_eq!(*policy_snapshots.lock(), vec![(Some((23, 8)), true)]);
-        assert_eq!(bus_policy_hits.load(Ordering::SeqCst), hits_before + 1);
-
-        state.switch_character(&second.dir).unwrap();
-        state.drain_and_dispatch_host_actions();
-        assert_eq!(switched_ids.lock().len(), 2);
-        assert_eq!(switched_ids.lock()[1], second.id);
-        assert_eq!(policy_snapshots.lock()[1], (None, false));
-        assert_eq!(bus_policy_hits.load(Ordering::SeqCst), hits_before + 2);
-
-    }
-
-    #[test]
-    fn test_confirm_voice_edited_passthrough_and_media_clips_and_her_pc_preview() {
-        let workspace = wife_core::TestWorkspace::new("voice_clip_pc");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let mut state = WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap();
-
-        let confirmed: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
-        let cancelled = Arc::new(AtomicUsize::new(0));
-        let opened_clips: Arc<Mutex<Vec<(PathBuf, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let opened_her_pc = Arc::new(AtomicUsize::new(0));
-
-        let conf_c = Arc::clone(&confirmed);
-        let canc_c = Arc::clone(&cancelled);
-        let clip_c = Arc::clone(&opened_clips);
-        let pc_c = Arc::clone(&opened_her_pc);
-        state.set_callbacks(UiCallbacks {
-            on_confirm_voice: Some(Arc::new(move |edited| {
-                conf_c.lock().push(edited);
-            })),
-            on_cancel_voice: Some(Arc::new(move || {
-                canc_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_open_clip: Some(Arc::new(move |p, t| {
-                clip_c.lock().push((p.to_path_buf(), t.to_string()));
-            })),
-            on_open_her_pc: Some(Arc::new(move || {
-                pc_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        });
-
-        state.handle_spotlight_action(SpotlightAction::ConfirmVoice(Some(fx("voice_edited").into())));
-        state.handle_spotlight_action(SpotlightAction::ConfirmVoice(None));
-        state.handle_spotlight_action(SpotlightAction::CancelVoice);
-        state.drain_and_dispatch_host_actions();
-        assert_eq!(
-            *confirmed.lock(),
-            vec![Some(fx("voice_edited").to_string()), None]
-        );
-        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
-
-        let mut ev_meta = serde_json::Map::new();
-        ev_meta.insert("audio_path".into(), json!("clips/voice_01.wav"));
-        state
-            .db
-            .add_event("user", fx("event_user_voice"), "master", None, ev_meta)
-            .unwrap();
-        let now = now_secs();
-        state
-            .db
-            .insert_memory(&wife_mind::db::MemoryInsertRow {
-                kind: "visual",
-                content: fx("mem_sunset"),
-                created_at: now,
-                updated_at: now,
-                source_event_id: None,
-                source_event_ids_json: "[]",
-                embedding: None,
-                source_channel: "desktop",
-                scene_context: "",
-                media_type: "image",
-                media_path: "media/sunset.png",
-                media_meta_json: "{}",
-                media_embedding: None,
-                emotion_peak: 0.0,
-                emotion_name: "",
-                felt_note: "",
-                valid_from: now,
-                entities_json: "[]",
-                trigger_cues: "",
-            })
-            .unwrap();
-        state.refresh_memories_and_dialogue();
-        assert_eq!(state.dialogue.len(), 1);
-        assert_eq!(state.dialogue[0].media_type, "audio");
-        let audio_p = state.dialogue[0].media_path.clone().expect("audio path");
-        assert!(audio_p.ends_with(Path::new("clips").join("voice_01.wav")));
-
-        assert_eq!(state.memories.len(), 1);
-        assert_eq!(state.memories[0].media_type, "image");
-        let img_p = state.memories[0].media_path.clone().expect("image path");
-        assert!(img_p.ends_with(Path::new("media").join("sunset.png")));
-
-        state.open_clip(&audio_p, "audio");
-        state.open_clip(&img_p, "image");
-        state.drain_and_dispatch_host_actions();
-        assert_eq!(opened_clips.lock().len(), 2);
-        assert_eq!(opened_clips.lock()[0].1, "audio");
-        assert_eq!(opened_clips.lock()[1].1, "image");
-
-        assert!(state.handle_tray_command(TrayCommand::ViewWhatSheThinks,None));
-        assert!(state.inspector_open && !state.her_pc_preview.open);
-        state.inspector_open = false;
-        assert!(state.handle_tray_command(TrayCommand::ViewHerPc,None));
-        state.drain_and_dispatch_host_actions();
-        assert!(state.her_pc_preview.open);
-        assert!(!state.inspector_open);
-        assert_eq!(opened_her_pc.load(Ordering::SeqCst), 1);
-        state.her_pc_preview.apply_status(&HerPcStatus {
-            allowed: true,
-            running: true,
-            last_title: fx("pc_title_wiki").into(),
-            last_url: "https://zh.wikipedia.org".into(),
-            clickable_count: 5,
-            recent_actions: vec![HerPcActionRecord {
-                timestamp_ms: 1_770_000_000_000,
-                action: "open".into(),
-                detail: fx("pc_action_open_wiki").into(),
-            }],
-        });
-        assert!(state.her_pc_preview.status_summary().contains(fx("pc_title_wiki")));
-        state
-            .her_pc_preview
-            .set_screenshot_rgba(2, 2, vec![255; 16], fx("pc_caption_page"));
-        assert_eq!(state.her_pc_preview.screenshot_version, 1);
-
-    }
-
-    #[test]
-    fn test_chat_remembered_preference_sync_and_voice_confirm_policy() {
-        let workspace = wife_core::TestWorkspace::new("chatpref");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let mut state = WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap();
-
-        let ev_id = state
-            .db
-            .add_event("user", fx("req_voice_confirm_event"), "master", None, Default::default())
-            .unwrap();
-        assert!(state
-            .db
-            .add_preference(fx("req_voice_confirm_pref"), Some(ev_id), None, None));
-        accept_settings(&mut state,serde_json::json!({"voice_confirm_before_send":true}));
-
-        state.refresh_requirements();
-        assert_eq!(state.requirements.len(), 1);
-        assert_eq!(state.requirements[0].source_event_id, Some(ev_id));
-        assert!(state.policy.voice_confirm_before_send);
-        assert!(state
-            .policy_summary
-            .items
-            .iter()
-            .any(|i| i.text.contains(wife_i18n::his().text(wife_i18n::UiKey::PolicyVoiceConfirm).as_str())));
-
-        let labels = [
-            MainTab::Companionship.label(),
-            MainTab::WhoIsShe.label(),
-            MainTab::Memories.label(), MainTab::Settings.label(),
-        ];
-        let his = wife_i18n::his();
-        assert_eq!(
-            labels,
-            [
-                his.text(UiKey::MainCompanion).as_str(),
-                his.text(UiKey::MainWhoIsShe).as_str(),
-                his.text(UiKey::MainMemories).as_str(),
-                his.text(UiKey::MainSettings).as_str(),
-            ]
-        );
-
-    }
-
-    #[test]
-    fn clearing_desktop_voiceprints_never_counts_or_deletes_phone_samples() {
-        let ws = wife_core::TestWorkspace::new("desktop_voiceprints");
-        let root = ws.path();
-        let mut st = WifeUiState::open_headless(
-            root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None,
-        ).unwrap();
-        let native = wife_services::asr_native::NativeAsrPaths::from_base_dir(&root);
-        let pc = native.speaker_dir.join("pc.npy");
-        let meta = native.speaker_dir.join("settings.json");
-        let phone = native.phone_speaker_dir.join("phone.npy");
-        let legacy = st.voiceprint_dir().join("old.npy");
-        for path in [&pc, &meta, &phone, &legacy] {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, b"fixture").unwrap();
-        }
-        assert_eq!(st.real_voiceprint_template_count(), 2);
-        st.clear_voiceprint().unwrap();
-        assert!(!legacy.exists() && !pc.exists());
-        assert_eq!(st.real_voiceprint_template_count(), 0);
-        assert!(meta.is_file() && phone.is_file());
-    }
-
-    #[test]
-    fn desktop_retry_keeps_the_recipient_and_never_overwrites_new_input() {
-        fn send(st: &mut WifeUiState, text: &str) -> DesktopMessage {
-            st.spotlight.input_text = text.into();
-            let action = st.spotlight.submit_current_input().unwrap();
-            st.handle_spotlight_action(action);
-            let (_, mut work) = st.take_pending_host_actions();
-            let PendingHostAction::SendText(message) = work.pop().unwrap() else {
-                panic!("desktop message was not queued")
-            };
-            message
-        }
-        let ws = wife_core::TestWorkspace::new("desktop_retry");
-        let root = ws.path();
-        let mut st = WifeUiState::open_headless(
-            root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None,
-        ).unwrap();
-        let first = send(&mut st, "A1");
-        assert_eq!(first.recipient, st.character.id);
-        assert!(!first.msg_id.is_empty());
-        st.desktop_send_failed(first.clone(), UiKey::MainStatusSendFailed);
-        assert!(st.spotlight.visible);
-        assert_eq!(st.spotlight.input_text, first.text);
-        let retry = send(&mut st, "A1");
-        assert_eq!(retry.msg_id, first.msg_id);
-        st.spotlight.input_text = "NEW".into();
-        st.desktop_send_failed(retry, UiKey::MainStatusSendFailed);
-        assert_eq!(st.spotlight.input_text, "NEW");
-        assert_eq!(st.spotlight.failed_send.as_ref().unwrap().message.text, "A1");
-        let edited = send(&mut st, "NEW");
-        assert_ne!(first.msg_id, edited.msg_id);
-        st.desktop_send_failed(first.clone(), UiKey::MainStatusSendFailed);
-        assert!(st.spotlight.input_text.is_empty() && st.spotlight.failed_send.is_none());
-        let next = send(&mut st, "NEW");
-        assert_ne!(edited.msg_id, next.msg_id);
-        st.create_and_switch_character("SIMB", "B", "ja", "P2", "S2").unwrap();
-        st.desktop_send_failed(next, UiKey::MainStatusSendFailed);
-        assert_ne!(first.recipient, st.character.id);
-        assert!(st.spotlight.failed_send.is_none() && st.spotlight.input_text.is_empty());
-    }
-
-    #[test]
-    fn test_cold_start_first_meet_must_speak_and_auto_voiceprint_and_zero_english_leaks() {
-        let workspace = wife_core::TestWorkspace::new("coldstart");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let bus = OutputBus::new();
-        let greet_events = Arc::new(AtomicUsize::new(0));
-        let vp_events = Arc::new(AtomicUsize::new(0));
-        let ge = Arc::clone(&greet_events);
-        let ve = Arc::clone(&vp_events);
-        bus.subscribe_kinds(
-            &[wife_core::output_bus::OutputEventKind::Notify],
-            Arc::new(move |ev| {
-                if let OutputEvent::Notify { notice, payload } = ev {
-                    let kind = payload.get("kind").and_then(|v| v.as_str()).unwrap_or(notice.as_str());
-                    match kind {
-                        "cold_start_first_meet_wake" => {
-                            ge.fetch_add(1, Ordering::SeqCst);
-                        }
-                        "auto_voiceprint_capture" => {
-                            ve.fetch_add(1, Ordering::SeqCst);
-                        }
-                        _ => {}
-                    }
-                }
-            }),
-        );
-
-        let mut state = WifeUiState::open_headless(root.clone(), exe, None, bus, None).unwrap();
-        assert!(state.cold_start.is_first_meet);
-        assert!(state.cold_start.should_show_card());
-
-        let greet_cb = Arc::new(AtomicUsize::new(0));
-        let enroll_cb = Arc::new(AtomicUsize::new(0));
-        let g_c = Arc::clone(&greet_cb);
-        let e_c = Arc::clone(&enroll_cb);
-        state.set_callbacks(UiCallbacks {
-            on_first_meet_greet: Some(Arc::new(move || {
-                g_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_enroll_voiceprint: Some(Arc::new(move || {
-                e_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        });
-
-        // 1. First wake triggers a single proactive first-meet greeting.
-        state.wake_her();
-        state.drain_and_dispatch_host_actions();
-        assert!(state.cold_start.first_meet_greet_triggered);
-        assert_eq!(greet_cb.load(Ordering::SeqCst), 1);
-        assert_eq!(greet_events.load(Ordering::SeqCst), 1);
-
-        // Waking again does not repeat the first-meet greeting.
-        state.wake_her();
-        state.drain_and_dispatch_host_actions();
-        assert_eq!(greet_cb.load(Ordering::SeqCst), 1);
-
-        // 2. First 3 valid utterances auto-enroll voiceprint, then hide the onboarding card.
-        state.policy.voiceprint_check=false;
-        assert!(!state.record_user_voice_for_auto_voiceprint(fx("vp_disabled_utterance")));
-        state.policy.voiceprint_check=true;
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_greet")));
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_weather")));
-        assert!(!state.cold_start.voiceprint_ready());
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_nice_to_meet")));
-        state.drain_and_dispatch_host_actions();
-        assert!(state.cold_start.voiceprint_ready());
-        assert!(!state.cold_start.should_show_card());
-        assert_eq!(enroll_cb.load(Ordering::SeqCst), 3);
-        assert_eq!(vp_events.load(Ordering::SeqCst), 3);
-
-    }
-
-    #[test]
-    fn test_auto_voiceprint_does_not_claim_complete_without_npy_templates() {
-        let workspace = wife_core::TestWorkspace::new("vp_honest");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let bus = OutputBus::new();
-        let mut state = WifeUiState::open_headless(root.clone(), exe, None, bus, None).unwrap();
-
-        state.policy.voiceprint_check=true;
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_test_1")));
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_test_2")));
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_test_3")));
-        // No real .npy template on disk: must never falsely report completion.
-        assert_eq!(state.voiceprint.sample_count, 0);
-        assert!(!state.status_message.contains(fx("vp_status_done")));
-        assert!(!state.status_message.contains(fx("vp_status_knows_voice")));
-
-        // After writing a real .npy template, completing enrollment honestly reports done.
-        state.clear_voiceprint().unwrap();
-        let vp_dir = state.voiceprint_dir();
-        std::fs::create_dir_all(&vp_dir).unwrap();
-        std::fs::write(vp_dir.join("master_01.npy"), b"fake-npy").unwrap();
-
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_real_1")));
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_real_2")));
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_real_3")));
-        assert_eq!(state.voiceprint.sample_count, 1);
-        assert_eq!(state.status_message, wife_i18n::his().fmt_main_vp_auto_done(1).as_str());
-
-    }
-    #[test]
-    fn test_reentrant_mutex_host_callbacks_never_deadlock_and_trigger_policy_reload() {
-        let workspace = wife_core::TestWorkspace::new("reentrant_mutex");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let ui_state = Arc::new(Mutex::new(
-            WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap(),
-        ));
-
-        let wake_hits = Arc::new(AtomicUsize::new(0));
-        let greet_hits = Arc::new(AtomicUsize::new(0));
-        let rest_hits = Arc::new(AtomicUsize::new(0));
-        let her_pc_hits = Arc::new(AtomicUsize::new(0));
-        let send_hits = Arc::new(AtomicUsize::new(0));
-        let policy_hits = Arc::new(AtomicUsize::new(0));
-
-        let st_w = Arc::clone(&ui_state);
-        let st_g = Arc::clone(&ui_state);
-        let st_r = Arc::clone(&ui_state);
-        let st_h = Arc::clone(&ui_state);
-        let st_s = Arc::clone(&ui_state);
-        let st_p = Arc::clone(&ui_state);
-
-        let w_c = Arc::clone(&wake_hits);
-        let g_c = Arc::clone(&greet_hits);
-        let r_c = Arc::clone(&rest_hits);
-        let h_c = Arc::clone(&her_pc_hits);
-        let s_c = Arc::clone(&send_hits);
-        let p_c = Arc::clone(&policy_hits);
-
-        ui_state.lock().set_callbacks(UiCallbacks {
-            on_wake: Some(Arc::new(move || {
-                // Simulates a host callback synchronously re-acquiring the non-reentrant parking_lot::Mutex.
-                let mut st = st_w.lock();
-                st.status_message = "callback:wake_reentered".to_string();
-                w_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_first_meet_greet: Some(Arc::new(move || {
-                let mut st = st_g.lock();
-                st.status_message = "callback:greet_reentered".to_string();
-                g_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_rest: Some(Arc::new(move || {
-                let mut st = st_r.lock();
-                st.awake = false;
-                st.status_message = "callback:rest_reentered".to_string();
-                r_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_open_her_pc: Some(Arc::new(move || {
-                let mut st = st_h.lock();
-                st.her_pc_preview.open = true;
-                h_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_send_text: Some(Arc::new(move |msg| {
-                let mut st = st_s.lock();
-                st.status_message = format!("callback:send:{}", msg.text);
-                s_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            on_policy_changed: Some(Arc::new(move |_| {
-                let mut st = st_p.lock();
-                st.status_message = "callback:policy_reloaded".to_string();
-                p_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        });
-
-        let drain_unlocked = |state_arc: &Arc<Mutex<WifeUiState>>| {
-            let (cbs, actions) = {
-                let mut guard = state_arc.lock();
-                guard.take_pending_host_actions()
-            };
-            WifeUiState::dispatch_host_actions(&cbs, actions);
-        };
-
-        // 1. Call wake_her under lock -> dispatch outside lock (must not deadlock).
-        {
-            let mut st = ui_state.lock();
-            st.wake_her();
-            assert!(st.pending_host_action_count() >= 1);
-        }
-        drain_unlocked(&ui_state);
-        assert_eq!(wake_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(greet_hits.load(Ordering::SeqCst), 1);
-
-        // 2. Call rest_her under lock -> dispatch outside lock.
-        {
-            ui_state.lock().rest_her();
-        }
-        drain_unlocked(&ui_state);
-        assert_eq!(rest_hits.load(Ordering::SeqCst), 1);
-        assert!(!ui_state.lock().awake);
-        assert_eq!(ui_state.lock().status_message, "callback:rest_reentered");
-
-        // 3. Call open_her_pc + handle_spotlight_action under lock -> dispatch outside lock.
-        {
-            let mut st = ui_state.lock();
-            st.open_her_pc();
-            st.handle_spotlight_action(SpotlightAction::SubmitText(fx("send_hello").to_string()));
-        }
-        drain_unlocked(&ui_state);
-        assert_eq!(her_pc_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(send_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(ui_state.lock().status_message, fx("callback_send_hello"));
-
-        // 4. Call save_device_settings + save_character_edits under lock -> must fire on_policy_changed.
-        {
-            let mut st = ui_state.lock();
-            st.devices.tts_output_volume_percent = 90;
-            st.save_device_settings(None).unwrap();
-            st.editor.profile_summary = fx("profile_gentle_caring").to_string();
-            st.save_character_edits().unwrap();
-        }
-        drain_unlocked(&ui_state);
-        assert_eq!(policy_hits.load(Ordering::SeqCst), 2);
-        assert_eq!(ui_state.lock().status_message, "callback:policy_reloaded");
-        ui_state.lock().set_callbacks(UiCallbacks::default());
-    }
-
-    #[test]
-    fn test_auto_voiceprint_skips_redundant_fourth_enroll_when_npy_already_persisted() {
-        let workspace = wife_core::TestWorkspace::new("vp_no_4th");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let mut state =
-            WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap();
-
-        let enroll_hits = Arc::new(AtomicUsize::new(0));
-        let e_c = Arc::clone(&enroll_hits);
-        state.set_callbacks(UiCallbacks {
-            on_enroll_voiceprint: Some(Arc::new(move || {
-                e_c.fetch_add(1, Ordering::SeqCst);
-            })),
-            ..Default::default()
-        });
-
-        // Simulate runtime having persisted 1 real .npy template during the first two utterances.
-        let vp_dir = state.voiceprint_dir();
-        std::fs::create_dir_all(&vp_dir).unwrap();
-        std::fs::write(vp_dir.join("master_auto_01.npy"), b"npy-1").unwrap();
-
-        state.policy.voiceprint_check=true;
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_no_4th_1")));
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_no_4th_2")));
-        state.drain_and_dispatch_host_actions();
-        let hits_before_third = enroll_hits.load(Ordering::SeqCst);
-        assert_eq!(hits_before_third, 2);
-
-        // On the 3rd utterance a real .npy template already exists on disk; never trigger a redundant 4th enroll.
-        assert!(state.record_user_voice_for_auto_voiceprint(fx("vp_no_4th_3")));
-        state.drain_and_dispatch_host_actions();
-        assert!(state.cold_start.voiceprint_ready());
-        assert_eq!(enroll_hits.load(Ordering::SeqCst), hits_before_third);
-        assert_eq!(state.status_message, wife_i18n::his().fmt_main_vp_auto_done(1).as_str());
-
-    }
-
-    #[test]
-    fn empty_folder_missing_models_auto_opens_first_launch_download_modal() {
-        let workspace = wife_core::TestWorkspace::new("empty_first_launch");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-        let state = WifeUiState::open_headless(root, exe, None, OutputBus::new(), None).unwrap();
-        assert!(state.model_catalog.checked_once);
-        assert!(state.model_catalog.has_missing_models());
-        assert!(state.first_launch.open);
-        assert!(state.first_launch.auto_opened_for_missing_models);
-        assert_eq!(state.first_launch.step, FirstLaunchStep::Models);
-    }
-
-    #[test]
-    fn mouse_invisible_config_persistence_roundtrip() {
-        let workspace = wife_core::TestWorkspace::new("mouse_inv_persist");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-
-        // Fresh workspace defaults mouse_invisible to true
-        let mut st = WifeUiState::open_headless(root.clone(), exe.clone(), None, OutputBus::new(), None)
-            .unwrap();
-        assert!(st.spotlight.appearance.mouse_invisible);
-        assert!(st.spotlight.effective_click_through());
-        assert!(st.tray_menu_model().mouse_invisible);
-
-        // Toggle OFF via tray command -> persists to wife_config.json
-        assert!(!st.handle_tray_command(TrayCommand::ToggleMouseInvisible(false), None));
-        assert!(!st.spotlight.appearance.mouse_invisible);
-        assert!(!st.spotlight.effective_click_through());
-
-        // Reload fresh WifeUiState from same workspace -> still false
-        let mut reloaded =
-            WifeUiState::open_headless(root.clone(), exe.clone(), None, OutputBus::new(), None).unwrap();
-        assert!(!reloaded.spotlight.appearance.mouse_invisible);
-        assert!(!reloaded.spotlight.effective_click_through());
-
-        // Toggle back ON via save_device_settings -> reloads as true
-        reloaded.spotlight.appearance.mouse_invisible = true;
-        reloaded.spotlight.anchor_pos = crate::spotlight::Point2::new(260.0, 180.0);
-        reloaded.save_device_settings(None).unwrap();
-
-        let reloaded2 =
-            WifeUiState::open_headless(root, exe, None, OutputBus::new(), None).unwrap();
-        assert!(reloaded2.spotlight.appearance.mouse_invisible);
-        assert!(reloaded2.spotlight.effective_click_through());
-        assert_eq!(reloaded2.spotlight.anchor_pos.x, 260.0);
-        assert_eq!(reloaded2.spotlight.anchor_pos.y, 180.0);
-    }
-
-    #[test]
-    fn apply_ui_language_persists_and_notifies_host_callback() {
-        let prev_lang = wife_i18n::global().his().lang();
-        let workspace = wife_core::TestWorkspace::new("apply_ui_lang_cb");
-        let root = workspace.path();
-        let exe = root.join("Wife.exe");
-
-        let mut st =
-            WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap();
-        let seen = Arc::new(parking_lot::Mutex::new(Vec::<wife_i18n::Lang>::new()));
-        let seen_cb = Arc::clone(&seen);
-        st.set_callbacks(UiCallbacks {
-            on_ui_language_changed: Some(Arc::new(move |lang| {
-                seen_cb.lock().push(lang);
-            })),
-            ..Default::default()
-        });
-
-        st.apply_ui_language(wife_i18n::Lang::Ja).unwrap();
-        st.drain_and_dispatch_host_actions();
-        assert_eq!(st.config.ui_language(), wife_i18n::Lang::Ja);
-        assert_eq!(wife_i18n::global().his().lang(), wife_i18n::Lang::Ja);
-        assert_eq!(*seen.lock(), vec![wife_i18n::Lang::Ja]);
-
-        let disk_cfg = WifeConfig::load(&root, None).unwrap();
-        assert_eq!(disk_cfg.ui_language(), wife_i18n::Lang::Ja);
-
-        wife_i18n::global().set_his_lang(prev_lang);
-    }
-}
+#[path = "state_tests.rs"]
+mod tests;

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wife_core::output_bus::{OutputBus, OutputEvent};
-use wife_mind::preference_policy::PreferencePolicy;
+use wife_mind::policy::{EffectivePolicy, HardwareMasterPolicy, PolicyAuthority, PreferencePolicy};
 use wife_mind::presence::{AWAY_SECONDS, MOBILE};
 use wife_mind::slots::{SenseSlotId, SlotValue};
 
@@ -1644,7 +1644,8 @@ pub struct PerceptionWatcher {
     wake: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
     watch_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     raw_input_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    policy: RwLock<PreferencePolicy>,
+    policy: Arc<PolicyAuthority>,
+    last_policy_version: AtomicU64,
     media_reader: Arc<dyn MediaSessionReader>,
     classifier: RwLock<Option<Arc<ProcessClassifierCache>>>,
     on_snapshot: RwLock<Option<SnapshotCallback>>,
@@ -1652,7 +1653,8 @@ pub struct PerceptionWatcher {
 }
 
 impl PerceptionWatcher {
-    pub fn new(output_bus: OutputBus, policy: Option<PreferencePolicy>) -> Self {
+    pub fn with_policy_authority(output_bus: OutputBus, policy: Arc<PolicyAuthority>) -> Self {
+        let ver = policy.snapshot().version;
         Self {
             output_bus,
             stop: Arc::new(AtomicBool::new(false)),
@@ -1660,13 +1662,29 @@ impl PerceptionWatcher {
             wake: Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new())),
             watch_thread: Mutex::new(None),
             raw_input_thread: Mutex::new(None),
-            policy: RwLock::new(policy.unwrap_or_default()),
+            policy,
+            last_policy_version: AtomicU64::new(ver),
             media_reader: Arc::new(WinRtSmtcReader::new()),
             classifier: RwLock::new(None),
             on_snapshot: RwLock::new(None),
             state: Mutex::new(WatcherState::default()),
             source_epoch: AtomicU64::new(0),
         }
+    }
+
+    pub fn new(output_bus: OutputBus, policy: Option<PreferencePolicy>) -> Self {
+        let auth = match policy {
+            Some(p) => {
+                let mut hw = HardwareMasterPolicy::default();
+                hw.sees_screen = p.sees_screen;
+                hw.screen_text_enabled = p.screen_text_enabled;
+                hw.system_audio_enabled = p.ambient_audio_enabled;
+                hw.window_title_redacted = p.window_title_redacted;
+                Arc::new(PolicyAuthority::new(hw, Default::default()))
+            }
+            None => Arc::new(PolicyAuthority::default()),
+        };
+        Self::with_policy_authority(output_bus, auth)
     }
 
     fn post_perception(&self, summary: Value) {
@@ -1711,15 +1729,11 @@ impl PerceptionWatcher {
         *self.on_snapshot.write() = cb;
     }
 
-    pub fn update_policy(&self, policy: PreferencePolicy) {
-        let mut current = self.policy.write();
-        if current.ambient_audio_enabled != policy.ambient_audio_enabled
-            || current.sees_screen != policy.sees_screen
-            || current.screen_text_enabled != policy.screen_text_enabled
-        {
+    pub fn on_policy_update(&self, effective: &EffectivePolicy) {
+        let prev = self.last_policy_version.swap(effective.version, Ordering::AcqRel);
+        if prev != effective.version {
             self.source_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        *current = policy;
     }
 
     /// Audio capture hot path reads only the epoch counter without querying storage per frame. Invalidation restarts accumulation on the next segment.
@@ -1728,11 +1742,10 @@ impl PerceptionWatcher {
     }
 
     pub fn policy(&self) -> PreferencePolicy {
-        self.policy.read().clone()
+        self.policy.snapshot().preferences.clone()
     }
 
-    pub fn reset_for_character(&self, policy: PreferencePolicy) {
-        *self.policy.write() = policy;
+    pub fn reset_for_character(&self) {
         *self.state.lock() = WatcherState::default();
         self.source_epoch.fetch_add(1, Ordering::AcqRel);
     }
@@ -1798,7 +1811,7 @@ impl PerceptionWatcher {
     /// Returns the latest PC input rhythm summary, gated by `policy.rhythm_sense_enabled`
     /// and strictly hidden (empty string) when on mobile or away.
     pub fn rhythm_summary(&self) -> String {
-        let policy = self.policy.read().clone();
+        let policy = self.policy();
         if !policy.rhythm_sense_enabled {
             return String::new();
         }
@@ -1811,7 +1824,7 @@ impl PerceptionWatcher {
     }
 
     pub fn desktop_micro_cues(&self) -> Vec<String> {
-        let policy = self.policy.read().clone();
+        let policy = self.policy();
         if !policy.rhythm_sense_enabled {
             return Vec::new();
         }
@@ -1875,7 +1888,7 @@ impl PerceptionWatcher {
             is_password_focus,
             now,
         } = input;
-        let policy = self.policy.read().clone();
+        let policy = self.policy();
         let access = window_access(&policy, snap, self.process_classifier().as_deref(), is_password_focus);
         let mut st = self.state.lock();
         let other_surface = st.presence.observed_at > 0.
@@ -2021,7 +2034,7 @@ impl PerceptionWatcher {
         media: Option<MediaSessionInfo>,
         now: f64,
     ) -> PerceptionSnapshot {
-        let policy = self.policy.read().clone();
+        let policy = self.policy();
         let access = window_access(&policy, snap, self.process_classifier().as_deref(), false);
         self.poll_checked(
             DesktopRecordRequest {
@@ -2592,6 +2605,21 @@ impl DesktopOsSense {
             Arc::new(NativeProcessClassifier::new(brain));
         let cache = Arc::new(ProcessClassifierCache::open(cache_path).with_backend(backend));
         self.inner.watcher.set_process_classifier(cache);
+    }
+
+    pub fn on_policy_update(&self, effective: &EffectivePolicy) {
+        self.inner.watcher.on_policy_update(effective);
+        let p = &effective.preferences;
+        if !p.sees_screen {
+            self.inner.dwell.lock().reset();
+            self.inner.world.clear_sense_slot(SenseSlotId::FgWindow);
+        } else {
+            let desktop = self.inner.watcher.latest_desktop();
+            if p.blocks_window(&desktop.process, &desktop.title) {
+                self.inner.dwell.lock().reset();
+                self.inner.world.clear_sense_slot(SenseSlotId::FgWindow);
+            }
+        }
     }
 
     pub fn watcher(&self) -> &Arc<PerceptionWatcher> {
