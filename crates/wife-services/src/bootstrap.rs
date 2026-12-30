@@ -23,17 +23,19 @@ use chrono::FixedOffset;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
-use wife_core::bus::{Bus, SubscriptionId, Topic};
 use wife_core::character::{load_character, Character};
 use wife_core::config::{SharedListenerHeadPose, WifeConfig};
 use wife_core::home::AppHome;
+use wife_core::output_bus::{
+    OutputBus, OutputEvent, OutputEventKind, OutputSink, OutputSubscriptionId,
+};
 use wife_mind::brain::{BrainClient, Mind};
 use wife_mind::db::Database;
 use wife_mind::emotions::Emotions;
 use wife_mind::intuition::SensoryIntuition;
 use wife_mind::memory::Memory;
 use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::SlotId;
+use wife_mind::slots::SenseSlotId;
 use wife_mind::threads::Threads;
 
 use crate::drivers::pc_control::{InputBackend, MockInputBackend, PcController, Win32InputBackend};
@@ -96,8 +98,8 @@ use crate::outputs::voice::companionship_beds::{
 use crate::outputs::voice::cue_manifest::{TtsManager, TtsManagerConfig};
 use crate::outputs::voice::foley::FoleyAssetPool;
 use crate::outputs::voice::sleep_ambience_dsp::SleepAmbience;
-use crate::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline, VoiceOutputSink};
-use crate::outputs::{AddonToolDelegate, DownlinkAudioTransport, OutputRegistry};
+use crate::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline};
+use crate::outputs::{AddonToolDelegate, DownlinkAudioTransport};
 use crate::senses::ambient::{AmbientFrame, AmbientSense, AudioOrigin};
 use crate::senses::camera::{CameraFrameInput, CameraSense, CameraSenseConfig};
 use crate::senses::desktop_os::{DesktopOsSense, PerceptionWatcher};
@@ -231,7 +233,7 @@ pub struct WifeRuntimeConfig {
     pub enable_tts: bool,
     pub addon_port: u16,
     pub rt_handle: tokio::runtime::Handle,
-    pub bus: Option<Bus>,
+    pub output_bus: Option<OutputBus>,
 }
 
 /// Live voiceprint enrollment handle directly backed by `MicVoiceSense::enrollment_handle()`.
@@ -1207,10 +1209,9 @@ pub(crate) fn resolve_e4b_audio_config(
 /// Top-level portable runtime assembled via strictly linear acyclic DAG bootstrap.
 pub struct WifeRuntime {
     pub home: AppHome,
-    pub bus: Bus,
+    pub output_bus: OutputBus,
     pub world: Arc<LiveWorld>,
     pub senses: Arc<SenseRegistry>,
-    pub outputs: Arc<OutputRegistry>,
     pub subconscious: Arc<SubconsciousAttention>,
     pub coordinator: Arc<ContinuousMind>,
     pub addon: Arc<AddonApiServer>,
@@ -1235,7 +1236,7 @@ pub struct WifeRuntime {
     pc_audio: Arc<PcAudioSense>,
     subconscious_pump: SubconsciousPump,
     silence_keeper: Mutex<Option<SilenceKeeper>>,
-    _ai_speaking_sub: SubscriptionId,
+    _ai_speaking_sub: OutputSubscriptionId,
     stopped: AtomicBool,
 }
 
@@ -1254,7 +1255,7 @@ impl WifeRuntime {
         let _spec = ServicesSpec::global();
         let home = AppHome::from_root(&cfg.project_root);
         let wife_cfg = WifeConfig::load(home.root(), None)?;
-        let bus = cfg.bus.clone().unwrap_or_else(Bus::new);
+        let output_bus = cfg.output_bus.clone().unwrap_or_else(OutputBus::new);
 
         // 1. LiveWorld (38/38 slots + explicit CapabilityHealth registry)
         let world = Arc::new(LiveWorld::new());
@@ -1370,14 +1371,14 @@ impl WifeRuntime {
         // Auto-compile pending user notes into a pure-Japanese Schema v6 card BEFORE first greeting.
         if crate::mind_loop::characters::profile_needs_card_compile(&character.profile) {
             if let Some(char_dir) = character.profile_path.parent() {
-                bus.post(
-                    Topic::Notify,
-                    json!({
+                output_bus.post(OutputEvent::Notify {
+                    notice: "card_compile_status".into(),
+                    payload: json!({
                         "kind": "card_compile_status",
                         "character_id": character.id,
                         "status": "compiling",
                     }),
-                );
+                });
                 let cancel = AtomicBool::new(false);
                 match crate::mind_loop::characters::compile_character_card(
                     &*brain_client,
@@ -1393,14 +1394,14 @@ impl WifeRuntime {
                         if let Ok(reloaded) = load_character(&reload_cfg) {
                             character = reloaded;
                         }
-                        bus.post(
-                            Topic::Notify,
-                            json!({
+                        output_bus.post(OutputEvent::Notify {
+                            notice: "card_compile_status".into(),
+                            payload: json!({
                                 "kind": "card_compile_status",
                                 "character_id": character.id,
                                 "status": "ready",
                             }),
-                        );
+                        });
                     }
                     Ok(false) => match crate::mind_loop::characters::load_profile(char_dir) {
                         Ok(latest)
@@ -1416,35 +1417,35 @@ impl WifeRuntime {
                             if let Ok(reloaded) = load_character(&reload_cfg) {
                                 character = reloaded;
                             }
-                            bus.post(
-                                Topic::Notify,
-                                json!({
+                            output_bus.post(OutputEvent::Notify {
+                                notice: "card_compile_status".into(),
+                                payload: json!({
                                     "kind": "card_compile_status",
                                     "character_id": character.id,
                                     "status": "ready",
                                 }),
-                            );
+                            });
                         }
                         Ok(_) => {
-                            bus.post(
-                                Topic::Notify,
-                                json!({
+                            output_bus.post(OutputEvent::Notify {
+                                notice: "card_compile_status".into(),
+                                payload: json!({
                                     "kind": "card_compile_status",
                                     "character_id": character.id,
                                     "status": "pending",
                                 }),
-                            );
+                            });
                         }
                         Err(err) => {
-                            bus.post(
-                                Topic::Notify,
-                                json!({
+                            output_bus.post(OutputEvent::Notify {
+                                notice: "card_compile_status".into(),
+                                payload: json!({
                                     "kind": "card_compile_status",
                                     "character_id": character.id,
                                     "status": "failed",
                                     "error": err.to_string(),
                                 }),
-                            );
+                            });
                         }
                     },
                     Err(err) => {
@@ -1452,15 +1453,15 @@ impl WifeRuntime {
                             character_id = %character.id,
                             "startup character card compilation failed: {err}"
                         );
-                        bus.post(
-                            Topic::Notify,
-                            json!({
+                        output_bus.post(OutputEvent::Notify {
+                            notice: "card_compile_status".into(),
+                            payload: json!({
                                 "kind": "card_compile_status",
                                 "character_id": character.id,
                                 "status": "failed",
                                 "error": err.to_string(),
                             }),
-                        );
+                        });
                     }
                 }
             }
@@ -1560,7 +1561,7 @@ impl WifeRuntime {
         let speak_enabled = Arc::new(AtomicBool::new(cfg.enable_tts));
         let voice_out = Arc::new(
             VoiceOutPipeline::from_config(VoiceOutConfig {
-                bus: bus.clone(),
+                output_bus: output_bus.clone(),
                 tts: tts_client,
                 sink: Arc::clone(&configured_voice_sink) as Arc<dyn AudioSink>,
                 ref_audio_path: ref_audio_path.clone(),
@@ -1573,7 +1574,6 @@ impl WifeRuntime {
         voice_out.set_voice_dir(active_voice_dir.to_string_lossy().to_string());
         voice_out.set_ref_audio(ref_audio_path);
         voice_out.set_head_pose(Some(Arc::clone(&shared_head_pose)));
-        // P1-1: DesktopUiSink is the SINGLE authoritative emitter of Topic::Reply / Topic::Thought / Topic::ReplyCancel.
         voice_out.set_emit_bus_replies(false);
 
         let sleep_ambience = Arc::new(SleepAmbience::new(cfg.enable_tts));
@@ -1585,18 +1585,17 @@ impl WifeRuntime {
 
         let tts_speaking = Arc::new(AtomicBool::new(false));
         let tts_speaking_sub = Arc::clone(&tts_speaking);
-        let ai_speaking_sub = bus.subscribe(
-            Topic::AiSpeaking,
-            Arc::new(move |val| {
-                if let Some(sp) = val.get("speaking").and_then(Value::as_bool) {
-                    tts_speaking_sub.store(sp, Ordering::Release);
+        let ai_speaking_sub = output_bus.subscribe_kinds(
+            &[OutputEventKind::AiSpeaking],
+            Arc::new(move |ev| {
+                if let OutputEvent::AiSpeaking { speaking, .. } = ev {
+                    tts_speaking_sub.store(*speaking, Ordering::Release);
                 }
             }),
         );
 
-        let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
-        outputs.plug(Arc::new(DesktopUiSink::new(bus.clone())));
-        outputs.plug(Arc::new(VoiceOutputSink::new(Arc::clone(&voice_out))));
+        output_bus.register_sink(Arc::new(DesktopUiSink::new(output_bus.clone())));
+        output_bus.register_sink(Arc::clone(&voice_out) as Arc<dyn OutputSink>);
 
         // Tools (test-injected brain path uses MockInputBackend so tests never emit live OS SendInput/SMTC)
         let input_backend: Box<dyn InputBackend> = if is_test_injected_brain {
@@ -1641,6 +1640,7 @@ impl WifeRuntime {
                 .with_rt_handle(cfg.rt_handle.clone())
                 .with_user_location(Arc::clone(&user_location)),
         );
+        output_bus.register_sink(Arc::clone(&initial_tool_dispatcher) as Arc<dyn OutputSink>);
 
         // 5. Layer 3: SubconsciousAttention & ContinuousMind
         let intuition = embed_cache.as_ref().map(|c| {
@@ -1660,9 +1660,8 @@ impl WifeRuntime {
             brain: Arc::clone(&brain_client),
             world: Arc::clone(&world),
             subconscious: Arc::clone(&subconscious),
-            outputs: Arc::clone(&outputs),
+            output_bus: output_bus.clone(),
             voice_out: Arc::clone(&voice_out),
-            bus: bus.clone(),
             tools: initial_tool_dispatcher,
             tool_ctx: tool_ctx.clone(),
             rt_handle: cfg.rt_handle.clone(),
@@ -1864,7 +1863,7 @@ impl WifeRuntime {
             },
         ));
         let watcher = Arc::new(PerceptionWatcher::new(
-            bus.clone(),
+            output_bus.clone(),
             Some(policy.read().clone()),
         ));
         let desktop_os_sense = Arc::new(DesktopOsSense::new(Arc::clone(&world), watcher));
@@ -1908,14 +1907,14 @@ impl WifeRuntime {
         });
         let addon = Arc::new(addon_base.with_inbound_sink(
             inbound_sink,
-            Some(home.root().join("mobile/pc/data/devices.json")),
+            Some(home.root().join("data/mobile/devices.json")),
         ));
         let downlink_transport: Arc<dyn DownlinkAudioTransport> =
             Arc::clone(&addon) as Arc<dyn DownlinkAudioTransport>;
         configured_voice_sink.set_transport(Some(Arc::clone(&downlink_transport)));
         configured_sleep_sink.set_transport(Some(Arc::clone(&downlink_transport)));
-        outputs.plug(Arc::new(AddonOutputSink::new(Arc::clone(&addon))));
-        outputs.plug(Arc::new(MobileRelayOutputSink::new(Some(downlink_transport))));
+        output_bus.register_sink(Arc::new(AddonOutputSink::new(Arc::clone(&addon))));
+        output_bus.register_sink(Arc::new(MobileRelayOutputSink::new(Some(downlink_transport))));
 
         // Upgrade ToolDispatcher with real AddonToolDelegate + UserLocationStore + rt_handle!
         let wired_tool_dispatcher = Arc::new(
@@ -1924,6 +1923,7 @@ impl WifeRuntime {
                 .with_user_location(user_location)
                 .with_addon_delegate(Arc::clone(&addon) as Arc<dyn AddonToolDelegate>),
         );
+        output_bus.register_sink(Arc::clone(&wired_tool_dispatcher) as Arc<dyn OutputSink>);
         coordinator.set_tool_backend(wired_tool_dispatcher);
 
         // P0-1 & P0-C: Bind AddonApiServer (fail fast!), provision/load `<AppHome>/addons/<port>/id-*.token`,
@@ -1997,10 +1997,9 @@ impl WifeRuntime {
 
         let runtime = Arc::new(Self {
             home,
-            bus,
+            output_bus,
             world,
             senses,
-            outputs,
             subconscious,
             coordinator,
             addon,
@@ -2141,15 +2140,16 @@ impl WifeRuntime {
 
             // Clear stale character-scoped slots in LiveWorld & reset PcAudio rolling stream.
             for slot in [
-                SlotId::HerMood,
-                SlotId::HerBody,
-                SlotId::HerSomatic,
-                SlotId::IntimatePhase,
-                SlotId::SleepCompanion,
-                SlotId::InterruptedUnsaid,
-                SlotId::PcAudio,
+                SenseSlotId::HerMood,
+                SenseSlotId::HerBody,
+                SenseSlotId::HerSomatic,
+                SenseSlotId::IntimatePhase,
+                SenseSlotId::SleepCompanion,
+                SenseSlotId::InterruptedUnsaid,
+                SenseSlotId::PcAudio,
+                SenseSlotId::PcAudioTrend,
             ] {
-                self.world.clear_slot(slot);
+                self.world.clear_sense_slot(slot);
             }
             self.pc_audio.reset_stream();
             self.world.clear_latest_refined_asr();
@@ -2185,8 +2185,10 @@ impl WifeRuntime {
                 "expression": ExpressionSnapshot::from_mind(Some(&active_after)),
             }),
         );
-        self.bus
-            .post(Topic::Notify, json!({ "kind": "character_switched", "id": char_id }));
+        self.output_bus.post(OutputEvent::Notify {
+            notice: "character_switched".into(),
+            payload: json!({ "kind": "character_switched", "id": char_id }),
+        });
         Ok(character)
     }
 
@@ -2229,8 +2231,9 @@ impl WifeRuntime {
         }
         // 1. Interrupt active turns, backchannel audio, and all output sinks FIRST so schedulers unblock immediately.
         let _ = self.coordinator.interrupt_active_turn(None);
+        self.coordinator.close_continuous_ticker();
         self.voice_out.interrupt_backchannel();
-        self.outputs.abort_all(0);
+        self.output_bus.abort_turn(0, "runtime_stop");
         // 2. Stop pump and background schedulers.
         self.subconscious_pump.stop();
         self.thinking.stop();
@@ -2264,7 +2267,7 @@ impl WifeRuntime {
         }
         self.addon.stop();
         // 6. Unsubscribe bus listeners.
-        self.bus.unsubscribe(self._ai_speaking_sub);
+        self.output_bus.unsubscribe(self._ai_speaking_sub);
     }
 }
 

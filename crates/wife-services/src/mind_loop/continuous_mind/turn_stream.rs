@@ -8,26 +8,28 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
+use wife_core::output_bus::{
+    OutputBus, OutputEvent, OutputRoute, ResolvedBodyDirective, TurnOutputControl,
+};
 use wife_i18n::{Lang, LocaleContext};
-use wife_mind::brain::{BrainClient, CloudScope, Mind, ReplySink, SamplingParams, Turn, TurnRequest};
+use wife_mind::brain::{BrainClient, CloudScope, Mind, SamplingParams, Turn, TurnRequest};
 use wife_mind::context_epoch::{HistoryTurn, HistoryTurnInput};
 use wife_mind::daily_slices;
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::protocol::DecoderEvent;
 use wife_mind::relationship::RelationshipState;
-use wife_mind::slots::{PostureKind, SlotId};
+use wife_mind::slots::{PostureKind, SenseSlotId};
 use wife_mind::snapshot::BeatMode;
 
 use crate::models::turn_livekit::LiveKitTurnOrt;
-use crate::mind_loop::continuous_bridge::MindPhase;
 use crate::mind_loop::external_attention::ExternalAttention;
 use crate::outputs::tools::tool_dispatcher::{ToolContext, ToolExecutorBackend};
 use crate::outputs::voice::spatial_presence::BodyPlanInput;
 use crate::outputs::voice::voice_out::{PlaybackSettlement, TranslationCommit};
-use crate::outputs::{ExpressionEvent, OutputRegistry};
+use crate::senses::cerebellum::MindPhase;
 use crate::senses::mic_voice::DuplexVoiceSpec;
 use crate::senses::spatiotemporal::SenseDomain;
-use crate::senses::world_state::{Activation, HerBodyStateInput, LiveWorld};
+use crate::senses::world_state::{legacy_slot_id, Activation, HerBodyStateInput, LiveWorld};
 
 use super::post_turn::{
     schedule_epoch_compaction_with, submit_post_turn_job, EpochCompactionJob, PostTurnExecutor,
@@ -119,7 +121,7 @@ pub(super) struct PendingDeliveryCommit {
     pub(super) post_turn: PostTurnExecutor,
     pub(super) tools: Arc<dyn ToolExecutorBackend>,
     pub(super) tool_ctx: ToolContext,
-    pub(super) outputs: Arc<OutputRegistry>,
+    pub(super) output_bus: OutputBus,
     pub(super) his_lang: Lang,
     pub(super) turn_id: i64,
     pub(super) user_event_id: Option<i64>,
@@ -127,7 +129,7 @@ pub(super) struct PendingDeliveryCommit {
     pub(super) full_spoken: String,
     pub(super) raw_stream: String,
     pub(super) current_user_content: String,
-    pub(super) emitted_revisions: Vec<(SlotId, u64)>,
+    pub(super) emitted_revisions: Vec<(SenseSlotId, u64)>,
     pub(super) emitted_memory_ids: Vec<i64>,
     pub(super) surfaced_spatiotemporal: Vec<(SenseDomain, String)>,
     pub(super) pending_care: Option<daily_slices::PendingCareFollowup>,
@@ -161,7 +163,7 @@ struct EpochTurnCommit<'a> {
     now: f64,
     current_user_content: String,
     assistant_wire: String,
-    emitted_revisions: &'a [(SlotId, u64)],
+    emitted_revisions: &'a [(SenseSlotId, u64)],
     emitted_memory_ids: Vec<i64>,
     approx_turn_tokens: usize,
     approx_total_tokens: usize,
@@ -169,7 +171,7 @@ struct EpochTurnCommit<'a> {
 
 fn consume_delivery_cooldowns(ctx: &DeliveryCooldowns<'_>) {
     // If an interrupted thought just completed its final (2nd) TTL turn, clear the slot
-    // immediately instead of letting SlotId::InterruptedUnsaid linger for 90s.
+    // immediately instead of letting SenseSlotId::InterruptedUnsaid linger for 90s.
     let expired_thought = {
         let mut st = ctx.state.lock();
         if Arc::ptr_eq(&st.owner, ctx.owner)
@@ -185,7 +187,7 @@ fn consume_delivery_cooldowns(ctx: &DeliveryCooldowns<'_>) {
         }
     };
     if expired_thought {
-        ctx.world.clear_slot(SlotId::InterruptedUnsaid);
+        ctx.world.clear_sense_slot(SenseSlotId::InterruptedUnsaid);
     }
     for (domain, key) in ctx.surfaced_spatiotemporal {
         ctx.world
@@ -210,7 +212,13 @@ fn commit_turn_epoch(commit: EpochTurnCommit<'_>) -> bool {
         return false;
     }
     for &(slot_id, rev) in commit.emitted_revisions {
-        st.epoch.record_emitted_rev(slot_id, rev);
+        let entry = st.last_sense_revisions.entry(slot_id).or_insert(0);
+        if rev > *entry {
+            *entry = rev;
+        }
+        if let Some(legacy) = legacy_slot_id(slot_id) {
+            st.epoch.record_emitted_rev(legacy, rev);
+        }
     }
     st.epoch.mark_memories_injected(&commit.emitted_memory_ids);
     let is_epoch_head = st.epoch.turns.is_empty();
@@ -402,7 +410,7 @@ impl PendingDeliveryCommit {
                 brain: Arc::clone(&self.brain),
                 tools: Arc::clone(&self.tools),
                 tool_ctx: self.tool_ctx.clone(),
-                outputs: Arc::clone(&self.outputs),
+                output_bus: self.output_bus.clone(),
                 world: Arc::clone(&self.world),
                 his_lang: self.his_lang,
                 payload: PostTurnPayload {
@@ -441,7 +449,7 @@ impl ContinuousMind {
             (Arc::clone(&st.owner), cancelled, active_id)
         };
         if let Some(tid) = active_id {
-            self.outputs.abort_all(tid);
+            self.output_bus.abort_turn(tid, "interrupted");
         }
         if let Some(cb) = self.clinging_breath.read().as_ref() {
             cb.cancel_body_sfx();
@@ -461,16 +469,13 @@ impl ContinuousMind {
     /// General `her_lang -> his_lang` subtitle translation request via `wife-i18n` using an explicit
     /// `LocaleContext` so `wife-render --locales-dir` and live runtime share the exact same contract.
     pub fn build_subtitle_request_with_locale(req: &SubtitleRequestInput<'_>) -> TurnRequest {
+        let _ = &req.cloud_scope;
         let her = req.locale_ctx.for_lang(req.her_lang);
         let system = her
             .fmt_aux_subtitle(req.her_lang, req.his_lang)
             .into_string();
-        let mut user = if req.cloud_scope.is_none() {
-            format!("character: {}\naddress: {}\n", req.role_name, req.role_address)
-        } else {
-            String::new()
-        };
-        if req.cloud_scope.is_none() && !req.recent_ctx.is_empty() {
+        let mut user = format!("character: {}\naddress: {}\n", req.role_name, req.role_address);
+        if !req.recent_ctx.is_empty() {
             user.push_str("[context]\n");
             for line in req.recent_ctx {
                 user.push_str(line);
@@ -482,7 +487,7 @@ impl ContinuousMind {
         user.push_str(req.voice_text.trim());
         user.push_str("\n[/target]");
         TurnRequest {
-            cloud_scope: req.cloud_scope.clone(),
+            cloud_scope: None,
             messages: vec![("system".to_string(), system), ("user".to_string(), user)],
             schema: Some(json!({
                 "type": "object",
@@ -646,6 +651,25 @@ impl ContinuousMind {
             }
         }
 
+        let resolved = ResolvedBodyDirective {
+            head: plan_in.head.clone(),
+            lr: plan_in.lr.clone(),
+            sector: plan_in.sector.clone(),
+            tone: plan_in.tone.clone(),
+            mood: plan_in.emotion.clone(),
+            pace: plan_in.pace.clone(),
+            whisper_tail: plan_in.whisper_tail,
+            pursue: plan_in.pursue.clone(),
+            hand: plan_in.hand.clone(),
+            hand_act: plan_in.hand_act.clone(),
+            oral: plan_in.oral.clone(),
+            contact: plan_in.contact.clone(),
+        };
+        self.output_bus.emit(&OutputEvent::BodyPlan {
+            turn_id: turn.id,
+            body: resolved,
+        });
+
         let posture = match motion.head.as_str() {
             "lie_beside" | "far_lie" => PostureKind::Lying,
             "kneel" | "above" => PostureKind::Standing,
@@ -660,9 +684,7 @@ impl ContinuousMind {
 
     fn finalize_interrupted_turn(&self, input: InterruptedTurnInput<'_>) -> TurnOutcome {
         self.cancel_pending_body_sfx();
-        if input.sink_started {
-            self.voice_out.abort(input.turn);
-        }
+        self.output_bus.abort_turn(input.turn.id, "interrupted");
         let (heard_from_voice, unspoken_from_voice) =
             self.voice_out.heard_and_unspoken(input.turn.id);
         let actually_heard = if !heard_from_voice.is_empty()
@@ -719,11 +741,7 @@ impl ContinuousMind {
                 );
             }
         }
-        self.outputs.abort_all(input.turn.id);
-        let _ = self.outputs.emit_all(&ExpressionEvent::TurnAborted {
-            turn_id: input.turn.id,
-            reason: "interrupted".into(),
-        });
+        let _ = input.sink_started;
         TurnOutcome {
             route: input.turn.route(),
             turn_id: input.turn.id,
@@ -783,15 +801,18 @@ impl ContinuousMind {
         };
         crate::models::timing::mark(turn.id, "route", destination);
         crate::models::timing::mark(turn.id, "speech", "");
-        let sink_started = turn.voice && self.voice_out.begin(&turn, &control);
+        let sink_started = turn.voice && self.voice_out.begin_turn(&turn, &control);
         let is_voiced = sink_started && self.voice_out.is_turn_voiced(turn.id);
 
-        let _ = self.outputs.emit_all(&ExpressionEvent::TurnStarted {
+        let route_start = turn.route();
+        let _ = self.output_bus.emit(&OutputEvent::TurnStarted {
             turn_id: turn.id,
-            emotion: control.tts_emotion.clone(),
-            route_channel: turn.route().channel,
-            route_session: turn.route().session,
-            voiced: is_voiced,
+            control: TurnOutputControl {
+                emotion: control.tts_emotion.clone(),
+                route: OutputRoute::new(route_start.channel, route_start.session),
+                voiced: is_voiced,
+                proactive: is_proactive,
+            },
         });
 
         let mut decoder = wife_mind::protocol::SpeechContract::from_beat_mode(
@@ -826,9 +847,9 @@ impl ContinuousMind {
                         DecoderEvent::InnerThought(thought_text) => {
                             if !thought_text.trim().is_empty() {
                                 emitted_thought = true;
-                                let _ = self.outputs.emit_all(&ExpressionEvent::ThoughtDelta {
+                                let _ = self.output_bus.emit(&OutputEvent::ThoughtDelta {
                                     turn_id: turn.id,
-                                    text: thought_text,
+                                    delta: thought_text,
                                 });
                             }
                         }
@@ -844,26 +865,22 @@ impl ContinuousMind {
                         }
                         DecoderEvent::Voice(delta) => {
                             streamed_voice.push_str(&delta);
-                            if sink_started {
-                                self.voice_out.stage_voice_for_kana(&turn, &delta);
-                            }
-                            if !needs_subtitle_translation {
-                                let _ = self.outputs.emit_all(&ExpressionEvent::ReplyDelta {
-                                    turn_id: turn.id,
-                                    text: delta,
-                                    voiced: is_voiced,
-                                    follow_beat: false,
-                                });
-                            }
+                            let _ = self.output_bus.emit(&OutputEvent::VoiceDelta {
+                                turn_id: turn.id,
+                                text: delta,
+                                kana: None,
+                                follow_beat: false,
+                            });
                         }
                         DecoderEvent::VoiceKana(kana) => {
                             if sink_started && !voice_kana_committed {
                                 voice_kana_committed = true;
-                                self.voice_out.commit_voice_with_kana(
-                                    &turn,
-                                    &streamed_voice,
-                                    Some(&kana),
-                                );
+                                let _ = self.output_bus.emit(&OutputEvent::VoiceDelta {
+                                    turn_id: turn.id,
+                                    text: streamed_voice.clone(),
+                                    kana: Some(kana),
+                                    follow_beat: false,
+                                });
                             }
                         }
                         DecoderEvent::VoiceKanaAbsent | DecoderEvent::FollowBegin => {
@@ -872,8 +889,12 @@ impl ContinuousMind {
                                 && !streamed_voice.trim().is_empty()
                             {
                                 voice_kana_committed = true;
-                                self.voice_out
-                                    .commit_voice_with_kana(&turn, &streamed_voice, None);
+                                let _ = self.output_bus.emit(&OutputEvent::VoiceDelta {
+                                    turn_id: turn.id,
+                                    text: streamed_voice.clone(),
+                                    kana: Some(String::new()),
+                                    follow_beat: false,
+                                });
                             }
                         }
                         DecoderEvent::Control(_) | DecoderEvent::VoiceEnd => {}
@@ -899,13 +920,7 @@ impl ContinuousMind {
 
         if let Err(err) = stream_res {
             self.cancel_pending_body_sfx();
-            if sink_started {
-                self.voice_out.abort(&turn);
-            }
-            let _ = self.outputs.emit_all(&ExpressionEvent::TurnAborted {
-                turn_id: turn.id,
-                reason: err.clone(),
-            });
+            self.output_bus.abort_turn(turn.id, err.clone());
             bail!("brain stream_turn failed: {err}");
         }
 
@@ -914,13 +929,8 @@ impl ContinuousMind {
             Ok(d) => d,
             Err(e) => {
                 self.cancel_pending_body_sfx();
-                if sink_started {
-                    self.voice_out.abort(&turn);
-                }
-                let _ = self.outputs.emit_all(&ExpressionEvent::TurnAborted {
-                    turn_id: turn.id,
-                    reason: format!("protocol_decode_failed: {e}"),
-                });
+                self.output_bus
+                    .abort_turn(turn.id, format!("protocol_decode_failed: {e}"));
                 bail!("protocol decode failed ({e})");
             }
         };
@@ -933,9 +943,9 @@ impl ContinuousMind {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let _ = self.outputs.emit_all(&ExpressionEvent::ThoughtDelta {
+                let _ = self.output_bus.emit(&OutputEvent::ThoughtDelta {
                     turn_id: turn.id,
-                    text: th.to_string(),
+                    delta: th.to_string(),
                 });
             }
         }
@@ -950,11 +960,12 @@ impl ContinuousMind {
         };
 
         if sink_started && !voice_kana_committed && !main_spoken.trim().is_empty() {
-            self.voice_out.commit_voice_with_kana(
-                &turn,
-                &main_spoken,
-                decoded.voice_kana.as_deref(),
-            );
+            let _ = self.output_bus.emit(&OutputEvent::VoiceDelta {
+                turn_id: turn.id,
+                text: main_spoken.clone(),
+                kana: Some(decoded.voice_kana.clone().unwrap_or_default()),
+                follow_beat: false,
+            });
         }
 
         // Handle optional follow_beat when BeatMode::Double is active:
@@ -1029,8 +1040,16 @@ impl ContinuousMind {
                             is_proactive,
                         }));
                     }
-                    self.voice_out.begin_follow_beat(turn.id, pause_ms);
-                    self.voice_out.deliver_follow_beat(&turn, &tail);
+                    let _ = self.output_bus.emit(&OutputEvent::FollowBeatPause {
+                        turn_id: turn.id,
+                        pause_ms: pause_ms.min(u32::MAX as u64) as u32,
+                    });
+                    let _ = self.output_bus.emit(&OutputEvent::VoiceDelta {
+                        turn_id: turn.id,
+                        text: tail.clone(),
+                        kana: None,
+                        follow_beat: true,
+                    });
                     self.mind_phase.store(MindPhase::Speaking);
                 } else if turn.cancel.load(Ordering::Acquire) || !owner.is_current() {
                     return Ok(self.finalize_interrupted_turn(InterruptedTurnInput {
@@ -1054,11 +1073,11 @@ impl ContinuousMind {
                         is_proactive,
                     }));
                 }
-                if !needs_subtitle_translation {
-                    let _ = self.outputs.emit_all(&ExpressionEvent::ReplyDelta {
+                if !sink_started && !needs_subtitle_translation {
+                    let _ = self.output_bus.emit(&OutputEvent::VoiceDelta {
                         turn_id: turn.id,
                         text: format!("\n{tail}"),
-                        voiced: is_voiced,
+                        kana: None,
                         follow_beat: true,
                     });
                 }
@@ -1167,7 +1186,7 @@ impl ContinuousMind {
                 post_turn: self.post_turn.clone(),
                 tools: Arc::clone(&self.tools.read()),
                 tool_ctx: self.tool_ctx.read().clone(),
-                outputs: Arc::clone(&self.outputs),
+                output_bus: self.output_bus.clone(),
                 his_lang,
                 turn_id: turn.id,
                 user_event_id,
@@ -1208,12 +1227,12 @@ impl ContinuousMind {
                 commit.apply(s);
             }
             if sink_started {
-                self.voice_out.end(&turn);
+                self.voice_out.end_turn(&turn);
             }
             self.voice_out.playback_state(turn.id).to_string()
         } else {
             if sink_started {
-                self.voice_out.end(&turn);
+                self.voice_out.end_turn(&turn);
             }
             if has_spoken_output {
                 let _commit_permit = owner.commit()?;
@@ -1282,16 +1301,11 @@ impl ContinuousMind {
             }
         };
 
-        // Emit TurnEnded BEFORE async bilingual subtitle so AddonOutputSink can coalesce cleanly.
-        let route_snap = turn.route();
-        let _ = self.outputs.emit_all(&ExpressionEvent::TurnEnded {
+        // Emit TurnStreamEnded BEFORE async bilingual subtitle so AddonOutputSink can coalesce cleanly.
+        let _ = self.output_bus.emit(&OutputEvent::TurnStreamEnded {
             turn_id: turn.id,
-            delivered_text: delivered_display.clone(),
+            full_text: delivered_display.clone(),
             voiced: is_voiced,
-            emotion: control.tts_emotion.clone(),
-            proactive: is_proactive,
-            route_channel: route_snap.channel,
-            route_session: route_snap.session,
             subtitle_pending: async_bilingual_pending,
         });
 
@@ -1360,7 +1374,7 @@ impl ContinuousMind {
         });
         let owner_c = Arc::clone(owner);
         let brain_c = Arc::clone(brain);
-        let outputs_c = Arc::clone(&self.outputs);
+        let output_bus_c = self.output_bus.clone();
         let voice_out_c = Arc::clone(&self.voice_out);
         let cancel_c = Arc::clone(&turn.cancel);
         let turn_id = turn.id;
@@ -1380,7 +1394,7 @@ impl ContinuousMind {
                     .map(str::to_string)
             })?;
             if !sub.trim().is_empty() {
-                let _ = outputs_c.emit_all(&ExpressionEvent::SubtitleDelta {
+                let _ = output_bus_c.emit(&OutputEvent::SubtitleDelta {
                     turn_id,
                     text: sub.clone(),
                     voiced,
@@ -1422,7 +1436,7 @@ impl ContinuousMind {
                 return;
             }
             let final_text = translated.clone().unwrap_or_else(|| orig.clone());
-            let _ = outputs_c.emit_all(&ExpressionEvent::SubtitleDelta {
+            let _ = output_bus_c.emit(&OutputEvent::SubtitleDelta {
                 turn_id,
                 text: final_text,
                 voiced,

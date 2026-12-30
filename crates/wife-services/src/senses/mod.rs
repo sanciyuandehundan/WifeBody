@@ -9,6 +9,7 @@
 
 pub mod ambient;
 pub mod camera;
+pub mod cerebellum;
 pub mod desktop_os;
 pub mod game_world;
 pub mod mic_voice;

@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 use parking_lot::{Mutex, RwLock};
 use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::{AmbientSoundKind, AudioKind, SlotId, SlotValue};
+use wife_mind::slots::{AmbientSoundKind, AudioKind, SenseSlotId, SlotValue};
 
 use crate::drivers::wasapi_endpoint::{HotSwapBackoff, HotSwapBackoffConfig};
 use crate::drivers::wasapi_in::{
@@ -226,7 +226,8 @@ impl PcAudioCore {
         st.gist.clear();
         st.pending_lines.clear();
         st.last_kind = None;
-        self.world.clear_slot(SlotId::PcAudio);
+        self.world.clear_sense_slot(SenseSlotId::PcAudio);
+        self.world.clear_sense_slot(SenseSlotId::PcAudioTrend);
     }
 
     fn observe_loopback_pcm(&self, samples_16k: &[f32], at: f64) -> Result<AudioKind> {
@@ -267,12 +268,15 @@ impl PcAudioCore {
         if !ambient_kinds.is_empty() {
             ambient_kinds.sort_by_key(|k| *k as u8);
             ambient_kinds.dedup();
-            self.world
-                .set_slot(SlotId::AmbientSound, SlotValue::AmbientSounds(ambient_kinds), at);
+            self.world.set_sense_value(
+                SenseSlotId::AmbientSound,
+                SlotValue::AmbientSounds(ambient_kinds),
+                at,
+            );
         }
         if kind == AudioKind::Music {
-            self.world.set_slot(
-                SlotId::PcAudio,
+            self.world.set_sense_value(
+                SenseSlotId::PcAudio,
                 SlotValue::PcAudio {
                     kind: AudioKind::Music,
                     content: "music".into(),
@@ -329,8 +333,8 @@ impl PcAudioCore {
         }
 
         self.mark_health(CapabilityHealth::Active);
-        self.world.set_slot(
-            SlotId::PcAudio,
+        self.world.set_sense_value(
+            SenseSlotId::PcAudio,
             SlotValue::PcAudio {
                 kind,
                 content: bounded.clone(),
@@ -963,20 +967,20 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
             let now = pc_audio_unix_now();
-            if world.get_slot(SlotId::PcAudio, now).is_some() {
+            if world.get_sense_value(SenseSlotId::PcAudio, now).is_some() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         let now = pc_audio_unix_now();
-        match world.get_slot(SlotId::PcAudio, now) {
+        match world.get_sense_value(SenseSlotId::PcAudio, now) {
             Some(SlotValue::PcAudio { kind, content }) => {
                 assert_eq!(kind, AudioKind::Speech);
                 assert!(content.contains("detective"));
             }
             other => panic!("expected SlotValue::PcAudio, got {other:?}"),
         }
-        assert!(world.get_slot(SlotId::AmbientSound, now).is_some());
+        assert!(world.get_sense_value(SenseSlotId::AmbientSound, now).is_some());
         sense.stop();
         assert_eq!(sense.health(), CapabilityHealth::DisabledByUser);
     }
@@ -1093,8 +1097,8 @@ mod tests {
 
         let world = Arc::new(LiveWorld::new());
         let sense = PcAudioSense::new(Arc::clone(&world), Some(Arc::new(FakeCondenser)), None);
-        world.set_slot(
-            SlotId::PcAudio,
+        world.set_sense_value(
+            SenseSlotId::PcAudio,
             SlotValue::PcAudio {
                 kind: AudioKind::Music,
                 content: "acoustic track".into(),

@@ -1632,14 +1632,14 @@ pub fn current_dark_mode(st: &WifeUiState) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use wife_core::bus::Bus;
+    use wife_core::output_bus::OutputBus;
 
     #[test]
     fn ipc_command_roundtrip_theme_appearance_modal_and_voiceprint() {
         let ws = wife_core::TestWorkspace::new("ipc_roundtrip");
         let root = ws.path();
         let state = Arc::new(Mutex::new(
-            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None)
+            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None)
                 .unwrap(),
         ));
 
@@ -1767,7 +1767,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("ipc_card_lifecycle");
         let root = ws.path();
         let state = Arc::new(Mutex::new(
-            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None)
+            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None)
                 .unwrap(),
         ));
 
@@ -1996,7 +1996,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("ipc_preserve_compiled");
         let root = ws.path();
         let state = Arc::new(Mutex::new(
-            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None)
+            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None)
                 .unwrap(),
         ));
 
@@ -2072,7 +2072,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("ipc_recap_and_igpu");
         let root = ws.path();
         let state = Arc::new(Mutex::new(
-            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None)
+            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None)
                 .unwrap(),
         ));
 
@@ -2180,7 +2180,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("ipc_ux_dedup_persist");
         let root = ws.path();
         let state = Arc::new(Mutex::new(
-            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None)
+            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None)
                 .unwrap(),
         ));
 
@@ -2304,7 +2304,7 @@ mod tests {
             root.clone(),
             root.join("Wife.exe"),
             None,
-            Bus::new(),
+            OutputBus::new(),
             None,
         )
         .unwrap();
@@ -2328,7 +2328,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("ipc_ctx_popup");
         let root = ws.path();
         let state = Arc::new(Mutex::new(
-            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None)
+            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None)
                 .unwrap(),
         ));
 
@@ -2457,7 +2457,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("ipc_local_brain_only");
         let root = ws.path();
         let state = Arc::new(Mutex::new(
-            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None)
+            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None)
                 .unwrap(),
         ));
 

@@ -10,10 +10,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use wife_core::bus::{Bus, Topic};
+use wife_core::output_bus::{OutputBus, OutputEvent};
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::presence::{AWAY_SECONDS, MOBILE};
-use wife_mind::slots::{SlotId, SlotValue};
+use wife_mind::slots::{SenseSlotId, SlotValue};
 
 pub use crate::drivers::win32_input::{
     call_in_use_state, clipboard_sequence_number, cursor_position, is_workstation_locked,
@@ -1637,7 +1637,7 @@ impl WatcherState {
 type SnapshotCallback = Arc<dyn Fn(&PerceptionSnapshot, f64) + Send + Sync>;
 
 pub struct PerceptionWatcher {
-    bus: Bus,
+    output_bus: OutputBus,
     source_epoch: AtomicU64,
     stop: Arc<AtomicBool>,
     started: AtomicBool,
@@ -1652,9 +1652,9 @@ pub struct PerceptionWatcher {
 }
 
 impl PerceptionWatcher {
-    pub fn new(bus: Bus, policy: Option<PreferencePolicy>) -> Self {
+    pub fn new(output_bus: OutputBus, policy: Option<PreferencePolicy>) -> Self {
         Self {
-            bus,
+            output_bus,
             stop: Arc::new(AtomicBool::new(false)),
             started: AtomicBool::new(false),
             wake: Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new())),
@@ -1667,6 +1667,11 @@ impl PerceptionWatcher {
             state: Mutex::new(WatcherState::default()),
             source_epoch: AtomicU64::new(0),
         }
+    }
+
+    fn post_perception(&self, summary: Value) {
+        self.output_bus
+            .post(OutputEvent::PerceptionStatus { summary });
     }
 
     pub fn with_media_reader(mut self, reader: Arc<dyn MediaSessionReader>) -> Self {
@@ -1961,17 +1966,14 @@ impl PerceptionWatcher {
             if !selected.is_empty() {
                 st.last_desktop_micro_cues = selected.clone();
             }
-            self.bus.post(
-                Topic::Perception,
-                json!({
-                    "kind": "desktop_micro",
-                    "cues": selected,
-                    "input_mode": input_mode,
-                    "hands_off_watching": hands_off,
-                    "focused_control_role": focused_role,
-                    "now": now,
-                }),
-            );
+            self.post_perception(json!({
+                "kind": "desktop_micro",
+                "cues": selected,
+                "input_mode": input_mode,
+                "hands_off_watching": hands_off,
+                "focused_control_role": focused_role,
+                "now": now,
+            }));
         }
         selected
     }
@@ -2001,16 +2003,13 @@ impl PerceptionWatcher {
             st.presence.desktop.media_details = Some(details);
         }
         if changed {
-            self.bus.post(
-                Topic::Perception,
-                json!({
-                    "kind": "os_presence",
-                    "notification_state": notification_state,
-                    "power": power,
-                    "call_in_use": call_in_use,
-                    "now": now,
-                }),
-            );
+            self.post_perception(json!({
+                "kind": "os_presence",
+                "notification_state": notification_state,
+                "power": power,
+                "call_in_use": call_in_use,
+                "now": now,
+            }));
         }
     }
 
@@ -2053,11 +2052,10 @@ impl PerceptionWatcher {
         let gaming = on_desktop && out.desktop.activity == "game" && !out.desktop.process.is_empty();
         if st.game.as_ref().is_some_and(|g| !gaming || g.process != out.desktop.process) {
             if let Some(g) = st.game.take().filter(|g| g.observed > 0.) {
-                self.bus.post(
-                    Topic::Perception,
-                    json!({"kind":"game_session","at":now,"process":g.process,
-                    "title":g.title,"started":g.started,"ended":g.last,"duration_s":g.observed}),
-                );
+                self.post_perception(json!({
+                    "kind":"game_session","at":now,"process":g.process,
+                    "title":g.title,"started":g.started,"ended":g.last,"duration_s":g.observed
+                }));
             }
         }
         if gaming {
@@ -2087,20 +2085,20 @@ impl PerceptionWatcher {
             if st.last_window.take().is_some() {
                 window_changed = true;
                 self.source_epoch.fetch_add(1, Ordering::AcqRel);
-                self.bus.post(Topic::Perception, json!({"kind":"desktop_left","at":now}));
+                self.post_perception(json!({"kind":"desktop_left","at":now}));
             }
             st.last_activity.clear();
         }
         let afk = out.active_surface == ActiveSurface::Away;
         if afk != st.was_afk {
             st.was_afk = afk;
-            self.bus.post(
-                Topic::Perception,
-                json!({"kind":"afk","at":now,"afk":afk,"idle_s":(now-out.mobile.last_interaction_at.max(out.desktop.last_active_at)).max(0.)}),
-            );
+            self.post_perception(json!({
+                "kind":"afk","at":now,"afk":afk,
+                "idle_s":(now-out.mobile.last_interaction_at.max(out.desktop.last_active_at)).max(0.)
+            }));
         }
 
-        // Foreground window reporting (strictly blocked when blacklisted or shell-glanced).
+        // Foreground window reporting (strictly blocked when privacy-restricted or shell-glanced).
         if visible {
             let proc_name = out.desktop.process.clone();
             let title = out.desktop.title.clone();
@@ -2117,26 +2115,23 @@ impl PerceptionWatcher {
             if !shown && st.last_window.take().is_some() {
                 window_changed = true;
                 self.source_epoch.fetch_add(1, Ordering::AcqRel);
-                self.bus.post(Topic::Perception, json!({"kind":"desktop_left","at":now}));
+                self.post_perception(json!({"kind":"desktop_left","at":now}));
             }
             if shown && (st.last_window.as_ref() != Some(&cur) || st.last_activity != out.desktop.activity) {
                 window_changed = true;
                 self.source_epoch.fetch_add(1, Ordering::AcqRel);
                 st.last_window = Some(cur.clone());
-                self.bus.post(
-                    Topic::Perception,
-                    json!({
-                        "kind": "app", "at":now,
-                        "modality": "window", "last_input_at":out.desktop.last_active_at,
-                        "process": proc_name,
-                        "title": title,
-                        "category": cat,
-                        "fullscreen": out.desktop.fullscreen,
-                        "activity": out.desktop.activity,
-                        "watching_video": out.desktop.watching_video,
-                        "suppress_sleep_nudge": out.desktop.suppress_sleep_nudge,
-                    }),
-                );
+                self.post_perception(json!({
+                    "kind": "app", "at":now,
+                    "modality": "window", "last_input_at":out.desktop.last_active_at,
+                    "process": proc_name,
+                    "title": title,
+                    "category": cat,
+                    "fullscreen": out.desktop.fullscreen,
+                    "activity": out.desktop.activity,
+                    "watching_video": out.desktop.watching_video,
+                    "suppress_sleep_nudge": out.desktop.suppress_sleep_nudge,
+                }));
             }
             st.settling = Some(cur);
         }
@@ -2144,15 +2139,12 @@ impl PerceptionWatcher {
         // Activity transition reporting (game / video / work).
         if visible && out.desktop.activity != st.last_activity {
             st.last_activity = out.desktop.activity.clone();
-            self.bus.post(
-                Topic::Perception,
-                json!({
-                    "kind":"activity","at":now,
-                    "activity": out.desktop.activity,
-                    "watching_video": out.desktop.watching_video,
-                    "suppress_sleep_nudge": out.desktop.suppress_sleep_nudge,
-                }),
-            );
+            self.post_perception(json!({
+                "kind":"activity","at":now,
+                "activity": out.desktop.activity,
+                "watching_video": out.desktop.watching_video,
+                "suppress_sleep_nudge": out.desktop.suppress_sleep_nudge,
+            }));
         }
 
         // SMTC media playback change reporting (already redacted via PreferencePolicy).
@@ -2165,23 +2157,19 @@ impl PerceptionWatcher {
             if st.last_media.as_ref() != Some(&key) || (attended && window_changed) {
                 self.source_epoch.fetch_add(1, Ordering::AcqRel);
                 st.last_media = Some(key);
-                self.bus.post(
-                    Topic::Perception,
-                    json!({
-                        "kind": if video { "video" } else { "media" },
-                        "at":now,"attended":attended,
-                        "modality": "media",
-                        "playing": true,
-                        "title": m.title,
-                        "artist": m.artist,
-                        "app": m.app,
-                    }),
-                );
+                self.post_perception(json!({
+                    "kind": if video { "video" } else { "media" },
+                    "at":now,"attended":attended,
+                    "modality": "media",
+                    "playing": true,
+                    "title": m.title,
+                    "artist": m.artist,
+                    "app": m.app,
+                }));
             }
         } else if st.last_media.take().is_some() {
             self.source_epoch.fetch_add(1, Ordering::AcqRel);
-            self.bus.post(
-                Topic::Perception,
+            self.post_perception(
                 json!({"kind":"media","at":now,"modality":"media","playing":false,"left":!on_desktop}),
             );
         }
@@ -2204,17 +2192,14 @@ impl PerceptionWatcher {
         };
         if rhythm_summary != st.last_rhythm_summary {
             st.last_rhythm_summary = rhythm_summary.clone();
-            self.bus.post(
-                Topic::Perception,
-                json!({
-                    "kind": "rhythm",
-                    "summary": rhythm_summary,
-                    "continuous_active_mins": st.rhythm.continuous_active_mins,
-                    "micro_pause_secs": st.rhythm.micro_pause_secs,
-                    "window_switch_1m": st.rhythm.window_switch_1m,
-                    "now": now,
-                }),
-            );
+            self.post_perception(json!({
+                "kind": "rhythm",
+                "summary": rhythm_summary,
+                "continuous_active_mins": st.rhythm.continuous_active_mins,
+                "micro_pause_secs": st.rhythm.micro_pause_secs,
+                "window_switch_1m": st.rhythm.window_switch_1m,
+                "now": now,
+            }));
         }
 
         drop(st);
@@ -2422,10 +2407,7 @@ impl RawInputSink for PerceptionWatcher {
     }
 
     fn on_display_power_state(&self, state: u32, now: f64) {
-        self.bus.post(
-            Topic::Perception,
-            json!({ "kind": "display_power", "state": state, "at": now }),
-        );
+        self.post_perception(json!({ "kind": "display_power", "state": state, "at": now }));
     }
 }
 
@@ -2487,15 +2469,15 @@ impl DesktopOsInner {
         }
         if snap.desktop.blocked_by_privacy {
             self.dwell.lock().reset();
-            self.world.clear_slot(SlotId::FgWindow);
+            self.world.clear_sense_slot(SenseSlotId::FgWindow);
         } else if !snap.desktop.process.is_empty() {
             if let Some((app, title)) =
                 self.dwell
                     .lock()
                     .observe(&snap.desktop.process, &snap.desktop.title, at)
             {
-                self.world.set_slot(
-                    SlotId::FgWindow,
+                self.world.set_sense_value(
+                    SenseSlotId::FgWindow,
                     SlotValue::FgWindow {
                         app: app.clone(),
                         title: title.clone(),
@@ -2509,8 +2491,8 @@ impl DesktopOsInner {
         if let Some(ref media) = snap.desktop.media {
             if media.status.is_playing() {
                 self.had_media_playing.store(true, Ordering::Release);
-                self.world.set_slot(
-                    SlotId::MediaPlaying,
+                self.world.set_sense_value(
+                    SenseSlotId::MediaPlaying,
                     SlotValue::MediaPlaying {
                         app: media.app.clone(),
                         title: media.title.clone(),
@@ -2520,11 +2502,11 @@ impl DesktopOsInner {
             } else {
                 self.had_media_playing.store(false, Ordering::Release);
                 self.world
-                    .set_slot(SlotId::MediaPlaying, SlotValue::MediaStopped, at);
+                    .set_sense_value(SenseSlotId::MediaPlaying, SlotValue::MediaStopped, at);
             }
         } else if self.had_media_playing.swap(false, Ordering::AcqRel) {
             self.world
-                .set_slot(SlotId::MediaPlaying, SlotValue::MediaStopped, at);
+                .set_sense_value(SenseSlotId::MediaPlaying, SlotValue::MediaStopped, at);
         }
         let (active_mins, micro_pause_secs, switches) = self.watcher.rhythm_snapshot();
         let away_threshold = ServicesSpec::global().desktop_os.away_idle_secs;
@@ -2542,9 +2524,10 @@ impl DesktopOsInner {
         self.world.set_active_user_state(user_state);
         if is_away {
             self.world.spatiotemporal().note_desktop_away();
+            self.world.clear_sense_slot(SenseSlotId::DesktopTrend);
         } else {
-            self.world.set_slot(
-                SlotId::PcRhythm,
+            self.world.set_sense_value(
+                SenseSlotId::PcRhythm,
                 SlotValue::PcRhythm {
                     mins: active_mins.max(0.0) as u32,
                     secs: micro_pause_secs.max(0.0) as u32,
@@ -2560,8 +2543,11 @@ impl DesktopOsInner {
             }
         } else if let Some(since) = away_guard.take() {
             let away_secs = (at - since).max(1.0) as u32;
-            self.world
-                .set_slot(SlotId::BackAfter, SlotValue::BackAfter { secs: away_secs }, at);
+            self.world.set_sense_value(
+                SenseSlotId::BackAfter,
+                SlotValue::BackAfter { secs: away_secs },
+                at,
+            );
         }
     }
 }
@@ -2654,12 +2640,13 @@ impl SenseSocket for DesktopOsSense {
         self.inner.watcher.stop();
         self.inner.dwell.lock().reset();
         for slot in [
-            SlotId::FgWindow,
-            SlotId::MediaPlaying,
-            SlotId::PcRhythm,
-            SlotId::BackAfter,
+            SenseSlotId::FgWindow,
+            SenseSlotId::MediaPlaying,
+            SenseSlotId::PcRhythm,
+            SenseSlotId::BackAfter,
+            SenseSlotId::DesktopTrend,
         ] {
-            self.inner.world.clear_slot(slot);
+            self.inner.world.clear_sense_slot(slot);
         }
         self.inner.world.set_watching_video(false);
         self.inner.world.set_active_user_state("idle");
@@ -2681,7 +2668,7 @@ mod desktop_os_sense_tests {
 
     #[test]
     fn perception_watcher_poll_streams_into_live_world_via_desktop_os_sense() {
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let mut policy = PreferencePolicy::default();
         policy.sees_screen = true;
         policy.rhythm_sense_enabled = true;
@@ -2697,49 +2684,49 @@ mod desktop_os_sense_tests {
             status: PlaybackStatus::Playing,
         });
 
-        // First poll starts dwell timer; second poll >= 1.5s commits SlotId::FgWindow!
+        // First poll starts dwell timer; second poll >= 1.5s commits SenseSlotId::FgWindow!
         let _ = watcher.poll_once(&fg, 0.0, media.clone(), 100.0);
-        assert!(world.get_slot(SlotId::FgWindow, 100.0).is_none());
+        assert!(world.get_sense_value(SenseSlotId::FgWindow, 100.0).is_none());
         let _ = watcher.poll_once(&fg, 0.0, media, 102.0);
         assert_eq!(
-            world.get_slot(SlotId::FgWindow, 102.0),
+            world.get_sense_value(SenseSlotId::FgWindow, 102.0),
             Some(SlotValue::FgWindow {
                 app: "code.exe".into(),
                 title: "main.rs - WifeBody".into(),
             })
         );
         assert_eq!(
-            world.get_slot(SlotId::MediaPlaying, 102.0),
+            world.get_sense_value(SenseSlotId::MediaPlaying, 102.0),
             Some(SlotValue::MediaPlaying {
                 app: "spotify.exe".into(),
                 title: "Midnight Piano".into(),
             })
         );
-        assert!(world.get_slot(SlotId::PcRhythm, 102.0).is_some());
+        assert!(world.get_sense_value(SenseSlotId::PcRhythm, 102.0).is_some());
 
-        // Away -> return populates SlotId::BackAfter cleanly.
+        // Away -> return populates SenseSlotId::BackAfter cleanly.
         let away_secs = ServicesSpec::global().desktop_os.away_idle_secs + 30.0;
         let _ = watcher.poll_once(&fg, away_secs, None, 400.0);
         let _ = watcher.poll_once(&fg, 0.0, None, 410.0);
         assert!(
             matches!(
-                world.get_slot(SlotId::BackAfter, 410.0),
+                world.get_sense_value(SenseSlotId::BackAfter, 410.0),
                 Some(SlotValue::BackAfter { secs }) if secs >= 180
             ),
-            "returning after idle must populate SlotId::BackAfter"
+            "returning after idle must populate SenseSlotId::BackAfter"
         );
         assert_eq!(
-            world.get_slot(SlotId::MediaPlaying, 410.0),
+            world.get_sense_value(SenseSlotId::MediaPlaying, 410.0),
             Some(SlotValue::MediaStopped)
         );
         world.set_watching_video(true);
         sense.stop();
 
         // stop() must clear MediaPlaying, BackAfter, FgWindow, PcRhythm and reset watching_video.
-        assert!(world.get_slot(SlotId::FgWindow, 415.0).is_none());
-        assert!(world.get_slot(SlotId::MediaPlaying, 415.0).is_none());
-        assert!(world.get_slot(SlotId::BackAfter, 415.0).is_none());
-        assert!(world.get_slot(SlotId::PcRhythm, 415.0).is_none());
+        assert!(world.get_sense_value(SenseSlotId::FgWindow, 415.0).is_none());
+        assert!(world.get_sense_value(SenseSlotId::MediaPlaying, 415.0).is_none());
+        assert!(world.get_sense_value(SenseSlotId::BackAfter, 415.0).is_none());
+        assert!(world.get_sense_value(SenseSlotId::PcRhythm, 415.0).is_none());
         assert!(!world.is_watching_video());
     }
 
@@ -2747,7 +2734,7 @@ mod desktop_os_sense_tests {
     fn desktop_os_going_away_resets_dwell_and_prevents_ghost_continuous_dwell() {
         use crate::senses::spatiotemporal::SpatiotemporalKind;
 
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let mut policy = PreferencePolicy::default();
         policy.sees_screen = true;
         policy.rhythm_sense_enabled = true;

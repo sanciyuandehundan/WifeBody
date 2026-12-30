@@ -8,10 +8,11 @@ use anyhow::Result;
 use wife_i18n::LocaleContext;
 use wife_mind::brain::{Turn, TurnRoute};
 use wife_mind::capability::TurnInputPresence;
+use wife_mind::cognition::input_assembler::{BrainSystemInput, InputAssembler};
 use wife_mind::context_epoch::ContextEpochState;
 use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::SlotId;
-use wife_mind::snapshot::{render_system_message, BeatMode, SystemPromptInput};
+use wife_mind::slots::SenseSlotId;
+use wife_mind::snapshot::BeatMode;
 
 use crate::senses::mic_voice::DuplexVoiceSpec;
 use crate::senses::world_state::{Activation, FrameSource};
@@ -444,7 +445,7 @@ impl ContinuousMind {
         })?;
         if !outcome.interrupted {
             self.state.lock().interrupted_thought = None;
-            self.world.clear_slot(SlotId::InterruptedUnsaid);
+            self.world.clear_sense_slot(SenseSlotId::InterruptedUnsaid);
         }
         Ok(Some(outcome))
     }
@@ -476,10 +477,13 @@ impl ContinuousMind {
             screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
         let caps = self.derive_capability_set(&mind, &policy, inputs, now, true);
+        let mut slots = self.world.snapshot_sense_slots();
+        slots.apply_capabilities(&caps);
         let bg = SpeechBackground::read(&mind, &policy, &her);
-        let system = render_system_message(&SystemPromptInput {
+        let system = InputAssembler::render_system(&BrainSystemInput {
             her: &her,
             caps: &caps,
+            slots: &slots,
             episodic_bridge: &bridge,
             card: &bg.card,
             user_understanding: &bg.user_understanding,

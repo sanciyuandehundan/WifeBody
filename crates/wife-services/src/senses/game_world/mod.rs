@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
-use wife_mind::slots::{ExternalSourceKind, SlotId, SlotValue};
+use wife_mind::slots::{ExternalSourceKind, SenseSlotId, SlotValue};
 
 use crate::models::traits::{CapabilityHealth, ServicesSpec, TextCondenser};
 use crate::senses::spatiotemporal::{SenseDomain, TextSemanticCheckpointInput};
@@ -169,8 +169,8 @@ impl GameWorldSense {
             return None;
         };
         let formatted = format!("[{addon_id}] {delta}");
-        self.world.set_slot(
-            SlotId::ExternalContext,
+        self.world.set_sense_value(
+            SenseSlotId::ExternalContext,
             SlotValue::ExternalContext {
                 source: ExternalSourceKind::Addon,
                 content: formatted.clone(),
@@ -206,7 +206,8 @@ impl GameWorldSense {
         let empty = guard.is_empty();
         drop(guard);
         if empty {
-            self.world.clear_slot(SlotId::ExternalContext);
+            self.world.clear_sense_slot(SenseSlotId::ExternalContext);
+            self.world.clear_sense_slot(SenseSlotId::GameWorldTrend);
             self.world
                 .spatiotemporal()
                 .clear_domain(SenseDomain::GameWorld);
@@ -239,7 +240,8 @@ impl SenseSocket for GameWorldSense {
         self.cancel.store(true, Ordering::Release);
         self.running.store(false, Ordering::Release);
         self.trackers.lock().clear();
-        self.world.clear_slot(SlotId::ExternalContext);
+        self.world.clear_sense_slot(SenseSlotId::ExternalContext);
+        self.world.clear_sense_slot(SenseSlotId::GameWorldTrend);
         self.world.spatiotemporal().clear_domain(SenseDomain::GameWorld);
         *self.health.write() = CapabilityHealth::DisabledByUser;
         self.world
@@ -320,11 +322,11 @@ mod tests {
             }
         }
         assert!(saw_game_st, "expected GameWorld SpatiotemporalChange pulse");
-        assert!(world.get_slot(SlotId::ExternalContext, 4300.0).is_some());
+        assert!(world.get_sense_value(SenseSlotId::ExternalContext, 4300.0).is_some());
 
         // Disconnecting the last addon clears both ExternalContext and GameWorld spatiotemporal state.
         sense.disconnect_addon("mc");
-        assert!(world.get_slot(SlotId::ExternalContext, 4301.0).is_none());
+        assert!(world.get_sense_value(SenseSlotId::ExternalContext, 4301.0).is_none());
         assert!(world.spatiotemporal().active_observations(4301.0).is_empty());
     }
 }

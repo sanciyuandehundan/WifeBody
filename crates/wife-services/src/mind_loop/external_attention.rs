@@ -34,7 +34,8 @@ use wife_mind::lived_attitudes::match_attitudes;
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::slots::{
     render_slot_value, AudioKind, ExternalSourceKind, HrLevel, MicroMotionKind, PhoneStateKind,
-    RefreshMode, SensorySlotStore, SlotEntry, SlotId, SlotValue, SpatiotemporalCue, VocalKind,
+    RefreshMode, SensePayload, SenseSlot, SenseSlotId, SenseSlotStore, SlotId, SlotValue,
+    SpatiotemporalCue, VocalKind,
 };
 use wife_mind::snapshot::BeatMode;
 
@@ -43,7 +44,7 @@ use crate::mind_loop::subconscious::SubconsciousSnapshot;
 use crate::senses::spatiotemporal::{
     domain_for_slot, SenseDomain, SpatiotemporalKind, SpatiotemporalObservation,
 };
-use crate::senses::world_state::LiveWorld;
+use crate::senses::world_state::{legacy_slot_id, trend_slot_for_domain, LiveWorld};
 
 /// One scored sensory slot in the attention routing decision.
 #[derive(Debug, Clone, PartialEq)]
@@ -108,6 +109,26 @@ impl AttentionSelection {
         out
     }
 
+    /// Returns the deduplicated set of canonical 47-slot `SenseSlotId`s to allow through
+    /// `SenseAssembler` (essential slots + foreground slots + active `*Trend` slots).
+    pub fn focused_sense_slot_ids(&self) -> HashSet<SenseSlotId> {
+        let mut out = HashSet::with_capacity(
+            self.essential_slots.len()
+                + self.foreground_slots.len()
+                + self.spatiotemporal_focus.len(),
+        );
+        for &id in &self.essential_slots {
+            out.insert(SenseSlotId::from_legacy(id));
+        }
+        for s in &self.foreground_slots {
+            out.insert(SenseSlotId::from_legacy(s.id));
+        }
+        for s in &self.spatiotemporal_focus {
+            out.insert(trend_slot_for_domain(s.observation.domain));
+        }
+        out
+    }
+
     /// Returns structured `SpatiotemporalCue`s rendered via `HerLocale` in L5.
     pub fn spatiotemporal_cues(&self) -> Vec<SpatiotemporalCue> {
         self.spatiotemporal_focus
@@ -128,7 +149,7 @@ impl AttentionSelection {
 /// Typed request struct for `ExternalAttention::select` (<= 5 params).
 pub struct AttentionSelectRequest<'a> {
     pub her: &'a HerLocale<'a>,
-    pub slots: &'a SensorySlotStore,
+    pub slots: &'a SenseSlotStore,
     pub epoch: Option<&'a ContextEpochState>,
     pub query_text: &'a str,
     pub trigger_note: Option<&'a str>,
@@ -226,7 +247,6 @@ impl ExternalAttention {
         let now = req.now;
         let privacy_guarded =
             req.subconscious.privacy_guarded || self.world.third_person_present(now);
-        let valid_entries = req.slots.valid_entries(now);
         let active_st = self.world.spatiotemporal().active_observations(now);
 
         let mut domain_st_peak: HashMap<SenseDomain, f32> = HashMap::new();
@@ -243,27 +263,34 @@ impl ExternalAttention {
         let mut essential_slots = Vec::new();
         let mut candidate_slots = Vec::new();
 
-        for entry in valid_entries {
-            let Some(val) = entry.value.as_ref() else {
+        for slot in req.slots.iter() {
+            if !slot.is_payload_valid(now) {
+                continue;
+            }
+            let Some(legacy_id) = legacy_slot_id(slot.spec.id) else {
                 continue;
             };
-            if is_essential_slot(entry.id, val, privacy_guarded) {
-                essential_slots.push(entry.id);
+            let Some(SensePayload::Value(val)) = slot.payload.as_ref() else {
+                continue;
+            };
+            if is_essential_slot(legacy_id, val, privacy_guarded) {
+                essential_slots.push(legacy_id);
                 continue;
             }
             let rendered = render_slot_value(req.her, val).into_string();
-            candidates.push((entry, val, rendered));
+            candidates.push((slot, legacy_id, val, rendered));
         }
         let observations: Vec<_> = active_st.into_iter().map(|obs| {
             let rendered = obs.render_for_her(req.her);
             (obs, rendered)
         }).collect();
-        let texts = candidates.iter().map(|(_, _, text)| text.as_str())
+        let texts = candidates.iter().map(|(_, _, _, text)| text.as_str())
             .chain(observations.iter().map(|(_, text)| text.as_str()));
         let scene = self.scene(&query_ctx, texts);
-        for (entry, val, rendered) in candidates {
+        for (slot, legacy_id, val, rendered) in candidates {
             let scored = self.score_slot_entry(&SlotScoreContext {
-                entry,
+                slot,
+                legacy_id,
                 value: val,
                 rendered: &rendered,
                 epoch: req.epoch,
@@ -405,20 +432,20 @@ impl ExternalAttention {
     }
 
     fn score_slot_entry(&self, ctx: &SlotScoreContext<'_>) -> ScoredSlot {
-        let ch_state = self.world.spatiotemporal().channel_state(ctx.entry.id);
-        let unchanged_secs = if ctx.entry.refresh_mode == RefreshMode::Event {
-            (ctx.now - ctx.entry.updated_at).max(0.0)
+        let ch_state = self.world.spatiotemporal().channel_state(ctx.legacy_id);
+        let unchanged_secs = if ctx.slot.spec.refresh_mode == RefreshMode::Event {
+            (ctx.now - ctx.slot.updated_at).max(0.0)
         } else {
             ch_state
                 .as_ref()
                 .map(|c| (ctx.now - c.last_changed_at).max(c.unchanged_secs).max(0.0))
-                .unwrap_or_else(|| (ctx.now - ctx.entry.updated_at).max(0.0))
+                .unwrap_or_else(|| (ctx.now - ctx.slot.updated_at).max(0.0))
         };
         let half_life = self.spec.recency_half_life_secs.max(10.0);
         let recency = (-std::f64::consts::LN_2 * (unchanged_secs / half_life)).exp() as f32;
 
         let already_emitted = ctx.epoch.is_some_and(|ep| {
-            !ep.needs_full_snapshot && ctx.entry.revision <= ep.last_emitted_rev(ctx.entry.id)
+            !ep.needs_full_snapshot && ctx.slot.revision <= ep.last_emitted_rev(ctx.legacy_id)
         });
 
         let passive_stopped = matches!(
@@ -433,7 +460,7 @@ impl ExternalAttention {
         let domain_boost = if passive_stopped {
             0.0
         } else {
-            domain_for_slot(ctx.entry.id)
+            domain_for_slot(ctx.legacy_id)
                 .and_then(|d| ctx.domain_st_peak.get(&d).copied())
                 .unwrap_or(0.0)
         };
@@ -462,7 +489,7 @@ impl ExternalAttention {
         let intuition_delta = self
             .intuition_strength(ctx.rendered, ctx.subconscious, ctx.scene)
             .max(slot_affective_prior(&self.spec, ctx.value));
-        let care_priority = slot_care_priority(&self.spec, ctx.entry.id, ctx.value)
+        let care_priority = slot_care_priority(&self.spec, ctx.legacy_id, ctx.value)
             .max(domain_boost * self.spec.domain_care_boost_scale);
 
         let salience = self.combine_factors(&SalienceFactors {
@@ -481,7 +508,7 @@ impl ExternalAttention {
             care_priority
         );
         ScoredSlot {
-            id: ctx.entry.id,
+            id: ctx.legacy_id,
             salience,
             reason,
         }
@@ -557,11 +584,20 @@ impl ExternalAttention {
             }
         }
 
-        let sleep_active = ctx.slots.get(SlotId::SleepCompanion, ctx.now).is_some();
-        let focused_dnd = matches!(
-            ctx.slots.get(SlotId::PhonePowerFocus, ctx.now),
-            Some(SlotValue::PhonePowerFocus(PhoneStateKind::Focused))
-        );
+        let sleep_active = ctx
+            .slots
+            .slot(SenseSlotId::SleepCompanion)
+            .is_payload_valid(ctx.now);
+        let focused_dnd = ctx
+            .slots
+            .slot(SenseSlotId::PhonePowerFocus)
+            .is_payload_valid(ctx.now)
+            && matches!(
+                ctx.slots.slot(SenseSlotId::PhonePowerFocus).payload.as_ref(),
+                Some(SensePayload::Value(SlotValue::PhonePowerFocus(
+                    PhoneStateKind::Focused
+                )))
+            );
         let watching_video = self.world.is_watching_video();
 
         if let Some(top) = ctx.spatiotemporal_focus.first() {
@@ -624,7 +660,8 @@ struct SalienceFactors {
 }
 
 struct SlotScoreContext<'a> {
-    entry: &'a SlotEntry,
+    slot: &'a SenseSlot,
+    legacy_id: SlotId,
     value: &'a SlotValue,
     rendered: &'a str,
     epoch: Option<&'a ContextEpochState>,
@@ -644,7 +681,7 @@ struct ObsScoreContext<'a> {
 }
 
 struct ProactiveEvalContext<'a> {
-    slots: &'a SensorySlotStore,
+    slots: &'a SenseSlotStore,
     spatiotemporal_focus: &'a [ScoredSpatiotemporal],
     sub: &'a SubconsciousSnapshot,
     policy: Option<&'a PreferencePolicy>,
@@ -902,7 +939,7 @@ mod tests {
             eval_now,
         );
 
-        let slots = world.snapshot_slots();
+        let slots = world.snapshot_sense_slots();
         let attn = ExternalAttention::new(Arc::clone(&world), None, None);
         let ctx = LocaleContext::new(Lang::Zh);
         let sub = SubconsciousSnapshot::default();
@@ -955,7 +992,7 @@ mod tests {
         let mut sub = SubconsciousSnapshot::default();
         sub.privacy_guarded = true;
         sub.attention_tension = 0.15;
-        let slots = world.snapshot_slots();
+        let slots = world.snapshot_sense_slots();
 
         let sel = attn.select(&AttentionSelectRequest {
             her: &ctx.her(),
@@ -1003,7 +1040,7 @@ mod tests {
         let attn = ExternalAttention::new(Arc::clone(&world), None, None);
         let ctx = LocaleContext::new(Lang::Zh);
         let sub = SubconsciousSnapshot::default();
-        let slots = world.snapshot_slots();
+        let slots = world.snapshot_sense_slots();
 
         // 1. proactive_enabled = false suppresses wake.
         let mut pol = PreferencePolicy::default();

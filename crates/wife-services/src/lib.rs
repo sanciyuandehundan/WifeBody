@@ -2,10 +2,10 @@
 //!
 //! - Layer 0 (`models`): Pure capability traits & 1-model-1-module in-process runners (0 upper imports).
 //! - Layer 1 (`drivers`): Pure OS & hardware leaf drivers (0 upper imports).
-//! - Layer 2a (`senses`): Plug-and-play input sockets & 38-slot `LiveWorld` (0 cross-sense imports).
-//! - Layer 2b (`outputs`): Plug-and-play output sockets & transport (0 cross-output imports).
+//! - Layer 2a (`senses`): Plug-and-play input sockets, 47-slot `LiveWorld`, & 20Hz `CerebellumRuntime`.
+//! - Layer 2b (`outputs`): Unified `OutputBus` sinks & transport (0 cross-output imports).
 //! - Layer 3 (`mind_loop`): Subconscious Attention & Continuous Living-Mind loop (0 bootstrap imports).
-//! - Layer 4 (`bootstrap`): Linear acyclic DAG lifecycle & startup health verification.
+//! - Layer 4 (`bootstrap` + `sim`): Linear acyclic DAG lifecycle & step-by-step sense-layer simulator.
 
 pub mod bootstrap;
 pub mod drivers;
@@ -13,6 +13,7 @@ pub mod mind_loop;
 pub mod models;
 pub mod outputs;
 pub mod senses;
+pub mod sim;
 
 /// Temporary compat shim for `wife-ui` until Stage 3 removes all legacy aliases.
 pub mod engines {
@@ -47,7 +48,7 @@ pub use models::tts_zonos3 as tts_client;
 pub use models::turn_livekit as livekit_turn;
 pub use mind_loop::characters;
 pub use mind_loop::continuous_mind as conversation;
-pub use mind_loop::continuous_runtime;
+pub use senses::cerebellum;
 pub use outputs::addons as addon_api;
 pub use outputs::tools::bilibili;
 pub use outputs::tools::chrome_search;
@@ -113,9 +114,8 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
-    use wife_core::bus::Bus;
-    use wife_mind::brain::{ReplySink, Turn};
-    use wife_mind::protocol::Control;
+    use wife_core::output_bus::{OutputBus, OutputEvent, OutputSink, TurnOutputControl};
+    use wife_mind::brain::Turn;
 
     #[test]
     fn test_tts_segmentation_and_decimal_safety() {
@@ -219,7 +219,7 @@ mod tests {
         assert!(gain < 0.25);
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let bus = Bus::new();
+        let output_bus = OutputBus::new();
         let sink = Arc::new(NullAudioSink::new());
         let chunk = AudioChunk {
             pcm: vec![0u8; 64],
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(*sink.chunks_played.lock(), 1);
 
         let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-            bus,
+            output_bus,
             tts: None,
             sink,
             ref_audio_path: String::new(),
@@ -240,13 +240,19 @@ mod tests {
             rt_handle: rt.handle().clone(),
         });
         let turn = Turn::new("user", "hi");
-        let ctrl = Control::default();
-        assert!(pipe.begin(&turn, &ctrl));
+        pipe.on_event(&OutputEvent::TurnStarted {
+            turn_id: turn.id,
+            control: TurnOutputControl {
+                voiced: true,
+                ..Default::default()
+            },
+        })
+        .unwrap();
         let fx: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/lib_cjk.json")).unwrap();
-        pipe.text(&turn, fx["pipe_piece_1"].as_str().unwrap());
-        pipe.text(&turn, fx["pipe_piece_2"].as_str().unwrap());
-        pipe.end(&turn);
+        pipe.text_turn(&turn, fx["pipe_piece_1"].as_str().unwrap());
+        pipe.text_turn(&turn, fx["pipe_piece_2"].as_str().unwrap());
+        pipe.end_turn(&turn);
     }
 
     #[test]

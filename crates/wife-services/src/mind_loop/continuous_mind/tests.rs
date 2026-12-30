@@ -4,18 +4,18 @@ use super::*;
 use super::turn_stream::{DeliveryCommitState, PendingDeliveryCommit};
 use crate::outputs::voice::spatial_presence::BodyPlanInput;
 use crate::outputs::voice::voice_out::PlaybackSettlement;
-use crate::outputs::ExpressionEvent;
+use wife_core::output_bus::{OutputBus, OutputEvent, OutputEventKind, OutputId, OutputSink};
 use wife_mind::brain::TurnRequest;
 use wife_mind::context_epoch::{HistoryTurn, HistoryTurnInput};
 use crate::drivers::waveout_sink::NullAudioSink;
 use crate::models::tts_zonos3::{AudioChunk, TTSClient};
 use crate::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline};
 use std::sync::mpsc as std_mpsc;
-use wife_core::bus::Topic;
 use wife_core::character::Character;
 use wife_mind::db::Database;
 use wife_mind::emotions::{Emotions, Leanings};
 use wife_mind::memory::Memory;
+use wife_mind::slots::SenseSlotId;
 use wife_mind::threads::Threads;
 
 fn make_test_mind(dir: &std::path::Path, id: &str, name: &str) -> Arc<Mind> {
@@ -149,14 +149,14 @@ fn wave_d_p1_2_follow_beat_calls_begin_follow_beat_and_preserves_echo_suppressio
     let _ = std::fs::remove_dir_all(&tmp);
     let mind = make_test_mind(&tmp.join("char_a"), "char_a", "Aoi");
 
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let ai_speaking_events = Arc::new(Mutex::new(Vec::<bool>::new()));
     let ai_c = Arc::clone(&ai_speaking_events);
-    let _sub = bus.subscribe(
-        Topic::AiSpeaking,
-        Arc::new(move |v| {
-            if let Some(flag) = v.get("speaking").and_then(Value::as_bool) {
-                ai_c.lock().push(flag);
+    let _sub = bus.subscribe_kinds(
+        &[OutputEventKind::AiSpeaking],
+        Arc::new(move |ev| {
+            if let OutputEvent::AiSpeaking { speaking, .. } = ev {
+                ai_c.lock().push(*speaking);
             }
         }),
     );
@@ -171,7 +171,7 @@ fn wave_d_p1_2_follow_beat_calls_begin_follow_beat_and_preserves_echo_suppressio
         })
     }));
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(mock_tts),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
@@ -259,9 +259,9 @@ fn wave_d_p1_4_async_epoch_compaction_guarded_against_switch_character_race() {
         release_rx: Mutex::new(Some(release_rx)),
         finished_tx: Mutex::new(Some(finished_tx)),
     });
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
@@ -422,21 +422,18 @@ impl BrainClient for RecordingFollowBeatBrain {
 }
 
 struct EventRecorderSink {
-    events: Arc<Mutex<Vec<ExpressionEvent>>>,
+    events: Arc<Mutex<Vec<OutputEvent>>>,
     aborted_turns: Arc<Mutex<Vec<i64>>>,
 }
 
-impl crate::outputs::OutputSink for EventRecorderSink {
-    fn id(&self) -> crate::outputs::OutputId {
-        crate::outputs::OutputId::DesktopUi
+impl OutputSink for EventRecorderSink {
+    fn id(&self) -> OutputId {
+        OutputId::DesktopUi
     }
-    fn name(&self) -> &'static str {
-        "output.test_recorder"
+    fn health(&self) -> wife_core::output_bus::CapabilityHealth {
+        wife_core::output_bus::CapabilityHealth::Active
     }
-    fn health(&self) -> crate::models::traits::CapabilityHealth {
-        crate::models::traits::CapabilityHealth::Active
-    }
-    fn emit(&self, event: &ExpressionEvent) -> Result<()> {
+    fn on_event(&self, event: &OutputEvent) -> Result<()> {
         self.events.lock().push(event.clone());
         Ok(())
     }
@@ -462,7 +459,7 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
     // --- Sub-case A: Barge-in during follow_beat `pause_ms` sleep (4000 ms) ---
     {
         let mind = make_test_mind(&tmp.join("char_gap"), "char_gap", "Aoi");
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let mock_tts = TTSClient::with_mock(Arc::new(|_payload, _cancel, on_chunk| {
             on_chunk(AudioChunk {
                 pcm: vec![1u8; 256],
@@ -473,7 +470,7 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
             })
         }));
         let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-            bus: bus.clone(),
+            output_bus: bus.clone(),
             tts: Some(mock_tts),
             sink: Arc::new(NullAudioSink::new()),
             ref_audio_path: "ref.wav".into(),
@@ -496,22 +493,29 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
         cm.set_his_lang(Lang::En);
         cm.post_turn.set_sync_mode(true);
 
-        let recorded_events = Arc::new(Mutex::new(Vec::<ExpressionEvent>::new()));
+        let recorded_events = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
         let aborted_turns = Arc::new(Mutex::new(Vec::<i64>::new()));
-        cm.outputs.plug(Arc::new(EventRecorderSink {
+        cm.output_bus().register_sink(Arc::new(EventRecorderSink {
             events: Arc::clone(&recorded_events),
             aborted_turns: Arc::clone(&aborted_turns),
         }));
+        let sub_events = Arc::clone(&recorded_events);
+        let _abort_sub = bus.subscribe_kinds(
+            &[OutputEventKind::TurnAborted],
+            Arc::new(move |ev| {
+                sub_events.lock().push(ev.clone());
+            }),
+        );
 
         let (gap_tx, gap_rx) = std_mpsc::channel::<()>();
         let gap_tx_m = Mutex::new(Some(gap_tx));
         let saw_speaking = Arc::new(AtomicBool::new(false));
         let saw_sp_c = Arc::clone(&saw_speaking);
-        let _sub = bus.subscribe(
-            Topic::AiSpeaking,
-            Arc::new(move |v| {
-                if let Some(sp) = v.get("speaking").and_then(Value::as_bool) {
-                    if sp {
+        let _sub = bus.subscribe_kinds(
+            &[OutputEventKind::AiSpeaking],
+            Arc::new(move |ev| {
+                if let OutputEvent::AiSpeaking { speaking: sp, .. } = ev {
+                    if *sp {
                         saw_sp_c.store(true, Ordering::Release);
                     } else if saw_sp_c.load(Ordering::Acquire) {
                         if let Some(tx) = gap_tx_m.lock().take() {
@@ -556,20 +560,20 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
 
         let evs = recorded_events.lock().clone();
         assert!(
-            evs.iter().any(|e| matches!(e, ExpressionEvent::TurnAborted { turn_id, .. } if *turn_id == outcome.turn_id)),
+            evs.iter().any(|e| matches!(e, OutputEvent::TurnAborted { turn_id, .. } if *turn_id == outcome.turn_id)),
             "P1-NEW-2: outputs must receive TurnAborted on follow_beat gap barge-in (got {evs:?})"
         );
         assert!(
-            !evs.iter().any(|e| matches!(e, ExpressionEvent::ReplyDelta { follow_beat: true, .. })),
-            "P1-NEW-2: must NEVER emit ReplyDelta {{ follow_beat: true }} after barge-in (got {evs:?})"
+            !evs.iter().any(|e| matches!(e, OutputEvent::VoiceDelta { follow_beat: true, .. })),
+            "P1-NEW-2: must NEVER emit VoiceDelta {{ follow_beat: true }} after barge-in (got {evs:?})"
         );
         assert!(
-            !evs.iter().any(|e| matches!(e, ExpressionEvent::TurnEnded { .. })),
-            "P1-NEW-2: must NEVER emit TurnEnded after barge-in (got {evs:?})"
+            !evs.iter().any(|e| matches!(e, OutputEvent::TurnStreamEnded { .. })),
+            "P1-NEW-2: must NEVER emit TurnStreamEnded after barge-in (got {evs:?})"
         );
         assert!(
             aborted_turns.lock().contains(&outcome.turn_id),
-            "P1-NEW-2: outputs.abort_all must run for the interrupted turn"
+            "P1-NEW-2: outputs.abort_turn must run for the interrupted turn"
         );
 
         let commits = brain_rec.delivered_commits.lock().clone();
@@ -591,13 +595,12 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
 
         match cm
             .world
-            .snapshot_slots()
-            .get(SlotId::InterruptedUnsaid, unix_now() + 1.0)
+            .get_sense_value(SenseSlotId::InterruptedUnsaid, unix_now() + 1.0)
         {
             Some(SlotValue::InterruptedUnsaid { words }) => {
                 assert!(
                     words.contains("Beat two should never play."),
-                    "P1-NEW-2: SlotId::InterruptedUnsaid must hold Beat 2, got {words:?}"
+                    "P1-NEW-2: SenseSlotId::InterruptedUnsaid must hold Beat 2, got {words:?}"
                 );
             }
             other => panic!("P1-NEW-2: expected SlotValue::InterruptedUnsaid, got {other:?}"),
@@ -623,7 +626,7 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
     // --- Sub-case B: Barge-in during Beat-1 playback drain (`open_beat_gap`) ---
     {
         let mind = make_test_mind(&tmp.join("char_drain"), "char_drain", "Hana");
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let (synth_started_tx, synth_started_rx) = std_mpsc::channel::<()>();
         let started_tx_m = Mutex::new(Some(synth_started_tx));
         let mock_tts = TTSClient::with_mock(Arc::new(move |_payload, cancel, _on_chunk| {
@@ -637,7 +640,7 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
             Ok(())
         }));
         let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-            bus: bus.clone(),
+            output_bus: bus.clone(),
             tts: Some(mock_tts),
             sink: Arc::new(NullAudioSink::new()),
             ref_audio_path: "ref.wav".into(),
@@ -660,12 +663,19 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
         cm.set_his_lang(Lang::En);
         cm.post_turn.set_sync_mode(true);
 
-        let recorded_events = Arc::new(Mutex::new(Vec::<ExpressionEvent>::new()));
+        let recorded_events = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
         let aborted_turns = Arc::new(Mutex::new(Vec::<i64>::new()));
-        cm.outputs.plug(Arc::new(EventRecorderSink {
+        cm.output_bus().register_sink(Arc::new(EventRecorderSink {
             events: Arc::clone(&recorded_events),
             aborted_turns: Arc::clone(&aborted_turns),
         }));
+        let sub_events = Arc::clone(&recorded_events);
+        let _abort_sub = bus.subscribe_kinds(
+            &[OutputEventKind::TurnAborted],
+            Arc::new(move |ev| {
+                sub_events.lock().push(ev.clone());
+            }),
+        );
 
         let cm_c = Arc::clone(&cm);
         let barge_t = std::thread::spawn(move || {
@@ -697,24 +707,23 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
 
         let evs = recorded_events.lock().clone();
         assert!(
-            evs.iter().any(|e| matches!(e, ExpressionEvent::TurnAborted { turn_id, .. } if *turn_id == outcome.turn_id)),
+            evs.iter().any(|e| matches!(e, OutputEvent::TurnAborted { turn_id, .. } if *turn_id == outcome.turn_id)),
             "P1-NEW-2: Beat-1 drain barge-in must emit TurnAborted"
         );
         assert!(
-            !evs.iter().any(|e| matches!(e, ExpressionEvent::ReplyDelta { follow_beat: true, .. })),
-            "P1-NEW-2: Beat-1 drain barge-in must NEVER emit follow_beat ReplyDelta"
+            !evs.iter().any(|e| matches!(e, OutputEvent::VoiceDelta { follow_beat: true, .. })),
+            "P1-NEW-2: Beat-1 drain barge-in must NEVER emit follow_beat VoiceDelta"
         );
         assert!(
-            !evs.iter().any(|e| matches!(e, ExpressionEvent::TurnEnded { .. })),
-            "P1-NEW-2: Beat-1 drain barge-in must NEVER emit TurnEnded"
+            !evs.iter().any(|e| matches!(e, OutputEvent::TurnStreamEnded { .. })),
+            "P1-NEW-2: Beat-1 drain barge-in must NEVER emit TurnStreamEnded"
         );
         assert_eq!(brain_rec.delivered_commits.lock().len(), 1);
         assert!(
             cm.world
-                .snapshot_slots()
-                .get(SlotId::InterruptedUnsaid, unix_now() + 1.0)
+                .get_sense_value(SenseSlotId::InterruptedUnsaid, unix_now() + 1.0)
                 .is_some(),
-            "P1-NEW-2: Beat-1 drain barge-in must record SlotId::InterruptedUnsaid"
+            "P1-NEW-2: Beat-1 drain barge-in must record SenseSlotId::InterruptedUnsaid"
         );
 
         bus.stop();
@@ -802,7 +811,7 @@ fn pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_override
             tz: FixedOffset::east_opt(0).unwrap(),
         });
 
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let tts_captured = Arc::new(Mutex::new(Vec::<Value>::new()));
         let tts_cb = Arc::clone(&tts_captured);
         let mock_tts = crate::models::tts_zonos3::TTSClient::with_mock(Arc::new(
@@ -819,7 +828,7 @@ fn pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_override
         ));
         let voice_out = Arc::new(VoiceOutPipeline::from_config(
             crate::outputs::voice::voice_out::VoiceOutConfig {
-                bus: bus.clone(),
+                output_bus: bus.clone(),
                 tts: Some(mock_tts),
                 sink: Arc::new(crate::drivers::waveout_sink::NullAudioSink::new()),
                 ref_audio_path: "ref.wav".into(),
@@ -941,7 +950,7 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
         let mind = make_test_mind(&tmp, "char_rl", "Aoi");
         // Seed one prior event so first_meeting == false (testing SpatialCompanion daily redlines).
         let _ = mind.db.add_event("user", "hi", "user", Some(unix_now() - 10.0), serde_json::Map::new());
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let tts_captured = Arc::new(Mutex::new(Vec::<Value>::new()));
         let tts_cb = Arc::clone(&tts_captured);
         let mock_tts = crate::models::tts_zonos3::TTSClient::with_mock(Arc::new(
@@ -958,7 +967,7 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
         ));
         let voice_out = Arc::new(VoiceOutPipeline::from_config(
             crate::outputs::voice::voice_out::VoiceOutConfig {
-                bus: bus.clone(),
+                output_bus: bus.clone(),
                 tts: Some(mock_tts),
                 sink: Arc::new(crate::drivers::waveout_sink::NullAudioSink::new()),
                 ref_audio_path: "ref.wav".into(),
@@ -1006,8 +1015,8 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
 
         // 2. P1-5: When audio_intimate is active and ClingingBreathPlayer owns pre-utterance body SFX,
         //    `opts.motion["actions"]` MUST be stripped to `[]` so VoiceRenderer never double-plays foley!
-        cm.world.set_slot(
-            SlotId::IntimatePhase,
+        cm.world.set_sense_value(
+            SenseSlotId::IntimatePhase,
             wife_mind::slots::SlotValue::IntimatePhase {
                 phase: wife_mind::slots::IntimacyPhaseKind::Mutual,
                 experience: wife_mind::slots::ExperienceLevel::L2,
@@ -1141,10 +1150,10 @@ fn card_compile_reload_preserves_expected_owner_in_handle_input_for() {
         }
     }
 
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let voice_out = Arc::new(VoiceOutPipeline::from_config(
         crate::outputs::voice::voice_out::VoiceOutConfig {
-            bus: bus.clone(),
+            output_bus: bus.clone(),
             tts: None,
             sink: Arc::new(crate::drivers::waveout_sink::NullAudioSink::new()),
             ref_audio_path: String::new(),
@@ -1220,7 +1229,7 @@ fn p0_3_rejected_playback_does_not_commit_shared_experience_or_care() {
     ));
     let _ = std::fs::remove_dir_all(&tmp);
     let mind = make_test_mind(&tmp, "char_voice", "Aoi");
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let mock = TTSClient::with_mock(Arc::new(|_, _, send| {
         send(AudioChunk {
             pcm: vec![1u8; 4096],
@@ -1231,7 +1240,7 @@ fn p0_3_rejected_playback_does_not_commit_shared_experience_or_care() {
         })
     }));
     let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(mock),
         sink: Arc::new(RejectSink),
         ref_audio_path: "ref.wav".into(),
@@ -1341,7 +1350,7 @@ fn p0_3_remote_receipt_promotes_once_and_never_regresses() {
     ));
     let _ = std::fs::remove_dir_all(&tmp);
     let mind = make_test_mind(&tmp, "char_remote", "Aoi");
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     struct ForwardOnlySink;
     impl crate::drivers::waveout_sink::AudioSink for ForwardOnlySink {
         fn play_chunk(&self, _: &AudioChunk, _: &AtomicBool) -> anyhow::Result<bool> {
@@ -1371,7 +1380,7 @@ fn p0_3_remote_receipt_promotes_once_and_never_regresses() {
         })
     }));
     let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(mock),
         sink: Arc::new(ForwardOnlySink),
         ref_audio_path: "ref.wav".into(),
@@ -1469,7 +1478,7 @@ fn p0_3_due_thread_marked_asked_only_after_confirmed_delivery() {
     ));
     let _ = std::fs::remove_dir_all(&tmp);
     let mind = make_test_mind(&tmp, "char_due", "Aoi");
-    let bus = Bus::new();
+    let bus = OutputBus::new();
 
     struct SwitchableSink(AtomicBool);
     impl crate::drivers::waveout_sink::AudioSink for SwitchableSink {
@@ -1510,7 +1519,7 @@ fn p0_3_due_thread_marked_asked_only_after_confirmed_delivery() {
         })
     }));
     let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(mock),
         sink: sink.clone(),
         ref_audio_path: "ref.wav".into(),
@@ -1657,7 +1666,7 @@ fn p1_2_async_delivery_commit_during_turn2_prep_never_loses_turn1_epoch() {
     ));
     let _ = std::fs::remove_dir_all(&tmp);
     let mind = make_test_mind(&tmp, "char_race", "Aoi");
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let mock = TTSClient::with_mock(Arc::new(|_, _, send| {
         send(AudioChunk {
             pcm: vec![1u8; 4096],
@@ -1668,7 +1677,7 @@ fn p1_2_async_delivery_commit_during_turn2_prep_never_loses_turn1_epoch() {
         })
     }));
     let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(mock),
         sink: Arc::new(ForwardOnlySink),
         ref_audio_path: "ref.wav".into(),
@@ -1693,7 +1702,6 @@ fn p1_2_async_delivery_commit_during_turn2_prep_never_loses_turn1_epoch() {
         Some(embedder.clone() as Arc<dyn crate::models::traits::MultimodalEmbedder>),
         None,
     ));
-    let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
     let tool_ctx = ToolContext::default();
     let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
     let cm = Arc::new(ContinuousMind::new(ContinuousMindConfig {
@@ -1701,9 +1709,8 @@ fn p1_2_async_delivery_commit_during_turn2_prep_never_loses_turn1_epoch() {
         brain: brain.clone() as Arc<dyn BrainClient>,
         world: Arc::clone(&world),
         subconscious: sub,
-        outputs,
+        output_bus: bus.clone(),
         voice_out: voice.clone(),
-        bus: bus.clone(),
         tools,
         tool_ctx,
         rt_handle: rt.handle().clone(),
@@ -1807,9 +1814,9 @@ fn p1_2_set_context_tier_during_offlock_prep_is_never_overwritten() {
     ));
     let _ = std::fs::remove_dir_all(&tmp);
     let mind = make_test_mind(&tmp, "char_tier", "Aoi");
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
@@ -1834,7 +1841,6 @@ fn p1_2_set_context_tier_during_offlock_prep_is_never_overwritten() {
         Some(embedder.clone() as Arc<dyn crate::models::traits::MultimodalEmbedder>),
         None,
     ));
-    let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
     let tool_ctx = ToolContext::default();
     let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
     let cm = Arc::new(ContinuousMind::new(ContinuousMindConfig {
@@ -1842,9 +1848,8 @@ fn p1_2_set_context_tier_during_offlock_prep_is_never_overwritten() {
         brain: brain.clone() as Arc<dyn BrainClient>,
         world: Arc::clone(&world),
         subconscious: sub,
-        outputs,
+        output_bus: bus.clone(),
         voice_out: voice,
-        bus: bus.clone(),
         tools,
         tool_ctx,
         rt_handle: rt.handle().clone(),
@@ -1900,9 +1905,9 @@ fn p1_2_final_voice_queue_delivers_reliably_and_drops_stale_epoch() {
     let _ = std::fs::remove_dir_all(&tmp);
     let mind_a = make_test_mind(&tmp.join("a"), "char_a", "Aoi");
     let mind_b = make_test_mind(&tmp.join("b"), "char_b", "Rei");
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
@@ -2008,9 +2013,9 @@ fn arch7_stage1_speculative_prefill_uses_hot_recall_without_db_mutation() {
         .unwrap();
     assert!(mem_id > 0);
 
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let voice = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
@@ -2096,9 +2101,9 @@ fn arch8_policy_suppressed_vocal_replan_never_sticks_mind_phase_in_replanning() 
     ));
     assert!(!PreferencePolicy::from_db(&mind.db).proactive_enabled);
 
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
@@ -2116,8 +2121,8 @@ fn arch8_policy_suppressed_vocal_replan_never_sticks_mind_phase_in_replanning() 
         rt.handle().clone(),
     );
 
-    let dir = cm.continuous_bridge().evaluate_vocal_burst(
-        crate::mind_loop::continuous_bridge::VocalBurstEvalInput {
+    let dir = cm.cerebellum().evaluate_vocal_burst(
+        crate::senses::cerebellum::VocalBurstEvalInput {
             channel: wife_continuous::ChannelId::AmbientCough,
             intensity: 1.0,
             phase: MindPhase::Speaking,
@@ -2204,9 +2209,9 @@ fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_ep
         commits: Mutex::new(Vec::new()),
     });
     let brain_dyn: Arc<dyn BrainClient> = rec_brain.clone();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
@@ -2233,7 +2238,7 @@ fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_ep
         post_turn: cm.post_turn.clone(),
         tools: Arc::clone(&cm.tools.read()),
         tool_ctx: cm.tool_ctx.read().clone(),
-        outputs: Arc::clone(&cm.outputs),
+        output_bus: cm.output_bus().clone(),
         his_lang: Lang::En,
         turn_id: 77,
         user_event_id: None,

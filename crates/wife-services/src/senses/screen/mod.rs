@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::{FrameChangeKind, SlotId, SlotValue};
+use wife_mind::slots::{FrameChangeKind, SenseSlotId, SlotValue};
 
 use crate::drivers::win32_screen::{
     crop_cursor_roi_1to1, cursor_relative_to_rect, cursor_screen_pos, is_browser_process,
@@ -852,9 +852,10 @@ impl ScreenCore {
             pipe.delta.reset();
             pipe.ocr_dirty.reset();
         }
-        self.world.clear_slot(SlotId::ScreenVision);
-        self.world.clear_slot(SlotId::ScreenOcr);
-        self.world.clear_slot(SlotId::ScreenDelta);
+        self.world.clear_sense_slot(SenseSlotId::ScreenVision);
+        self.world.clear_sense_slot(SenseSlotId::ScreenOcr);
+        self.world.clear_sense_slot(SenseSlotId::ScreenDelta);
+        self.world.clear_sense_slot(SenseSlotId::ScreenTrend);
         self.world.clear_latest_screen_frame();
         self.world.spatiotemporal().clear_domain(SenseDomain::Screen);
     }
@@ -912,28 +913,28 @@ impl ScreenCore {
 
         let ocr_budget = ServicesSpec::global().screen.vlm_budget_chars;
         if let Some(clean_ocr) = clean_sensor_line(&glance.ocr_text) {
-            self.world.set_slot(
-                SlotId::ScreenOcr,
+            self.world.set_sense_value(
+                SenseSlotId::ScreenOcr,
                 SlotValue::ScreenOcr {
                     text: clamp_chars(&clean_ocr, ocr_budget),
                 },
                 at,
             );
         } else if !policy.screen_text_enabled {
-            self.world.clear_slot(SlotId::ScreenOcr);
+            self.world.clear_sense_slot(SenseSlotId::ScreenOcr);
         }
 
         if glance.transition.switched {
-            self.world.set_slot(
-                SlotId::ScreenDelta,
+            self.world.set_sense_value(
+                SenseSlotId::ScreenDelta,
                 SlotValue::ScreenDelta {
                     change: FrameChangeKind::Window,
                 },
                 at,
             );
         } else if glance.changed {
-            self.world.set_slot(
-                SlotId::ScreenDelta,
+            self.world.set_sense_value(
+                SenseSlotId::ScreenDelta,
                 SlotValue::ScreenDelta {
                     change: FrameChangeKind::Scene,
                 },
@@ -952,8 +953,8 @@ impl ScreenCore {
                 if let Some(clean_desc) = clean_sensor_line(&raw_desc) {
                     let bounded = clamp_chars(&clean_desc, ocr_budget);
                     screen_summary = bounded.clone();
-                    self.world.set_slot(
-                        SlotId::ScreenVision,
+                    self.world.set_sense_value(
+                        SenseSlotId::ScreenVision,
                         SlotValue::ScreenVision {
                             description: bounded,
                         },
@@ -971,8 +972,8 @@ impl ScreenCore {
                 if let Some(clean_tags) = clean_sensor_line(&summary) {
                     let bounded = clamp_chars(&clean_tags, ocr_budget);
                     screen_summary = bounded.clone();
-                    self.world.set_slot(
-                        SlotId::ScreenVision,
+                    self.world.set_sense_value(
+                        SenseSlotId::ScreenVision,
                         SlotValue::ScreenVision {
                             description: bounded,
                         },
@@ -1267,16 +1268,16 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             let now = screen_unix_now();
-            if world.get_slot(SlotId::ScreenVision, now).is_some()
-                && world.get_slot(SlotId::ScreenOcr, now).is_some()
+            if world.get_sense_value(SenseSlotId::ScreenVision, now).is_some()
+                && world.get_sense_value(SenseSlotId::ScreenOcr, now).is_some()
             {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         let now = screen_unix_now();
-        assert!(world.get_slot(SlotId::ScreenVision, now).is_some());
-        assert!(world.get_slot(SlotId::ScreenOcr, now).is_some());
+        assert!(world.get_sense_value(SenseSlotId::ScreenVision, now).is_some());
+        assert!(world.get_sense_value(SenseSlotId::ScreenOcr, now).is_some());
         assert!(world.latest_screen_frame(10.0, now).is_some());
 
         // Turn sees_screen OFF -> worker must clear stale screen slots & frame!
@@ -1285,7 +1286,7 @@ mod tests {
         let deadline2 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline2 {
             let t = screen_unix_now();
-            if world.get_slot(SlotId::ScreenVision, t).is_none()
+            if world.get_sense_value(SenseSlotId::ScreenVision, t).is_none()
                 && world.latest_screen_frame(10.0, t).is_none()
             {
                 break;
@@ -1293,8 +1294,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         let t = screen_unix_now();
-        assert!(world.get_slot(SlotId::ScreenVision, t).is_none());
-        assert!(world.get_slot(SlotId::ScreenOcr, t).is_none());
+        assert!(world.get_sense_value(SenseSlotId::ScreenVision, t).is_none());
+        assert!(world.get_sense_value(SenseSlotId::ScreenOcr, t).is_none());
         assert!(world.latest_screen_frame(10.0, t).is_none());
         sense.stop();
         assert_eq!(sense.health(), CapabilityHealth::DisabledByUser);

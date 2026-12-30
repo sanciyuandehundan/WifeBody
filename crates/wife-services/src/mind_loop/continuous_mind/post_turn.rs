@@ -32,7 +32,7 @@ use crate::models::traits::ServicesSpec;
 use crate::outputs::tools::tool_dispatcher::{
     ToolContext, ToolExecutorBackend, ToolInvocation,
 };
-use crate::outputs::{ExpressionEvent, OutputRegistry};
+use crate::outputs::{OutputBus, OutputEvent};
 use crate::senses::world_state::{Activation, LiveWorld};
 
 use super::tools_schema::build_declared_tools;
@@ -139,7 +139,7 @@ pub(super) struct PostTurnJob<'a> {
     pub(super) brain: Arc<dyn BrainClient>,
     pub(super) tools: Arc<dyn ToolExecutorBackend>,
     pub(super) tool_ctx: ToolContext,
-    pub(super) outputs: Arc<OutputRegistry>,
+    pub(super) output_bus: OutputBus,
     pub(super) world: Arc<LiveWorld>,
     pub(super) his_lang: Lang,
     pub(super) payload: PostTurnPayload,
@@ -150,7 +150,7 @@ struct ActingLoopInput<'a> {
     brain: &'a Arc<dyn BrainClient>,
     tools: &'a Arc<dyn ToolExecutorBackend>,
     tool_ctx: &'a ToolContext,
-    outputs: &'a Arc<OutputRegistry>,
+    output_bus: &'a OutputBus,
     her: &'a wife_i18n::HerLocale<'a>,
     policy: &'a PreferencePolicy,
     turn_id: i64,
@@ -194,7 +194,7 @@ impl ContinuousMind {
             brain: self.brain(),
             tools: Arc::clone(&self.tools.read()),
             tool_ctx: self.tool_ctx.read().clone(),
-            outputs: Arc::clone(&self.outputs),
+            output_bus: self.output_bus.clone(),
             world: Arc::clone(&self.world),
             his_lang: *self.his_lang.read(),
             payload,
@@ -515,7 +515,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
         brain,
         tools,
         tool_ctx,
-        outputs,
+        output_bus,
         world,
         his_lang,
         payload,
@@ -642,7 +642,7 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                 brain: &brain,
                 tools: &tools,
                 tool_ctx: &tool_ctx,
-                outputs: &outputs,
+                output_bus: &output_bus,
                 her: &her,
                 policy: &policy,
                 turn_id,
@@ -672,7 +672,7 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) {
         brain,
         tools,
         tool_ctx,
-        outputs,
+        output_bus,
         her,
         policy,
         turn_id,
@@ -755,7 +755,7 @@ fn run_acting_loop(input: &ActingLoopInput<'_>) {
                     "ok": out.ok,
                     "summary": out.summary,
                 }));
-                let _ = outputs.emit_all(&ExpressionEvent::ToolExecuted {
+                let _ = output_bus.emit(&OutputEvent::ToolExecuted {
                     turn_id,
                     tool_name: out.tool_name,
                     ok: out.ok,

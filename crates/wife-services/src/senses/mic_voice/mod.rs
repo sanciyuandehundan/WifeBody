@@ -49,7 +49,7 @@ use anyhow::{bail, Result};
 use parking_lot::{Mutex, RwLock};
 use wife_mind::brain::TurnRoute;
 use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::{InputKind, SlotId, SlotValue};
+use wife_mind::slots::{InputKind, SenseSlotId, SlotValue};
 
 use crate::drivers::wasapi_in::{
     audio_dbfs, mix_and_resample_mono, AdaptiveAudioGain, AdaptiveAudioGainConfig,
@@ -447,21 +447,21 @@ impl MicVoiceCore {
             return self.utterance_gen.load(Ordering::Acquire);
         }
         let gen = self.utterance_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.world.set_slot(
-            SlotId::InputMode,
+        self.world.set_sense_value(
+            SenseSlotId::InputMode,
             SlotValue::InputMode(InputKind::Voice),
             ev.at,
         );
         if ev.unsure {
             self.world
-                .set_slot(SlotId::AsrUnsure, SlotValue::AsrUnsure, ev.at);
+                .set_sense_value(SenseSlotId::AsrUnsure, SlotValue::AsrUnsure, ev.at);
         } else {
-            self.world.clear_slot(SlotId::AsrUnsure);
+            self.world.clear_sense_slot(SenseSlotId::AsrUnsure);
         }
         let prosody_label = if let Some(ref p) = ev.prosody {
             let pk = map_prosody_kind(*p);
             self.world
-                .set_slot(SlotId::VoiceProsody, SlotValue::VoiceProsody(pk), ev.at);
+                .set_sense_value(SenseSlotId::VoiceProsody, SlotValue::VoiceProsody(pk), ev.at);
             p.natural_cue().unwrap_or_default()
         } else {
             String::new()
@@ -1281,8 +1281,9 @@ impl SenseSocket for MicVoiceSense {
         }
         self.core.set_tts_duck_active(false);
         self.core.shutdown_post_turn_worker();
-        self.core.world.clear_slot(SlotId::VoiceProsody);
-        self.core.world.clear_slot(SlotId::AsrUnsure);
+        self.core.world.clear_sense_slot(SenseSlotId::VoiceProsody);
+        self.core.world.clear_sense_slot(SenseSlotId::AsrUnsure);
+        self.core.world.clear_sense_slot(SenseSlotId::MicVoiceTrend);
         self.core
             .world
             .spatiotemporal()

@@ -12,8 +12,11 @@ use wife_mind::brain::TurnRoute;
 
 use crate::drivers::wasapi_in::AecReferenceRing;
 use crate::drivers::waveout_sink::AudioSink;
-use crate::models::traits::{AudioChunk, CapabilityHealth, Delivery};
-use crate::outputs::{DownlinkAudioPacket, DownlinkAudioTransport, ExpressionEvent, OutputId, OutputSink};
+use crate::models::traits::{AudioChunk, Delivery};
+use crate::outputs::{
+    BusCapabilityHealth, DownlinkAudioPacket, DownlinkAudioTransport, OutputEvent, OutputId,
+    OutputSink,
+};
 
 /// Configuration for constructing `ConfiguredAudioSink` (zero post-construction `.set_*()` wiring).
 pub struct ConfiguredSinkConfig {
@@ -226,15 +229,15 @@ impl AudioSink for ConfiguredAudioSink {
 /// Plug-and-play mobile expression & status downlink `OutputSink`.
 pub struct MobileRelayOutputSink {
     transport: Option<Arc<dyn DownlinkAudioTransport>>,
-    health: RwLock<CapabilityHealth>,
+    health: RwLock<BusCapabilityHealth>,
 }
 
 impl MobileRelayOutputSink {
     pub fn new(transport: Option<Arc<dyn DownlinkAudioTransport>>) -> Self {
         let health = if transport.is_some() {
-            CapabilityHealth::Active
+            BusCapabilityHealth::Active
         } else {
-            CapabilityHealth::unavailable("mobile relay transport unavailable")
+            BusCapabilityHealth::unavailable("mobile relay transport unavailable")
         };
         Self {
             transport,
@@ -248,23 +251,25 @@ impl OutputSink for MobileRelayOutputSink {
         OutputId::MobileRelay
     }
 
-    fn name(&self) -> &'static str {
-        "output.mobile_relay"
-    }
-
-    fn health(&self) -> CapabilityHealth {
+    fn health(&self) -> BusCapabilityHealth {
         self.health.read().clone()
     }
 
-    fn emit(&self, event: &ExpressionEvent) -> Result<()> {
+    fn on_event(&self, event: &OutputEvent) -> Result<()> {
         let Some(ref transport) = self.transport else {
             anyhow::bail!("mobile relay transport unavailable");
         };
         // `AddonOutputSink` is the SINGLE authoritative publisher of WS reply/expression events
         // (eliminating duplicate `reply.final`/`expression.aura` broadcasts). `MobileRelayOutputSink`
-        // handles only downlink audio stream cancellation on turn aborts.
-        if let ExpressionEvent::TurnAborted { turn_id, .. } = event {
-            transport.finish_turn(Some(*turn_id), false);
+        // handles only downlink audio stream cancellation on turn aborts/shutdown.
+        match event {
+            OutputEvent::TurnAborted { turn_id, .. } => {
+                transport.finish_turn(Some(*turn_id), false);
+            }
+            OutputEvent::Shutdown => {
+                transport.finish_sleep();
+            }
+            _ => {}
         }
         Ok(())
     }

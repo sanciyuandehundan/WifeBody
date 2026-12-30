@@ -1,5 +1,5 @@
 //! End-to-end integration tests for Clean-Room Stage 2:
-//! - Plug-and-play Dual-Socket (`SenseRegistry` + `OutputRegistry` + `CapabilityHealth::Unavailable`),
+//! - Plug-and-play Dual-Socket (`SenseRegistry` + `OutputBus` + `CapabilityHealth::Unavailable`),
 //! - Zero-Toxic-Fallback enforcement (`NativeOcrEngine`, `TTSClient`, `AddonApiServer` 503, `ContinuousMind` decoder errors),
 //! - Continuous Living-Mind (`CameraSense` person-behind-him -> `SubconsciousAttention` privacy + live emotion -> `ContinuousMind` `TurnRequest.images`),
 //! - Generation-versioned rolling `PcAudioSense` semantic gist without flooding,
@@ -15,15 +15,18 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use wife_core::bus::{Bus, Topic};
 use wife_core::character::Character;
+use wife_core::output_bus::{
+    CapabilityHealth as BusHealth, OutputBus, OutputEvent, OutputEventKind, OutputId, OutputRoute,
+    OutputSink, TurnOutputControl,
+};
 use wife_mind::brain::{BrainClient, Mind, TurnRequest};
 use wife_mind::db::Database;
 use wife_mind::emotions::{Emotions, Leanings};
 use wife_mind::lived_attitudes::{record_exposure, ExposureInput};
 use wife_mind::memory::Memory;
 use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::{AudioKind, SlotId, SlotValue};
+use wife_mind::slots::{AudioKind, SenseSlotId, SlotId, SlotValue};
 use wife_mind::threads::Threads;
 
 use wife_services::drivers::waveout_sink::NullAudioSink;
@@ -39,8 +42,7 @@ use wife_services::outputs::addons::AddonApiServer;
 use wife_services::outputs::desktop_ui::DesktopUiSink;
 use wife_services::outputs::mobile_relay::MobileRelayOutputSink;
 use wife_services::outputs::tools::tool_dispatcher::{ToolContext, ToolDispatcher};
-use wife_services::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline, VoiceOutputSink};
-use wife_services::outputs::{ExpressionEvent, OutputId, OutputRegistry};
+use wife_services::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline};
 use wife_services::senses::camera::{CameraFrameInput, CameraSense};
 use wife_services::senses::game_world::GameWorldSense;
 use wife_services::senses::mobile::{MobileSense, MobileTelemetryEvent};
@@ -227,44 +229,48 @@ fn unplugging_sense_or_output_surfaces_unavailable_while_rest_runs() {
         active: true,
         at: 11.0,
     });
-    assert!(world.snapshot_slots().get(SlotId::Steps, 11.0).is_some());
+    assert!(world.get_sense_value(SenseSlotId::Steps, 11.0).is_some());
 
-    // OutputRegistry unplugging test.
-    let bus = Bus::new();
-    let seen_reply = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    // OutputBus unregister_sink test.
+    let output_bus = OutputBus::new();
+    let seen_reply = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
     let seen_reply_cb = Arc::clone(&seen_reply);
-    let _sub = bus.subscribe(
-        Topic::Reply,
-        Arc::new(move |val| {
-            seen_reply_cb.lock().push(val.clone());
+    let _sub = output_bus.subscribe_kinds(
+        &[OutputEventKind::VoiceDelta],
+        Arc::new(move |ev| {
+            seen_reply_cb.lock().push(ev.clone());
         }),
     );
-    let outputs = OutputRegistry::new(Arc::clone(&world));
-    outputs.plug(Arc::new(DesktopUiSink::new(bus)));
-    outputs.plug(Arc::new(MobileRelayOutputSink::new(None)));
+    let desktop_sink = Arc::new(DesktopUiSink::new(output_bus.clone()));
+    output_bus.register_sink(Arc::clone(&desktop_sink) as Arc<dyn OutputSink>);
+    output_bus.register_sink(Arc::new(MobileRelayOutputSink::new(None)));
 
-    assert!(outputs.unplug(OutputId::MobileRelay, "mobile relay unplugged by test"));
-    let snap2 = world.health_snapshot();
+    assert!(output_bus.unregister_sink(OutputId::MobileRelay, "mobile relay unplugged by test"));
     assert!(
         matches!(
-            snap2.get("output.mobile_relay"),
-            Some(CapabilityHealth::Unavailable(_))
+            output_bus.sink_health(OutputId::MobileRelay),
+            Some(BusHealth::Unavailable(_))
         ),
-        "unplugged mobile relay output must surface CapabilityHealth::Unavailable"
+        "unplugged mobile relay output must surface Unavailable health"
     );
 
     // Desktop UI sink still receives events cleanly.
-    let results = outputs.emit_all(&ExpressionEvent::ReplyDelta {
+    let results = output_bus.emit(&OutputEvent::VoiceDelta {
         turn_id: 7,
         text: "hello".into(),
-        voiced: false,
+        kana: None,
         follow_beat: false,
     });
     assert!(results.iter().all(|(_, r)| r.is_ok()));
     let msgs = seen_reply.lock().clone();
-    assert_eq!(msgs.len(), 1, "desktop_ui must receive reply delta");
-    assert_eq!(msgs[0]["turn_id"], 7);
-    assert_eq!(msgs[0]["text"], "hello");
+    assert_eq!(msgs.len(), 1, "desktop_ui must receive voice delta");
+    assert!(matches!(
+        &msgs[0],
+        OutputEvent::VoiceDelta { turn_id: 7, text, .. } if text == "hello"
+    ));
+    let ui_snap = desktop_sink.snapshot();
+    assert_eq!(ui_snap.turn_id, Some(7));
+    assert_eq!(ui_snap.reply, "hello");
 }
 
 #[test]
@@ -322,18 +328,17 @@ fn zero_toxic_fallback_enforcement() {
     let (mind, dir) = make_test_mind("malformed_decoder");
     let world = Arc::new(LiveWorld::new());
     let brain = Arc::new(RecordingBrain::new("{not valid json truncated"));
-    let bus = Bus::new();
-    let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
-    outputs.plug(Arc::new(DesktopUiSink::new(bus.clone())));
+    let bus = OutputBus::new();
+    bus.register_sink(Arc::new(DesktopUiSink::new(bus.clone())));
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     }));
-    outputs.plug(Arc::new(VoiceOutputSink::new(Arc::clone(&voice_out))));
+    bus.register_sink(Arc::clone(&voice_out) as Arc<dyn OutputSink>);
     let sub = Arc::new(SubconsciousAttention::new(
         Arc::clone(&world),
         Arc::clone(&brain) as Arc<dyn BrainClient>,
@@ -345,9 +350,8 @@ fn zero_toxic_fallback_enforcement() {
         brain: Arc::clone(&brain) as Arc<dyn BrainClient>,
         world,
         subconscious: sub,
-        outputs,
+        output_bus: bus,
         voice_out,
-        bus,
         tools: Arc::new(ToolDispatcher::new(ToolContext::default())),
         tool_ctx: ToolContext::default(),
         rt_handle: rt.handle().clone(),
@@ -385,11 +389,10 @@ fn continuous_living_mind_camera_third_person_privacy_and_images() {
         None,
     ));
 
-    let bus = Bus::new();
-    let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
-    outputs.plug(Arc::new(DesktopUiSink::new(bus.clone())));
+    let bus = OutputBus::new();
+    bus.register_sink(Arc::new(DesktopUiSink::new(bus.clone())));
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
@@ -401,9 +404,8 @@ fn continuous_living_mind_camera_third_person_privacy_and_images() {
         brain: Arc::clone(&brain) as Arc<dyn BrainClient>,
         world: Arc::clone(&world),
         subconscious: Arc::clone(&sub),
-        outputs,
+        output_bus: bus,
         voice_out,
-        bus,
         tools: Arc::new(ToolDispatcher::new(ToolContext::default())),
         tool_ctx: ToolContext::default(),
         rt_handle: rt.handle().clone(),
@@ -458,7 +460,7 @@ fn continuous_living_mind_camera_third_person_privacy_and_images() {
     assert!(!outcome.reply.is_empty());
     let seen_imgs = brain.seen_image_counts.lock().clone();
     assert_eq!(seen_imgs, vec![1], "TurnRequest.images must receive the live camera frame directly");
-    assert!(world.snapshot_slots().get(SlotId::CameraScene, now).is_some());
+    assert!(world.get_sense_value(SenseSlotId::CameraScene, now).is_some());
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -498,7 +500,7 @@ fn pc_audio_rolling_gist_generation_versioned_no_flood() {
         );
     }
     assert_eq!(pc_audio.generation(), 25);
-    match world.snapshot_slots().get(SlotId::PcAudio, 25.0) {
+    match world.get_sense_value(SenseSlotId::PcAudio, 25.0) {
         Some(SlotValue::PcAudio { content, .. }) => {
             assert!(content.chars().count() <= budget);
             assert!(content.contains("step=25"));
@@ -509,7 +511,7 @@ fn pc_audio_rolling_gist_generation_versioned_no_flood() {
     // Stream reset advances generation cleanly and clears stale slot.
     pc_audio.reset_stream();
     assert_eq!(pc_audio.generation(), 26);
-    assert!(world.snapshot_slots().get(SlotId::PcAudio, 26.0).is_none());
+    assert!(world.get_sense_value(SenseSlotId::PcAudio, 26.0).is_none());
 }
 
 #[test]
@@ -794,7 +796,7 @@ async fn bootstrap_live_ws_multi_chunk_upload_telemetry_sleep_and_subconscious_p
     };
 
     let root = setup_temp_app_home("bootstrap_ws");
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     bus.start();
     let brain = Arc::new(FullTraceBrain::new(
         json!({
@@ -811,7 +813,7 @@ async fn bootstrap_live_ws_multi_chunk_upload_telemetry_sleep_and_subconscious_p
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: Some(bus.clone()),
+            output_bus: Some(bus.clone()),
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
@@ -931,7 +933,7 @@ async fn bootstrap_live_ws_multi_chunk_upload_telemetry_sleep_and_subconscious_p
     )
     .await;
     assert_eq!(slp_on["ok"], true);
-    assert!(rt.world.snapshot_slots().get(SlotId::SleepCompanion, 1e12).is_some());
+    assert!(rt.world.get_sense_value(SenseSlotId::SleepCompanion, 1e12).is_some());
     let slp_off = send_rpc(
         &mut ws,
         "slp-off",
@@ -1009,30 +1011,29 @@ async fn bootstrap_live_ws_multi_chunk_upload_telemetry_sleep_and_subconscious_p
     )
     .await;
     assert_eq!(loc["ok"], true, "mobile.life_state failed: {loc}");
-    let slots_snap = rt.world.snapshot_slots();
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs_f64();
     for slot in [
-        SlotId::Hr,
-        SlotId::SleepRest,
-        SlotId::Steps,
-        SlotId::Workout,
-        SlotId::AudioExposureLoud,
-        SlotId::Motion,
-        SlotId::HeadPosture,
-        SlotId::HeadGesture,
-        SlotId::HeadTurn,
-        SlotId::HeadMicro,
-        SlotId::MovingAway,
-        SlotId::StairsClimbed,
-        SlotId::PhonePowerFocus,
-        SlotId::Earbud,
-        SlotId::PhoneNight,
+        SenseSlotId::Hr,
+        SenseSlotId::SleepRest,
+        SenseSlotId::Steps,
+        SenseSlotId::Workout,
+        SenseSlotId::AudioExposureLoud,
+        SenseSlotId::Motion,
+        SenseSlotId::HeadPosture,
+        SenseSlotId::HeadGesture,
+        SenseSlotId::HeadTurn,
+        SenseSlotId::HeadMicro,
+        SenseSlotId::MovingAway,
+        SenseSlotId::StairsClimbed,
+        SenseSlotId::PhonePowerFocus,
+        SenseSlotId::Earbud,
+        SenseSlotId::PhoneNight,
     ] {
         assert!(
-            slots_snap.get(slot, now_ts + 1.0).is_some(),
+            rt.world.get_sense_value(slot, now_ts + 1.0).is_some(),
             "expected mobile telemetry slot {slot:?} populated in LiveWorld"
         );
     }
@@ -1091,16 +1092,29 @@ async fn full_turn_preserves_persona_memory_policy_cvecs_listening_consolidation
     use wife_services::bootstrap::{WifeRuntime, WifeRuntimeConfig};
 
     let root = setup_temp_app_home("full_turn");
-    let bus = Bus::new();
-    let ui_thoughts = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-    let ui_replies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-    let ui_cancels = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let bus = OutputBus::new();
+    let ui_thoughts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ui_finals = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
+    let ui_cancels = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
     let t_c = Arc::clone(&ui_thoughts);
-    let r_c = Arc::clone(&ui_replies);
+    let r_c = Arc::clone(&ui_finals);
     let c_c = Arc::clone(&ui_cancels);
-    let _st = bus.subscribe(Topic::Thought, Arc::new(move |v| t_c.lock().push(v.clone())));
-    let _sr = bus.subscribe(Topic::Reply, Arc::new(move |v| r_c.lock().push(v.clone())));
-    let _sc = bus.subscribe(Topic::ReplyCancel, Arc::new(move |v| c_c.lock().push(v.clone())));
+    let _st = bus.subscribe_kinds(
+        &[OutputEventKind::ThoughtDelta],
+        Arc::new(move |ev| {
+            if let OutputEvent::ThoughtDelta { delta, .. } = ev {
+                t_c.lock().push(delta.clone());
+            }
+        }),
+    );
+    let _sr = bus.subscribe_kinds(
+        &[OutputEventKind::TurnStreamEnded],
+        Arc::new(move |ev| r_c.lock().push(ev.clone())),
+    );
+    let _sc = bus.subscribe_kinds(
+        &[OutputEventKind::TurnAborted],
+        Arc::new(move |ev| c_c.lock().push(ev.clone())),
+    );
 
     let brain = Arc::new(FullTraceBrain::new(
         json!({
@@ -1117,7 +1131,7 @@ async fn full_turn_preserves_persona_memory_policy_cvecs_listening_consolidation
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: Some(bus.clone()),
+            output_bus: Some(bus.clone()),
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
@@ -1267,25 +1281,17 @@ async fn full_turn_preserves_persona_memory_policy_cvecs_listening_consolidation
         "consolidation must invoke brain adapter_call with reflect/consolidation_schema"
     );
 
-    // P1-1: Single-emitter UI verification (Topic::Thought has "inner_thought", Topic::Reply has single final=true).
-    let thoughts = ui_thoughts.lock().clone();
+    // P1-1: Single-emitter UI verification on typed OutputBus.
+    let thoughts = ui_thoughts.lock().join("");
     assert!(
-        thoughts.iter().any(|v| v["inner_thought"]
-            .as_str()
-            .unwrap_or("")
-            .contains("rainy morning")),
-        "DesktopUiSink must emit Topic::Thought with inner_thought key: {thoughts:?}"
+        thoughts.contains("rainy morning"),
+        "OutputBus must emit ThoughtDelta with inner thought: {thoughts:?}"
     );
-    let finals: Vec<_> = ui_replies
-        .lock()
-        .iter()
-        .filter(|v| v["final"] == true)
-        .cloned()
-        .collect();
+    let finals = ui_finals.lock().clone();
     assert_eq!(
         finals.len(),
         1,
-        "DesktopUiSink must be the SINGLE Topic::Reply final emitter (zero double/triple posting): {finals:?}"
+        "OutputBus must emit exactly ONE TurnStreamEnded (zero double/triple posting): {finals:?}"
     );
     assert!(ui_cancels.lock().is_empty());
 
@@ -1298,10 +1304,13 @@ async fn barge_in_kv_rollback_matches_spoken_prefix_and_records_unspoken_remaind
     use wife_services::bootstrap::{WifeRuntime, WifeRuntimeConfig};
 
     let root = setup_temp_app_home("barge_in");
-    let bus = Bus::new();
-    let cancels = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let bus = OutputBus::new();
+    let cancels = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
     let c_c = Arc::clone(&cancels);
-    let _sub = bus.subscribe(Topic::ReplyCancel, Arc::new(move |v| c_c.lock().push(v.clone())));
+    let _sub = bus.subscribe_kinds(
+        &[OutputEventKind::TurnAborted],
+        Arc::new(move |ev| c_c.lock().push(ev.clone())),
+    );
 
     let brain = Arc::new(FullTraceBrain::new(
         json!({
@@ -1318,14 +1327,14 @@ async fn barge_in_kv_rollback_matches_spoken_prefix_and_records_unspoken_remaind
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: Some(bus),
+            output_bus: Some(bus),
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
     .expect("bootstrap succeeds");
 
     // Simulate physical barge-in mid-stream (voice=false -> nothing played to speakers yet,
-    // so full_spoken is plain reply text, heard_prefix is "", and SlotId::InterruptedUnsaid holds the unspoken remainder!).
+    // so full_spoken is plain reply text, heard_prefix is "", and SenseSlotId::InterruptedUnsaid holds the unspoken remainder!).
     *brain.on_stream_hook.lock() = Some(Arc::new(move |_req, cancel| {
         cancel.store(true, Ordering::Release);
     }));
@@ -1353,18 +1362,18 @@ async fn barge_in_kv_rollback_matches_spoken_prefix_and_records_unspoken_remaind
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs_f64();
-    match rt.world.snapshot_slots().get(SlotId::InterruptedUnsaid, now + 1.0) {
+    match rt.world.get_sense_value(SenseSlotId::InterruptedUnsaid, now + 1.0) {
         Some(SlotValue::InterruptedUnsaid { words: unsaid }) => {
             assert!(
                 unsaid.contains("missed you"),
-                "SlotId::InterruptedUnsaid must hold the UNSPOKEN remainder, got: {unsaid}"
+                "SenseSlotId::InterruptedUnsaid must hold the UNSPOKEN remainder, got: {unsaid}"
             );
         }
         other => panic!("expected SlotValue::InterruptedUnsaid, got {other:?}"),
     }
     assert!(
         !cancels.lock().is_empty(),
-        "DesktopUiSink must emit Topic::ReplyCancel on barge-in abort"
+        "OutputBus must emit TurnAborted on barge-in abort"
     );
 
     rt.stop();
@@ -1387,7 +1396,7 @@ async fn switch_character_updates_voice_dir_and_clears_character_scoped_slots() 
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: None,
+            output_bus: None,
         },
         Some(brain as Arc<dyn BrainClient>),
     )
@@ -1505,12 +1514,12 @@ async fn wave_c_p0a_mid_turn_barge_in_unblocked_with_sustained_probe() {
     use wife_services::senses::world_state::SensoryPulse;
 
     let root = setup_temp_app_home("wave_c_p0a_barge_in");
-    let bus = Bus::new();
-    let cancels = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let bus = OutputBus::new();
+    let cancels = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
     let c_c = Arc::clone(&cancels);
-    let _sub = bus.subscribe(
-        Topic::ReplyCancel,
-        Arc::new(move |v| c_c.lock().push(v.clone())),
+    let _sub = bus.subscribe_kinds(
+        &[OutputEventKind::TurnAborted],
+        Arc::new(move |ev| c_c.lock().push(ev.clone())),
     );
 
     let brain = Arc::new(FullTraceBrain::new(
@@ -1544,7 +1553,7 @@ async fn wave_c_p0a_mid_turn_barge_in_unblocked_with_sustained_probe() {
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: Some(bus),
+            output_bus: Some(bus),
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
@@ -1647,7 +1656,7 @@ async fn wave_c_p0b_zero_empty_turns_on_telemetry_uplink_and_unknown_rpc() {
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: None,
+            output_bus: None,
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
@@ -1778,8 +1787,8 @@ async fn wave_c_p0c_real_addon_sdk_wire_tokens_binary_framing_voiceprint_and_non
     use wife_services::outputs::DownlinkAudioPacket;
 
     let root = setup_temp_app_home("wave_c_p0c_wire");
-    // Create real mobile/pc/data/devices.json BEFORE bootstrap so is_auth_required() == true!
-    let devices_dir = root.join("mobile/pc/data");
+    // Create real data/mobile/devices.json BEFORE bootstrap so is_auth_required() == true!
+    let devices_dir = root.join("data/mobile");
     std::fs::create_dir_all(&devices_dir).unwrap();
     std::fs::write(
         devices_dir.join("devices.json"),
@@ -1798,7 +1807,7 @@ async fn wave_c_p0c_real_addon_sdk_wire_tokens_binary_framing_voiceprint_and_non
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: None,
+            output_bus: None,
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
@@ -2056,7 +2065,7 @@ async fn wave_c_p0d_set_tool_context_preserves_wiring_and_declares_full_valid_ca
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: None,
+            output_bus: None,
         },
         Some(brain as Arc<dyn BrainClient>),
     )
@@ -2244,24 +2253,46 @@ async fn wave_c_p1_voiced_bilingual_single_broadcast_voiceprint_ui_and_single_ca
     use wife_services::senses::world_state::SensoryPulse;
 
     let root = setup_temp_app_home("wave_c_p1_all");
-    let bus = Bus::new();
-    let ui_replies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let bus = OutputBus::new();
+    let ui_events = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
     let ui_notifies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-    let ui_voice_partials = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-    let ui_voice_pending = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-    let r_c = Arc::clone(&ui_replies);
+    let ui_voice_partials = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ui_voice_pending = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r_c = Arc::clone(&ui_events);
     let n_c = Arc::clone(&ui_notifies);
     let vp_c = Arc::clone(&ui_voice_partials);
     let p_c = Arc::clone(&ui_voice_pending);
-    let _s1 = bus.subscribe(Topic::Reply, Arc::new(move |v| r_c.lock().push(v.clone())));
-    let _s2 = bus.subscribe(Topic::Notify, Arc::new(move |v| n_c.lock().push(v.clone())));
-    let _s3 = bus.subscribe(
-        Topic::VoicePartial,
-        Arc::new(move |v| vp_c.lock().push(v.clone())),
+    let _s1 = bus.subscribe_kinds(
+        &[
+            OutputEventKind::VoiceDelta,
+            OutputEventKind::SubtitleDelta,
+            OutputEventKind::TurnStreamEnded,
+        ],
+        Arc::new(move |ev| r_c.lock().push(ev.clone())),
     );
-    let _s4 = bus.subscribe(
-        Topic::VoicePendingConfirm,
-        Arc::new(move |v| p_c.lock().push(v.clone())),
+    let _s2 = bus.subscribe_kinds(
+        &[OutputEventKind::Notify],
+        Arc::new(move |ev| {
+            if let OutputEvent::Notify { payload, .. } = ev {
+                n_c.lock().push(payload.clone());
+            }
+        }),
+    );
+    let _s3 = bus.subscribe_kinds(
+        &[OutputEventKind::VoicePartial],
+        Arc::new(move |ev| {
+            if let OutputEvent::VoicePartial { text, .. } = ev {
+                vp_c.lock().push(text.clone());
+            }
+        }),
+    );
+    let _s4 = bus.subscribe_kinds(
+        &[OutputEventKind::VoicePendingConfirm],
+        Arc::new(move |ev| {
+            if let OutputEvent::VoicePendingConfirm { text, .. } = ev {
+                p_c.lock().push(text.clone());
+            }
+        }),
     );
 
     let brain = Arc::new(FullTraceBrain::new(
@@ -2276,7 +2307,7 @@ async fn wave_c_p1_voiced_bilingual_single_broadcast_voiceprint_ui_and_single_ca
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: Some(bus),
+            output_bus: Some(bus),
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
@@ -2330,31 +2361,36 @@ async fn wave_c_p1_voiced_bilingual_single_broadcast_voiceprint_ui_and_single_ca
         .expect("turn succeeds");
     assert_eq!(outcome.follow_beat.as_deref(), Some("Second beat tail."));
 
-    // P1-B: DesktopUiSink MUST emit "voiced": false on Topic::Reply so bubbles auto-dismiss!
-    let replies = ui_replies.lock().clone();
-    assert!(!replies.is_empty());
+    // P1-B: OutputBus MUST emit TurnStreamEnded { voiced: false } and follow_beat VoiceDelta when TTS is off!
+    let evs = ui_events.lock().clone();
+    assert!(!evs.is_empty());
     assert!(
-        replies.iter().all(|v| v.get("voiced") == Some(&json!(false))),
-        "P1-B: every Topic::Reply must carry voiced: false when TTS is off: {replies:?}"
+        evs.iter().any(|ev| matches!(ev, OutputEvent::TurnStreamEnded { voiced: false, .. })),
+        "P1-B: TurnStreamEnded must carry voiced: false when TTS is off: {evs:?}"
     );
     assert!(
-        replies.iter().any(|v| v["follow_beat"] == true),
+        evs.iter().any(|ev| matches!(ev, OutputEvent::VoiceDelta { follow_beat: true, .. })),
         "P1-A/B: follow_beat delta must carry follow_beat: true"
     );
 
-    // P1-B: Async bilingual SubtitleDelta emits final: true so captions never stick with final: false!
-    let _ = rt.outputs.emit_all(&ExpressionEvent::SubtitleDelta {
+    // P1-B: Async bilingual SubtitleDelta emits is_final: true cleanly on OutputBus!
+    let _ = rt.output_bus.emit(&OutputEvent::SubtitleDelta {
         turn_id: 999,
         text: "translated subtitle".into(),
         voiced: false,
         is_final: true,
     });
     assert!(
-        ui_replies
-            .lock()
-            .iter()
-            .any(|v| v["turn_id"] == 999 && v["final"] == true && v["voiced"] == false),
-        "P1-B: async bilingual SubtitleDelta completion must post final: true and voiced"
+        ui_events.lock().iter().any(|ev| matches!(
+            ev,
+            OutputEvent::SubtitleDelta {
+                turn_id: 999,
+                is_final: true,
+                voiced: false,
+                ..
+            }
+        )),
+        "P1-B: async bilingual SubtitleDelta completion must emit is_final: true and voiced: false"
     );
 
     // P1-C: Exactly ONE reply.final broadcast over WS (ZERO duplicate from MobileRelayOutputSink!)
@@ -2420,11 +2456,11 @@ async fn wave_c_p1_voiced_bilingual_single_broadcast_voiceprint_ui_and_single_ca
         let got_part = ui_voice_partials
             .lock()
             .iter()
-            .any(|v| v["text"] == "partial caption");
+            .any(|s| s == "partial caption");
         let got_pend = ui_voice_pending
             .lock()
             .iter()
-            .any(|v| v["text"] == "confirm me");
+            .any(|s| s == "confirm me");
         if got_vp && got_part && got_pend {
             break;
         }
@@ -2435,21 +2471,15 @@ async fn wave_c_p1_voiced_bilingual_single_broadcast_voiceprint_ui_and_single_ca
             .lock()
             .iter()
             .any(|v| v["kind"] == "voiceprint_enrolled" && v["slot_index"] == 2 && v["sample_count"] == 3),
-        "P1-D: voiceprint_enrolled must reach Bus Topic::Notify"
+        "P1-D: voiceprint_enrolled must reach OutputBus Notify"
     );
     assert!(
-        ui_voice_partials
-            .lock()
-            .iter()
-            .any(|v| v["text"] == "partial caption"),
-        "P1-D: PartialAsr must publish Topic::VoicePartial"
+        ui_voice_partials.lock().iter().any(|s| s == "partial caption"),
+        "P1-D: PartialAsr must publish OutputEvent::VoicePartial"
     );
     assert!(
-        ui_voice_pending
-            .lock()
-            .iter()
-            .any(|v| v["text"] == "confirm me"),
-        "P1-D: stage_pending_voice must publish Topic::VoicePendingConfirm"
+        ui_voice_pending.lock().iter().any(|s| s == "confirm me"),
+        "P1-D: stage_pending_voice must publish OutputEvent::VoicePendingConfirm"
     );
 
     // P1-F: Single CameraSense capture emits EXACTLY 1 SensoryPulse (no duplicate CameraGlance/ThirdPersonVisual)!
@@ -2751,7 +2781,7 @@ async fn wave_d_p1_1_default_policy_un_enrolled_barge_in_interrupts_immediately(
     use wife_services::senses::world_state::SensoryPulse;
 
     let root = setup_temp_app_home("wave_d_p1_1_default_barge_in");
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let brain = Arc::new(FullTraceBrain::new(
         json!({
             "inner_thought": "Talking while un-enrolled default user interrupts.",
@@ -2783,7 +2813,7 @@ async fn wave_d_p1_1_default_policy_un_enrolled_barge_in_interrupts_immediately(
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: Some(bus),
+            output_bus: Some(bus),
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
@@ -2853,10 +2883,13 @@ async fn wave_d_p1_3_desktop_follow_beat_turn_ended_and_bilingual_single_reply_f
     };
 
     let root = setup_temp_app_home("wave_d_p1_3_follow_and_bilingual");
-    let bus = Bus::new();
-    let ui_replies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-    let r_c = Arc::clone(&ui_replies);
-    let _sub = bus.subscribe(Topic::Reply, Arc::new(move |v| r_c.lock().push(v.clone())));
+    let bus = OutputBus::new();
+    let ui_events = Arc::new(Mutex::new(Vec::<OutputEvent>::new()));
+    let r_c = Arc::clone(&ui_events);
+    let _sub = bus.subscribe_kinds(
+        &[OutputEventKind::VoiceDelta, OutputEventKind::TurnStreamEnded],
+        Arc::new(move |ev| r_c.lock().push(ev.clone())),
+    );
 
     let brain = Arc::new(FullTraceBrain::new(
         r#"{"voice":"Hold on.","follow_beat":{"pause_ms":800,"voice":"Here is the second beat."},"inner_thought":"Monolingual double beat."}"#
@@ -2870,13 +2903,13 @@ async fn wave_d_p1_3_desktop_follow_beat_turn_ended_and_bilingual_single_reply_f
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: Some(bus),
+            output_bus: Some(bus),
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
     .expect("bootstrap succeeds");
 
-    // Part (a): Desktop same-language (ja->ja) follow_beat TurnEnded MUST emit follow_beat: true and pass window.rs:276!
+    // Part (a): Desktop same-language (ja->ja) follow_beat turn emits follow_beat VoiceDelta + TurnStreamEnded!
     rt.coordinator.set_his_lang(wife_i18n::Lang::Ja);
     let mut opts = UserInputOptions::default();
     opts.double_beat = Some(true);
@@ -2886,29 +2919,20 @@ async fn wave_d_p1_3_desktop_follow_beat_turn_ended_and_bilingual_single_reply_f
         .expect("monolingual follow_beat turn succeeds");
     assert_eq!(mono_out.follow_beat.as_deref(), Some("Here is the second beat."));
 
-    let mono_replies: Vec<serde_json::Value> = ui_replies
-        .lock()
-        .iter()
-        .filter(|v| v["turn_id"] == mono_out.turn_id)
-        .cloned()
-        .collect();
-    // Simulate wife-ui/src/window.rs:275-282 exact filter!
-    let mut showing_follow_beat = false;
-    let mut accepted_final = false;
-    for val in &mono_replies {
-        let is_final = val.get("final").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        let follow = val["follow_beat"] == true;
-        if showing_follow_beat && !follow {
-            continue;
-        }
-        showing_follow_beat = follow;
-        if is_final {
-            accepted_final = true;
-        }
-    }
+    let mono_events = ui_events.lock().clone();
     assert!(
-        accepted_final,
-        "P1-3a: TurnEnded on follow_beat turn must carry follow_beat: true so window.rs:276 does NOT drop final: true (got {mono_replies:?})"
+        mono_events.iter().any(|ev| matches!(
+            ev,
+            OutputEvent::VoiceDelta { turn_id, follow_beat: true, .. } if *turn_id == mono_out.turn_id
+        )),
+        "P1-3a: follow_beat turn must emit VoiceDelta(follow_beat=true): {mono_events:?}"
+    );
+    assert!(
+        mono_events.iter().any(|ev| matches!(
+            ev,
+            OutputEvent::TurnStreamEnded { turn_id, .. } if *turn_id == mono_out.turn_id
+        )),
+        "P1-3a: follow_beat turn must emit TurnStreamEnded: {mono_events:?}"
     );
 
     // Part (b): Real live async bilingual (her_lang=ja, his_lang=zh) turn emits EXACTLY ONE reply.final
@@ -3183,7 +3207,7 @@ async fn wave_d_p2_tts_cancel_camera_third_person_fastpath_and_e4b_contract_prom
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: Some(Bus::new()),
+            output_bus: Some(OutputBus::new()),
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
@@ -3610,7 +3634,6 @@ async fn wave_e_p2_new_1_bilingual_deferred_audio_done_strictly_follows_reply_fi
         ADDON_PROTOCOL_VERSION, ADDON_WS_PATH, MOBILE_ADDON_ID,
     };
     use wife_services::outputs::addons::ws_server::{AddonApiServer, AddonOutputSink};
-    use wife_services::outputs::{ExpressionEvent, OutputSink};
 
     let (inbound_tx, _inbound_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = Arc::new(AddonApiServer::with_policy(
@@ -3652,15 +3675,21 @@ async fn wave_e_p2_new_1_bilingual_deferred_audio_done_strictly_follows_reply_fi
     .unwrap();
     let _ = ws.next().await.unwrap().unwrap();
 
-    // 1. Live bilingual voiced TurnEnded defers BOTH reply.final and reply.audio_done!
-    sink.emit(&ExpressionEvent::TurnEnded {
+    // 1. Live bilingual voiced TurnStreamEnded defers BOTH reply.final and reply.audio_done!
+    sink.on_event(&OutputEvent::TurnStarted {
         turn_id: 42,
-        delivered_text: "ohayou".into(),
+        control: TurnOutputControl {
+            voiced: true,
+            emotion: "warm".into(),
+            route: OutputRoute::new("wife-mobile", "bilingual-order-sess"),
+            proactive: false,
+        },
+    })
+    .unwrap();
+    sink.on_event(&OutputEvent::TurnStreamEnded {
+        turn_id: 42,
+        full_text: "ohayou".into(),
         voiced: true,
-        emotion: "warm".into(),
-        proactive: false,
-        route_channel: "wife-mobile".into(),
-        route_session: "bilingual-order-sess".into(),
         subtitle_pending: true,
     })
     .unwrap();
@@ -3673,7 +3702,7 @@ async fn wave_e_p2_new_1_bilingual_deferred_audio_done_strictly_follows_reply_fi
     );
 
     // 2. Async bilingual subtitle arrives -> MUST emit reply.final STRICTLY BEFORE reply.audio_done!
-    sink.emit(&ExpressionEvent::SubtitleDelta {
+    sink.on_event(&OutputEvent::SubtitleDelta {
         turn_id: 42,
         text: "Good morning".into(),
         voiced: true,
@@ -3714,18 +3743,24 @@ async fn wave_e_p2_new_1_bilingual_deferred_audio_done_strictly_follows_reply_fi
     assert_eq!(received[1].1["played"], true);
 
     // 3. Aborting a deferred bilingual turn suppresses BOTH deferred reply.final and reply.audio_done.
-    sink.emit(&ExpressionEvent::TurnEnded {
+    sink.on_event(&OutputEvent::TurnStarted {
         turn_id: 43,
-        delivered_text: "konbanwa".into(),
+        control: TurnOutputControl {
+            voiced: true,
+            emotion: "calm".into(),
+            route: OutputRoute::new("wife-mobile", "bilingual-order-sess"),
+            proactive: false,
+        },
+    })
+    .unwrap();
+    sink.on_event(&OutputEvent::TurnStreamEnded {
+        turn_id: 43,
+        full_text: "konbanwa".into(),
         voiced: true,
-        emotion: "calm".into(),
-        proactive: false,
-        route_channel: "wife-mobile".into(),
-        route_session: "bilingual-order-sess".into(),
         subtitle_pending: true,
     })
     .unwrap();
-    sink.emit(&ExpressionEvent::TurnAborted {
+    sink.on_event(&OutputEvent::TurnAborted {
         turn_id: 43,
         reason: "interrupted".into(),
     })
@@ -3796,7 +3831,7 @@ async fn runtime_high_accuracy_asr_refine_and_switch_character_refreshes_hotword
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: Some(Bus::new()),
+            output_bus: Some(OutputBus::new()),
         },
         Some(Arc::clone(&brain) as Arc<dyn BrainClient>),
     )
@@ -3937,6 +3972,12 @@ async fn spatiotemporal_external_attention_and_dynamic_l5_end_to_end() {
     }
 
     let (mind_en, dir) = make_test_mind("spatiotemporal_e2e_ja");
+    // Camera is physically active in this test (feeding live camera frames for AmbientDarkening trend).
+    let cam_settings = wife_mind::preference_policy::Settings::parse(json!({
+        "camera_enabled": true
+    }))
+    .unwrap();
+    mind_en.db.save_requirement("enable camera for test", None, Some(1.0), None, Some(&cam_settings));
     // Exercise the production pure-Japanese companion track (`her_lang = "ja"`).
     let mut ja_char = mind_en.character.clone();
     ja_char.primary_language = "ja".to_string();
@@ -3949,6 +3990,7 @@ async fn spatiotemporal_external_attention_and_dynamic_l5_end_to_end() {
         tz: mind_en.tz,
     });
     let world = Arc::new(LiveWorld::new());
+    world.set_health("sense.camera", CapabilityHealth::Active);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -4007,17 +4049,16 @@ async fn spatiotemporal_external_attention_and_dynamic_l5_end_to_end() {
         fail_next: AtomicBool::new(true),
         captured_messages: Mutex::new(Vec::new()),
     });
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: tokio::runtime::Handle::current(),
     }));
-    let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
-    outputs.plug(Arc::new(DesktopUiSink::new(bus.clone())));
+    bus.register_sink(Arc::new(DesktopUiSink::new(bus.clone())));
     let subconscious = Arc::new(SubconsciousAttention::new(
         Arc::clone(&world),
         Arc::clone(&brain) as Arc<dyn BrainClient>,
@@ -4030,9 +4071,8 @@ async fn spatiotemporal_external_attention_and_dynamic_l5_end_to_end() {
         brain: Arc::clone(&brain) as Arc<dyn BrainClient>,
         world: Arc::clone(&world),
         subconscious,
-        outputs,
+        output_bus: bus,
         voice_out,
-        bus,
         tools: Arc::new(ToolDispatcher::new(tool_ctx.clone())),
         tool_ctx,
         rt_handle: tokio::runtime::Handle::current(),
@@ -4200,17 +4240,16 @@ async fn silent_beat_does_not_consume_spatiotemporal_topic_cooldown() {
     let brain = Arc::new(RecordingBrain::new(
         r#"{"interpretation":"someone walked by","inner_thought":"stay quiet","body":{"head":"leaning"}}"#,
     ));
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: tokio::runtime::Handle::current(),
     }));
-    let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
-    outputs.plug(Arc::new(DesktopUiSink::new(bus.clone())));
+    bus.register_sink(Arc::new(DesktopUiSink::new(bus.clone())));
     let subconscious = Arc::new(SubconsciousAttention::new(
         Arc::clone(&world),
         Arc::clone(&brain) as Arc<dyn BrainClient>,
@@ -4223,9 +4262,8 @@ async fn silent_beat_does_not_consume_spatiotemporal_topic_cooldown() {
         brain: Arc::clone(&brain) as Arc<dyn BrainClient>,
         world: Arc::clone(&world),
         subconscious,
-        outputs,
+        output_bus: bus,
         voice_out,
-        bus,
         tools: Arc::new(ToolDispatcher::new(tool_ctx.clone())),
         tool_ctx,
         rt_handle: tokio::runtime::Handle::current(),
@@ -4448,7 +4486,7 @@ async fn p0_1_character_store_shared_across_desktop_and_runtime() {
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: None,
+            output_bus: None,
         },
         Some(brain as Arc<dyn BrainClient>),
     )
@@ -4490,7 +4528,7 @@ async fn p0_2_and_p1_1_input_dedup_epoch_and_visual_routing() {
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: None,
+            output_bus: None,
         },
         Some(brain.clone() as Arc<dyn BrainClient>),
     )
@@ -4644,7 +4682,7 @@ async fn p0_2_stale_visual_frame_invalidated_and_user_photo_exempt() {
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: None,
+            output_bus: None,
         },
         Some(brain.clone() as Arc<dyn BrainClient>),
     )
@@ -4746,7 +4784,7 @@ async fn p0_3_mobile_relay_audio_result_releases_stream_and_never_regresses() {
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio::runtime::Handle::current(),
-            bus: None,
+            output_bus: None,
         },
         Some(brain as Arc<dyn BrainClient>),
     )
@@ -4953,7 +4991,7 @@ fn arch8a_speculative_prefill_reuses_on_eou_and_rolls_back_atomically_on_change(
         .build()
         .unwrap();
     let (mind, dir) = make_test_mind("arch8a_spec");
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let world = Arc::new(LiveWorld::new());
     let brain = Arc::new(RecordingBrain::new(
         r#"{"voice":"Yes, dinner is ready!","follow_beat":{"pause_ms":900,"voice":"Come sit down."},"inner_thought":"glad to hear him"}"#,
@@ -4965,14 +5003,13 @@ fn arch8a_speculative_prefill_reuses_on_eou_and_rolls_back_atomically_on_change(
         None,
     ));
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     }));
-    let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
     let tool_ctx = ToolContext::default();
     let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
 
@@ -4981,9 +5018,8 @@ fn arch8a_speculative_prefill_reuses_on_eou_and_rolls_back_atomically_on_change(
         brain: brain.clone(),
         world: Arc::clone(&world),
         subconscious: sub,
-        outputs,
+        output_bus: bus.clone(),
         voice_out,
-        bus: bus.clone(),
         tools,
         tool_ctx,
         rt_handle: rt.handle().clone(),
@@ -5066,7 +5102,6 @@ fn arch8a_speculative_prefill_reuses_on_eou_and_rolls_back_atomically_on_change(
 
 #[test]
 fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
-    use wife_mind::brain::ReplySink;
     use wife_services::outputs::voice::voice_out::{BackchannelDuckEnvelope, VoiceDuplexSpec};
     use wife_services::senses::mic_voice::{
         BackchannelDecision, BackchannelDuckConfig, BackchannelDuckGate, BackchannelFrameInput,
@@ -5078,7 +5113,7 @@ fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
         .build()
         .unwrap();
     let (mind, dir) = make_test_mind("arch8b_duck");
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let world = Arc::new(LiveWorld::new());
     let brain = Arc::new(RecordingBrain::new(
         r#"{"inner_thought":"continuing gently","voice":"Here is the rest of what I wanted to share."}"#,
@@ -5090,7 +5125,7 @@ fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
         None,
     ));
     let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
@@ -5143,7 +5178,6 @@ fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
     assert!(env.current_gain() > 0.98, "duck envelope must smoothly recover");
 
     // 2. Genuine barge-in records interrupted thought cleanly and supports BeatMode::Continue.
-    let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
     let tool_ctx = ToolContext::default();
     let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
     let cm = Arc::new(ContinuousMind::new(ContinuousMindConfig {
@@ -5151,9 +5185,8 @@ fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
         brain: brain.clone(),
         world: Arc::clone(&world),
         subconscious: sub,
-        outputs,
+        output_bus: bus.clone(),
         voice_out: Arc::clone(&voice_out),
-        bus: bus.clone(),
         tools,
         tool_ctx,
         rt_handle: rt.handle().clone(),
@@ -5163,8 +5196,8 @@ fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
     let mut turn2 = wife_mind::brain::Turn::new("user", "what next");
     turn2.input_is_text = false;
     turn2.voice = true;
-    assert!(voice_out.begin(&turn2, &wife_mind::protocol::Control::default()));
-    voice_out.text(&turn2, "First clause heard.");
+    assert!(voice_out.begin_turn(&turn2, &wife_mind::protocol::Control::default()));
+    voice_out.text_turn(&turn2, "First clause heard.");
     voice_out.set_follow_beat(turn2.id, 900, "Second clause held back!", None);
     voice_out.set_backchannel_duck(true);
     let _ = cm.interrupt_active_turn(None);
@@ -5175,7 +5208,7 @@ fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
         .expect("true barge-in must preserve unspoken continuation thought");
     assert!(pending.unspoken_remainder.contains("Second clause held back"));
     assert!(matches!(
-        world.get_slot(SlotId::InterruptedUnsaid, pending.recorded_at + 1.0),
+        world.get_sense_value(SenseSlotId::InterruptedUnsaid, pending.recorded_at + 1.0),
         Some(SlotValue::InterruptedUnsaid { words }) if words.contains("Second clause held back")
     ));
 
@@ -5189,13 +5222,13 @@ fn arch8b_backchannel_soft_duck_and_interrupted_thought_continuation() {
         "completed continuation clears pending interrupted thought"
     );
 
-    // 3. [B4] Verify 2-turn TTL expires and explicitly clears SlotId::InterruptedUnsaid
+    // 3. [B4] Verify 2-turn TTL expires and explicitly clears SenseSlotId::InterruptedUnsaid
     //    instead of letting it linger for 90s on turn 3.
     let mut turn3 = wife_mind::brain::Turn::new("user", "another story");
     turn3.input_is_text = false;
     turn3.voice = true;
-    assert!(voice_out.begin(&turn3, &wife_mind::protocol::Control::default()));
-    voice_out.text(&turn3, "Part one.");
+    assert!(voice_out.begin_turn(&turn3, &wife_mind::protocol::Control::default()));
+    voice_out.text_turn(&turn3, "Part one.");
     voice_out.set_follow_beat(turn3.id, 900, "Part two unsaid.", None);
     let _ = cm.interrupt_active_turn(None);
     assert!(cm.pending_interrupted_thought().is_some());

@@ -14,20 +14,17 @@ use wife_continuous::kinematic::{
     W4TL_FRAME_BYTES, W4TL_HEADER_BYTES,
 };
 use wife_continuous::{ChannelId, ChannelManifest, ContinuousMindWeights, INPUT_FEATURE_DIM};
-use wife_core::bus::{Bus, Topic};
 use wife_core::character::ensure_default_character;
 use wife_core::config::{write_text_atomic, WifeConfig};
 use wife_core::home::AppHome;
+use wife_core::output_bus::{OutputBus, OutputEvent};
 use wife_mind::brain::{BrainClient, TurnRequest};
-use wife_services::continuous_runtime::{
+use wife_services::senses::cerebellum::{
     bootstrap_continuous_dirs, continuous_models_dir, continuous_timelines_dir, discover_w4cm_path,
-    ContinuousRuntimeConfig, CONFIG_KEY_CONTINUOUS_MIND_ENABLED, CONFIG_KEY_TIMELINE_MAX_MIB,
+    list_timeline_segments, prune_timeline_segments, ContinuousRuntimeConfig, ContinuousTickerMode,
+    CONFIG_KEY_CONTINUOUS_MIND_ENABLED, CONFIG_KEY_TIMELINE_MAX_MIB,
     CONFIG_KEY_TIMELINE_RECORDING_ENABLED, CONFIG_KEY_W4CM_PATH, DEFAULT_W4CM_FILENAME,
-    DEFAULT_W4TL_MAX_MIB,
-};
-use wife_services::mind_loop::continuous_ticker::{
-    list_timeline_segments, prune_timeline_segments, ContinuousTickerMode,
-    DEFAULT_W4TL_FILE_PREFIX, DEFAULT_W4TL_MAX_ROLLING_FILES,
+    DEFAULT_W4TL_FILE_PREFIX, DEFAULT_W4TL_MAX_MIB, DEFAULT_W4TL_MAX_ROLLING_FILES,
 };
 use wife_services::runtime::{WifeRuntime, WifeRuntimeConfig};
 
@@ -123,7 +120,7 @@ fn boot_test_runtime(
     home.bootstrap().unwrap();
     bootstrap_continuous_dirs(home).unwrap();
     let _ = ensure_default_character(home).unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     bus.start();
     WifeRuntime::bootstrap_with_brain(
         WifeRuntimeConfig {
@@ -133,7 +130,7 @@ fn boot_test_runtime(
             enable_tts: false,
             addon_port: 0,
             rt_handle,
-            bus: Some(bus),
+            output_bus: Some(bus),
         },
         Some(brain),
     )
@@ -192,12 +189,18 @@ fn startup_without_w4cm_records_valid_daily_w4tl_and_flushes_on_runtime_stop() {
         .spatiotemporal()
         .publish_continuous_scalar(ChannelId::CameraLuma, 0.55, 100.1);
     runtime
-        .bus
-        .post(Topic::AiSpeaking, json!({ "speaking": true }));
+        .output_bus
+        .post(OutputEvent::AiSpeaking {
+            speaking: true,
+            turn_id: None,
+        });
     thread::sleep(Duration::from_millis(120));
     runtime
-        .bus
-        .post(Topic::AiSpeaking, json!({ "speaking": false }));
+        .output_bus
+        .post(OutputEvent::AiSpeaking {
+            speaking: false,
+            turn_id: None,
+        });
     thread::sleep(Duration::from_millis(160));
 
     let tel = runtime
@@ -210,7 +213,7 @@ fn startup_without_w4cm_records_valid_daily_w4tl_and_flushes_on_runtime_stop() {
 
     // Graceful runtime stop MUST stop ticker via SubconsciousPump::stop() and flush .w4tl.
     runtime.stop();
-    runtime.bus.stop();
+    runtime.output_bus.stop();
     assert!(!runtime.coordinator.is_continuous_ticker_running());
 
     // Without .w4cm, untrained baseline must NEVER pollute BrainClient live emotions or .w4cv v2.
@@ -294,7 +297,7 @@ fn retention_cap_prunes_oldest_w4tl_files_and_restart_resumes_sequence_cleanly()
         .unwrap());
     thread::sleep(Duration::from_millis(220));
     runtime.stop();
-    runtime.bus.stop();
+    runtime.output_bus.stop();
 
     let after_run2 = list_timeline_segments(&timelines_dir, DEFAULT_W4TL_FILE_PREFIX);
     assert!(!after_run2.is_empty() && after_run2.len() <= 2);
@@ -385,7 +388,7 @@ fn config_toggle_and_live_reconfigure_control_recording_cleanly() {
     );
 
     runtime.stop();
-    runtime.bus.stop();
+    runtime.output_bus.stop();
     let segments = list_timeline_segments(&continuous_timelines_dir(&home), DEFAULT_W4TL_FILE_PREFIX);
     assert!(segments.is_empty(), "recording disabled must write 0 .w4tl files");
 }
@@ -430,7 +433,7 @@ fn w4cm_discovery_loads_trained_mode_and_corrupt_w4cm_fails_closed() {
         .start_continuous_ticker_for_home(&home, &wife_cfg)
         .is_err());
     runtime.stop();
-    runtime.bus.stop();
+    runtime.output_bus.stop();
 }
 
 #[test]
@@ -497,7 +500,7 @@ fn closed_slot_prevents_resurrection_after_runtime_stop() {
 
     // Runtime teardown permanently closes the ticker slot via SubconsciousPump::stop().
     runtime.stop();
-    runtime.bus.stop();
+    runtime.output_bus.stop();
     assert!(runtime.coordinator.is_continuous_ticker_closed());
     assert!(!runtime.coordinator.is_continuous_ticker_running());
 
@@ -527,7 +530,7 @@ fn disabled_config_touches_zero_disk_and_unwritable_timelines_degrades_cleanly()
     let _ = ensure_default_character(&home).unwrap();
     let tokio_rt = tokio::runtime::Runtime::new().unwrap();
     let brain = Arc::new(SpyBrain::new(false));
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     bus.start();
     let runtime = WifeRuntime::bootstrap_with_brain(
         WifeRuntimeConfig {
@@ -537,7 +540,7 @@ fn disabled_config_touches_zero_disk_and_unwritable_timelines_degrades_cleanly()
             enable_tts: false,
             addon_port: 0,
             rt_handle: tokio_rt.handle().clone(),
-            bus: Some(bus),
+            output_bus: Some(bus),
         },
         Some(brain),
     )
@@ -590,7 +593,7 @@ fn disabled_config_touches_zero_disk_and_unwritable_timelines_degrades_cleanly()
     assert!(!runtime.coordinator.is_continuous_ticker_running());
 
     runtime.stop();
-    runtime.bus.stop();
+    runtime.output_bus.stop();
 }
 
 #[test]
@@ -654,7 +657,7 @@ fn flush_continuous_timeline_operates_without_blocking_telemetry_reads() {
     assert!(!frames.is_empty());
 
     runtime.stop();
-    runtime.bus.stop();
+    runtime.output_bus.stop();
 }
 
 #[test]
@@ -691,7 +694,7 @@ fn flush_returns_false_when_recorder_write_fails_instead_of_fake_success() {
 
     let _ = std::fs::remove_file(&dir);
     runtime.stop();
-    runtime.bus.stop();
+    runtime.output_bus.stop();
 }
 
 #[test]
@@ -805,7 +808,7 @@ fn existing_write_denied_timelines_dir_fails_probe_closed() {
     assert!(dir.is_dir());
     let Ok(user) = std::env::var("USERNAME") else {
         runtime.stop();
-        runtime.bus.stop();
+        runtime.output_bus.stop();
         return;
     };
     let deny_arg = format!("{user}:(W)");
@@ -835,6 +838,6 @@ fn existing_write_denied_timelines_dir_fails_probe_closed() {
     assert!(!runtime.coordinator.is_continuous_ticker_running());
 
     runtime.stop();
-    runtime.bus.stop();
+    runtime.output_bus.stop();
 }
 

@@ -439,7 +439,9 @@ impl VocalEventWindowAggregator {
 
 
 use parking_lot::{Mutex, RwLock};
-use wife_mind::slots::{AmbientSoundKind, SleepPhaseKind, SleepVoiceMode, SlotId, SlotValue, VocalKind};
+use wife_mind::slots::{
+    AmbientSoundKind, SenseSlotId, SleepPhaseKind, SleepVoiceMode, SlotValue, VocalKind,
+};
 
 use crate::drivers::wasapi_in::{BreathingEnvelopeTracker, BreathingState};
 use crate::models::audio_ced::{CedAudioTagger, CedEventKind};
@@ -554,8 +556,11 @@ struct AmbientCore {
 impl AmbientCore {
     fn observe_vocal_event(&self, kind: VocalEventKind, at: f64) -> Option<String> {
         let desc = self.vocal_agg.lock().record_kind(kind, at)?;
-        self.world
-            .set_slot(SlotId::VocalEvent, SlotValue::VocalEvent(map_vocal_kind(kind)), at);
+        self.world.set_sense_value(
+            SenseSlotId::VocalEvent,
+            SlotValue::VocalEvent(map_vocal_kind(kind)),
+            at,
+        );
         self.world.emit_pulse(SensoryPulse::VocalBurst {
             description: desc.clone(),
             kind,
@@ -680,8 +685,11 @@ impl AmbientCore {
                 .map(|k| format!("{k:?}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            self.world
-                .set_slot(SlotId::AmbientSound, SlotValue::AmbientSounds(sounds), at);
+            self.world.set_sense_value(
+                SenseSlotId::AmbientSound,
+                SlotValue::AmbientSounds(sounds),
+                at,
+            );
             self.world.emit_pulse(SensoryPulse::AmbientShift {
                 description: "ambient_detected".into(),
                 at,
@@ -703,7 +711,7 @@ impl AmbientCore {
             }
         } else if likely_silence {
             self.world
-                .set_slot(SlotId::AmbientSound, SlotValue::AmbientQuiet, at);
+                .set_sense_value(SenseSlotId::AmbientSound, SlotValue::AmbientQuiet, at);
         } else {
             self.world.spatiotemporal().note_ambient_inactive();
         }
@@ -977,8 +985,9 @@ impl SenseSocket for AmbientSense {
             let _ = h.join();
         }
         self.core.vocal_agg.lock().clear();
-        self.core.world.clear_slot(SlotId::AmbientSound);
-        self.core.world.clear_slot(SlotId::VocalEvent);
+        self.core.world.clear_sense_slot(SenseSlotId::AmbientSound);
+        self.core.world.clear_sense_slot(SenseSlotId::VocalEvent);
+        self.core.world.clear_sense_slot(SenseSlotId::AmbientTrend);
         self.core.world.spatiotemporal().clear_domain(SenseDomain::Ambient);
         *self.core.health.write() = CapabilityHealth::DisabledByUser;
         self.core
@@ -1107,7 +1116,7 @@ mod tests {
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            if world.get_slot(SlotId::AmbientSound, 102.0).is_some()
+            if world.get_sense_value(SenseSlotId::AmbientSound, 102.0).is_some()
                 && world.third_person_present(102.0)
             {
                 break;
@@ -1116,12 +1125,12 @@ mod tests {
         }
         assert!(
             matches!(
-                world.get_slot(SlotId::AmbientSound, 102.0),
+                world.get_sense_value(SenseSlotId::AmbientSound, 102.0),
                 Some(SlotValue::AmbientSounds(ref list)) if list.contains(&AmbientSoundKind::Rain)
             ),
             "AmbientSense worker must populate SlotId::AmbientSound"
         );
-        assert!(world.get_slot(SlotId::VocalEvent, 102.0).is_some());
+        assert!(world.get_sense_value(SenseSlotId::VocalEvent, 102.0).is_some());
         assert!(world.third_person_present(102.0));
         sense.stop();
         assert_eq!(sense.health(), CapabilityHealth::DisabledByUser);

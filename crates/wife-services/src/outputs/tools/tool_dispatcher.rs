@@ -26,7 +26,9 @@ use crate::outputs::tools::her_pc::HerPc;
 use crate::outputs::tools::her_sandbox::{validate_second_batch_tool_args, HerSandbox};
 use crate::outputs::tools::her_world::HerWorld;
 use crate::outputs::tools::lookup::{self, UserLocationStore};
-use crate::outputs::AddonToolDelegate;
+use crate::outputs::{
+    AddonToolDelegate, BusCapabilityHealth, OutputEvent, OutputId, OutputSink,
+};
 
 const DEFAULT_WORLD_STOP_WAIT_SECS: u64 = 15;
 
@@ -1189,6 +1191,25 @@ impl ToolExecutorBackend for ToolDispatcher {
             }
         }
     }
+}
+
+impl OutputSink for ToolDispatcher {
+    fn id(&self) -> OutputId {
+        OutputId::Tools
+    }
+
+    fn health(&self) -> BusCapabilityHealth {
+        BusCapabilityHealth::Active
+    }
+
+    fn on_event(&self, event: &OutputEvent) -> Result<()> {
+        if let OutputEvent::TurnAborted { turn_id, .. } = event {
+            self.abort_turn(*turn_id);
+        }
+        Ok(())
+    }
+
+    fn abort_turn(&self, _turn_id: i64) {}
 }
 
 #[cfg(test)]

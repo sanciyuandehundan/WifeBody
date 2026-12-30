@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 
 use anyhow::Result;
-use wife_mind::slots::{ProsodyKind, SlotId, SlotValue};
+use wife_mind::slots::{ProsodyKind, SenseSlotId, SlotValue};
 
 use crate::drivers::wasapi_in::UtteranceProsody;
 use crate::models::ser_emotion2vec::EMOTION2VEC_MAX_SAMPLES;
@@ -151,8 +151,8 @@ impl MicVoiceCore {
                         if let Ok(score) = ser.recognize_emotion_pcm16k(tail) {
                             if !is_cancelled() {
                                 if let Some(pk) = map_ser_to_prosody_kind(&score) {
-                                    core.world.set_slot(
-                                        SlotId::VoiceProsody,
+                                    core.world.set_sense_value(
+                                        SenseSlotId::VoiceProsody,
                                         SlotValue::VoiceProsody(pk),
                                         job.at,
                                     );

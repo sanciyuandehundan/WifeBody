@@ -2,71 +2,21 @@
 
 use super::splitter::{join_beats, StreamingSplitter};
 use parking_lot::{Condvar, Mutex};
-use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub(super) struct ReplySyncMeta {
-    pub(super) share_url: Option<String>,
     pub(super) turn_id: i64,
-    pub(super) character: String,
-    pub(super) proactive: bool,
     pub(super) voiced: bool,
-    pub(super) show_subtitle: Arc<AtomicBool>,
     pub(super) emotion: String,
     pub(super) channel: String,
     pub(super) session: String,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ReplyPayloadFlags<'a> {
-    pub(super) text: &'a str,
-    pub(super) delta: Option<&'a str>,
-    pub(super) is_final: bool,
-    pub(super) follow_beat_active: bool,
-    pub(super) follow_beat_pause_ms: u64,
-}
-
-pub(super) fn build_reply_payload(meta: &ReplySyncMeta, flags: ReplyPayloadFlags<'_>) -> Value {
-    let ReplyPayloadFlags {
-        text,
-        delta,
-        is_final,
-        follow_beat_active,
-        follow_beat_pause_ms,
-    } = flags;
-    let mut payload = json!({
-        "turn_id": meta.turn_id,
-        "character": meta.character,
-        "text": text,
-        "final": is_final,
-        "proactive": meta.proactive,
-        "voiced": meta.voiced,
-        "show_subtitle": meta.show_subtitle.load(Ordering::Relaxed),
-        "emotion": meta.emotion,
-        "source": meta.channel,
-        "session": meta.session,
-    });
-    if is_final {
-        if let Some(url) = &meta.share_url {
-            payload["url"] = json!(url);
-        }
-    }
-    if let Some(d) = delta {
-        payload["delta"] = json!(d);
-    }
-    if follow_beat_active {
-        payload["follow_beat"] = json!(true);
-        payload["pause_ms"] = json!(follow_beat_pause_ms);
-    }
-    payload
-}
-
 pub(super) struct DisplayedReply {
     pub(super) text: String,
     pub(super) voice: String,
-    pub(super) subtitle_unavailable: bool,
 }
 
 pub(super) type SendFinal = Box<dyn FnOnce(DisplayedReply) + Send>;
@@ -101,7 +51,6 @@ impl BilingualDisplayState {
         Some(DisplayedReply {
             text: join_beats(&self.reply_text, &self.follow_text),
             voice: join_beats(&self.originals[0], &self.originals[1]),
-            subtitle_unavailable: self.subtitle_unavailable,
         })
     }
 

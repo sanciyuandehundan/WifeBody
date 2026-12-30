@@ -37,7 +37,7 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use wife_mind::preference_policy::PreferencePolicy;
 
-use crate::models::traits::{CapabilityHealth, Delivery};
+use crate::models::traits::Delivery;
 use crate::outputs::addons::actions::{
     ActionDispatchRequest, ActionResult, ActionStatus, AddonActions,
 };
@@ -54,8 +54,8 @@ use crate::outputs::addons::mobile_relay::MobileBridge;
 use crate::outputs::addons::process_mgr::AddonProcessManager;
 use crate::outputs::addons::InboundSenseSink;
 use crate::outputs::{
-    AddonToolDelegate, AddonToolOutcome, DownlinkAudioPacket, DownlinkAudioTransport,
-    ExpressionEvent, OutputId, OutputSink,
+    AddonToolDelegate, AddonToolOutcome, BusCapabilityHealth, DownlinkAudioPacket,
+    DownlinkAudioTransport, OutputEvent, OutputId, OutputSink,
 };
 
 pub type AddonInboundRx = mpsc::UnboundedReceiver<(String, Value)>;
@@ -2549,7 +2549,8 @@ struct PendingAddonFinal {
 /// Plug-and-play `OutputSink` adapter for `AddonApiServer`.
 pub struct AddonOutputSink {
     server: Arc<AddonApiServer>,
-    health: RwLock<CapabilityHealth>,
+    health: RwLock<BusCapabilityHealth>,
+    turn_meta: Mutex<HashMap<i64, PendingAddonFinal>>,
     pending_finals: Mutex<HashMap<i64, PendingAddonFinal>>,
 }
 
@@ -2557,7 +2558,8 @@ impl AddonOutputSink {
     pub fn new(server: Arc<AddonApiServer>) -> Self {
         Self {
             server,
-            health: RwLock::new(CapabilityHealth::Active),
+            health: RwLock::new(BusCapabilityHealth::Active),
+            turn_meta: Mutex::new(HashMap::new()),
             pending_finals: Mutex::new(HashMap::new()),
         }
     }
@@ -2568,33 +2570,49 @@ impl OutputSink for AddonOutputSink {
         OutputId::Addons
     }
 
-    fn name(&self) -> &'static str {
-        "output.addons"
-    }
-
-    fn health(&self) -> CapabilityHealth {
+    fn health(&self) -> BusCapabilityHealth {
         self.health.read().clone()
     }
 
-    fn emit(&self, event: &ExpressionEvent) -> Result<()> {
+    fn on_event(&self, event: &OutputEvent) -> Result<()> {
         match event {
-            ExpressionEvent::ReplyDelta {
-                turn_id,
-                text,
-                voiced,
-                follow_beat,
-            } => {
-                self.server.publish(
-                    "reply.delta",
-                    json!({
-                        "turn_id": turn_id,
-                        "text": text,
-                        "voiced": voiced,
-                        "follow_beat": follow_beat,
-                    }),
+            OutputEvent::TurnStarted { turn_id, control } => {
+                self.turn_meta.lock().insert(
+                    *turn_id,
+                    PendingAddonFinal {
+                        voiced: control.voiced,
+                        emotion: control.emotion.clone(),
+                        proactive: control.proactive,
+                        route_channel: control.route.channel.clone(),
+                        audio_done_pending: control.voiced,
+                        route_session: control.route.session.clone(),
+                    },
                 );
             }
-            ExpressionEvent::SubtitleDelta {
+            OutputEvent::VoiceDelta {
+                turn_id,
+                text,
+                kana,
+                follow_beat,
+            } => {
+                if kana.is_none() {
+                    let voiced = self
+                        .turn_meta
+                        .lock()
+                        .get(turn_id)
+                        .is_some_and(|m| m.voiced);
+                    self.server.publish(
+                        "reply.delta",
+                        json!({
+                            "turn_id": turn_id,
+                            "text": text,
+                            "voiced": voiced,
+                            "follow_beat": follow_beat,
+                        }),
+                    );
+                }
+            }
+            OutputEvent::SubtitleDelta {
                 turn_id,
                 text,
                 voiced,
@@ -2647,40 +2665,38 @@ impl OutputSink for AddonOutputSink {
                     );
                 }
             }
-            ExpressionEvent::TurnEnded {
+            OutputEvent::TurnStreamEnded {
                 turn_id,
-                delivered_text,
+                full_text,
                 voiced,
-                emotion,
-                proactive,
-                route_channel,
-                route_session,
                 subtitle_pending,
             } => {
+                let meta = self
+                    .turn_meta
+                    .lock()
+                    .remove(turn_id)
+                    .unwrap_or_else(|| PendingAddonFinal {
+                        voiced: *voiced,
+                        emotion: String::new(),
+                        proactive: false,
+                        route_channel: String::new(),
+                        audio_done_pending: *voiced,
+                        route_session: String::new(),
+                    });
                 if *subtitle_pending {
-                    self.pending_finals.lock().insert(
-                        *turn_id,
-                        PendingAddonFinal {
-                            voiced: *voiced,
-                            emotion: emotion.clone(),
-                            proactive: *proactive,
-                            route_channel: route_channel.clone(),
-                            audio_done_pending: *voiced,
-                            route_session: route_session.clone(),
-                        },
-                    );
+                    self.pending_finals.lock().insert(*turn_id, meta);
                 } else {
                     self.pending_finals.lock().remove(turn_id);
                     self.server.publish(
                         "reply.final",
                         json!({
                             "turn_id": turn_id,
-                            "text": delivered_text,
+                            "text": full_text,
                             "voiced": voiced,
-                            "emotion": emotion,
-                            "source": route_channel,
-                            "session": route_session,
-                            "proactive": proactive,
+                            "emotion": meta.emotion,
+                            "source": meta.route_channel,
+                            "session": meta.route_session,
+                            "proactive": meta.proactive,
                             "voice_allowed": true,
                         }),
                     );
@@ -2690,14 +2706,15 @@ impl OutputSink for AddonOutputSink {
                             json!({
                                 "turn_id": turn_id,
                                 "played": true,
-                                "source": route_channel,
-                                "session": route_session,
+                                "source": meta.route_channel,
+                                "session": meta.route_session,
                             }),
                         );
                     }
                 }
             }
-            ExpressionEvent::TurnAborted { turn_id, reason } => {
+            OutputEvent::TurnAborted { turn_id, reason } => {
+                self.turn_meta.lock().remove(turn_id);
                 self.pending_finals.lock().remove(turn_id);
                 self.server.publish(
                     "reply.cancel",
@@ -2705,7 +2722,7 @@ impl OutputSink for AddonOutputSink {
                 );
                 self.server.finish_relay_turn(Some(*turn_id), false);
             }
-            ExpressionEvent::AuraShift { emotion, intensity } => {
+            OutputEvent::AuraShift { emotion, intensity } => {
                 self.server.publish(
                     "expression.update",
                     json!({
@@ -2722,6 +2739,7 @@ impl OutputSink for AddonOutputSink {
     }
 
     fn abort_turn(&self, turn_id: i64) {
+        self.turn_meta.lock().remove(&turn_id);
         self.pending_finals.lock().remove(&turn_id);
         self.server.finish_relay_turn(Some(turn_id), false);
     }

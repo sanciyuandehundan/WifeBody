@@ -1,6 +1,7 @@
 //! 5-layer prompt assembly, capability derivation, control-vector computation,
 //! memory/world snapshot, and conscious turn preparation (`user` and `proactive`).
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use wife_mind::brain::{
     default_control, BrainImageRef, Mind, SamplingParams, Turn, TurnRequest, TurnRoute,
 };
 use wife_mind::capability::{CapabilitySet, RuntimeHardwareState, TurnInputPresence};
+use wife_mind::cognition::input_assembler::{InputAssembleRequest, InputAssembler};
 use wife_mind::context_epoch::ContextEpochState;
 use wife_mind::core_types::spec::MindSpec;
 use wife_mind::daily_slices;
@@ -23,11 +25,8 @@ use wife_mind::memory::{
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::protocol::Control;
 use wife_mind::relationship::RelationshipState;
-use wife_mind::slots::SlotId;
-use wife_mind::snapshot::{
-    assemble_5layer_messages, Assemble5LayerRequest, BeatMode, CharacterCardV6View,
-    CurrentTurnInput,
-};
+use wife_mind::slots::SenseSlotId;
+use wife_mind::snapshot::{BeatMode, CharacterCardV6View, CurrentTurnInput};
 use wife_mind::steering;
 
 use crate::models::rgb_frame::RgbFrame;
@@ -56,7 +55,7 @@ pub(super) struct AssembledTurnRequest {
     pub(super) her_lang: Lang,
     pub(super) his_lang: Lang,
     pub(super) body_limits: wife_mind::protocol::BodyLimits,
-    pub(super) emitted_revisions: Vec<(SlotId, u64)>,
+    pub(super) emitted_revisions: Vec<(SenseSlotId, u64)>,
     pub(super) emitted_memory_ids: Vec<i64>,
     pub(super) surfaced_spatiotemporal: Vec<(SenseDomain, String)>,
     pub(super) current_user_content: String,
@@ -75,7 +74,7 @@ pub(super) struct PreparedTurn {
     pub(super) body_limits: wife_mind::protocol::BodyLimits,
     pub(super) user_event_id: Option<i64>,
     pub(super) current_user_content: String,
-    pub(super) emitted_revisions: Vec<(SlotId, u64)>,
+    pub(super) emitted_revisions: Vec<(SenseSlotId, u64)>,
     pub(super) emitted_memory_ids: Vec<i64>,
     pub(super) surfaced_spatiotemporal: Vec<(SenseDomain, String)>,
     pub(super) pending_care: Option<daily_slices::PendingCareFollowup>,
@@ -93,6 +92,7 @@ pub(super) struct TurnSnapshot {
     pub(super) mind: Arc<Mind>,
     pub(super) owner_epoch: u64,
     pub(super) epoch: ContextEpochState,
+    pub(super) last_sense_revisions: HashMap<SenseSlotId, u64>,
     pub(super) base_epoch_mutation_seq: u64,
     pub(super) route: TurnRoute,
 }
@@ -217,21 +217,42 @@ impl ContinuousMind {
                 .events(Some(&["user", "self"]), 0, 0.0, 1, None)
                 .is_empty();
         let camera_connected = is_active("sense.camera")
-            || self.world.get_slot(SlotId::CameraScene, now).is_some()
+            || self.world.get_sense_value(SenseSlotId::CameraScene, now).is_some()
             || self.world.live_frame(FrameSource::Camera, now).is_some();
         let mobile_active = is_active("sense.mobile");
-        let heart_rate_connected = self.world.get_slot(SlotId::Hr, now).is_some()
+        let heart_rate_connected = self.world.get_sense_value(SenseSlotId::Hr, now).is_some()
             || (mobile_active && policy.heart_rate_enabled);
-        let health_sleep_available = self.world.get_slot(SlotId::SleepRest, now).is_some()
+        let health_sleep_available = self
+            .world
+            .get_sense_value(SenseSlotId::SleepRest, now)
+            .is_some()
             || (mobile_active && policy.health_sleep_enabled);
-        let motion_head_available = self.world.get_slot(SlotId::Motion, now).is_some()
-            || self.world.get_slot(SlotId::HeadPosture, now).is_some()
+        let motion_head_available = self
+            .world
+            .get_sense_value(SenseSlotId::Motion, now)
+            .is_some()
+            || self
+                .world
+                .get_sense_value(SenseSlotId::HeadPosture, now)
+                .is_some()
             || (mobile_active && policy.motion_activity_enabled);
-        let device_state_available = self.world.get_slot(SlotId::PhonePowerFocus, now).is_some()
-            || self.world.get_slot(SlotId::Earbud, now).is_some()
+        let device_state_available = self
+            .world
+            .get_sense_value(SenseSlotId::PhonePowerFocus, now)
+            .is_some()
+            || self
+                .world
+                .get_sense_value(SenseSlotId::Earbud, now)
+                .is_some()
             || (mobile_active && policy.device_state_enabled);
-        let audio_intimate_active = self.world.get_slot(SlotId::IntimatePhase, now).is_some();
-        let game_addon_active = self.world.get_slot(SlotId::ExternalContext, now).is_some();
+        let audio_intimate_active = self
+            .world
+            .get_sense_payload(SenseSlotId::IntimatePhase, now)
+            .is_some();
+        let game_addon_active = self
+            .world
+            .get_sense_value(SenseSlotId::ExternalContext, now)
+            .is_some();
 
         let hw = RuntimeHardwareState {
             camera_connected,
@@ -309,7 +330,9 @@ impl ContinuousMind {
             screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
         let caps = self.derive_capability_set(&mind, &policy, inputs, now, read_only_speculative);
-        let slots = self.world.snapshot_slots();
+        self.world.sync_active_spatiotemporal_trends(now);
+        let mut slots = self.world.snapshot_sense_slots();
+        slots.apply_capabilities(&caps);
         let SpeechBackground {
             card,
             stage,
@@ -395,10 +418,13 @@ impl ContinuousMind {
             })
         };
         let mut attention = select_attention(&snap.epoch);
-        let focus_slots = attention.focused_slot_ids();
-        let st_cues = attention.spatiotemporal_cues();
+        let focus_slots = attention.focused_sense_slot_ids();
+        let intimacy_mutual = self
+            .world
+            .get_sense_payload(SenseSlotId::IntimatePhase, now)
+            .is_some();
 
-        let assembled = assemble_5layer_messages(&Assemble5LayerRequest {
+        let assembled = InputAssembler::assemble(&InputAssembleRequest {
             her: &her,
             his_lang,
             caps: &caps,
@@ -417,11 +443,11 @@ impl ContinuousMind {
                 time_anchor: Some(&time_anchor),
                 beat_mode,
                 trigger_note,
-                intimacy_mutual: self.world.get_slot(SlotId::IntimatePhase, now).is_some(),
+                intimacy_mutual,
                 now,
             },
-            attention_focus_slots: Some(focus_slots),
-            spatiotemporal_cues: st_cues,
+            last_sense_revisions: &snap.last_sense_revisions,
+            foreground_allowlist: Some(&focus_slots),
         });
 
         let final_assembled = if snap
@@ -433,15 +459,15 @@ impl ContinuousMind {
             )
             .is_some()
         {
+            snap.last_sense_revisions.clear();
             if !read_only_speculative {
                 self.epoch_counter
                     .store(snap.epoch.epoch_id.max(1), Ordering::Release);
             }
             // Re-evaluate external attention against the bumped epoch (`needs_full_snapshot = true`).
             attention = select_attention(&snap.epoch);
-            let bumped_focus = attention.focused_slot_ids();
-            let bumped_cues = attention.spatiotemporal_cues();
-            assemble_5layer_messages(&Assemble5LayerRequest {
+            let bumped_focus = attention.focused_sense_slot_ids();
+            InputAssembler::assemble(&InputAssembleRequest {
                 her: &her,
                 his_lang,
                 caps: &caps,
@@ -460,11 +486,11 @@ impl ContinuousMind {
                     time_anchor: Some(&time_anchor),
                     beat_mode,
                     trigger_note,
-                    intimacy_mutual: self.world.get_slot(SlotId::IntimatePhase, now).is_some(),
+                    intimacy_mutual,
                     now,
                 },
-                attention_focus_slots: Some(bumped_focus),
-                spatiotemporal_cues: bumped_cues,
+                last_sense_revisions: &snap.last_sense_revisions,
+                foreground_allowlist: Some(&bumped_focus),
             })
         } else {
             assembled
@@ -523,6 +549,7 @@ impl ContinuousMind {
             mind: Arc::clone(&st.mind),
             owner_epoch: st.owner.character_activation_epoch,
             epoch: st.epoch.clone(),
+            last_sense_revisions: st.last_sense_revisions.clone(),
             base_epoch_mutation_seq: st.epoch_mutation_seq,
             route: st.route.clone(),
         })
@@ -617,7 +644,7 @@ impl ContinuousMind {
             }
             if clear_slot {
                 st.interrupted_thought = None;
-                self.world.clear_slot(SlotId::InterruptedUnsaid);
+                self.world.clear_sense_slot(SenseSlotId::InterruptedUnsaid);
             }
         }
 
@@ -673,6 +700,7 @@ impl ContinuousMind {
             }
             if st.epoch_mutation_seq == snap.base_epoch_mutation_seq {
                 st.epoch = snap.epoch;
+                st.last_sense_revisions = snap.last_sense_revisions;
                 st.epoch_mutation_seq = st.epoch_mutation_seq.wrapping_add(1);
                 st.route = opts.route;
                 st.active_cancel = Some(Arc::clone(&turn.cancel));
@@ -684,6 +712,7 @@ impl ContinuousMind {
             snap = TurnSnapshot {
                 mind: Arc::clone(&st.mind),
                 epoch: st.epoch.clone(),
+                last_sense_revisions: st.last_sense_revisions.clone(),
                 base_epoch_mutation_seq: st.epoch_mutation_seq,
                 owner_epoch: owner.character_activation_epoch,
                 route: st.route.clone(),
@@ -771,6 +800,7 @@ impl ContinuousMind {
             }
             if st.epoch_mutation_seq == snap.base_epoch_mutation_seq {
                 st.epoch = snap.epoch;
+                st.last_sense_revisions = snap.last_sense_revisions;
                 st.epoch_mutation_seq = st.epoch_mutation_seq.wrapping_add(1);
                 st.route = route;
                 st.active_cancel = Some(Arc::clone(&turn.cancel));
@@ -781,6 +811,7 @@ impl ContinuousMind {
             snap = TurnSnapshot {
                 mind: Arc::clone(&st.mind),
                 epoch: st.epoch.clone(),
+                last_sense_revisions: st.last_sense_revisions.clone(),
                 base_epoch_mutation_seq: st.epoch_mutation_seq,
                 owner_epoch: owner.character_activation_epoch,
                 route: st.route.clone(),

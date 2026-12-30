@@ -1,8 +1,6 @@
 //! Playback settlement tracking, turn audio cache, and pipelined `tts-synth` / `tts-play` worker threads.
 
-use super::bilingual_sync::{
-    build_reply_payload, BilingualDisplaySync, DisplayedReply, ReplyPayloadFlags, ReplySyncMeta,
-};
+use super::bilingual_sync::{BilingualDisplaySync, DisplayedReply, ReplySyncMeta};
 use super::duplex::{
     pcm16le_to_stereo_f32, prepare_pre_speech_mask, BackchannelDuckEnvelope, VoiceDuplexSpec,
 };
@@ -24,7 +22,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
-use wife_core::bus::Topic;
+use wife_core::output_bus::OutputEvent;
 use wife_mind::db::Database;
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::protocol::is_valid_voice_for_language;
@@ -592,7 +590,7 @@ impl VoiceOutPipeline {
         let ref_path = self.effective_ref_audio_path();
         let voice_dir = self.voice_dir();
         let cue_cache_syn = Arc::clone(&self.cue_cache);
-        let bus_syn = self.bus.clone();
+        let bus_syn = self.output_bus.clone();
         let turn = meta.turn_id;
         let emotion_syn = meta.emotion.clone();
         let cancel_syn = Arc::clone(&cancel);
@@ -727,14 +725,14 @@ impl VoiceOutPipeline {
                             turn_id = turn,
                             "TTS synthesis failed or yielded zero audio; surfacing explicit unavailability error (zero silent fallback)"
                         );
-                        bus_syn.post(
-                            Topic::Notify,
-                            json!({
+                        bus_syn.post(OutputEvent::Notify {
+                            notice: "tts_synthesis_error".into(),
+                            payload: json!({
                                 "kind": "tts_synthesis_error",
                                 "turn_id": turn,
                                 "reason": "zonos3_synthesis_failed",
                             }),
-                        );
+                        });
                     }
                 } else if !cancel_syn.load(Ordering::Relaxed)
                     && (!display_clause.is_empty() || bilingual_clause_idx.is_some())
@@ -749,7 +747,7 @@ impl VoiceOutPipeline {
         });
 
         let sink = Arc::clone(&self.sink);
-        let bus = self.bus.clone();
+        let bus = self.output_bus.clone();
         let sleep_amb = self.sleep_ambience.lock().clone();
         let sidechain_play = Arc::clone(&self.voice_sidechain);
         let aec_ring_play = self.aec_ring.lock().clone();
@@ -777,7 +775,10 @@ impl VoiceOutPipeline {
             let device_failed = std::cell::Cell::new(false);
             let report_failure = |message: &str| {
                 if !device_failed.replace(true) {
-                    bus.post(Topic::Notify, json!({"kind":"audio_error","message":message}));
+                    bus.post(OutputEvent::Notify {
+                        notice: "audio_error".into(),
+                        payload: json!({"kind":"audio_error","message":message}),
+                    });
                 }
             };
             let mut cached_pcm: Vec<u8> = Vec::new();
@@ -874,24 +875,19 @@ impl VoiceOutPipeline {
             let mut delivered_tail = String::new();
             let mut tail_drained = false;
 
-            let emit_delta = |released: &mut String, delta: &str, fb_active: bool, fb_pause: u64| {
+            let emit_delta = |released: &mut String, delta: &str, _fb_active: bool, _fb_pause: u64| {
                 if delta.is_empty() {
                     return;
                 }
                 released.push_str(delta);
-                let payload = build_reply_payload(
-                    &meta,
-                    ReplyPayloadFlags {
-                        text: released.trim(),
-                        delta: Some(delta),
-                        is_final: false,
-                        follow_beat_active: fb_active,
-                        follow_beat_pause_ms: fb_pause,
-                    },
-                );
                 // Emit subtitle synchronously before handing audio to sink, routed by that audio's own turn.
                 if emit_bus_replies_play.load(Ordering::Acquire) {
-                    bus.emit(Topic::Reply, payload);
+                    bus.emit(&OutputEvent::SubtitleDelta {
+                        turn_id: meta.turn_id,
+                        text: released.trim().to_string(),
+                        voiced: meta.voiced,
+                        is_final: false,
+                    });
                 }
             };
 
@@ -1014,14 +1010,11 @@ impl VoiceOutPipeline {
                                 heard.lock().push(label);
                             }
                         }
-                        // Seal clause synchronously before next PCM chunk so mobile bridge encodes per clause while keeping full archive.
-                        bus.emit(
-                            Topic::ReplyClauseEnd,
-                            json!({
-                                "turn_id": meta.turn_id, "source": meta.channel, "session": meta.session,
-                                "text": released_text.trim(), "ok": clause_ok,
-                            }),
-                        );
+                        // Seal clause synchronously before next PCM chunk.
+                        bus.emit(&OutputEvent::ClauseAudioEnded {
+                            turn_id: meta.turn_id,
+                            clause_text: released_text.trim().to_string(),
+                        });
                         clause_ok = true;
                         continue;
                     }
@@ -1316,26 +1309,13 @@ impl VoiceOutPipeline {
                         turn_cache.put(meta.turn_id, &reply.text, pcm);
                     }
                     if !reply.text.is_empty() {
-                        // Beat 2 delta contains only beat 2 while final contains the full turn; do not take a prefix diff.
-                        let remaining = if follow_beat_active {
-                            ""
-                        } else {
-                            reply.text.strip_prefix(released_text.trim()).unwrap_or(&reply.text).trim()
-                        };
-                        let mut payload = build_reply_payload(
-                            &meta,
-                            ReplyPayloadFlags {
-                                text: &reply.text,
-                                delta: (!remaining.is_empty()).then_some(remaining),
-                                is_final: true,
-                                follow_beat_active,
-                                follow_beat_pause_ms,
-                            },
-                        );
-                        payload["subtitle_unavailable"] = json!(reply.subtitle_unavailable);
-                        payload["voice_allowed"] = json!(turn_cache.entries.lock().iter().any(|r| r.turn == meta.turn_id));
                         if emit_bus_replies_play.load(Ordering::Acquire) {
-                            bus.post(Topic::Reply, payload);
+                            bus.post(OutputEvent::SubtitleDelta {
+                                turn_id: meta.turn_id,
+                                text: reply.text.clone(),
+                                voiced: meta.voiced,
+                                is_final: true,
+                            });
                         }
                     }
                     if let Some(cb) = on_done_play {
@@ -1359,19 +1339,26 @@ impl VoiceOutPipeline {
                 rt.clear_bridge_tail();
             }
             sidechain_play.clear();
+            let delivered_text_snapshot = heard
+                .lock()
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("");
+            let _ = &released_text;
+            let _ = follow_beat_pause_ms;
             drop(speech_guard);
             drop(done_guard);
-            bus.post(Topic::AiSpeaking, json!({"turn_id": meta.turn_id, "speaking": false}));
-            bus.post(
-                Topic::ReplyAudioDone,
-                json!({
-                    "turn_id": meta.turn_id,
-                    "done": true,
-                    "played": result == "full", "audio_status": result,
-                    "source": meta.channel,
-                    "session": meta.session,
-                }),
-            );
+            bus.post(OutputEvent::AiSpeaking {
+                speaking: false,
+                turn_id: Some(meta.turn_id),
+            });
+            bus.post(OutputEvent::ReplyAudioDone {
+                turn_id: meta.turn_id,
+                delivered_text: delivered_text_snapshot,
+                status: result.to_string(),
+            });
         });
 
         if synth_spawned.is_err() || play_spawned.is_err() {

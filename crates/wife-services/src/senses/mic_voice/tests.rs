@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use parking_lot::{Mutex, RwLock};
 use wife_mind::brain::TurnRoute;
-use wife_mind::slots::{ProsodyKind, SlotId, SlotValue};
+use wife_mind::slots::{ProsodyKind, SenseSlotId, SlotValue};
 
 use crate::drivers::wasapi_in::{
     AudioCaptureSource, MockAudioSource, UtteranceProsody, PHONE_SPEAKER_THRESHOLD_STATE_FILE,
@@ -258,7 +258,7 @@ mod cascade_and_ser_tests {
 
         // Turn 1's stale Irritated result MUST NOT overwrite Turn 2's ProsodyKind::Low!
         assert_eq!(
-            world.get_slot(SlotId::VoiceProsody, 11.5),
+            world.get_sense_value(SenseSlotId::VoiceProsody, 11.5),
             Some(SlotValue::VoiceProsody(ProsodyKind::Low))
         );
         sense.stop();

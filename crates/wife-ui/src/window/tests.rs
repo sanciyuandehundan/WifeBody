@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wife_core::bus::{Bus, Topic};
+use wife_core::output_bus::{OutputBus, OutputEvent, TurnOutputControl};
 use wife_i18n::{his, UiKey};
 
 fn fx(key: &str) -> &'static str {
@@ -276,7 +276,7 @@ fn live_dxgi_probe_returns_valid_non_zero_luid_or_none() {
 fn recap_hotkey_binding_resolves_default_custom_disabled_and_toggles_recap() {
     let workspace = wife_core::TestWorkspace::new("recap_hotkey");
     let root = workspace.path();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let st = Arc::new(Mutex::new(
         WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus, None).unwrap(),
     ));
@@ -399,35 +399,44 @@ fn test_thought_payload_top_level_and_nested_via_bus() {
 
     let workspace = wife_core::TestWorkspace::new("thought");
     let root = workspace.path();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let st = Arc::new(Mutex::new(
         WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus.clone(), None)
             .unwrap(),
     ));
     attach_bus_listeners(&st);
 
-    bus.emit(Topic::Thought, json!({"inner_thought": fx("thought_coding")}));
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: 1,
+        delta: fx("thought_coding").into(),
+    });
     assert_eq!(st.lock().spotlight.her_inner_thought, fx("thought_coding"));
 
-    bus.emit(
-        Topic::Thought,
-        json!({"turn_id": 7, "thought": {"inner_thought": fx("thought_water")}}),
-    );
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: 7,
+        delta: fx("thought_water").into(),
+    });
     assert_eq!(st.lock().spotlight.her_inner_thought, fx("thought_water"));
 
-    bus.emit(Topic::Thought, json!({"turn_id": 8, "thought": fx("thought_plain")}));
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: 8,
+        delta: fx("thought_plain").into(),
+    });
     assert_eq!(st.lock().spotlight.her_inner_thought, fx("thought_plain"));
     let old = Arc::downgrade(&st);
     drop(st);
     assert!(old.upgrade().is_none());
-    bus.emit(Topic::Thought, json!({"turn_id": 9}));
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: 9,
+        delta: String::new(),
+    });
 }
 
 #[test]
 fn live_thought_follows_its_turn_even_when_subtitles_are_hidden() {
     let ws = wife_core::TestWorkspace::new("live_thought");
     let root = ws.path();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let view = Arc::new(Mutex::new(
         WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus.clone(), None)
             .unwrap(),
@@ -446,18 +455,28 @@ fn live_thought_follows_its_turn_even_when_subtitles_are_hidden() {
             at: None,
         })
         .unwrap();
-    bus.emit(Topic::Thought, json!({"turn_id":1, "thought":prior}));
-    bus.emit(
-        Topic::Reply,
-        json!({"turn_id":1,"text":"R1","final":true,"voiced":false}),
-    );
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: 1,
+        delta: "H1".into(),
+    });
+    bus.emit(&OutputEvent::TurnStreamEnded {
+        turn_id: 1,
+        full_text: "R1".into(),
+        voiced: false,
+        subtitle_pending: false,
+    });
     assert_eq!(view.lock().latest_human_thought_summary().as_deref(), Some("H1"));
 
-    bus.emit(
-        Topic::Reply,
-        json!({"turn_id":2,"text":"R2","final":true,"voiced":false}),
-    );
-    bus.emit(Topic::Thought, json!({"turn_id":1,"inner_thought":"LATE"}));
+    bus.emit(&OutputEvent::TurnStreamEnded {
+        turn_id: 2,
+        full_text: "R2".into(),
+        voiced: false,
+        subtitle_pending: false,
+    });
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: 1,
+        delta: "LATE".into(),
+    });
     {
         let mut st = view.lock();
         st.refresh_mind_inspector();
@@ -468,20 +487,41 @@ fn live_thought_follows_its_turn_even_when_subtitles_are_hidden() {
         assert!(st.spotlight.her_next_seed.is_empty());
     }
 
-    bus.emit(Topic::Thought, json!({"turn_id":2,"inner_thought":"H2"}));
-    bus.emit(
-        Topic::Reply,
-        json!({"turn_id":2,"text":"R2b","follow_beat":true}),
-    );
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: 2,
+        delta: "H2".into(),
+    });
+    bus.emit(&OutputEvent::VoiceDelta {
+        turn_id: 2,
+        text: "R2b".into(),
+        kana: None,
+        follow_beat: true,
+    });
     assert_eq!(view.lock().latest_human_thought_summary().as_deref(), Some("H2"));
-    bus.emit(Topic::Thought, json!({"turn_id":3,"inner_thought":""}));
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: 3,
+        delta: String::new(),
+    });
     assert_eq!(view.lock().latest_human_thought_summary(), None);
-    bus.emit(Topic::Thought, json!({"turn_id":3,"inner_thought":"H3"}));
-    bus.emit(
-        Topic::Reply,
-        json!({"turn_id":4,"text":"R4","show_subtitle":false}),
-    );
-    bus.emit(Topic::Thought, json!({"turn_id":3,"inner_thought":"LATE"}));
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: 3,
+        delta: "H3".into(),
+    });
+    view.lock().policy.reply_subtitles = false;
+    bus.emit(&OutputEvent::TurnStarted {
+        turn_id: 4,
+        control: TurnOutputControl::default(),
+    });
+    bus.emit(&OutputEvent::VoiceDelta {
+        turn_id: 4,
+        text: "R4".into(),
+        kana: None,
+        follow_beat: false,
+    });
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: 3,
+        delta: "LATE".into(),
+    });
     assert_eq!(view.lock().latest_human_thought_summary(), None);
 }
 
@@ -489,22 +529,26 @@ fn live_thought_follows_its_turn_even_when_subtitles_are_hidden() {
 fn external_display_suppresses_captions_and_transcripts_until_release() {
     let ws = wife_core::TestWorkspace::new("external_display");
     let root = ws.path();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let view = Arc::new(Mutex::new(
         WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus.clone(), None)
             .unwrap(),
     ));
     attach_bus_listeners(&view);
-    for hidden in [false, true, false] {
-        bus.emit(
-            Topic::Presentation,
-            json!({"hide_desktop_captions":hidden, "hide_desktop_transcripts":hidden}),
-        );
-        bus.emit(Topic::Reply, json!({"turn_id":11,"text":"A","voiced":true}));
-        bus.emit(
-            Topic::VoicePartial,
-            json!({"text":"B","show_subtitle":true}),
-        );
+    for (i, hidden) in [false, true, false].into_iter().enumerate() {
+        bus.emit(&OutputEvent::PresentationState {
+            payload: json!({"hide_desktop_captions":hidden, "hide_desktop_transcripts":hidden}),
+        });
+        bus.emit(&OutputEvent::VoiceDelta {
+            turn_id: 11 + i as i64,
+            text: "A".into(),
+            kana: None,
+            follow_beat: false,
+        });
+        bus.emit(&OutputEvent::VoicePartial {
+            utterance_id: 1,
+            text: "B".into(),
+        });
         let st = view.lock();
         assert_eq!(st.spotlight.her_reply.is_empty(), hidden);
         assert_eq!(st.spotlight.voice_partial.is_empty(), hidden);
@@ -515,19 +559,32 @@ fn external_display_suppresses_captions_and_transcripts_until_release() {
 fn only_whole_current_turn_completes_subtitles_and_late_text_expires() {
     let ws = wife_core::TestWorkspace::new("subtitle_order");
     let root = ws.path();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let view = Arc::new(Mutex::new(
         WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus.clone(), None)
             .unwrap(),
     ));
     attach_bus_listeners(&view);
-    bus.emit(Topic::AiSpeaking, json!({"turn_id":11,"speaking":true}));
-    bus.emit(Topic::Reply, json!({"turn_id":11,"text":"A","voiced":true}));
-    bus.emit(
-        Topic::ReplyAudioDone,
-        json!({"turn_id":11,"stream_id":7,"done":true,"source":"wife-mobile"}),
-    );
-    bus.emit(Topic::ReplyAudioDone, json!({"turn_id":11,"done":false}));
+    bus.emit(&OutputEvent::AiSpeaking {
+        speaking: true,
+        turn_id: Some(11),
+    });
+    bus.emit(&OutputEvent::VoiceDelta {
+        turn_id: 11,
+        text: "A".into(),
+        kana: None,
+        follow_beat: false,
+    });
+    bus.emit(&OutputEvent::ReplyAudioDone {
+        turn_id: 11,
+        delivered_text: "A".into(),
+        status: "forwarded".into(),
+    });
+    bus.emit(&OutputEvent::ReplyAudioDone {
+        turn_id: 11,
+        delivered_text: "A".into(),
+        status: "pending".into(),
+    });
     {
         let mut state = view.lock();
         let s = &mut state.spotlight;
@@ -535,25 +592,48 @@ fn only_whole_current_turn_completes_subtitles_and_late_text_expires() {
         assert!(s.visible && s.audio_playing && s.is_speaking);
         assert!(s.subtitle_hold_until.is_none());
     }
-    bus.emit(
-        Topic::Reply,
-        json!({"turn_id":11,"text":"B","follow_beat":true,"voiced":true}),
-    );
-    bus.emit(
-        Topic::Reply,
-        json!({"turn_id":11,"text":"A","final":true,"voiced":true}),
-    );
+    bus.emit(&OutputEvent::VoiceDelta {
+        turn_id: 11,
+        text: "B".into(),
+        kana: None,
+        follow_beat: true,
+    });
+    bus.emit(&OutputEvent::TurnStreamEnded {
+        turn_id: 11,
+        full_text: "A".into(),
+        voiced: true,
+        subtitle_pending: false,
+    });
     assert_eq!(view.lock().spotlight.her_reply, "B");
-    bus.emit(Topic::AiSpeaking, json!({"turn_id":12,"speaking":true}));
-    bus.emit(Topic::AiSpeaking, json!({"turn_id":11,"speaking":false}));
-    bus.emit(Topic::ReplyAudioDone, json!({"turn_id":11,"done":true}));
-    bus.emit(Topic::ReplyCancel, json!({"turn_id":11}));
+    bus.emit(&OutputEvent::AiSpeaking {
+        speaking: true,
+        turn_id: Some(12),
+    });
+    bus.emit(&OutputEvent::AiSpeaking {
+        speaking: false,
+        turn_id: Some(11),
+    });
+    bus.emit(&OutputEvent::ReplyAudioDone {
+        turn_id: 11,
+        delivered_text: "B".into(),
+        status: "full".into(),
+    });
+    bus.emit(&OutputEvent::TurnAborted {
+        turn_id: 11,
+        reason: "late".into(),
+    });
     assert!(view.lock().spotlight.audio_playing);
-    bus.emit(Topic::ReplyAudioDone, json!({"turn_id":12,"done":true}));
-    bus.emit(
-        Topic::Reply,
-        json!({"turn_id":12,"text":"LATE","final":true,"voiced":true}),
-    );
+    bus.emit(&OutputEvent::ReplyAudioDone {
+        turn_id: 12,
+        delivered_text: "LATE".into(),
+        status: "full".into(),
+    });
+    bus.emit(&OutputEvent::TurnStreamEnded {
+        turn_id: 12,
+        full_text: "LATE".into(),
+        voiced: true,
+        subtitle_pending: false,
+    });
     let mut state = view.lock();
     let s = &mut state.spotlight;
     let until = s.subtitle_hold_until.unwrap();
@@ -568,7 +648,7 @@ fn only_whole_current_turn_completes_subtitles_and_late_text_expires() {
 fn switching_role_clears_live_fields_and_rejects_old_bus_events() {
     let ws = wife_core::TestWorkspace::new("switch_live_ui");
     let root = ws.path();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let view = Arc::new(Mutex::new(
         WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus.clone(), None)
             .unwrap(),
@@ -576,12 +656,20 @@ fn switching_role_clears_live_fields_and_rejects_old_bus_events() {
     attach_bus_listeners(&view);
     let old = view.lock().character.id.clone();
     let id = wife_mind::brain::Turn::new("user", "A").id;
-    bus.emit(Topic::Thought, json!({"turn_id":id,"inner_thought":"H1"}));
-    bus.emit(Topic::Reply, json!({"turn_id":id,"text":"R1","voiced":true}));
-    bus.emit(
-        Topic::VoicePendingConfirm,
-        json!({"character_id":old,"text":"A"}),
-    );
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: id,
+        delta: "H1".into(),
+    });
+    bus.emit(&OutputEvent::VoiceDelta {
+        turn_id: id,
+        text: "R1".into(),
+        kana: None,
+        follow_beat: false,
+    });
+    bus.emit(&OutputEvent::Notify {
+        notice: "voice_pending_confirm".into(),
+        payload: json!({"kind":"voice_pending_confirm","character_id":old,"text":"A"}),
+    });
     let late = wife_mind::brain::Turn::new("user", "B").id;
     {
         let mut st = view.lock();
@@ -594,19 +682,24 @@ fn switching_role_clears_live_fields_and_rejects_old_bus_events() {
             .unwrap();
         assert_ne!(st.character.id, old);
     }
-    bus.emit(Topic::Thought, json!({"turn_id":late,"inner_thought":"OLD"}));
-    bus.emit(
-        Topic::Reply,
-        json!({"turn_id":late,"text":"OLD","voiced":true}),
-    );
-    bus.emit(
-        Topic::VoicePendingConfirm,
-        json!({"character_id":old,"text":"OLD"}),
-    );
-    bus.emit(
-        Topic::VoicePartial,
-        json!({"character_id":old,"text":"OLD","final":true}),
-    );
+    bus.emit(&OutputEvent::ThoughtDelta {
+        turn_id: late,
+        delta: "OLD".into(),
+    });
+    bus.emit(&OutputEvent::VoiceDelta {
+        turn_id: late,
+        text: "OLD".into(),
+        kana: None,
+        follow_beat: false,
+    });
+    bus.emit(&OutputEvent::Notify {
+        notice: "voice_pending_confirm".into(),
+        payload: json!({"kind":"voice_pending_confirm","character_id":old,"text":"OLD"}),
+    });
+    bus.emit(&OutputEvent::Notify {
+        notice: "voice_partial".into(),
+        payload: json!({"kind":"voice_partial","character_id":old,"text":"OLD","final":true}),
+    });
     let st = view.lock();
     assert!(st.new_requirement_input.is_empty());
     assert!(st.latest_human_thought_summary().is_none());
@@ -621,7 +714,7 @@ fn switching_role_clears_live_fields_and_rejects_old_bus_events() {
 fn test_three_hotkey_bindings_and_version_bump_on_change() {
     let workspace = wife_core::TestWorkspace::new("hotkeys");
     let root = workspace.path();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let st = Arc::new(Mutex::new(
         WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus, None).unwrap(),
     ));
@@ -731,7 +824,7 @@ fn test_zero_native_select_elements_and_glass_dropdowns_mounted() {
 fn card_compile_status_bus_notify_reloads_character_and_updates_status() {
     let workspace = wife_core::TestWorkspace::new("win_card_compile_bus");
     let root = workspace.path();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let st = Arc::new(Mutex::new(
         WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus.clone(), None)
             .unwrap(),
@@ -752,10 +845,10 @@ fn card_compile_status_bus_notify_reloads_character_and_updates_status() {
     assert_eq!(st.lock().character.profile["needs_card_compile"], json!(true));
 
     // Simulate compiling event
-    bus.emit(
-        Topic::Notify,
-        json!({ "kind": "card_compile_status", "character_id": "Kana", "status": "compiling" }),
-    );
+    bus.emit(&OutputEvent::Notify {
+        notice: "card_compile_status".into(),
+        payload: json!({ "kind": "card_compile_status", "character_id": "Kana", "status": "compiling" }),
+    });
     assert_eq!(
         st.lock().status_message,
         his().text(UiKey::ProfileCardCompiling).as_str()
@@ -770,10 +863,10 @@ fn card_compile_status_bus_notify_reloads_character_and_updates_status() {
     compiled["user_notes"] = json!({ "personality": "Warm notes", "scenario": "Quiet vibe" });
     wife_services::characters::save_profile(&created.dir, &compiled).unwrap();
 
-    bus.emit(
-        Topic::Notify,
-        json!({ "kind": "card_compile_status", "character_id": "Kana", "status": "ready" }),
-    );
+    bus.emit(&OutputEvent::Notify {
+        notice: "card_compile_status".into(),
+        payload: json!({ "kind": "card_compile_status", "character_id": "Kana", "status": "ready" }),
+    });
     {
         let guard = st.lock();
         assert_eq!(guard.character.profile["needs_card_compile"], json!(false));
@@ -785,10 +878,10 @@ fn card_compile_status_bus_notify_reloads_character_and_updates_status() {
     }
 
     // Failed event updates status cleanly
-    bus.emit(
-        Topic::Notify,
-        json!({ "kind": "card_compile_status", "character_id": "Kana", "status": "failed" }),
-    );
+    bus.emit(&OutputEvent::Notify {
+        notice: "card_compile_status".into(),
+        payload: json!({ "kind": "card_compile_status", "character_id": "Kana", "status": "failed" }),
+    });
     assert_eq!(
         st.lock().status_message,
         his().text(UiKey::ProfileCardCompileFailed).as_str()

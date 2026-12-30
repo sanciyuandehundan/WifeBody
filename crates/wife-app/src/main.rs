@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use wife_core::bus::{Bus, Topic};
+use wife_core::output_bus::{OutputBus, OutputEvent};
 use wife_i18n::{his, ErrKey, UiKey};
 use wife_core::character::{load_character, Character};
 use wife_core::config::WifeConfig;
@@ -95,10 +95,10 @@ fn resolve_home_and_exe(cli_home: Option<&Path>) -> Result<(wife_core::home::App
     home.bootstrap()?;
     let init_cfg = WifeConfig::load(home.root(), None)?;
     if init_cfg.get_bool(
-        wife_services::continuous_runtime::CONFIG_KEY_CONTINUOUS_MIND_ENABLED,
+        wife_services::cerebellum::CONFIG_KEY_CONTINUOUS_MIND_ENABLED,
         true,
     ) {
-        wife_services::continuous_runtime::bootstrap_continuous_dirs(&home)?;
+        wife_services::cerebellum::bootstrap_continuous_dirs(&home)?;
     }
     let _ = wife_core::character::ensure_default_character(&home)?;
     let cfg_file = home.config_file();
@@ -166,7 +166,7 @@ struct DesktopWakeSpec {
     engine_flags: EngineFlags,
     no_tts: bool,
     addon_port: u16,
-    bus: Bus,
+    bus: OutputBus,
     rt_handle: tokio::runtime::Handle,
     shutdown_requested: Arc<AtomicBool>,
 }
@@ -364,7 +364,10 @@ fn spawn_wake_runtime(
         if let Some(rt) = runtime_slot.lock().as_ref() {
             rt.going_on.set_enabled(true);
             rt.early.set_enabled(true);
-            rt.bus.post(Topic::Notify, json!({"status": "awake"}));
+            rt.output_bus.post(OutputEvent::Notify {
+                notice: "awake".into(),
+                payload: json!({"status": "awake"}),
+            });
         }
         let mut st = ui_state.lock();
         st.awake = true;
@@ -412,9 +415,7 @@ fn launch_wake_runtime_thread(
                 let cfg_store = WifeConfig::load(&spec.project_root, None)?;
                 let character = load_runtime_character(&cfg_store)?;
                 let home = wife_core::home::AppHome::from_root(&spec.project_root);
-                let manifest_path = if cfg_store.get_str("cognition_execution_mode") == "full_cloud" {
-                    None
-                } else if let Some(path) = spec.engine_flags.manifest.clone() {
+                let manifest_path = if let Some(path) = spec.engine_flags.manifest.clone() {
                     Some(path)
                 } else {
                     Some(resolve_manifest(&home, None)?)
@@ -426,7 +427,7 @@ fn launch_wake_runtime_thread(
                     enable_tts: !spec.no_tts,
                     addon_port: spec.addon_port,
                     rt_handle: spec.rt_handle.clone(),
-                    bus: Some(spec.bus.clone()),
+                    output_bus: Some(spec.bus.clone()),
                 };
                 let rt = WifeRuntime::bootstrap(rt_cfg)?;
                 if !spec.shutdown_requested.load(Ordering::SeqCst) {
@@ -471,7 +472,10 @@ fn launch_wake_runtime_thread(
                         st.status_message = his().text(UiKey::MainStatusWoke).into_string();
                     }
                     // Broadcast awake event after startup to trigger UI greeting and state sync.
-                    spec.bus.post(Topic::Notify, json!({"status": "awake"}));
+                    spec.bus.post(OutputEvent::Notify {
+                        notice: "awake".into(),
+                        payload: json!({"status": "awake"}),
+                    });
                     if pending_first_meet_greet.swap(false, Ordering::SeqCst) {
                         rt_clone.thinking.wake(
                             "first_meet",
@@ -522,7 +526,7 @@ impl DesktopShutdown {
         runtime_slot: Arc<Mutex<Option<Arc<WifeRuntime>>>>,
         waking: Arc<Mutex<Transition>>,
         mobile: Option<wife_services::mobile_service::MobileService>,
-        bus: Bus,
+        bus: OutputBus,
     ) -> Arc<Self> {
         let timeout = std::time::Duration::from_secs(3);
         Self::from_cleanup(
@@ -1192,51 +1196,51 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
                 rt.audio_input.request_voiceprint_enroll();
                 let _ = rt.reload_policy();
             }
-            bus_vp_enroll.post(
-                Topic::Notify,
-                json!({
+            bus_vp_enroll.post(OutputEvent::Notify {
+                notice: "voiceprint_enroll_requested".into(),
+                payload: json!({
                     "kind": "voiceprint_enroll_requested",
                     "source": "desktop_ui",
                 }),
-            );
+            });
         })),
         on_enroll_voiceprint_slot: Some(Arc::new(move |slot_index, condition| {
             if let Some(rt) = rt_vp_slot.lock().as_ref().cloned() {
                 rt.audio_input.request_voiceprint_enroll_slot(slot_index, condition);
                 let _ = rt.reload_policy();
             }
-            bus_vp_slot.post(
-                Topic::Notify,
-                json!({
+            bus_vp_slot.post(OutputEvent::Notify {
+                notice: "voiceprint_enroll_requested".into(),
+                payload: json!({
                     "kind": "voiceprint_enroll_requested",
                     "source": "desktop_ui_multi_condition",
                     "slot_index": slot_index,
                     "condition": condition.code(),
                 }),
-            );
+            });
         })),
         on_download_model_slot: Some(Arc::new(move |slot_id, cancel| {
             let root = dl_root.clone();
             let bus = dl_bus.clone();
             dl_rt.spawn(async move {
                 let Some(entry) = wife_ui::ModelCatalogUiState::find_catalog_entry(&slot_id) else {
-                    bus.post(
-                        Topic::Notify,
-                        json!({
+                    bus.post(OutputEvent::Notify {
+                        notice: "model_download_finished".into(),
+                        payload: json!({
                             "kind": "model_download_finished",
                             "slot": slot_id,
                             "ok": false,
                             "paused": false,
                             "error": "unknown catalog slot",
                         }),
-                    );
+                    });
                     return;
                 };
                 let home = wife_core::home::AppHome::from_root(&root);
                 let res = wife_services::model_downloader::download_entry_cancellable(
                     &home,
                     &entry,
-                    Some(&bus),
+                    None,
                     &cancel,
                 )
                 .await;
@@ -1247,16 +1251,16 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
                         (false, is_paused, Some(e.to_string()))
                     }
                 };
-                bus.post(
-                    Topic::Notify,
-                    json!({
+                bus.post(OutputEvent::Notify {
+                    notice: "model_download_finished".into(),
+                    payload: json!({
                         "kind": "model_download_finished",
                         "slot": slot_id,
                         "ok": ok,
                         "paused": paused,
                         "error": err,
                     }),
-                );
+                });
             });
         })),
         on_clear_voiceprint: Some(Arc::new(move || {
@@ -1264,14 +1268,21 @@ fn wire_ui_callbacks(ctx: UiCallbackContext<'_>) -> UiCallbacks {
             if let Some(rt) = rt_vp_clear.lock().as_ref().cloned() {
                 if let Err(e) = rt.clear_voiceprint_templates() {
                     tracing::warn!("failed clearing desktop voiceprint: {e}");
-                    bus_vp_clear.post(Topic::Notify, json!({
-                        "kind": "audio_error", "message": his().error(ErrKey::ErrorVoiceprintPartialClear).into_string()
-                    }));
+                    bus_vp_clear.post(OutputEvent::Notify {
+                        notice: "audio_error".into(),
+                        payload: json!({
+                            "kind": "audio_error",
+                            "message": his().error(ErrKey::ErrorVoiceprintPartialClear).into_string(),
+                        }),
+                    });
                     return;
                 }
                 let _ = rt.reload_policy();
             }
-            bus_vp_clear.post(Topic::Notify, json!({"kind":"voiceprint_cleared"}));
+            bus_vp_clear.post(OutputEvent::Notify {
+                notice: "voiceprint_cleared".into(),
+                payload: json!({"kind": "voiceprint_cleared"}),
+            });
         })),
         on_bluetooth_keepalive_changed: Some(Arc::new(move |enabled, device_id| {
             if let Some(rt) = rt_bt_keepalive.lock().as_ref().cloned() {
@@ -1494,14 +1505,10 @@ fn main() -> Result<()> {
 
             if cli_mode {
                 let cfg_store = WifeConfig::load(&project_root, None)?;
-                let manifest_path = if cfg_store.get_str("cognition_execution_mode") == "full_cloud" {
-                    None
-                } else {
-                    Some(resolve_manifest(&home, ef.manifest.clone())?)
-                };
+                let manifest_path = Some(resolve_manifest(&home, ef.manifest.clone())?);
                 wife_i18n::global().set_his_lang(cfg_store.ui_language());
                 let character = load_runtime_character(&cfg_store)?;
-                let bus = Bus::new();
+                let bus = OutputBus::new();
                 let rt_cfg = WifeRuntimeConfig {
                     project_root,
                     character_id: Some(character.id.clone()),
@@ -1509,7 +1516,7 @@ fn main() -> Result<()> {
                     enable_tts: !no_tts,
                     addon_port,
                     rt_handle,
-                    bus: Some(bus),
+                    output_bus: Some(bus),
                 };
                 let runtime = WifeRuntime::bootstrap(rt_cfg)?;
                 runtime
@@ -1554,7 +1561,7 @@ fn main() -> Result<()> {
                         return Ok(());
                     }
                 };
-                let bus = Bus::new();
+                let bus = OutputBus::new();
                 bus.start();
                 let mut state = match WifeUiState::open_desktop(
                     project_root.clone(),
@@ -1870,7 +1877,7 @@ mod tests {
         let workspace = wife_core::TestWorkspace::new("desktop_actions");
         let root = workspace.path();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let window = Arc::new(Mutex::new(
             WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, bus.clone(), None)
                 .unwrap(),
@@ -1917,7 +1924,10 @@ mod tests {
         drop(window);
         assert!(view.upgrade().is_none() && db.upgrade().is_none());
         send(message);
-        bus.emit(Topic::Notify, json!({"status":"awake"}));
+        bus.emit(&OutputEvent::Notify {
+            notice: "awake".into(),
+            payload: json!({"status":"awake"}),
+        });
         assert!(slot.lock().is_none());
     }
 
@@ -1951,7 +1961,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("desktop_retry_store");
         let root = ws.path();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let mut view = WifeUiState::open_headless(
             root.clone(), root.join("Wife.exe"), None, bus.clone(), None,
         ).unwrap();
@@ -1969,7 +1979,7 @@ mod tests {
             tz: chrono::FixedOffset::east_opt(0).unwrap(),
         });
         let voice = VoiceOutPipeline::from_config(wife_services::voice_out::VoiceOutConfig {
-            bus: bus.clone(),
+            output_bus: bus.clone(),
             tts: None,
             sink: Arc::new(NullAudioSink::new()),
             ref_audio_path: String::new(),
@@ -2046,7 +2056,7 @@ mod tests {
     fn desktop_shutdown_coordinates_with_in_flight_wake_transition_and_reports_timeout() {
         let slot: Arc<Mutex<Option<Arc<WifeRuntime>>>> = Arc::new(Mutex::new(None));
         let waking = Arc::new(Mutex::new(Transition::Waking));
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let shutdown = DesktopShutdown::new(Arc::clone(&slot), Arc::clone(&waking), None, bus);
         let w_bg = Arc::clone(&waking);
         let setter = std::thread::spawn(move || {

@@ -1,10 +1,12 @@
-//! Layer 2a (`senses/world_state`) holds the shared sensory state.
+//! Layer 2a (`senses/world_state`): Shared sensory world state backed by the canonical 47-slot
+//! `SenseSlotStore` + cross-modal `SpatiotemporalWorld`.
 //!
-//! Holds ALL 38/38 `SlotId`s 1:1 in `SensorySlotStore`, tracks explicit
-//! `CapabilityHealth::{Active, DisabledByUser, Unavailable(reason)}` for every engine/sense/output,
-//! and broadcasts zero-copy `SensoryPulse` events to Layer 3 (`subconscious` & `continuous_mind`).
-//!
-//! Permanently eradicates legacy `compose_his_state_with_tz` (331L) and all positional bool runs.
+//! - Holds ALL 47 `SenseSlotId`s in fixed `SENSE_LIST` order (including the 8 per-domain `*Trend`
+//!   slots and `PcControlGate`), where each slot owns its own ON/OFF anti-hallucination semantics.
+//! - Tracks explicit `CapabilityHealth::{Active, DisabledByUser, Unavailable(reason)}` for every
+//!   engine/sense/output and broadcasts zero-copy `SensoryPulse` events to Layer 3.
+//! - Keeps a minimal temporary `SlotId` bridge exclusively for `senses/mobile/mod.rs` (owned by
+//!   peer worktree `w3a` during Stage 3; deleted in Stage 4).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,7 +21,8 @@ use wife_mind::capability::CapabilitySet;
 use wife_mind::emotion_constants::FeelingId;
 use wife_mind::slots::{
     AudioKind, Degree, ExperienceLevel, ExternalSourceKind, InputKind, IntimacyPhaseKind,
-    PostureKind, SensorySlotStore, SleepPhaseKind, SleepVoiceMode, SlotId, SlotValue, SomaticKind,
+    OffReason, PostureKind, SensePayload, SenseSlotId, SenseSlotStore, SleepPhaseKind,
+    SleepVoiceMode, SlotId, SlotPowerState, SlotValue, SomaticKind, SpatiotemporalCue,
 };
 
 use crate::models::traits::{CapabilityHealth, RgbFrame, ServicesSpec, VocalEventKind};
@@ -32,6 +35,73 @@ fn unix_now() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// Maps each of the 8 sensory domains to its canonical `*Trend` `SenseSlotId`.
+pub const fn trend_slot_for_domain(domain: SenseDomain) -> SenseSlotId {
+    match domain {
+        SenseDomain::Screen => SenseSlotId::ScreenTrend,
+        SenseDomain::PcAudio => SenseSlotId::PcAudioTrend,
+        SenseDomain::DesktopOs => SenseSlotId::DesktopTrend,
+        SenseDomain::Ambient => SenseSlotId::AmbientTrend,
+        SenseDomain::MicVoice => SenseSlotId::MicVoiceTrend,
+        SenseDomain::Camera => SenseSlotId::CameraTrend,
+        SenseDomain::Mobile => SenseSlotId::MobileTrend,
+        SenseDomain::GameWorld => SenseSlotId::GameWorldTrend,
+    }
+}
+
+/// Maps a canonical `SenseSlotId` back to its corresponding `SlotId` for the 38 value slots.
+pub const fn legacy_slot_id(id: SenseSlotId) -> Option<SlotId> {
+    match id {
+        SenseSlotId::FgWindow => Some(SlotId::FgWindow),
+        SenseSlotId::ScreenVision => Some(SlotId::ScreenVision),
+        SenseSlotId::ScreenOcr => Some(SlotId::ScreenOcr),
+        SenseSlotId::ScreenDelta => Some(SlotId::ScreenDelta),
+        SenseSlotId::MediaPlaying => Some(SlotId::MediaPlaying),
+        SenseSlotId::PcAudio => Some(SlotId::PcAudio),
+        SenseSlotId::PcRhythm => Some(SlotId::PcRhythm),
+        SenseSlotId::AmbientSound => Some(SlotId::AmbientSound),
+        SenseSlotId::VocalEvent => Some(SlotId::VocalEvent),
+        SenseSlotId::VoiceProsody => Some(SlotId::VoiceProsody),
+        SenseSlotId::InputMode => Some(SlotId::InputMode),
+        SenseSlotId::AsrUnsure => Some(SlotId::AsrUnsure),
+        SenseSlotId::CameraScene => Some(SlotId::CameraScene),
+        SenseSlotId::MicroExpr => Some(SlotId::MicroExpr),
+        SenseSlotId::Hr => Some(SlotId::Hr),
+        SenseSlotId::SleepRest => Some(SlotId::SleepRest),
+        SenseSlotId::Steps => Some(SlotId::Steps),
+        SenseSlotId::Workout => Some(SlotId::Workout),
+        SenseSlotId::AudioExposureLoud => Some(SlotId::AudioExposureLoud),
+        SenseSlotId::Motion => Some(SlotId::Motion),
+        SenseSlotId::HeadPosture => Some(SlotId::HeadPosture),
+        SenseSlotId::HeadGesture => Some(SlotId::HeadGesture),
+        SenseSlotId::HeadTurn => Some(SlotId::HeadTurn),
+        SenseSlotId::HeadMicro => Some(SlotId::HeadMicro),
+        SenseSlotId::MovingAway => Some(SlotId::MovingAway),
+        SenseSlotId::StairsClimbed => Some(SlotId::StairsClimbed),
+        SenseSlotId::PhonePowerFocus => Some(SlotId::PhonePowerFocus),
+        SenseSlotId::Earbud => Some(SlotId::Earbud),
+        SenseSlotId::PhoneNight => Some(SlotId::PhoneNight),
+        SenseSlotId::HerMood => Some(SlotId::HerMood),
+        SenseSlotId::HerBody => Some(SlotId::HerBody),
+        SenseSlotId::HerSomatic => Some(SlotId::HerSomatic),
+        SenseSlotId::IntimatePhase => Some(SlotId::IntimatePhase),
+        SenseSlotId::ClimateWarm => Some(SlotId::ClimateWarm),
+        SenseSlotId::SleepCompanion => Some(SlotId::SleepCompanion),
+        SenseSlotId::InterruptedUnsaid => Some(SlotId::InterruptedUnsaid),
+        SenseSlotId::BackAfter => Some(SlotId::BackAfter),
+        SenseSlotId::ExternalContext => Some(SlotId::ExternalContext),
+        SenseSlotId::ScreenTrend
+        | SenseSlotId::PcAudioTrend
+        | SenseSlotId::DesktopTrend
+        | SenseSlotId::AmbientTrend
+        | SenseSlotId::MicVoiceTrend
+        | SenseSlotId::CameraTrend
+        | SenseSlotId::MobileTrend
+        | SenseSlotId::PcControlGate
+        | SenseSlotId::GameWorldTrend => None,
+    }
 }
 
 /// Zero-copy sensory event broadcast from Layer-2a `senses/` to Layer-3 `subconscious` / `continuous_mind`.
@@ -136,7 +206,7 @@ pub enum SensoryPulse {
         at: f64,
     },
     SlotUpdated {
-        id: SlotId,
+        id: SenseSlotId,
         revision: u64,
         at: f64,
     },
@@ -160,7 +230,7 @@ pub struct EarbudObservation {
     pub at: f64,
 }
 
-/// Typed input for recording sleep companion state into `SlotId::SleepCompanion`.
+/// Typed input for recording sleep companion state into `SenseSlotId::SleepCompanion`.
 #[derive(Debug, Clone, Copy)]
 pub struct SleepCompanionState {
     pub mins: u32,
@@ -169,7 +239,7 @@ pub struct SleepCompanionState {
     pub at: f64,
 }
 
-/// Typed input for recording her body posture into `SlotId::HerBody`.
+/// Typed input for recording her body posture into `SenseSlotId::HerBody`.
 #[derive(Debug, Clone)]
 pub struct HerBodyStateInput {
     pub posture: PostureKind,
@@ -275,7 +345,11 @@ struct FrameSlot {
 
 impl FrameSlot {
     fn open() -> Self {
-        Self { enabled: true, revision: 0, latest: None }
+        Self {
+            enabled: true,
+            revision: 0,
+            latest: None,
+        }
     }
 
     fn invalidate(&mut self) {
@@ -292,15 +366,18 @@ struct CaptureState {
 impl CaptureState {
     fn valid(&self, stamp: &CaptureStamp) -> bool {
         let slot = &self.slots[stamp.source as usize];
-        slot.enabled && stamp.permission_revision == slot.revision
-            && stamp.owner.is_current() && Arc::ptr_eq(&self.owner, &stamp.owner)
+        slot.enabled
+            && stamp.permission_revision == slot.revision
+            && stamp.owner.is_current()
+            && Arc::ptr_eq(&self.owner, &stamp.owner)
     }
 }
 
-/// Shared living world state holding all 38/38 `SlotId`s, zero-copy visual frame refs,
-/// explicit `CapabilityHealth` registry, and the `SensoryPulse` broadcast bus.
+/// Shared living world state holding all 47 `SenseSlotId`s in `SenseSlotStore`,
+/// zero-copy visual frame refs, explicit `CapabilityHealth` registry, and the `SensoryPulse` bus.
 pub struct LiveWorld {
-    slots: RwLock<SensorySlotStore>,
+    slots: RwLock<SenseSlotStore>,
+    capabilities_applied: AtomicBool,
     spatiotemporal: Arc<SpatiotemporalWorld>,
     health: RwLock<HashMap<String, CapabilityHealth>>,
     capture: RwLock<CaptureState>,
@@ -324,7 +401,8 @@ impl LiveWorld {
     pub fn new() -> Self {
         let (pulses, _) = broadcast::channel(256);
         Self {
-            slots: RwLock::new(SensorySlotStore::new()),
+            slots: RwLock::new(SenseSlotStore::new()),
+            capabilities_applied: AtomicBool::new(false),
             spatiotemporal: Arc::new(SpatiotemporalWorld::new()),
             health: RwLock::new(HashMap::new()),
             capture: RwLock::new(CaptureState {
@@ -346,9 +424,17 @@ impl LiveWorld {
         &self.spatiotemporal
     }
 
+    /// Writes triggered spatiotemporal observations into their owning `*Trend` slots in
+    /// `SenseSlotStore` and broadcasts `SensoryPulse::SpatiotemporalChange`.
     pub fn emit_spatiotemporal_observations(&self, observations: Vec<SpatiotemporalObservation>) {
         let her = wife_i18n::global().her();
         for obs in observations {
+            let trend_id = trend_slot_for_domain(obs.domain);
+            let _ = self.set_sense_payload(
+                trend_id,
+                SensePayload::Trend(obs.cue.clone()),
+                obs.detected_at,
+            );
             let rendered = obs.render_for_her(&her);
             self.emit_pulse(SensoryPulse::SpatiotemporalChange {
                 domain: obs.domain,
@@ -359,6 +445,47 @@ impl LiveWorld {
                 salience: obs.salience,
                 at: obs.detected_at,
             });
+        }
+    }
+
+    /// Synchronizes all active spatiotemporal observations at `now` into their owning `*Trend`
+    /// slots in `SenseSlotStore` and returns the active observations snapshot.
+    pub fn tick_spatiotemporal(&self, now: f64) -> Vec<SpatiotemporalObservation> {
+        self.sync_active_spatiotemporal_trends(now);
+        self.spatiotemporal.active_observations(now)
+    }
+
+    /// Synchronizes all 8 `*Trend` slots in `SenseSlotStore` with active `SpatiotemporalWorld`
+    /// observations at `now` (highest salience observation per domain wins; cleared when expired).
+    pub fn sync_active_spatiotemporal_trends(&self, now: f64) {
+        let active = self.spatiotemporal.active_observations(now);
+        let mut best_per_domain: HashMap<SenseDomain, &SpatiotemporalObservation> = HashMap::new();
+        for obs in &active {
+            best_per_domain
+                .entry(obs.domain)
+                .and_modify(|prev| {
+                    if obs.salience > prev.salience {
+                        *prev = obs;
+                    }
+                })
+                .or_insert(obs);
+        }
+        let enforced = self.capabilities_applied.load(Ordering::Acquire);
+        let mut store = self.slots.write();
+        for domain in SenseDomain::ALL {
+            let slot_id = trend_slot_for_domain(domain);
+            if let Some(obs) = best_per_domain.get(&domain) {
+                if !enforced && store.slot(slot_id).is_off() {
+                    store.set_power(slot_id, SlotPowerState::On);
+                }
+                let _ = store.set_payload(
+                    slot_id,
+                    SensePayload::Trend(obs.cue.clone()),
+                    obs.detected_at.max(now),
+                );
+            } else {
+                store.clear_payload(slot_id);
+            }
         }
     }
 
@@ -403,7 +530,11 @@ impl LiveWorld {
     pub(crate) fn activate(&self, id: &str) -> Arc<Activation> {
         self.activation().retire();
         let mut state = self.capture.write();
-        let epoch = state.owner.character_activation_epoch.checked_add(1).expect("activation exhausted");
+        let epoch = state
+            .owner
+            .character_activation_epoch
+            .checked_add(1)
+            .expect("activation exhausted");
         state.owner = Arc::new(Activation::new(id, epoch));
         for slot in &mut state.slots {
             slot.invalidate();
@@ -444,8 +575,6 @@ impl LiveWorld {
         }
         let input = OwnedPulse { owner, pulse };
         if matches!(input.pulse, SensoryPulse::UserVoice { .. }) {
-            // The capture producer has a dedicated consumer. A stalled brain
-            // cannot displace finalized speech with later broadcast traffic.
             let sender = self.voice_sender.read().clone();
             if let Some(sender) = sender {
                 match sender.try_send(input.clone()) {
@@ -472,9 +601,42 @@ impl LiveWorld {
     pub fn set_health(&self, key: impl Into<String>, status: CapabilityHealth) {
         let key = key.into();
         if !matches!(status, CapabilityHealth::Active) {
+            let reason = match status {
+                CapabilityHealth::DisabledByUser => OffReason::DisabledByUser,
+                _ => OffReason::HardwareUnavailable,
+            };
             match key.as_str() {
-                "sense.camera" => self.clear_latest_camera_frame(),
-                "sense.screen" => self.clear_latest_screen_frame(),
+                "sense.camera" => {
+                    self.clear_latest_camera_frame();
+                    if self.capabilities_applied.load(Ordering::Acquire) {
+                        self.set_sense_power(SenseSlotId::CameraScene, SlotPowerState::off(reason));
+                        self.set_sense_power(SenseSlotId::MicroExpr, SlotPowerState::off(reason));
+                        self.set_sense_power(SenseSlotId::CameraTrend, SlotPowerState::off(reason));
+                    }
+                }
+                "sense.screen" => {
+                    self.clear_latest_screen_frame();
+                    if self.capabilities_applied.load(Ordering::Acquire) {
+                        self.set_sense_power(
+                            SenseSlotId::ScreenVision,
+                            SlotPowerState::off(reason),
+                        );
+                        self.set_sense_power(SenseSlotId::ScreenDelta, SlotPowerState::off(reason));
+                        self.set_sense_power(SenseSlotId::ScreenTrend, SlotPowerState::off(reason));
+                    }
+                }
+                "sense.ambient" => {
+                    if self.capabilities_applied.load(Ordering::Acquire) {
+                        self.set_sense_power(
+                            SenseSlotId::AmbientSound,
+                            SlotPowerState::off(reason),
+                        );
+                        self.set_sense_power(
+                            SenseSlotId::AmbientTrend,
+                            SlotPowerState::off(reason),
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -489,36 +651,104 @@ impl LiveWorld {
         self.health.read().clone()
     }
 
-    /// Write any `SlotId` directly into the 38-slot `SensorySlotStore`, update cross-modal
-    /// `SpatiotemporalWorld`, and emit `SlotUpdated` (+ `SpatiotemporalChange` when triggered).
-    pub fn set_slot(&self, id: SlotId, value: SlotValue, at: f64) -> u64 {
-        let ts = if at.is_finite() && at > 0.0 { at } else { unix_now() };
-        let st_events = self.spatiotemporal.record_slot_update(id, &value, ts);
-        let rev = self.slots.write().set(id, value, ts);
-        self.emit_pulse(SensoryPulse::SlotUpdated {
-            id,
-            revision: rev,
-            at: ts,
-        });
+    // -- Canonical 47-slot `SenseSlotStore` API --
+
+    /// Explicitly toggle power state (`On` / `Off` / `TurnScopedOn` / `CapabilityTurnScoped`)
+    /// on any of the 47 canonical sense slots.
+    pub fn set_sense_power(&self, id: SenseSlotId, power: SlotPowerState) -> u64 {
+        self.capabilities_applied.store(true, Ordering::Release);
+        let rev = self.slots.write().set_power(id, power);
+        if power.is_off() {
+            if let Some(legacy) = legacy_slot_id(id) {
+                self.spatiotemporal.clear_slot(legacy);
+            }
+        }
+        rev
+    }
+
+    /// Temporarily enable a slot strictly for `turn_id` (e.g. one-shot phone photo/screen share).
+    pub fn set_turn_scoped_on(&self, id: SenseSlotId, turn_id: u64) -> u64 {
+        self.capabilities_applied.store(true, Ordering::Release);
+        self.slots.write().set_turn_scoped_on(id, turn_id)
+    }
+
+    /// Revert all `TurnScopedOn { turn_id }` slots back to `Off(TurnInputEnded)`.
+    pub fn end_turn_scoped(&self, turn_id: u64) -> Vec<SenseSlotId> {
+        self.slots.write().end_turn(turn_id)
+    }
+
+    /// Write any typed `SensePayload` directly into the 47-slot `SenseSlotStore`.
+    pub fn set_sense_payload(&self, id: SenseSlotId, payload: SensePayload, at: f64) -> u64 {
+        let ts = if at.is_finite() && at > 0.0 {
+            at
+        } else {
+            unix_now()
+        };
+        let st_events = match (&payload, legacy_slot_id(id)) {
+            (SensePayload::Value(v), Some(legacy)) => {
+                self.spatiotemporal.record_slot_update(legacy, v, ts)
+            }
+            _ => Vec::new(),
+        };
+        let rev = {
+            let mut store = self.slots.write();
+            if !self.capabilities_applied.load(Ordering::Acquire) && store.slot(id).is_off() {
+                store.set_power(id, SlotPowerState::On);
+            }
+            store.set_payload(id, payload, ts).unwrap_or(0)
+        };
+        if rev > 0 {
+            self.emit_pulse(SensoryPulse::SlotUpdated {
+                id,
+                revision: rev,
+                at: ts,
+            });
+        }
         if !st_events.is_empty() {
             self.emit_spatiotemporal_observations(st_events);
         }
         rev
     }
 
-    /// Write a `SlotId` only if permitted by `CapabilitySet`; clears the slot if disallowed.
-    pub fn set_slot_if_allowed(
+    /// Write a `SlotValue` into any canonical `SenseSlotId`.
+    pub fn set_sense_value(&self, id: SenseSlotId, value: SlotValue, at: f64) -> u64 {
+        self.set_sense_payload(id, SensePayload::Value(value), at)
+    }
+
+    /// Write a `SpatiotemporalCue` into any of the 8 `*Trend` slots.
+    pub fn set_sense_trend(&self, id: SenseSlotId, cue: SpatiotemporalCue, at: f64) -> u64 {
+        self.set_sense_payload(id, SensePayload::Trend(cue), at)
+    }
+
+    /// Write a `SlotValue` into a `SenseSlotId` only if permitted by `CapabilitySet`.
+    pub fn set_sense_value_if_allowed(
         &self,
-        id: SlotId,
+        id: SenseSlotId,
         value: SlotValue,
         caps: &CapabilitySet,
         at: f64,
     ) -> Option<u64> {
-        let ts = if at.is_finite() && at > 0.0 { at } else { unix_now() };
-        let st_val = value.clone();
-        let rev = self.slots.write().set_if_allowed(id, value, caps, ts);
+        let ts = if at.is_finite() && at > 0.0 {
+            at
+        } else {
+            unix_now()
+        };
+        let allowed = id.spec().gate.is_none_or(|g| caps.is_enabled(g));
+        if !allowed {
+            self.clear_sense_slot(id);
+            return None;
+        }
+        let st_events = legacy_slot_id(id)
+            .map(|legacy| self.spatiotemporal.record_slot_update(legacy, &value, ts))
+            .unwrap_or_default();
+        let rev = {
+            let mut store = self.slots.write();
+            if store.slot(id).is_off() {
+                store.set_power(id, SlotPowerState::On);
+            }
+            store.set_payload(id, SensePayload::Value(value), ts)
+        };
         if let Some(r) = rev {
-            let st_events = self.spatiotemporal.record_slot_update(id, &st_val, ts);
             self.emit_pulse(SensoryPulse::SlotUpdated {
                 id,
                 revision: r,
@@ -527,29 +757,80 @@ impl LiveWorld {
             if !st_events.is_empty() {
                 self.emit_spatiotemporal_observations(st_events);
             }
-        } else {
-            self.spatiotemporal.clear_slot(id);
         }
         rev
     }
 
-    pub fn clear_slot(&self, id: SlotId) {
-        self.slots.write().clear(id);
-        self.spatiotemporal.clear_slot(id);
+    pub fn clear_sense_slot(&self, id: SenseSlotId) {
+        self.slots.write().clear_payload(id);
+        if let Some(legacy) = legacy_slot_id(id) {
+            self.spatiotemporal.clear_slot(legacy);
+        }
+    }
+
+    pub fn clear_all_sense_payloads(&self) {
+        self.slots.write().clear_all_payloads();
     }
 
     pub fn apply_capabilities(&self, caps: &CapabilitySet) {
-        self.slots.write().apply_capabilities(caps);
+        self.capabilities_applied.store(true, Ordering::Release);
+        {
+            let mut store = self.slots.write();
+            store.apply_capabilities(caps);
+            // Stage-3 bridge: AudioExposureLoud arrives via mobile HealthKit (`mobile.health`)
+            // alongside SleepRest/Steps/Workout; keep it powered when HealthSleep is enabled
+            // without opening desktop AmbientSound (which stays strictly anti-hallucination OFF).
+            if caps.is_enabled(wife_mind::capability::CapabilityId::HealthSleep) {
+                store.set_power(SenseSlotId::AudioExposureLoud, SlotPowerState::On);
+            }
+        }
         self.spatiotemporal.apply_capabilities(caps);
     }
 
-    pub fn snapshot_slots(&self) -> SensorySlotStore {
+    pub fn snapshot_sense_slots(&self) -> SenseSlotStore {
         self.slots.read().clone()
     }
 
-    pub fn get_slot(&self, id: SlotId, now: f64) -> Option<SlotValue> {
-        self.slots.read().get(id, now).cloned()
+    pub fn get_sense_payload(&self, id: SenseSlotId, now: f64) -> Option<SensePayload> {
+        let store = self.slots.read();
+        let slot = store.slot(id);
+        slot.is_payload_valid(now)
+            .then(|| slot.payload.clone())
+            .flatten()
     }
+
+    pub fn get_sense_value(&self, id: SenseSlotId, now: f64) -> Option<SlotValue> {
+        match self.get_sense_payload(id, now)? {
+            SensePayload::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    // -- Temporary Stage-3 bridge ONLY for `senses/mobile/mod.rs` (owned by `w3a`; deleted in Stage 4) --
+
+    pub fn set_slot(&self, id: SlotId, value: SlotValue, at: f64) -> u64 {
+        self.set_sense_value(SenseSlotId::from_legacy(id), value, at)
+    }
+
+    pub fn set_slot_if_allowed(
+        &self,
+        id: SlotId,
+        value: SlotValue,
+        caps: &CapabilitySet,
+        at: f64,
+    ) -> Option<u64> {
+        self.set_sense_value_if_allowed(SenseSlotId::from_legacy(id), value, caps, at)
+    }
+
+    pub fn clear_slot(&self, id: SlotId) {
+        self.clear_sense_slot(SenseSlotId::from_legacy(id));
+    }
+
+    pub fn get_slot(&self, id: SlotId, now: f64) -> Option<SlotValue> {
+        self.get_sense_value(SenseSlotId::from_legacy(id), now)
+    }
+
+    // -- Visual capture frames (RAM-only, permission-stamped) --
 
     pub fn set_source_enabled(&self, source: FrameSource, enabled: bool) {
         let mut state = self.capture.write();
@@ -583,7 +864,11 @@ impl LiveWorld {
     }
 
     pub fn live_frame(&self, source: FrameSource, now: f64) -> Option<Arc<RgbFrame>> {
-        self.latest_frame(source, ServicesSpec::global().mind_loop.live_frame_max_age_secs, now)
+        self.latest_frame(
+            source,
+            ServicesSpec::global().mind_loop.live_frame_max_age_secs,
+            now,
+        )
     }
 
     /// Validates whether a sensory frame pulse is fresh, permitted, and not superseded by a newer capture.
@@ -687,19 +972,19 @@ impl LiveWorld {
         *self.latest_refined_asr.write() = None;
     }
 
-    // -- Typed internal proprioception & interaction-slot writers (completing 38/38 SlotId coverage) --
+    // -- Typed proprioception & interaction-slot writers (47-slot `SenseSlotId` canonical) --
 
     pub fn record_input_mode(&self, mode: InputKind, at: f64) -> u64 {
-        self.set_slot(SlotId::InputMode, SlotValue::InputMode(mode), at)
+        self.set_sense_value(SenseSlotId::InputMode, SlotValue::InputMode(mode), at)
     }
 
     pub fn record_her_mood(&self, mood: Vec<(FeelingId, Degree)>, at: f64) -> u64 {
-        self.set_slot(SlotId::HerMood, SlotValue::HerMood(mood), at)
+        self.set_sense_value(SenseSlotId::HerMood, SlotValue::HerMood(mood), at)
     }
 
     pub fn record_her_body(&self, input: HerBodyStateInput) -> u64 {
-        self.set_slot(
-            SlotId::HerBody,
+        self.set_sense_value(
+            SenseSlotId::HerBody,
             SlotValue::HerBody {
                 posture: input.posture,
                 pose: input.pose,
@@ -709,7 +994,7 @@ impl LiveWorld {
     }
 
     pub fn record_her_somatic(&self, kind: SomaticKind, at: f64) -> u64 {
-        self.set_slot(SlotId::HerSomatic, SlotValue::HerSomatic(kind), at)
+        self.set_sense_value(SenseSlotId::HerSomatic, SlotValue::HerSomatic(kind), at)
     }
 
     pub fn record_intimate_phase(
@@ -718,20 +1003,28 @@ impl LiveWorld {
         experience: ExperienceLevel,
         at: f64,
     ) -> u64 {
-        self.set_slot(
-            SlotId::IntimatePhase,
+        self.set_sense_value(
+            SenseSlotId::IntimatePhase,
             SlotValue::IntimatePhase { phase, experience },
             at,
         )
     }
 
+    pub fn record_intimacy_mutual_signal(&self, at: f64) -> u64 {
+        self.set_sense_payload(
+            SenseSlotId::IntimatePhase,
+            SensePayload::IntimacyMutualSignal,
+            at,
+        )
+    }
+
     pub fn record_climate_warm(&self, at: f64) -> u64 {
-        self.set_slot(SlotId::ClimateWarm, SlotValue::ClimateWarm, at)
+        self.set_sense_value(SenseSlotId::ClimateWarm, SlotValue::ClimateWarm, at)
     }
 
     pub fn record_sleep_companion(&self, state: SleepCompanionState) -> u64 {
-        self.set_slot(
-            SlotId::SleepCompanion,
+        self.set_sense_value(
+            SenseSlotId::SleepCompanion,
             SlotValue::SleepCompanion {
                 mins: state.mins,
                 sound: state.sound,
@@ -744,11 +1037,11 @@ impl LiveWorld {
     pub fn record_interrupted_unsaid(&self, words: impl Into<String>, at: f64) -> u64 {
         let w = words.into();
         if w.trim().is_empty() {
-            self.clear_slot(SlotId::InterruptedUnsaid);
+            self.clear_sense_slot(SenseSlotId::InterruptedUnsaid);
             return 0;
         }
-        self.set_slot(
-            SlotId::InterruptedUnsaid,
+        self.set_sense_value(
+            SenseSlotId::InterruptedUnsaid,
             SlotValue::InterruptedUnsaid { words: w },
             at,
         )
@@ -760,8 +1053,8 @@ impl LiveWorld {
         content: impl Into<String>,
         at: f64,
     ) -> u64 {
-        self.set_slot(
-            SlotId::ExternalContext,
+        self.set_sense_value(
+            SenseSlotId::ExternalContext,
             SlotValue::ExternalContext {
                 source,
                 content: content.into(),

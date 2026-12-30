@@ -32,6 +32,7 @@ pub use speculative::{InterruptedThoughtContext, SpeculativePrefillMetrics};
 pub use tools_schema::build_declared_tools;
 pub use turn_stream::SubtitleRequestInput;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -41,9 +42,9 @@ use anyhow::{bail, Result};
 use chrono::{FixedOffset, TimeZone, Timelike};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
-use wife_core::bus::Bus;
 use wife_core::config::WifeConfig;
 use wife_core::home::AppHome;
+use wife_core::output_bus::{OutputBus, OutputEvent, OutputId};
 use wife_i18n::{Lang, LocaleContext};
 use wife_mind::brain::{BrainClient, Mind, TurnRoute};
 use wife_mind::capability::{CapabilitySet, TurnInputPresence};
@@ -52,20 +53,13 @@ use wife_mind::daily_slices;
 use wife_mind::life;
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::slots::{
-    InputKind as SlotInputKind, SleepPhaseKind, SleepVoiceMode, SlotId, SlotValue,
+    InputKind as SlotInputKind, SenseSlotId, SleepPhaseKind, SleepVoiceMode, SlotValue,
 };
 use wife_mind::snapshot::BeatMode;
 use wife_mind::steering::{self, ControlVectorEntry, CANONICAL_EMOTIONS_16};
 
 use crate::models::turn_livekit::LiveKitTurnOrt;
 use crate::models::rgb_frame::RgbFrame;
-use crate::mind_loop::continuous_bridge::{
-    AtomicMindPhase, ContinuousEventDirective, ContinuousMindBridge, MindPhase,
-};
-use crate::mind_loop::continuous_runtime::{
-    ContinuousRuntimeConfig, ContinuousTickerSlot, TickerLiveHandles,
-};
-use crate::mind_loop::continuous_ticker::{ContinuousTelemetrySnapshot, ContinuousTickerMode};
 use crate::mind_loop::external_attention::{
     AttentionSelectRequest, AttentionSelection, ExternalAttention,
 };
@@ -80,7 +74,10 @@ use crate::outputs::voice::sleep_ambience_dsp::{
 };
 use crate::outputs::voice::spatial_presence::Presence;
 use crate::outputs::voice::voice_out::{RemotePlaybackReceipt, VoiceOutPipeline};
-use crate::outputs::OutputRegistry;
+use crate::senses::cerebellum::{
+    AtomicMindPhase, CerebellumRuntime, ContinuousEventDirective, ContinuousRuntimeConfig,
+    ContinuousTelemetrySnapshot, ContinuousTickerMode, MindPhase, TickerLiveHandles,
+};
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld, SleepCompanionState};
 
 use speculative::{SpeculativeMetricsCounters, SpeculativePrefillHandle};
@@ -332,6 +329,7 @@ struct MindLoopState {
     owner: Arc<Activation>,
     mind: Arc<Mind>,
     epoch: ContextEpochState,
+    last_sense_revisions: HashMap<SenseSlotId, u64>,
     epoch_mutation_seq: u64,
     route: TurnRoute,
     pending_voice: Option<(String, UserInputOptions)>,
@@ -357,6 +355,7 @@ impl MindLoopState {
             owner,
             mind,
             epoch,
+            last_sense_revisions: HashMap::new(),
             epoch_mutation_seq: 0,
             route: TurnRoute::default(),
             pending_voice: None,
@@ -377,9 +376,8 @@ pub struct ContinuousMindConfig {
     pub brain: Arc<dyn BrainClient>,
     pub world: Arc<LiveWorld>,
     pub subconscious: Arc<SubconsciousAttention>,
-    pub outputs: Arc<OutputRegistry>,
+    pub output_bus: OutputBus,
     pub voice_out: Arc<VoiceOutPipeline>,
-    pub bus: Bus,
     pub tools: Arc<dyn ToolExecutorBackend>,
     pub tool_ctx: ToolContext,
     pub rt_handle: tokio::runtime::Handle,
@@ -398,9 +396,8 @@ pub struct ContinuousMind {
     world: Arc<LiveWorld>,
     subconscious: Arc<SubconsciousAttention>,
     external_attention: Arc<ExternalAttention>,
-    outputs: Arc<OutputRegistry>,
+    output_bus: OutputBus,
     voice_out: Arc<VoiceOutPipeline>,
-    bus: Bus,
     tools: RwLock<Arc<dyn ToolExecutorBackend>>,
     tool_ctx: RwLock<ToolContext>,
     post_turn: PostTurnExecutor,
@@ -410,8 +407,7 @@ pub struct ContinuousMind {
     epoch_counter: Arc<AtomicU64>,
     busy: Arc<AtomicBool>,
     mind_phase: Arc<AtomicMindPhase>,
-    continuous_bridge: Arc<ContinuousMindBridge>,
-    continuous_ticker: ContinuousTickerSlot,
+    cerebellum: Arc<CerebellumRuntime>,
     cvec_table: RwLock<Vec<ControlVectorEntry>>,
     total_l1_cap: RwLock<Option<f64>>,
     sleep_runner: RwLock<Option<Arc<SleepAmbienceRunner>>>,
@@ -434,6 +430,12 @@ impl ContinuousMind {
             cfg.subconscious.embedder(),
             cfg.subconscious.intuition(),
         ));
+        cfg.voice_out.set_emit_bus_replies(false);
+        if !cfg.output_bus.registered_sinks().contains(&OutputId::Voice) {
+            cfg.output_bus.register_sink(
+                Arc::clone(&cfg.voice_out) as Arc<dyn wife_core::output_bus::OutputSink>,
+            );
+        }
         Self {
             turn_lock: Mutex::new(()),
             switch_lock: Mutex::new(()),
@@ -444,9 +446,8 @@ impl ContinuousMind {
             world: cfg.world,
             subconscious: cfg.subconscious,
             external_attention,
-            outputs: cfg.outputs,
+            output_bus: cfg.output_bus,
             voice_out: cfg.voice_out,
-            bus: cfg.bus,
             tools: RwLock::new(cfg.tools),
             tool_ctx: RwLock::new(cfg.tool_ctx),
             post_turn: PostTurnExecutor::new(cfg.rt_handle),
@@ -456,8 +457,7 @@ impl ContinuousMind {
             epoch_counter: Arc::new(AtomicU64::new(init_epoch)),
             busy: Arc::new(AtomicBool::new(false)),
             mind_phase: Arc::new(AtomicMindPhase::new(MindPhase::Idle)),
-            continuous_bridge: Arc::new(ContinuousMindBridge::new_default(init_epoch)),
-            continuous_ticker: ContinuousTickerSlot::new(),
+            cerebellum: Arc::new(CerebellumRuntime::new_default(init_epoch)),
             cvec_table: RwLock::new(default_control_vector_table()),
             total_l1_cap: RwLock::new(Some(steering::default_total_l1_cap())),
             sleep_runner: RwLock::new(None),
@@ -480,7 +480,7 @@ impl ContinuousMind {
         mind: Arc<Mind>,
         brain: Arc<dyn BrainClient>,
         voice_out: Arc<VoiceOutPipeline>,
-        bus: Bus,
+        output_bus: OutputBus,
         rt_handle: tokio::runtime::Handle,
     ) -> Self {
         let world = Arc::new(LiveWorld::new());
@@ -490,17 +490,18 @@ impl ContinuousMind {
             None,
             None,
         ));
-        let outputs = Arc::new(OutputRegistry::new(Arc::clone(&world)));
         let tool_ctx = ToolContext::default();
         let tools = Arc::new(ToolDispatcher::new(tool_ctx.clone()));
+        output_bus
+            .register_sink(Arc::clone(&voice_out) as Arc<dyn wife_core::output_bus::OutputSink>);
+        output_bus.register_sink(Arc::clone(&tools) as Arc<dyn wife_core::output_bus::OutputSink>);
         Self::new(ContinuousMindConfig {
             mind,
             brain,
             world,
             subconscious,
-            outputs,
+            output_bus,
             voice_out,
-            bus,
             tools,
             tool_ctx,
             rt_handle,
@@ -547,8 +548,8 @@ impl ContinuousMind {
         }
     }
 
-    pub fn continuous_bridge(&self) -> &Arc<ContinuousMindBridge> {
-        &self.continuous_bridge
+    pub fn cerebellum(&self) -> &Arc<CerebellumRuntime> {
+        &self.cerebellum
     }
 
     fn ticker_live_handles(&self) -> TickerLiveHandles {
@@ -556,7 +557,7 @@ impl ContinuousMind {
             world: Arc::clone(self.world.spatiotemporal()),
             brain: self.brain(),
             phase: Arc::clone(&self.mind_phase),
-            bus: self.bus.clone(),
+            output_bus: self.output_bus.clone(),
             initial_speaking: self.voice_out.is_speaking(),
             initial_epoch: self.activation().character_activation_epoch.max(1),
         }
@@ -567,7 +568,7 @@ impl ContinuousMind {
         home: &AppHome,
         wife_cfg: &WifeConfig,
     ) -> Result<bool> {
-        self.continuous_ticker
+        self.cerebellum
             .start_for_home(home, wife_cfg, self.ticker_live_handles())
     }
 
@@ -576,7 +577,7 @@ impl ContinuousMind {
         home: &AppHome,
         wife_cfg: &WifeConfig,
     ) -> Result<bool> {
-        self.continuous_ticker
+        self.cerebellum
             .reconfigure_for_home(home, wife_cfg, self.ticker_live_handles())
     }
 
@@ -584,42 +585,42 @@ impl ContinuousMind {
         &self,
         runtime_cfg: ContinuousRuntimeConfig,
     ) -> Result<bool> {
-        self.continuous_ticker
+        self.cerebellum
             .start_with_config(runtime_cfg, self.ticker_live_handles())
     }
 
     pub fn stop_continuous_ticker(&self) {
-        self.continuous_ticker.stop();
+        self.cerebellum.stop();
     }
 
-    /// Permanently close the continuous ticker slot during runtime teardown so no concurrent
-    /// callback can resurrect threads or bus subscriptions.
+    /// Permanently close the cerebellum ticker during runtime teardown so no concurrent
+    /// callback can resurrect threads or output bus subscriptions.
     pub fn close_continuous_ticker(&self) {
-        self.continuous_ticker.close();
+        self.cerebellum.close();
     }
 
     pub fn is_continuous_ticker_closed(&self) -> bool {
-        self.continuous_ticker.is_closed()
+        self.cerebellum.is_closed()
     }
 
     pub fn flush_continuous_timeline(&self, timeout: Duration) -> bool {
-        self.continuous_ticker.flush(timeout)
+        self.cerebellum.flush(timeout)
     }
 
     pub fn is_continuous_ticker_running(&self) -> bool {
-        self.continuous_ticker.is_running()
+        self.cerebellum.is_running()
     }
 
     pub fn has_continuous_timeline_recorder(&self) -> bool {
-        self.continuous_ticker.has_recorder()
+        self.cerebellum.has_recorder()
     }
 
     pub fn continuous_ticker_mode(&self) -> Option<ContinuousTickerMode> {
-        self.continuous_ticker.mode()
+        self.cerebellum.mode()
     }
 
     pub fn continuous_ticker_telemetry(&self) -> Option<ContinuousTelemetrySnapshot> {
-        self.continuous_ticker.telemetry()
+        self.cerebellum.telemetry()
     }
 
     /// Apply a P4 continuous expression directive (`Slow / Pause / Revise / Stop / Replan`)
@@ -693,7 +694,7 @@ impl ContinuousMind {
         let his_lang = *self.his_lang.read();
         let locale_ctx = LocaleContext::new(his_lang);
         let her = locale_ctx.her();
-        let slots = self.world.snapshot_slots();
+        let slots = self.world.snapshot_sense_slots();
         let sub_snap = self.subconscious.snapshot();
         self.external_attention.select(&AttentionSelectRequest {
             her: &her,
@@ -710,16 +711,12 @@ impl ContinuousMind {
         })
     }
 
-    pub fn outputs(&self) -> &Arc<OutputRegistry> {
-        &self.outputs
+    pub fn output_bus(&self) -> &OutputBus {
+        &self.output_bus
     }
 
     pub fn voice_out(&self) -> &Arc<VoiceOutPipeline> {
         &self.voice_out
-    }
-
-    pub fn bus(&self) -> &Bus {
-        &self.bus
     }
 
     pub fn brain(&self) -> Arc<dyn BrainClient> {
@@ -816,7 +813,7 @@ impl ContinuousMind {
         let _switch = self.switch_lock.lock();
         self.activation().retire();
         self.interrupt_active_turn(None);
-        self.world.clear_slot(SlotId::InterruptedUnsaid);
+        self.world.clear_sense_slot(SenseSlotId::InterruptedUnsaid);
         if let Some(ref lk) = *self.livekit_turn.read() {
             lk.set_last_assistant_utterance(None);
         }
@@ -831,8 +828,7 @@ impl ContinuousMind {
         };
         let owner = self.world.activate(&new_mind.character.id);
         let next_epoch = owner.character_activation_epoch;
-        self.continuous_bridge.reset_for_epoch(next_epoch);
-        self.continuous_ticker.reset_for_epoch(next_epoch);
+        self.cerebellum.reset_for_epoch(next_epoch);
         let next = MindLoopState::new(new_mind, n_ctx, owner);
         let prev_mind = {
             let mut st = self.state.lock();
@@ -934,14 +930,14 @@ impl ContinuousMind {
             return Ok(false);
         }
         let char_id = active.character.id.clone();
-        self.bus.post(
-            wife_core::bus::Topic::Notify,
-            json!({
+        self.output_bus.post(OutputEvent::Notify {
+            notice: "card_compile_status".into(),
+            payload: json!({
                 "kind": "card_compile_status",
                 "character_id": char_id,
                 "status": "compiling",
             }),
-        );
+        });
         let brain = self.brain();
         let compiled =
             crate::mind_loop::characters::compile_character_card(&*brain, char_dir, &owner.cancelled);
@@ -949,14 +945,14 @@ impl ContinuousMind {
         match compiled {
             Ok(true) => {
                 let _ = self.reload_active_character_from_disk();
-                self.bus.post(
-                    wife_core::bus::Topic::Notify,
-                    json!({
+                self.output_bus.post(OutputEvent::Notify {
+                    notice: "card_compile_status".into(),
+                    payload: json!({
                         "kind": "card_compile_status",
                         "character_id": char_id,
                         "status": "ready",
                     }),
-                );
+                });
                 Ok(true)
             }
             Ok(false) => {
@@ -965,49 +961,49 @@ impl ContinuousMind {
                         if !crate::mind_loop::characters::profile_needs_card_compile(&latest) =>
                     {
                         let _ = self.reload_active_character_from_disk();
-                        self.bus.post(
-                            wife_core::bus::Topic::Notify,
-                            json!({
+                        self.output_bus.post(OutputEvent::Notify {
+                            notice: "card_compile_status".into(),
+                            payload: json!({
                                 "kind": "card_compile_status",
                                 "character_id": char_id,
                                 "status": "ready",
                             }),
-                        );
+                        });
                     }
                     Ok(_) => {
-                        self.bus.post(
-                            wife_core::bus::Topic::Notify,
-                            json!({
+                        self.output_bus.post(OutputEvent::Notify {
+                            notice: "card_compile_status".into(),
+                            payload: json!({
                                 "kind": "card_compile_status",
                                 "character_id": char_id,
                                 "status": "pending",
                             }),
-                        );
+                        });
                     }
                     Err(err) => {
-                        self.bus.post(
-                            wife_core::bus::Topic::Notify,
-                            json!({
+                        self.output_bus.post(OutputEvent::Notify {
+                            notice: "card_compile_status".into(),
+                            payload: json!({
                                 "kind": "card_compile_status",
                                 "character_id": char_id,
                                 "status": "failed",
                                 "error": err.to_string(),
                             }),
-                        );
+                        });
                     }
                 }
                 Ok(false)
             }
             Err(err) => {
-                self.bus.post(
-                    wife_core::bus::Topic::Notify,
-                    json!({
+                self.output_bus.post(OutputEvent::Notify {
+                    notice: "card_compile_status".into(),
+                    payload: json!({
                         "kind": "card_compile_status",
                         "character_id": char_id,
                         "status": "failed",
                         "error": err.to_string(),
                     }),
-                );
+                });
                 Err(err)
             }
         }
@@ -1178,7 +1174,7 @@ impl ContinuousMind {
                 tracing::warn!("character card compilation before user turn failed: {err}");
             }
             let now = unix_now();
-            self.continuous_ticker
+            self.cerebellum
                 .notify_user_event(self.world.spatiotemporal(), now);
             match self.prepare_user_turn(&owner, text, opts.clone(), content_id, now)? {
                 PrepareUserResult::Replayed(outcome) => Ok(outcome),
@@ -1295,19 +1291,19 @@ impl ContinuousMind {
         let hour = local_dt.hour() as u8;
 
         let charging = matches!(
-            self.world.get_slot(SlotId::PhonePowerFocus, at),
+            self.world.get_sense_value(SenseSlotId::PhonePowerFocus, at),
             Some(SlotValue::PhonePowerFocus(
                 wife_mind::slots::PhoneStateKind::Charging
             ))
         );
-        let low_screen_activity = self.world.get_slot(SlotId::PhoneNight, at).is_some()
-            || self.world.get_slot(SlotId::PcRhythm, at).is_none();
-        let hr_calming = match self.world.get_slot(SlotId::Hr, at) {
+        let low_screen_activity = self.world.get_sense_value(SenseSlotId::PhoneNight, at).is_some()
+            || self.world.get_sense_value(SenseSlotId::PcRhythm, at).is_none();
+        let hr_calming = match self.world.get_sense_value(SenseSlotId::Hr, at) {
             Some(SlotValue::Hr(wife_mind::slots::HrLevel::Calm)) => Some(true),
             Some(SlotValue::Hr(_)) => Some(false),
             _ => None,
         };
-        let current_activity = match self.world.get_slot(SlotId::FgWindow, at) {
+        let current_activity = match self.world.get_sense_value(SenseSlotId::FgWindow, at) {
             Some(SlotValue::FgWindow { app, .. }) => app,
             _ => "idle".into(),
         };
@@ -1357,7 +1353,7 @@ impl ContinuousMind {
                 runner.ambience.fade_out_over(20.0);
             }
         } else if readiness.should_cancel_with_cooldown {
-            self.world.clear_slot(SlotId::SleepCompanion);
+            self.world.clear_sense_slot(SenseSlotId::SleepCompanion);
             if let Some(runner) = self.sleep_runner.read().as_ref() {
                 runner.ambience.set_playing(false);
             }
@@ -1388,7 +1384,7 @@ impl ContinuousMind {
             }
             tracing::debug!(session, "mobile sleep companion activated");
         } else {
-            self.world.clear_slot(SlotId::SleepCompanion);
+            self.world.clear_sense_slot(SenseSlotId::SleepCompanion);
             if let Some(runner) = self.sleep_runner.read().as_ref() {
                 runner.ambience.set_playing(false);
             }

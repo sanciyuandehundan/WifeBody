@@ -24,18 +24,18 @@ use parking_lot::{Condvar, Mutex};
 use serde_json::json;
 use tokio::sync::{mpsc, Notify};
 use wife_continuous::ChannelId;
-use wife_core::bus::Topic;
+use wife_core::output_bus::OutputEvent;
 use wife_mind::daily_slices;
 use wife_mind::life;
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::snapshot::BeatMode;
 
 use crate::models::traits::VocalEventKind;
-use crate::mind_loop::continuous_bridge::VocalBurstEvalInput;
 use crate::mind_loop::continuous_mind::{
     ContinuousMind, InputKind, ProactiveTurnRequest, UserInputOptions,
 };
 use crate::mind_loop::subconscious::SubconsciousAttention;
+use crate::senses::cerebellum::VocalBurstEvalInput;
 use crate::senses::spatiotemporal::SenseDomain;
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld, OwnedPulse, SensoryPulse};
 
@@ -334,15 +334,15 @@ fn handle_pulse_nonblocking(
             ..
         } => {
             if *ok && owned.owner.is_current() {
-                cm.bus().post(
-                    Topic::Notify,
-                    json!({
+                cm.output_bus().post(OutputEvent::Notify {
+                    notice: "voiceprint_enrolled".into(),
+                    payload: json!({
                         "kind": "voiceprint_enrolled",
                         "slot_index": slot_index,
                         "sample_count": sample_count,
                         "character_id": owned.owner.character_id,
                     }),
-                );
+                });
             }
             return;
         }
@@ -377,7 +377,7 @@ fn handle_pulse_nonblocking(
                 let phase = cm.mind_phase();
                 let tts_speaking = cm.voice_out().is_speaking();
                 let directive = cm
-                    .continuous_bridge()
+                    .cerebellum()
                     .evaluate_third_person(phase, tts_speaking, now);
                 let should_replan = cm.apply_continuous_directive(directive, &reason);
                 if (should_replan || snap.should_wake_conscious()) && owned.owner.is_current() {
@@ -449,7 +449,7 @@ fn absorb_and_maybe_wake(
         };
         let phase = cm.mind_phase();
         let tts_speaking = cm.voice_out().is_speaking();
-        let directive = cm.continuous_bridge().evaluate_vocal_burst(VocalBurstEvalInput {
+        let directive = cm.cerebellum().evaluate_vocal_burst(VocalBurstEvalInput {
             channel,
             intensity,
             phase,
@@ -1017,7 +1017,7 @@ mod tests {
     use crate::models::rgb_frame::RgbFrame;
     use crate::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline};
     use chrono::FixedOffset;
-    use wife_core::bus::Bus;
+    use wife_core::output_bus::OutputBus;
     use wife_core::character::Character;
     use wife_mind::brain::{BrainClient, Mind, TurnRequest};
     use wife_mind::db::Database;
@@ -1090,9 +1090,9 @@ mod tests {
             threads: Arc::new(Threads::new(db, 0)),
             tz,
         });
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-            bus: bus.clone(),
+            output_bus: bus.clone(),
             tts: None,
             sink: Arc::new(NullAudioSink::new()),
             ref_audio_path: String::new(),
@@ -1204,7 +1204,7 @@ mod tests {
         label: &str,
         brain: Arc<dyn BrainClient>,
         rt_handle: tokio::runtime::Handle,
-    ) -> (Arc<ContinuousMind>, Bus, std::path::PathBuf) {
+    ) -> (Arc<ContinuousMind>, OutputBus, std::path::PathBuf) {
         let tmp = std::env::temp_dir().join(format!(
             "wife_sched_{label}_{}_{}",
             std::process::id(),
@@ -1237,9 +1237,9 @@ mod tests {
             threads: Arc::new(Threads::new(db, 0)),
             tz,
         });
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-            bus: bus.clone(),
+            output_bus: bus.clone(),
             tts: None,
             sink: Arc::new(NullAudioSink::new()),
             ref_audio_path: String::new(),

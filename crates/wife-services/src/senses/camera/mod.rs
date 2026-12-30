@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wife_mind::preference_policy::PreferencePolicy;
-use wife_mind::slots::{ExpressionKind, SlotId, SlotValue};
+use wife_mind::slots::{ExpressionKind, SenseSlotId, SlotValue};
 
 use crate::models::rgb_frame::RgbFrame;
 use crate::models::traits::{is_dark_image_bytes, CapabilityHealth, ImageSemantic, ServicesSpec};
@@ -257,8 +257,9 @@ struct CameraCore {
 impl CameraCore {
     fn clear_stale_camera_state(&self) {
         self.gate.lock().reset();
-        self.world.clear_slot(SlotId::CameraScene);
-        self.world.clear_slot(SlotId::MicroExpr);
+        self.world.clear_sense_slot(SenseSlotId::CameraScene);
+        self.world.clear_sense_slot(SenseSlotId::MicroExpr);
+        self.world.clear_sense_slot(SenseSlotId::CameraTrend);
         self.world.clear_latest_camera_frame();
         self.world.spatiotemporal().clear_domain(SenseDomain::Camera);
     }
@@ -320,8 +321,8 @@ impl CameraCore {
             return Ok(None);
         }
         if !desc.is_empty() {
-            self.world.set_slot(
-                SlotId::CameraScene,
+            self.world.set_sense_value(
+                SenseSlotId::CameraScene,
                 SlotValue::CameraScene {
                     description: desc.clone(),
                 },
@@ -342,7 +343,7 @@ impl CameraCore {
                     MicroExpressionKind::SilentSigh => ExpressionKind::SilentSigh,
                 };
                 self.world
-                    .set_slot(SlotId::MicroExpr, SlotValue::MicroExpr(kind), input.at);
+                    .set_sense_value(SenseSlotId::MicroExpr, SlotValue::MicroExpr(kind), input.at);
             }
         }
         if third_person {
@@ -351,7 +352,7 @@ impl CameraCore {
         }
         // Update cross-modal spatiotemporal camera tracking (luminance/CCT, posture stillness,
         // and low-frequency in-memory semantic checkpoint comparisons). Zero disk persistence.
-        let posture_hint = match self.world.get_slot(SlotId::HeadPosture, input.at) {
+        let posture_hint = match self.world.get_sense_value(SenseSlotId::HeadPosture, input.at) {
             Some(SlotValue::HeadPosture { posture, .. }) => Some(posture),
             _ => None,
         };
@@ -696,14 +697,14 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             let now = camera_unix_now();
-            if world.get_slot(SlotId::CameraScene, now).is_some() && world.third_person_present(now)
+            if world.get_sense_value(SenseSlotId::CameraScene, now).is_some() && world.third_person_present(now)
             {
                 break;
             }
             std::thread::sleep(Duration::from_millis(15));
         }
         let now = camera_unix_now();
-        assert!(world.get_slot(SlotId::CameraScene, now).is_some());
+        assert!(world.get_sense_value(SenseSlotId::CameraScene, now).is_some());
         assert!(world.third_person_present(now));
         assert!(world.latest_camera_frame(10.0, now).is_some());
 
@@ -713,7 +714,7 @@ mod tests {
         let deadline2 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline2 {
             let t = camera_unix_now();
-            if world.get_slot(SlotId::CameraScene, t).is_none()
+            if world.get_sense_value(SenseSlotId::CameraScene, t).is_none()
                 && world.latest_camera_frame(10.0, t).is_none()
             {
                 break;
@@ -721,7 +722,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(15));
         }
         let t = camera_unix_now();
-        assert!(world.get_slot(SlotId::CameraScene, t).is_none());
+        assert!(world.get_sense_value(SenseSlotId::CameraScene, t).is_none());
         assert!(world.latest_camera_frame(10.0, t).is_none());
         assert!(world.spatiotemporal().active_observations(t).is_empty());
         sense.stop();
@@ -838,7 +839,7 @@ mod tests {
             world.spatiotemporal().camera_seated_secs(1980.0) < 1.0,
             "explicit visible=false must reset sedentary posture bout"
         );
-        if let Some(SlotValue::CameraScene { description }) = world.get_slot(SlotId::CameraScene, 1980.0) {
+        if let Some(SlotValue::CameraScene { description }) = world.get_sense_value(SenseSlotId::CameraScene, 1980.0) {
             assert!(
                 !description.contains("\"visible\":false"),
                 "raw JSON must never leak into CameraScene description: {description}"

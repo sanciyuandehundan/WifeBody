@@ -51,7 +51,7 @@ fn tts_playback_interrupt_releases_the_full_queue_and_synthesis() {
         panic!("unbounded playback queue")
     }));
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: Bus::new(),
+        output_bus: OutputBus::new(),
         tts: Some(client),
         sink: Arc::new(WaitingSink(sink)),
         ref_audio_path: String::new(),
@@ -60,9 +60,9 @@ fn tts_playback_interrupt_releases_the_full_queue_and_synthesis() {
     });
     let turn = Turn::new("user", fx("user_long"));
     turn.context.lock().unwrap().insert("channel".into(), json!("voice"));
-    assert!(pipe.begin(&turn, &Control::default()));
-    pipe.text(&turn, fx("long_reply"));
-    pipe.end(&turn);
+    assert!(pipe.begin_turn(&turn, &Control::default()));
+    pipe.text_turn(&turn, fx("long_reply"));
+    pipe.end_turn(&turn);
     let wait = std::time::Duration::from_secs(3);
     playing.recv_timeout(wait).unwrap();
     full.recv_timeout(wait).unwrap();
@@ -116,7 +116,7 @@ fn tts_follow_preparation_observes_the_live_turn_flag() {
         Ok(())
     }));
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: Bus::new(),
+        output_bus: OutputBus::new(),
         tts: Some(client),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
@@ -125,7 +125,7 @@ fn tts_follow_preparation_observes_the_live_turn_flag() {
     });
     let turn = Turn::new("user", fx("user_long"));
     turn.context.lock().unwrap().insert("channel".into(), json!("voice"));
-    assert!(pipe.begin(&turn, &Control::default()));
+    assert!(pipe.begin_turn(&turn, &Control::default()));
     pipe.set_follow_beat(turn.id, 100, fx("long_reply"), Some(fx("long_reply")));
     let token = {
         let mut guard = pipe.current.lock();
@@ -143,18 +143,31 @@ fn tts_follow_preparation_observes_the_live_turn_flag() {
 
 fn make_pipe(db: Option<Arc<Database>>, tts: Option<TTSClient>) -> (VoiceOutPipeline, Arc<NullAudioSink>, Arc<Mutex<Vec<Value>>>, tokio::runtime::Runtime) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let replies = Arc::new(Mutex::new(Vec::new()));
     let r_clone = Arc::clone(&replies);
-    bus.on(
-        Topic::Reply,
-        Arc::new(move |v| {
-            r_clone.lock().push(v.clone());
+    bus.subscribe_kinds(
+        &[wife_core::output_bus::OutputEventKind::SubtitleDelta],
+        Arc::new(move |ev| {
+            if let OutputEvent::SubtitleDelta {
+                turn_id,
+                text,
+                voiced,
+                is_final,
+            } = ev
+            {
+                r_clone.lock().push(json!({
+                    "turn_id": turn_id,
+                    "text": text,
+                    "voiced": voiced,
+                    "final": is_final,
+                }));
+            }
         }),
     );
     let sink = Arc::new(NullAudioSink::new());
     let mut pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus,
+        output_bus: bus,
         tts,
         sink: Arc::clone(&sink) as Arc<dyn AudioSink>,
         ref_audio_path: String::new(),
@@ -195,7 +208,7 @@ fn translation_failure_keeps_the_other_beat_and_marks_only_the_original() {
         },
         &turn.cancel,
     ));
-    pipe.end(&turn);
+    pipe.end_turn(&turn);
     let expected_t1_v2 = format!(
         "T1\n{}",
         wife_i18n::global().her().fmt_voice_tag_orig("V2")
@@ -209,7 +222,6 @@ fn translation_failure_keeps_the_other_beat_and_marks_only_the_original() {
     assert_eq!(events.iter().filter(|e| e["final"] == true).count(), 1);
     let last = events.last().unwrap();
     assert_eq!(last["text"], expected_t1_v2);
-    assert_eq!(last["subtitle_unavailable"], true);
 }
 
 #[test]
@@ -248,8 +260,8 @@ fn cleared_audio_forgets_motion_for_independent_synthesis() {
         ctx.insert("asmr_mode".into(), json!(true));
         ctx.insert("scene".into(), json!("asmr_ear_left"));
     }
-    assert!(pipe.begin(&turn, &Control::default()));
-    pipe.end(&turn);
+    assert!(pipe.begin_turn(&turn, &Control::default()));
+    pipe.end_turn(&turn);
     assert!(pipe.may_synthesize(Some(turn.id)));
     assert!(pipe.tts_options_for_language("general", "zh").motion.is_some());
     pipe.interrupt();
@@ -338,14 +350,14 @@ fn test_policy_text_input_no_voice_and_subtitle_and_confirm_gates() {
         .insert("channel".into(), json!("voice"));
     assert!(pipe.should_voice(&voice_turn, &ctrl));
 
-    // Reply subtitle flag reflects policy (reply_subtitles = false)
-    assert!(pipe.begin(&text_turn, &ctrl));
-    pipe.text(&text_turn, fx("reply_gm"));
-    pipe.end(&text_turn);
+    // Reply subtitle policy flag reflects DB policy (reply_subtitles = false)
+    assert!(pipe.begin_turn(&text_turn, &ctrl));
+    pipe.text_turn(&text_turn, fx("reply_gm"));
+    pipe.end_turn(&text_turn);
     let emitted = replies.lock();
     assert!(!emitted.is_empty());
     assert_eq!(emitted.last().unwrap()["voiced"], json!(false));
-    assert_eq!(emitted.last().unwrap()["show_subtitle"], json!(false));
+    assert!(!pipe.current_policy().reply_subtitles);
 
     // Voice confirm gate: enabled on desktop, suppressed while gaming
     assert!(pipe.requires_voice_confirm(false));
@@ -377,9 +389,9 @@ fn typed_silence_follows_the_input_across_devices_and_blocks_late_synthesis() {
     let mut typed = Turn::new("user", "a");
     typed.set_route(&wife_mind::brain::TurnRoute::new("wife-mobile", "one"));
     typed.voice = false;
-    assert!(pipe.begin(&typed, &control));
-    pipe.text(&typed, "m");
-    pipe.end(&typed);
+    assert!(pipe.begin_turn(&typed, &control));
+    pipe.text_turn(&typed, "m");
+    pipe.end_turn(&typed);
     assert!(pipe.may_synthesize(Some(typed.id)));
     pipe.sync_policy(&policy);
     assert!(!pipe.may_synthesize(Some(typed.id)));
@@ -389,7 +401,7 @@ fn typed_silence_follows_the_input_across_devices_and_blocks_late_synthesis() {
     let mut voice = Turn::new("user", "v");
     voice.input_is_text = false;
     voice.voice = false;
-    assert!(pipe.begin(&voice, &control));
+    assert!(pipe.begin_turn(&voice, &control));
     pipe.sync_policy(&policy);
     assert!(pipe.may_synthesize(Some(voice.id)));
     pipe.set_db(Arc::new(Database::open(":memory:").unwrap()));
@@ -407,13 +419,12 @@ fn typed_silence_follows_the_input_across_devices_and_blocks_late_synthesis() {
     );
     pipe.set_db(db);
     typed.voice = true;
-    assert!(pipe.begin(&typed, &control));
-    pipe.text(&typed, "m");
-    pipe.end(&typed);
+    assert!(pipe.begin_turn(&typed, &control));
+    pipe.text_turn(&typed, "m");
+    pipe.end_turn(&typed);
     let events = replies.lock();
     let last = events.last().unwrap();
     assert_eq!(last["voiced"], false);
-    assert_eq!(last["voice_allowed"], false);
     assert!(!pipe.may_synthesize(Some(typed.id)));
 }
 
@@ -463,8 +474,8 @@ fn test_split_spoken_unspoken_and_held_back_on_interrupt() {
     }));
 
     let turn = Turn::new("user", fx("user_where_tmrw"));
-    assert!(pipe.begin(&turn, &Control::default()));
-    pipe.text(&turn, fx("reply_ok_comma"));
+    assert!(pipe.begin_turn(&turn, &Control::default()));
+    pipe.text_turn(&turn, fx("reply_ok_comma"));
     pipe.mark_sentence_heard(turn.id, fx("reply_ok_comma"));
     pipe.set_follow_beat(turn.id, 900, fx("fb_umbrella"), None);
     pipe.open_beat_gap(turn.id);
@@ -611,13 +622,25 @@ fn test_clean_tts_text_and_tts_options_passthrough() {
         }
     });
 
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let done_rx = {
         let (tx, rx) = std::sync::mpsc::channel();
-        bus.on(
-            Topic::ReplyAudioDone,
-            Arc::new(move |v| {
-                let _ = tx.send(v.clone());
+        bus.subscribe_kinds(
+            &[wife_core::output_bus::OutputEventKind::ReplyAudioDone],
+            Arc::new(move |ev| {
+                if let OutputEvent::ReplyAudioDone {
+                    turn_id,
+                    delivered_text,
+                    status,
+                } = ev
+                {
+                    let _ = tx.send(json!({
+                        "turn_id": turn_id,
+                        "delivered_text": delivered_text,
+                        "played": status == "full",
+                        "audio_status": status,
+                    }));
+                }
             }),
         );
         rx
@@ -625,7 +648,7 @@ fn test_clean_tts_text_and_tts_options_passthrough() {
     let sink = Arc::new(NullAudioSink::new());
     let cap_m = Arc::clone(&captured_bodies);
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus,
+        output_bus: bus,
         tts: Some(TTSClient::with_mock(Arc::new(move |payload, _cancel, on_chunk| {
             cap_m.lock().push(payload.clone());
             on_chunk(AudioChunk {
@@ -661,19 +684,17 @@ fn test_clean_tts_text_and_tts_options_passthrough() {
     let mut ctrl = Control::default();
     ctrl.tts_emotion = "affectionate".into();
 
-    assert!(pipe.begin(&turn, &ctrl));
+    assert!(pipe.begin_turn(&turn, &ctrl));
     sink.stopped.store(false, Ordering::SeqCst);
-    pipe.text(&turn, &format!("{}{}", fx("ear_c1"), fx("ear_c2")));
-    pipe.end(&turn);
+    pipe.text_turn(&turn, &format!("{}{}", fx("ear_c1"), fx("ear_c2")));
+    pipe.end_turn(&turn);
 
     let done_ev = done_rx
         .recv_timeout(std::time::Duration::from_secs(3))
         .expect("tts synthesis worker should finish");
     assert_eq!(done_ev["turn_id"], json!(turn.id));
-    assert_eq!(done_ev["done"], json!(true));
     assert_eq!(done_ev["played"], json!(true));
-    assert_eq!(done_ev["source"], json!("voice"));
-    assert_eq!(done_ev["session"], json!("desktop-main"));
+    assert_eq!(done_ev["audio_status"], json!("full"));
 
     stop_srv.store(true, Ordering::SeqCst);
     let _ = std::net::TcpStream::connect(addr);
@@ -743,7 +764,7 @@ fn test_voice_out_ducks_sleep_ambience_during_backchannel() {
         ducked_peak: Mutex::new(full_peak),
     });
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: Bus::new(),
+        output_bus: OutputBus::new(),
         tts: None,
         sink: Arc::clone(&probe) as Arc<dyn AudioSink>,
         ref_audio_path: String::new(),
@@ -901,9 +922,9 @@ fn test_voice_out_stream_ended_vs_audio_done_held_back_and_beat_barrier() {
         entered_tx: Mutex::new(Some(entered_tx)),
         release: Arc::clone(&release),
     });
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(TTSClient::with_mock(Arc::new(|_payload, _cancel, on_chunk| {
             on_chunk(AudioChunk {
                 pcm: vec![0u8; 64],
@@ -921,12 +942,12 @@ fn test_voice_out_stream_ended_vs_audio_done_held_back_and_beat_barrier() {
 
     let turn = Turn::new("user", fx("user_long"));
     turn.context.lock().unwrap().insert("channel".into(), json!("voice"));
-    assert!(pipe.begin(&turn, &Control::default()));
-    pipe.text(
+    assert!(pipe.begin_turn(&turn, &Control::default()));
+    pipe.text_turn(
         &turn,
         fx("long_reply"),
     );
-    pipe.end(&turn);
+    pipe.end_turn(&turn);
 
     entered_rx
         .recv_timeout(std::time::Duration::from_secs(3))
@@ -952,9 +973,9 @@ fn test_voice_out_stream_ended_vs_audio_done_held_back_and_beat_barrier() {
     // 2. Voiced turn with whitespace-only text -> is_speaking() cleanly resets to false after end().
     let empty_turn = Turn::new("user", fx("user_nod"));
     empty_turn.context.lock().unwrap().insert("channel".into(), json!("voice"));
-    assert!(pipe.begin(&empty_turn, &Control::default()));
-    pipe.text(&empty_turn, "   ");
-    pipe.end(&empty_turn);
+    assert!(pipe.begin_turn(&empty_turn, &Control::default()));
+    pipe.text_turn(&empty_turn, "   ");
+    pipe.end_turn(&empty_turn);
     assert!(
         !pipe.is_speaking(),
         "voiced turn with zero meaningful TTS clauses must not stay stuck speaking"
@@ -969,19 +990,19 @@ fn test_voice_out_stream_ended_vs_audio_done_held_back_and_beat_barrier() {
         entered_tx: Mutex::new(Some(b1_entered_tx)),
         release: Arc::clone(&b1_release),
     });
-    let bus2 = Bus::new();
+    let bus2 = OutputBus::new();
     let ai_speaking_false_seen = Arc::new(AtomicBool::new(false));
     let flag_c = Arc::clone(&ai_speaking_false_seen);
-    bus2.on(
-        Topic::AiSpeaking,
-        Arc::new(move |v| {
-            if v.get("speaking").and_then(Value::as_bool) == Some(false) {
+    bus2.subscribe_kinds(
+        &[wife_core::output_bus::OutputEventKind::AiSpeaking],
+        Arc::new(move |ev| {
+            if matches!(ev, OutputEvent::AiSpeaking { speaking: false, .. }) {
                 flag_c.store(true, Ordering::SeqCst);
             }
         }),
     );
     let pipe2 = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus2,
+        output_bus: bus2,
         tts: Some(TTSClient::with_mock(Arc::new(|_payload, _cancel, on_chunk| {
             on_chunk(AudioChunk {
                 pcm: vec![0u8; 64],
@@ -998,8 +1019,8 @@ fn test_voice_out_stream_ended_vs_audio_done_held_back_and_beat_barrier() {
     }));
     let beat_turn = Turn::new("user", fx("user_going_out"));
     beat_turn.context.lock().unwrap().insert("channel".into(), json!("voice"));
-    assert!(pipe2.begin(&beat_turn, &Control::default()));
-    pipe2.text(&beat_turn, fx("beat1_ok"));
+    assert!(pipe2.begin_turn(&beat_turn, &Control::default()));
+    pipe2.text_turn(&beat_turn, fx("beat1_ok"));
     pipe2.set_follow_beat(beat_turn.id, 500, fx("beat2_umbrella"), None);
 
     b1_entered_rx
@@ -1135,7 +1156,7 @@ fn test_synthesize_oneshot_pcm_direct_bilingual_voice_and_missing_voice_error() 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let tts_m = Arc::clone(&tts_bodies);
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: Bus::new(),
+        output_bus: OutputBus::new(),
         tts: Some(TTSClient::with_mock(Arc::new(move |payload, _cancel, on_chunk| {
             tts_m.lock().push(payload.clone());
             on_chunk(AudioChunk {
@@ -1216,18 +1237,18 @@ fn test_voice_out_sync_releases_reply_delta_on_play_chunk_and_instant_in_text_mo
     use std::io::{Read, Write};
     use std::sync::atomic::AtomicUsize;
 
-    // 1. Text-only silent mode: emit Topic::Reply immediately on text().
+    // 1. Text-only silent mode: emit SubtitleDelta immediately on text_turn().
     let (silent_pipe, _sink, silent_replies, _silent_rt) = make_pipe(None, None);
     let silent_turn = Turn::new("user", fx("user_silent_test"));
-    assert!(silent_pipe.begin(&silent_turn, &Control::default()));
-    silent_pipe.text(&silent_turn, fx("silent_immediate"));
+    assert!(silent_pipe.begin_turn(&silent_turn, &Control::default()));
+    silent_pipe.text_turn(&silent_turn, fx("silent_immediate"));
     {
         let evs = silent_replies.lock();
         assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0]["delta"], json!(fx("silent_immediate")));
+        assert_eq!(evs[0]["text"], json!(fx("silent_immediate")));
         assert_eq!(evs[0]["final"], json!(false));
     }
-    silent_pipe.end(&silent_turn);
+    silent_pipe.end_turn(&silent_turn);
     assert_eq!(silent_replies.lock().last().unwrap()["final"], json!(true));
 
     // 2. Voiced mode: release each clause delta only when its audio enters play_chunk.
@@ -1314,15 +1335,45 @@ fn test_voice_out_sync_releases_reply_delta_on_play_chunk_and_instant_in_text_mo
     }
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let replies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let r_c = Arc::clone(&replies);
-    bus.on(Topic::Reply, Arc::new(move |v| r_c.lock().push(v.clone())));
+    bus.subscribe_kinds(
+        &[wife_core::output_bus::OutputEventKind::SubtitleDelta],
+        Arc::new(move |ev| {
+            if let OutputEvent::SubtitleDelta {
+                turn_id,
+                text,
+                voiced,
+                is_final,
+            } = ev
+            {
+                r_c.lock().push(json!({
+                    "turn_id": turn_id,
+                    "text": text,
+                    "voiced": voiced,
+                    "final": is_final,
+                }));
+            }
+        }),
+    );
     let (done_tx, done_rx) = mpsc::channel();
-    bus.on(
-        Topic::ReplyAudioDone,
-        Arc::new(move |v| {
-            let _ = done_tx.send(v.clone());
+    bus.subscribe_kinds(
+        &[wife_core::output_bus::OutputEventKind::ReplyAudioDone],
+        Arc::new(move |ev| {
+            if let OutputEvent::ReplyAudioDone {
+                turn_id,
+                delivered_text,
+                status,
+            } = ev
+            {
+                let _ = done_tx.send(json!({
+                    "turn_id": turn_id,
+                    "delivered_text": delivered_text,
+                    "played": status == "full",
+                    "audio_status": status,
+                }));
+            }
         }),
     );
 
@@ -1335,7 +1386,7 @@ fn test_voice_out_sync_releases_reply_delta_on_play_chunk_and_instant_in_text_mo
         fail_drain: AtomicBool::new(false),
     });
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus,
+        output_bus: bus,
         tts: Some(TTSClient::with_mock(Arc::new(|_payload, _cancel, on_chunk| {
             on_chunk(AudioChunk {
                 pcm: vec![0u8; 64],
@@ -1353,8 +1404,8 @@ fn test_voice_out_sync_releases_reply_delta_on_play_chunk_and_instant_in_text_mo
 
     let turn = Turn::new("user", fx("user_av_sync"));
     turn.context.lock().unwrap().insert("channel".into(), json!("voice"));
-    assert!(pipe.begin(&turn, &Control::default()));
-    pipe.text(&turn, fx("sync_c1"));
+    assert!(pipe.begin_turn(&turn, &Control::default()));
+    pipe.text_turn(&turn, fx("sync_c1"));
 
     // Wait for clause 1 to enter play_chunk: only clause 1 delta should be released.
     assert_eq!(
@@ -1364,14 +1415,13 @@ fn test_voice_out_sync_releases_reply_delta_on_play_chunk_and_instant_in_text_mo
     {
         let evs = replies.lock();
         assert_eq!(evs.len(), 1, "only clause 1 should be released on play_chunk #1: {evs:?}");
-        assert_eq!(evs[0]["delta"], json!(fx("sync_c1")));
         assert_eq!(evs[0]["text"], json!(fx("sync_c1")));
         assert_eq!(evs[0]["final"], json!(false));
     }
 
     // Clause 1 is already in playback when the mind emits clause 2.
-    pipe.text(&turn, fx("sync_c2"));
-    pipe.end(&turn);
+    pipe.text_turn(&turn, fx("sync_c2"));
+    pipe.end_turn(&turn);
     // Release clause 1 and wait for clause 2 to enter play_chunk before asserting clause 2 delta.
     allow_up_to.store(1, Ordering::Release);
     assert_eq!(
@@ -1381,7 +1431,6 @@ fn test_voice_out_sync_releases_reply_delta_on_play_chunk_and_instant_in_text_mo
     {
         let evs = replies.lock();
         assert_eq!(evs.len(), 2, "clause 2 should be released on play_chunk #2: {evs:?}");
-        assert_eq!(evs[1]["delta"], json!(fx("sync_c2")));
         assert_eq!(evs[1]["text"], json!(fx("sync_both")));
         assert_eq!(evs[1]["final"], json!(false));
     }
@@ -1408,12 +1457,12 @@ fn test_voice_out_sync_releases_reply_delta_on_play_chunk_and_instant_in_text_mo
     let db = Arc::new(Database::open(":memory:").unwrap());
     let event = db.add_event("output", "ABCD", "she", Some(1.), Default::default()).unwrap();
     let failed = Turn::new("user", "A");
-    assert!(pipe.begin(&failed, &Control::default()));
+    assert!(pipe.begin_turn(&failed, &Control::default()));
     let playback = pipe.playback(failed.id).unwrap();
     playback.lock().link(db.clone(), event, false);
     let done = playback.lock().completion();
-    pipe.text(&failed, "ABCD");
-    pipe.end(&failed);
+    pipe.text_turn(&failed, "ABCD");
+    pipe.end_turn(&failed);
     let result = done_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
     assert_eq!(result["played"], false);
     assert_eq!(result["audio_status"], "failed");
@@ -1431,17 +1480,17 @@ fn test_voice_out_sync_releases_reply_delta_on_play_chunk_and_instant_in_text_mo
     let (fb_pipe, _fb_sink, fb_replies, _fb_rt) =
         make_pipe(None, Some(TTSClient::unavailable()));
     let (fb_done_tx, fb_done_rx) = mpsc::channel();
-    fb_pipe.bus.on(
-        Topic::ReplyAudioDone,
-        Arc::new(move |v| {
-            let _ = fb_done_tx.send(v.clone());
+    fb_pipe.output_bus.subscribe_kinds(
+        &[wife_core::output_bus::OutputEventKind::ReplyAudioDone],
+        Arc::new(move |ev| {
+            let _ = fb_done_tx.send(ev.clone());
         }),
     );
     let fb_turn = Turn::new("user", fx("user_fb_test"));
     fb_turn.context.lock().unwrap().insert("channel".into(), json!("voice"));
-    assert!(fb_pipe.begin(&fb_turn, &Control::default()));
-    fb_pipe.text(&fb_turn, fx("fb_text"));
-    fb_pipe.end(&fb_turn);
+    assert!(fb_pipe.begin_turn(&fb_turn, &Control::default()));
+    fb_pipe.text_turn(&fb_turn, fx("fb_text"));
+    fb_pipe.end_turn(&fb_turn);
     fb_done_rx
         .recv_timeout(std::time::Duration::from_secs(3))
         .expect("fallback turn must complete without hanging");
@@ -1523,7 +1572,7 @@ fn test_synthesize_oneshot_pcm_carries_binaural_spatial_scene_and_stereo() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let tts_m2 = Arc::clone(&tts_bodies);
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: Bus::new(),
+        output_bus: OutputBus::new(),
         tts: Some(TTSClient::with_mock(Arc::new(move |payload, _cancel, on_chunk| {
             tts_m2.lock().push(payload.clone());
             on_chunk(AudioChunk {
@@ -1675,13 +1724,26 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
     }
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let replies = Arc::new(Mutex::new(Vec::new()));
     let r_clone = Arc::clone(&replies);
-    bus.on(
-        Topic::Reply,
-        Arc::new(move |v| {
-            r_clone.lock().push(v.clone());
+    bus.subscribe_kinds(
+        &[wife_core::output_bus::OutputEventKind::SubtitleDelta],
+        Arc::new(move |ev| {
+            if let OutputEvent::SubtitleDelta {
+                turn_id,
+                text,
+                voiced,
+                is_final,
+            } = ev
+            {
+                r_clone.lock().push(json!({
+                    "turn_id": turn_id,
+                    "text": text,
+                    "voiced": voiced,
+                    "final": is_final,
+                }));
+            }
         }),
     );
     let texts_m = Arc::clone(&tts_texts);
@@ -1701,7 +1763,7 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
         played: Mutex::new(Vec::new()),
     });
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus,
+        output_bus: bus,
         tts,
         sink: Arc::clone(&sink) as Arc<dyn AudioSink>,
         ref_audio_path: String::new(),
@@ -1710,17 +1772,17 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
     });
     let clause_ends = Arc::new(Mutex::new(Vec::<String>::new()));
     let ce_bg = Arc::clone(&clause_ends);
-    pipe.bus.on(
-        Topic::ReplyClauseEnd,
-        Arc::new(move |v| {
-            if let Some(t) = v.get("text").and_then(Value::as_str) {
-                ce_bg.lock().push(t.to_string());
+    pipe.output_bus.subscribe_kinds(
+        &[wife_core::output_bus::OutputEventKind::ClauseAudioEnded],
+        Arc::new(move |ev| {
+            if let OutputEvent::ClauseAudioEnded { clause_text, .. } = ev {
+                ce_bg.lock().push(clause_text.clone());
             }
         }),
     );
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    pipe.bus.on(
-        Topic::ReplyAudioDone,
+    pipe.output_bus.subscribe_kinds(
+        &[wife_core::output_bus::OutputEventKind::ReplyAudioDone],
         Arc::new(move |_| {
             let _ = done_tx.send(());
         }),
@@ -1736,7 +1798,7 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
         ctx.insert("text_lang".into(), json!(fx("lang_ja_alt")));
     }
     let ctrl = Control::default();
-    assert!(pipe.begin(&turn, &ctrl));
+    assert!(pipe.begin_turn(&turn, &ctrl));
     pipe.begin_bilingual_direct(&turn, "");
     pipe.stage_voice_for_kana(&turn, fx("bi_ja_1"));
     pipe.stage_voice_for_kana(&turn, fx("bi_ja_2"));
@@ -1772,7 +1834,7 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
         fx("bi_zh_sub"),
         &turn.cancel,
     ));
-    pipe.end(&turn);
+    pipe.end_turn(&turn);
 
     done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("bilingual stream done");
     let rep_list = replies.lock().clone();
@@ -1808,7 +1870,7 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
         ctx.insert("ref_lang".into(), json!(fx("lang_ja_alt")));
         ctx.insert("text_lang".into(), json!(fx("lang_ja_alt")));
     }
-    assert!(pipe.begin(&fb_turn, &ctrl));
+    assert!(pipe.begin_turn(&fb_turn, &ctrl));
     pipe.begin_bilingual_direct(&fb_turn, "");
     pipe.stage_voice_for_kana(&fb_turn, fx("ja_matte"));
     pipe.commit_voice_with_kana(&fb_turn, fx("ja_matte"), None);
@@ -1836,12 +1898,12 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
     // Now pause_ms expires -> deliver beat 2 from pre-synthesized buffer
     pipe.begin_follow_beat(fb_turn.id, 900);
     pipe.deliver_follow_beat(&fb_turn, fx("zh_coming"));
-    pipe.end(&fb_turn);
+    pipe.end_turn(&fb_turn);
     done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("follow_beat stream done");
     assert!(sink.played.lock().len() > played_before_deliver, "pre-synthesized beat 2 must play");
     assert_eq!(tts_texts.lock().len(), 2, "must reuse pre-synth buffer without re-calling TTS");
     let fb_final = replies.lock().last().cloned().expect("follow_beat final");
-    assert_eq!(fb_final["follow_beat"], json!(true));
+    assert_eq!(fb_final["final"], json!(true));
     assert_eq!(fb_final["text"], json!(fx("zh_wait_coming")));
     assert!(pipe.cached_turn_pcm(fb_turn.id, fx("zh_wait_coming")).is_some());
     assert!(pipe.cached_turn_pcm(fb_turn.id, fx("zh_coming")).is_none());
@@ -1850,7 +1912,7 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
     replies.lock().clear();
     let late = Turn::new("user", "M");
     late.context.lock().unwrap().insert("text_lang".into(), json!(fx("lang_ja_alt")));
-    assert!(pipe.begin(&late, &ctrl));
+    assert!(pipe.begin_turn(&late, &ctrl));
     pipe.begin_bilingual_direct(&late, "");
     pipe.stage_voice_for_kana(&late, fx("ja_matte"));
     pipe.commit_voice_with_kana(&late, fx("ja_matte"), None);
@@ -1860,7 +1922,7 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
     assert!(replies.lock().is_empty());
     pipe.begin_follow_beat(late.id, 900);
     pipe.deliver_follow_beat(&late, "");
-    pipe.end(&late);
+    pipe.end_turn(&late);
     done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     assert!(replies.lock().iter().all(|v| v["final"] != true));
     assert!(pipe.publish_bilingual_subtitle(late.id, false, 0, "A", &late.cancel));
@@ -1883,7 +1945,7 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
         ctx.insert("ref_lang".into(), json!(fx("lang_ja_alt")));
         ctx.insert("text_lang".into(), json!(fx("lang_ja_alt")));
     }
-    assert!(pipe.begin(&int_turn, &ctrl));
+    assert!(pipe.begin_turn(&int_turn, &ctrl));
     pipe.begin_bilingual_direct(&int_turn, "");
     pipe.stage_voice_for_kana(&int_turn, fx("ja_etto"));
     pipe.commit_voice_with_kana(&int_turn, fx("ja_etto"), None);
@@ -1952,7 +2014,7 @@ fn tier1_cue_cache_shuffle_bag_pre_speech_mask_and_sidechain_bus() {
 #[test]
 fn voice_kana_synthesizes_kana_with_text_normalization_false_while_preserving_kanji_heard() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let captured_texts = Arc::new(Mutex::new(Vec::<String>::new()));
     let captured_norm = Arc::new(Mutex::new(Vec::<Option<bool>>::new()));
     let t_cb = Arc::clone(&captured_texts);
@@ -1971,7 +2033,7 @@ fn voice_kana_synthesizes_kana_with_text_normalization_false_while_preserving_ka
         })
     }));
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(mock_tts),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
@@ -1998,10 +2060,10 @@ fn voice_kana_synthesizes_kana_with_text_normalization_false_while_preserving_ka
     if let Ok(mut ctx) = turn.context.lock() {
         ctx.insert("her_lang".into(), json!("ja"));
     }
-    assert!(pipe.begin(&turn, &Control::default()));
+    assert!(pipe.begin_turn(&turn, &Control::default()));
     pipe.stage_voice_for_kana(&turn, kanji_voice);
     pipe.commit_voice_with_kana(&turn, kanji_voice, Some(kana_voice));
-    pipe.end(&turn);
+    pipe.end_turn(&turn);
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while pipe.is_speaking() && std::time::Instant::now() < deadline {
@@ -2050,7 +2112,7 @@ fn partition_heard_labels_monotonic_non_empty_and_pure_kana_streaming() {
 
     // Verify pure-kana sentence streams immediately during stage_voice_for_kana without waiting for commit.
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let dispatched_during_stage = Arc::new(Mutex::new(Vec::<String>::new()));
     let d_cb = Arc::clone(&dispatched_during_stage);
     let mock_tts = TTSClient::with_mock(Arc::new(move |payload, _cancel, emit| {
@@ -2065,7 +2127,7 @@ fn partition_heard_labels_monotonic_non_empty_and_pure_kana_streaming() {
         })
     }));
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(mock_tts),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
@@ -2080,7 +2142,7 @@ fn partition_heard_labels_monotonic_non_empty_and_pure_kana_streaming() {
     if let Ok(mut ctx) = turn.context.lock() {
         ctx.insert("her_lang".into(), json!("ja"));
     }
-    assert!(pipe.begin(&turn, &Control::default()));
+    assert!(pipe.begin_turn(&turn, &Control::default()));
     pipe.stage_voice_for_kana(&turn, &pure_kana_sentence);
     let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while dispatched_during_stage.lock().is_empty() && std::time::Instant::now() < dl {
@@ -2093,7 +2155,7 @@ fn partition_heard_labels_monotonic_non_empty_and_pure_kana_streaming() {
     );
     // Subsequent commit with no kana must NOT double-dispatch the already-streamed clause.
     pipe.commit_voice_with_kana(&turn, &pure_kana_sentence, None);
-    pipe.end(&turn);
+    pipe.end_turn(&turn);
     let dl2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while pipe.is_speaking() && std::time::Instant::now() < dl2 {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2109,7 +2171,7 @@ fn partition_heard_labels_monotonic_non_empty_and_pure_kana_streaming() {
 #[test]
 fn voice_kana_text_normalization_false_does_not_poison_beat2_or_next_turn() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let captured = Arc::new(Mutex::new(Vec::<(String, Option<bool>)>::new()));
     let cap_cb = Arc::clone(&captured);
     let mock_tts = TTSClient::with_mock(Arc::new(move |payload, _cancel, emit| {
@@ -2127,7 +2189,7 @@ fn voice_kana_text_normalization_false_does_not_poison_beat2_or_next_turn() {
         })
     }));
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(mock_tts),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
@@ -2153,14 +2215,14 @@ fn voice_kana_text_normalization_false_does_not_poison_beat2_or_next_turn() {
     if let Ok(mut ctx) = t1.context.lock() {
         ctx.insert("her_lang".into(), json!("ja"));
     }
-    assert!(pipe.begin(&t1, &Control::default()));
+    assert!(pipe.begin_turn(&t1, &Control::default()));
     pipe.stage_voice_for_kana(&t1, kanji_voice);
     pipe.commit_voice_with_kana(&t1, kanji_voice, Some(kana_voice));
     pipe.set_follow_beat(t1.id, 800, pure_kana, Some(pure_kana));
     assert!(pipe.open_beat_gap(t1.id));
     pipe.begin_follow_beat(t1.id, 800);
     pipe.deliver_follow_beat(&t1, pure_kana);
-    pipe.end(&t1);
+    pipe.end_turn(&t1);
     let dl1 = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while pipe.is_speaking() && std::time::Instant::now() < dl1 {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2183,10 +2245,10 @@ fn voice_kana_text_normalization_false_does_not_poison_beat2_or_next_turn() {
     if let Ok(mut ctx) = t2.context.lock() {
         ctx.insert("her_lang".into(), json!("ja"));
     }
-    assert!(pipe.begin(&t2, &Control::default()));
+    assert!(pipe.begin_turn(&t2, &Control::default()));
     pipe.stage_voice_for_kana(&t2, pure_kana);
     pipe.commit_voice_with_kana(&t2, pure_kana, None);
-    pipe.end(&t2);
+    pipe.end_turn(&t2);
     let dl2 = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while pipe.is_speaking() && std::time::Instant::now() < dl2 {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2203,13 +2265,31 @@ fn voice_kana_text_normalization_false_does_not_poison_beat2_or_next_turn() {
 #[test]
 fn unvoiced_route_b_ja_streams_reply_deltas_and_records_heard() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let replies = Arc::new(Mutex::new(Vec::<Value>::new()));
     let r_cb = Arc::clone(&replies);
-    let _sub = bus.subscribe(Topic::Reply, Arc::new(move |v| r_cb.lock().push(v.clone())));
+    let _sub = bus.subscribe_kinds(
+        &[wife_core::output_bus::OutputEventKind::SubtitleDelta],
+        Arc::new(move |ev| {
+            if let OutputEvent::SubtitleDelta {
+                turn_id,
+                text,
+                voiced,
+                is_final,
+            } = ev
+            {
+                r_cb.lock().push(json!({
+                    "turn_id": turn_id,
+                    "text": text,
+                    "voiced": voiced,
+                    "final": is_final,
+                }));
+            }
+        }),
+    );
 
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
@@ -2237,16 +2317,17 @@ fn unvoiced_route_b_ja_streams_reply_deltas_and_records_heard() {
     pipe.stage_voice_for_kana(&turn, &kanji_voice[..mid]);
     pipe.stage_voice_for_kana(&turn, &kanji_voice[mid..]);
     pipe.commit_voice_with_kana(&turn, kanji_voice, None);
-    pipe.end(&turn);
+    pipe.end_turn(&turn);
 
     let seen = replies.lock().clone();
-    let deltas: Vec<&str> = seen
+    let non_finals: Vec<&str> = seen
         .iter()
         .filter(|v| v["final"] == false)
-        .filter_map(|v| v["delta"].as_str())
+        .filter_map(|v| v["text"].as_str())
         .collect();
-    assert_eq!(deltas.len(), 2, "unvoiced Route-B JA must stream Topic::Reply deltas: {seen:?}");
-    assert_eq!(deltas.concat(), kanji_voice);
+    assert_eq!(non_finals.len(), 2, "unvoiced Route-B JA must stream SubtitleDelta updates: {seen:?}");
+    assert_eq!(non_finals[0], &kanji_voice[..mid]);
+    assert_eq!(non_finals[1], kanji_voice);
     assert_eq!(
         pipe.heard(turn.id),
         kanji_voice,
@@ -2266,7 +2347,7 @@ fn unvoiced_route_b_ja_streams_reply_deltas_and_records_heard() {
 #[test]
 fn inter_clause_whitespace_between_pure_kana_clauses_never_duplicates() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let captured = Arc::new(Mutex::new(Vec::<(String, Option<bool>)>::new()));
     let cap_cb = Arc::clone(&captured);
     let mock_tts = TTSClient::with_mock(Arc::new(move |payload, _cancel, emit| {
@@ -2284,7 +2365,7 @@ fn inter_clause_whitespace_between_pure_kana_clauses_never_duplicates() {
         })
     }));
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(mock_tts),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
@@ -2316,7 +2397,7 @@ fn inter_clause_whitespace_between_pure_kana_clauses_never_duplicates() {
     if let Ok(mut ctx) = t1.context.lock() {
         ctx.insert("her_lang".into(), json!("ja"));
     }
-    assert!(pipe.begin(&t1, &Control::default()));
+    assert!(pipe.begin_turn(&t1, &Control::default()));
     pipe.stage_voice_for_kana(&t1, &two_clause_voice);
     let dl1 = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while captured.lock().len() < 2 && std::time::Instant::now() < dl1 {
@@ -2328,7 +2409,7 @@ fn inter_clause_whitespace_between_pure_kana_clauses_never_duplicates() {
         "both pure-kana clauses must flush during stage_voice_for_kana"
     );
     pipe.commit_voice_with_kana(&t1, &two_clause_voice, None);
-    pipe.end(&t1);
+    pipe.end_turn(&t1);
     let dl2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while pipe.is_speaking() && std::time::Instant::now() < dl2 {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2355,11 +2436,11 @@ fn inter_clause_whitespace_between_pure_kana_clauses_never_duplicates() {
     if let Ok(mut ctx) = t2.context.lock() {
         ctx.insert("her_lang".into(), json!("ja"));
     }
-    assert!(pipe.begin(&t2, &Control::default()));
+    assert!(pipe.begin_turn(&t2, &Control::default()));
     pipe.stage_voice_for_kana(&t2, &format!("{clause1} {clause2} "));
     pipe.stage_voice_for_kana(&t2, kanji_voice);
     pipe.commit_voice_with_kana(&t2, &full_voice, Some(&full_kana));
-    pipe.end(&t2);
+    pipe.end_turn(&t2);
     let dl3 = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while pipe.is_speaking() && std::time::Instant::now() < dl3 {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2426,7 +2507,7 @@ fn voice_out_feeds_aec_reference_ring_and_recovers_on_hotswap_disconnect() {
         .enable_all()
         .build()
         .unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let sink = Arc::new(HotSwapTestSink {
         fail_first: AtomicBool::new(true),
         recoveries: AtomicUsize::new(0),
@@ -2450,7 +2531,7 @@ fn voice_out_feeds_aec_reference_ring_and_recovers_on_hotswap_disconnect() {
         })
     }));
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(tts),
         sink: sink.clone(),
         ref_audio_path: String::new(),
@@ -2462,9 +2543,9 @@ fn voice_out_feeds_aec_reference_ring_and_recovers_on_hotswap_disconnect() {
     let mut turn = Turn::new("user", "hi");
     turn.input_is_text = false;
     turn.voice = true;
-    assert!(pipe.begin(&turn, &Control::default()));
-    pipe.text(&turn, "hello there.");
-    pipe.end(&turn);
+    assert!(pipe.begin_turn(&turn, &Control::default()));
+    pipe.text_turn(&turn, "hello there.");
+    pipe.end_turn(&turn);
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while pipe.is_speaking() && std::time::Instant::now() < deadline {
@@ -2553,7 +2634,7 @@ fn voice_out_live_playback_soft_ducks_during_backchannel_without_interrupting() 
     }
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let pcm_chunk: Vec<u8> = (0..3_200)
         .flat_map(|_| {
             let s = (0.5f32 * 32767.0) as i16;
@@ -2580,7 +2661,7 @@ fn voice_out_live_playback_soft_ducks_during_backchannel_without_interrupting() 
         idx: std::sync::atomic::AtomicUsize::new(0),
     });
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: Some(tts),
         sink: sink.clone(),
         ref_audio_path: String::new(),
@@ -2601,9 +2682,9 @@ fn voice_out_live_playback_soft_ducks_during_backchannel_without_interrupting() 
     let mut turn = Turn::new("user", "keep talking");
     turn.input_is_text = false;
     turn.voice = true;
-    assert!(pipe.begin(&turn, &Control::default()));
-    pipe.text(&turn, "Here is a story with smooth backchannel ducking.");
-    pipe.end(&turn);
+    assert!(pipe.begin_turn(&turn, &Control::default()));
+    pipe.text_turn(&turn, "Here is a story with smooth backchannel ducking.");
+    pipe.end_turn(&turn);
 
     let dl = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while pipe.is_speaking() && std::time::Instant::now() < dl {
@@ -2655,9 +2736,9 @@ fn streaming_splitter_first_clause_short_window_flushes_10_to_16_chars_fast() {
 #[test]
 fn voice_out_interrupt_and_clear_turn_audio_always_reset_duck_flag_and_stitch_sine_seam() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = Bus::new();
+    let bus = OutputBus::new();
     let pipe = VoiceOutPipeline::from_config(VoiceOutConfig {
-        bus: bus.clone(),
+        output_bus: bus.clone(),
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),

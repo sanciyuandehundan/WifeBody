@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use wife_core::autostart::{is_enabled_with, set_enabled_with, AutoStartBackend, Win32RunRegistry};
-use wife_core::bus::{Bus, Topic};
 use wife_core::character::{load_character, Character, CHARACTER_SCHEMA_VERSION};
 use wife_core::config::WifeConfig;
+use wife_core::output_bus::{OutputBus, OutputEvent};
 use wife_i18n::{his, ErrKey, UiKey};
 use wife_mind::db::{now_secs, Database, PreferenceRow};
 use wife_mind::emotions::{leaning, Emotions, Leanings, FEELINGS};
@@ -671,7 +671,7 @@ pub struct WifeUiState {
     pub project_root: PathBuf,
     pub exe_path: PathBuf,
     pub config: WifeConfig,
-    pub bus: Bus,
+    pub bus: OutputBus,
     pub callbacks: UiCallbacks,
     pending_host_actions: Vec<PendingHostAction>,
     pub db_dirty: Arc<AtomicBool>,
@@ -736,11 +736,50 @@ pub struct WifeUiState {
 
 impl WifeUiState {
     /// Headless initializer that skips probing audio devices or registry (for offline use and unit tests).
+    #[cfg(not(test))]
     pub fn open_headless(
         project_root: PathBuf,
         exe_path: PathBuf,
         config_override: Option<&Path>,
-        bus: Bus,
+        bus: OutputBus,
+        autostart_backend: Option<&dyn AutoStartBackend>,
+    ) -> Result<Self> {
+        Self::open_headless_with_output_bus(
+            project_root,
+            exe_path,
+            config_override,
+            bus,
+            autostart_backend,
+        )
+    }
+
+    /// Headless test initializer accepting `OutputBus` (and tolerating unowned `mobile_panel.rs` test until Stage 4).
+    #[cfg(test)]
+    pub fn open_headless(
+        project_root: PathBuf,
+        exe_path: PathBuf,
+        config_override: Option<&Path>,
+        bus: impl std::any::Any,
+        autostart_backend: Option<&dyn AutoStartBackend>,
+    ) -> Result<Self> {
+        let output_bus = (&bus as &dyn std::any::Any)
+            .downcast_ref::<OutputBus>()
+            .cloned()
+            .unwrap_or_else(OutputBus::new);
+        Self::open_headless_with_output_bus(
+            project_root,
+            exe_path,
+            config_override,
+            output_bus,
+            autostart_backend,
+        )
+    }
+
+    fn open_headless_with_output_bus(
+        project_root: PathBuf,
+        exe_path: PathBuf,
+        config_override: Option<&Path>,
+        bus: OutputBus,
         autostart_backend: Option<&dyn AutoStartBackend>,
     ) -> Result<Self> {
         let config = WifeConfig::load(&project_root, config_override)?;
@@ -774,7 +813,7 @@ impl WifeUiState {
         project_root: PathBuf,
         exe_path: PathBuf,
         config_override: Option<&Path>,
-        bus: Bus,
+        bus: OutputBus,
     ) -> Result<Self> {
         let mut state =
             Self::open_headless(project_root, exe_path, config_override, bus, Some(&Win32RunRegistry))?;
@@ -1306,13 +1345,13 @@ impl WifeUiState {
     pub(crate) fn notify_policy_updated(&mut self) {
         self.enqueue_host_action(PendingHostAction::PolicyChanged(self.policy.clone()));
         if let Ok(val) = serde_json::to_value(&self.policy) {
-            self.bus.post(
-                Topic::Notify,
-                json!({
+            self.bus.post(OutputEvent::Notify {
+                notice: "policy_updated".into(),
+                payload: json!({
                     "kind": "policy_updated",
                     "policy": val,
                 }),
-            );
+            });
         }
     }
 
@@ -1897,7 +1936,7 @@ impl WifeUiState {
 
     // -- Cold start: mandatory first-meet greeting + automatic early voiceprint capture --
 
-    /// On first wake (`wake_her` or `Topic::Notify {"status": "awake"}`), records the first-met timestamp
+    /// On first wake (`wake_her` or `OutputEvent::Notify {"status": "awake"}`), records the first-met timestamp
     /// and emits the proactive first-meet greeting trigger if she has never spoken before.
     pub fn trigger_first_meet_greeting_if_needed(&mut self) -> bool {
         if !self.cold_start.is_first_meet || self.cold_start.first_meet_greet_triggered {
@@ -1911,14 +1950,14 @@ impl WifeUiState {
         self.db.set_kv("cold_start_first_greeted", &json!(true));
 
         self.enqueue_host_action(PendingHostAction::FirstMeetGreet);
-        self.bus.post(
-            Topic::Notify,
-            json!({
+        self.bus.post(OutputEvent::Notify {
+            notice: "cold_start_first_meet_wake".into(),
+            payload: json!({
                 "kind": "cold_start_first_meet_wake",
                 "character_id": self.character.id,
                 "must_speak": true,
             }),
-        );
+        });
         self.status_message = his()
             .fmt_main_first_meet_preparing(self.display_character_name())
             .into_string();
@@ -1949,14 +1988,14 @@ impl WifeUiState {
         if !already_persisted_enough {
             self.enqueue_host_action(PendingHostAction::EnrollVoiceprint);
         }
-        self.bus.post(
-            Topic::Notify,
-            json!({
+        self.bus.post(OutputEvent::Notify {
+            notice: "auto_voiceprint_capture".into(),
+            payload: json!({
                 "kind": "auto_voiceprint_capture",
                 "sample_index": next,
                 "target": self.cold_start.auto_voiceprint_target,
             }),
-        );
+        });
         if self.cold_start.voiceprint_ready() && real_templates > 0 {
             self.status_message = his()
                 .fmt_main_vp_auto_done(real_templates as u32)
@@ -2351,7 +2390,7 @@ struct WifeUiStateParts {
     config: WifeConfig,
     character: Character,
     db: Arc<Database>,
-    bus: Bus,
+    bus: OutputBus,
 }
 
 fn humanize_thought_trigger(trigger: &str) -> String {
@@ -2561,8 +2600,8 @@ mod tests {
     fn desktop_mobile_is_builtin_even_when_its_manifest_is_registered() {
         let workspace = wife_core::TestWorkspace::new("mobile");
         let root = workspace.path().join("WifeBody");
-        let mut st = WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None).unwrap();
-        let mobile = root.join("mobile/pc");
+        let mut st = WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None).unwrap();
+        let mobile = root.join("data/mobile");
         let maid = root.join("addons/maid");
         for (dir, id) in [(&mobile, "wife-mobile"), (&maid, "touhou-little-maid")] {
             std::fs::create_dir_all(dir).unwrap();
@@ -2614,14 +2653,18 @@ mod tests {
         let workspace = wife_core::TestWorkspace::new("reqs");
         let root = workspace.path();
         let exe = root.join("Wife.exe");
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let bus_hits = Arc::new(AtomicUsize::new(0));
         let bus_hits_cb = Arc::clone(&bus_hits);
-        bus.on(
-            Topic::Notify,
-            Arc::new(move |val| {
-                if val.get("kind").and_then(|v| v.as_str()) == Some("policy_updated") {
-                    bus_hits_cb.fetch_add(1, Ordering::SeqCst);
+        bus.subscribe_kinds(
+            &[wife_core::output_bus::OutputEventKind::Notify],
+            Arc::new(move |ev| {
+                if let OutputEvent::Notify { notice, payload } = ev {
+                    if notice == "policy_updated"
+                        || payload.get("kind").and_then(|v| v.as_str()) == Some("policy_updated")
+                    {
+                        bus_hits_cb.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }),
         );
@@ -2683,7 +2726,7 @@ mod tests {
         assert!(state.policy.his_pc_control_allowed);
 
         let reloaded =
-            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, Bus::new(), None)
+            WifeUiState::open_headless(root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None)
                 .unwrap();
         assert_eq!(reloaded.requirements.len(), 3);
         assert!(!reloaded.policy.text_input_voice_reply);
@@ -2697,7 +2740,7 @@ mod tests {
         let workspace = wife_core::TestWorkspace::new("chars");
         let root = workspace.path();
         let exe = root.join("Wife.exe");
-        let mut state = WifeUiState::open_headless(root.clone(), exe, None, Bus::new(), None).unwrap();
+        let mut state = WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap();
 
         state
             .db
@@ -2816,7 +2859,7 @@ mod tests {
         let exe = root.join("Wife.exe");
         let reg = MockAutoStart::default();
         let mut state =
-            WifeUiState::open_headless(root.clone(), exe.clone(), None, Bus::new(), Some(&reg))
+            WifeUiState::open_headless(root.clone(), exe.clone(), None, OutputBus::new(), Some(&reg))
                 .unwrap();
 
         state.devices.selected_output_device = fx("device_headset").into();
@@ -2850,14 +2893,18 @@ mod tests {
         let workspace = wife_core::TestWorkspace::new("switch_cb");
         let root = workspace.path();
         let exe = root.join("Wife.exe");
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let bus_policy_hits = Arc::new(AtomicUsize::new(0));
         let bus_policy_hits_c = Arc::clone(&bus_policy_hits);
-        bus.on(
-            Topic::Notify,
-            Arc::new(move |val| {
-                if val.get("kind").and_then(|v| v.as_str()) == Some("policy_updated") {
-                    bus_policy_hits_c.fetch_add(1, Ordering::SeqCst);
+        bus.subscribe_kinds(
+            &[wife_core::output_bus::OutputEventKind::Notify],
+            Arc::new(move |ev| {
+                if let OutputEvent::Notify { notice, payload } = ev {
+                    if notice == "policy_updated"
+                        || payload.get("kind").and_then(|v| v.as_str()) == Some("policy_updated")
+                    {
+                        bus_policy_hits_c.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }),
         );
@@ -2918,7 +2965,7 @@ mod tests {
         let workspace = wife_core::TestWorkspace::new("voice_clip_pc");
         let root = workspace.path();
         let exe = root.join("Wife.exe");
-        let mut state = WifeUiState::open_headless(root.clone(), exe, None, Bus::new(), None).unwrap();
+        let mut state = WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap();
 
         let confirmed: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let cancelled = Arc::new(AtomicUsize::new(0));
@@ -3037,7 +3084,7 @@ mod tests {
         let workspace = wife_core::TestWorkspace::new("chatpref");
         let root = workspace.path();
         let exe = root.join("Wife.exe");
-        let mut state = WifeUiState::open_headless(root.clone(), exe, None, Bus::new(), None).unwrap();
+        let mut state = WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap();
 
         let ev_id = state
             .db
@@ -3081,7 +3128,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("desktop_voiceprints");
         let root = ws.path();
         let mut st = WifeUiState::open_headless(
-            root.clone(), root.join("Wife.exe"), None, Bus::new(), None,
+            root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None,
         ).unwrap();
         let native = wife_services::asr_native::NativeAsrPaths::from_base_dir(&root);
         let pc = native.speaker_dir.join("pc.npy");
@@ -3114,7 +3161,7 @@ mod tests {
         let ws = wife_core::TestWorkspace::new("desktop_retry");
         let root = ws.path();
         let mut st = WifeUiState::open_headless(
-            root.clone(), root.join("Wife.exe"), None, Bus::new(), None,
+            root.clone(), root.join("Wife.exe"), None, OutputBus::new(), None,
         ).unwrap();
         let first = send(&mut st, "A1");
         assert_eq!(first.recipient, st.character.id);
@@ -3145,22 +3192,25 @@ mod tests {
         let workspace = wife_core::TestWorkspace::new("coldstart");
         let root = workspace.path();
         let exe = root.join("Wife.exe");
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let greet_events = Arc::new(AtomicUsize::new(0));
         let vp_events = Arc::new(AtomicUsize::new(0));
         let ge = Arc::clone(&greet_events);
         let ve = Arc::clone(&vp_events);
-        bus.on(
-            Topic::Notify,
-            Arc::new(move |val| {
-                match val.get("kind").and_then(|v| v.as_str()) {
-                    Some("cold_start_first_meet_wake") => {
-                        ge.fetch_add(1, Ordering::SeqCst);
+        bus.subscribe_kinds(
+            &[wife_core::output_bus::OutputEventKind::Notify],
+            Arc::new(move |ev| {
+                if let OutputEvent::Notify { notice, payload } = ev {
+                    let kind = payload.get("kind").and_then(|v| v.as_str()).unwrap_or(notice.as_str());
+                    match kind {
+                        "cold_start_first_meet_wake" => {
+                            ge.fetch_add(1, Ordering::SeqCst);
+                        }
+                        "auto_voiceprint_capture" => {
+                            ve.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => {}
                     }
-                    Some("auto_voiceprint_capture") => {
-                        ve.fetch_add(1, Ordering::SeqCst);
-                    }
-                    _ => {}
                 }
             }),
         );
@@ -3216,7 +3266,7 @@ mod tests {
         let workspace = wife_core::TestWorkspace::new("vp_honest");
         let root = workspace.path();
         let exe = root.join("Wife.exe");
-        let bus = Bus::new();
+        let bus = OutputBus::new();
         let mut state = WifeUiState::open_headless(root.clone(), exe, None, bus, None).unwrap();
 
         state.policy.voiceprint_check=true;
@@ -3247,7 +3297,7 @@ mod tests {
         let root = workspace.path();
         let exe = root.join("Wife.exe");
         let ui_state = Arc::new(Mutex::new(
-            WifeUiState::open_headless(root.clone(), exe, None, Bus::new(), None).unwrap(),
+            WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap(),
         ));
 
         let wake_hits = Arc::new(AtomicUsize::new(0));
@@ -3365,7 +3415,7 @@ mod tests {
         let root = workspace.path();
         let exe = root.join("Wife.exe");
         let mut state =
-            WifeUiState::open_headless(root.clone(), exe, None, Bus::new(), None).unwrap();
+            WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap();
 
         let enroll_hits = Arc::new(AtomicUsize::new(0));
         let e_c = Arc::clone(&enroll_hits);
@@ -3402,7 +3452,7 @@ mod tests {
         let workspace = wife_core::TestWorkspace::new("empty_first_launch");
         let root = workspace.path();
         let exe = root.join("Wife.exe");
-        let state = WifeUiState::open_headless(root, exe, None, Bus::new(), None).unwrap();
+        let state = WifeUiState::open_headless(root, exe, None, OutputBus::new(), None).unwrap();
         assert!(state.model_catalog.checked_once);
         assert!(state.model_catalog.has_missing_models());
         assert!(state.first_launch.open);
@@ -3417,7 +3467,7 @@ mod tests {
         let exe = root.join("Wife.exe");
 
         // Fresh workspace defaults mouse_invisible to true
-        let mut st = WifeUiState::open_headless(root.clone(), exe.clone(), None, Bus::new(), None)
+        let mut st = WifeUiState::open_headless(root.clone(), exe.clone(), None, OutputBus::new(), None)
             .unwrap();
         assert!(st.spotlight.appearance.mouse_invisible);
         assert!(st.spotlight.effective_click_through());
@@ -3430,7 +3480,7 @@ mod tests {
 
         // Reload fresh WifeUiState from same workspace -> still false
         let mut reloaded =
-            WifeUiState::open_headless(root.clone(), exe.clone(), None, Bus::new(), None).unwrap();
+            WifeUiState::open_headless(root.clone(), exe.clone(), None, OutputBus::new(), None).unwrap();
         assert!(!reloaded.spotlight.appearance.mouse_invisible);
         assert!(!reloaded.spotlight.effective_click_through());
 
@@ -3440,7 +3490,7 @@ mod tests {
         reloaded.save_device_settings(None).unwrap();
 
         let reloaded2 =
-            WifeUiState::open_headless(root, exe, None, Bus::new(), None).unwrap();
+            WifeUiState::open_headless(root, exe, None, OutputBus::new(), None).unwrap();
         assert!(reloaded2.spotlight.appearance.mouse_invisible);
         assert!(reloaded2.spotlight.effective_click_through());
         assert_eq!(reloaded2.spotlight.anchor_pos.x, 260.0);
@@ -3455,7 +3505,7 @@ mod tests {
         let exe = root.join("Wife.exe");
 
         let mut st =
-            WifeUiState::open_headless(root.clone(), exe, None, Bus::new(), None).unwrap();
+            WifeUiState::open_headless(root.clone(), exe, None, OutputBus::new(), None).unwrap();
         let seen = Arc::new(parking_lot::Mutex::new(Vec::<wife_i18n::Lang>::new()));
         let seen_cb = Arc::clone(&seen);
         st.set_callbacks(UiCallbacks {

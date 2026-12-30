@@ -38,8 +38,11 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
-use wife_core::bus::{Bus, Topic};
-use wife_mind::brain::{ReplySink, Turn};
+use wife_core::output_bus::{
+    CapabilityHealth as BusCapabilityHealth, OutputBus, OutputEvent, OutputId, OutputSink,
+    ResolvedBodyDirective, TurnOutputControl,
+};
+use wife_mind::brain::Turn;
 use wife_mind::db::Database;
 use wife_mind::preference_policy::PreferencePolicy;
 use wife_mind::protocol::{is_valid_voice_for_language, Control};
@@ -64,14 +67,11 @@ struct UtteranceHandle {
     playback: Arc<Mutex<Playback>>,
     wake_cancel: tokio::sync::watch::Sender<()>,
     turn_id: i64,
-    character: String,
     text: String,
     first_beat_text: String,
     pending_display_prefix: String,
-    emotion: String,
     channel: String,
     session: String,
-    proactive: bool,
     voiced: bool,
     input_is_text: bool,
     show_subtitle: Arc<AtomicBool>,
@@ -179,10 +179,10 @@ fn tts_options_from_turn(turn: &Turn, control: &Control) -> TtsOptions {
     opts
 }
 
-/// Real-time clause-level streaming TTS, reflex backchannels, subtitle & confirmation gate (`ReplySink`).
+/// Real-time clause-level streaming TTS, reflex backchannels, subtitle & confirmation gate (`OutputSink`).
 pub struct VoiceOutPipeline {
     pub(crate) service_gate: Arc<tokio::sync::RwLock<()>>,
-    pub bus: Bus,
+    pub output_bus: OutputBus,
     pub tts: Option<TTSClient>,
     pub sink: Arc<dyn AudioSink>,
     pub ref_audio_path: Mutex<String>,
@@ -213,7 +213,7 @@ pub struct VoiceOutPipeline {
 
 /// Typed configuration for constructing `VoiceOutPipeline` (<= 5 params).
 pub struct VoiceOutConfig {
-    pub bus: Bus,
+    pub output_bus: OutputBus,
     pub tts: Option<TTSClient>,
     pub sink: Arc<dyn AudioSink>,
     pub ref_audio_path: String,
@@ -231,7 +231,7 @@ impl VoiceOutPipeline {
 
     pub fn from_config(cfg: VoiceOutConfig) -> Self {
         let VoiceOutConfig {
-            bus,
+            output_bus,
             tts,
             sink,
             ref_audio_path,
@@ -243,7 +243,7 @@ impl VoiceOutPipeline {
         let _ = sink.attach_aec_ring(Arc::clone(&aec_ring));
         Self {
             service_gate: Arc::new(tokio::sync::RwLock::new(())),
-            bus,
+            output_bus,
             tts,
             sink,
             ref_audio_path: Mutex::new(ref_audio_path.into()),
@@ -617,7 +617,7 @@ impl VoiceOutPipeline {
         let TranslationCommit {
             turn_id,
             follow_beat,
-            pause_ms,
+            pause_ms: _,
             original,
             subtitle,
         } = commit;
@@ -673,22 +673,12 @@ impl VoiceOutPipeline {
                 && (!cur.voiced || if follow_beat { cur.follow_beat_pre_synth.is_none() } else { g.main_started })
                 && !cur.audio_done.load(Ordering::Acquire);
             g.main_published |= visible && !follow_beat;
-            let payload = visible.then(|| json!({
-                "turn_id": turn_id,
-                "character": cur.character,
-                "text": sub,
-                "delta": sub,
-                "final": false,
-                "follow_beat": follow_beat,
-                "pause_ms": pause_ms,
-                "subtitle_unavailable": fallback,
-                "proactive": cur.proactive,
-                "voiced": cur.voiced,
-                "show_subtitle": cur.show_subtitle.load(Ordering::Relaxed),
-                "emotion": cur.emotion,
-                "source": cur.channel,
-                "session": cur.session,
-            }));
+            let payload = visible.then(|| OutputEvent::SubtitleDelta {
+                turn_id,
+                text: sub.clone(),
+                voiced: cur.voiced,
+                is_final: false,
+            });
             (ready, payload, Arc::clone(&cur.cancel))
         };
         if cancel.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
@@ -696,9 +686,9 @@ impl VoiceOutPipeline {
         }
         if let Some((send, reply)) = ready {
             send(reply);
-        } else if let Some(payload) = payload {
+        } else if let Some(ev) = payload {
             if self.emit_bus_replies.load(Ordering::Acquire) {
-                self.bus.post(Topic::Reply, payload);
+                self.output_bus.post(ev);
             }
         }
         true
@@ -953,19 +943,24 @@ impl VoiceOutPipeline {
         unsure: bool,
         character_id: &str,
     ) {
-        self.bus.post(
-            Topic::VoicePendingConfirm,
-            json!({
+        let uid = utterance_id.unwrap_or(0).max(0) as u64;
+        self.output_bus.post(OutputEvent::Notify {
+            notice: "voice_pending_confirm".into(),
+            payload: json!({
                 "text": text,
                 "utterance_id": utterance_id,
                 "unsure": unsure,
                 "character_id": character_id,
                 "show_subtitle": self.current_policy().voice_subtitles,
             }),
-        );
+        });
+        self.output_bus.post(OutputEvent::VoicePendingConfirm {
+            utterance_id: uid,
+            text: text.to_string(),
+        });
     }
 
-    /// Gate and publish ASR voice subtitle to Bus (`Topic::VoicePartial`).
+    /// Gate and publish ASR voice subtitle to OutputBus (`OutputEvent::VoicePartial`).
     pub fn publish_voice_subtitle(
         &self,
         text: &str,
@@ -977,16 +972,23 @@ impl VoiceOutPipeline {
         if !policy.voice_subtitles {
             return false;
         }
-        self.bus.post(
-            Topic::VoicePartial,
-            json!({
-                "text": text,
-                "utterance_id": utterance_id,
-                "final": is_final,
-                "character_id": character_id,
-                "show_subtitle": true,
-            }),
-        );
+        let uid = utterance_id.unwrap_or(0).max(0) as u64;
+        if is_final {
+            self.output_bus.post(OutputEvent::Notify {
+                notice: "voice_final".into(),
+                payload: json!({
+                    "text": text,
+                    "utterance_id": utterance_id,
+                    "final": true,
+                    "character_id": character_id,
+                    "show_subtitle": true,
+                }),
+            });
+        }
+        self.output_bus.post(OutputEvent::VoicePartial {
+            utterance_id: uid,
+            text: text.to_string(),
+        });
         true
     }
 
@@ -1073,33 +1075,23 @@ impl VoiceOutPipeline {
     }
 
     /// Shared non-voiced / text-only streaming delivery (used by both `text` and `stage_voice_for_kana`).
-    fn emit_unvoiced_delta_locked(&self, cur: &mut UtteranceHandle, turn: &Turn, piece: &str) {
+    fn emit_unvoiced_delta_locked(&self, cur: &mut UtteranceHandle, turn: Option<&Turn>, piece: &str) {
         if !cur.voiced && cur.show_subtitle.load(Ordering::Acquire) && !cur.follow_beat_active {
-            turn.context
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert("displayed_text".into(), json!(cur.text));
+            if let Some(t) = turn {
+                t.context
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert("displayed_text".into(), json!(cur.text));
+            }
             cur.heard.lock().push(piece.to_owned());
         }
-        let mut payload = json!({
-            "turn_id": turn.id,
-            "character": cur.character,
-            "text": cur.text,
-            "delta": piece,
-            "final": false,
-            "proactive": cur.proactive,
-            "voiced": cur.voiced,
-            "show_subtitle": cur.show_subtitle.load(Ordering::Relaxed),
-            "emotion": cur.emotion,
-            "source": cur.channel,
-            "session": cur.session,
-        });
-        if cur.follow_beat_active {
-            payload["follow_beat"] = json!(true);
-            payload["pause_ms"] = json!(cur.follow_beat_pause_ms);
-        }
         if self.emit_bus_replies.load(Ordering::Acquire) {
-            self.bus.post(Topic::Reply, payload);
+            self.output_bus.post(OutputEvent::SubtitleDelta {
+                turn_id: cur.turn_id,
+                text: cur.text.clone(),
+                voiced: cur.voiced,
+                is_final: false,
+            });
         }
     }
 
@@ -1131,7 +1123,7 @@ impl VoiceOutPipeline {
             }
             if !(cur.voiced && self.tts.is_some()) {
                 if !cur.bilingual_direct {
-                    self.emit_unvoiced_delta_locked(cur, turn, piece);
+                    self.emit_unvoiced_delta_locked(cur, Some(turn), piece);
                 }
                 return;
             }
@@ -1210,7 +1202,7 @@ impl VoiceOutPipeline {
                 if cur.bilingual_direct {
                     cur.bilingual_sync.mark_voice_closed();
                 } else if was_empty {
-                    self.emit_unvoiced_delta_locked(cur, turn, orig);
+                    self.emit_unvoiced_delta_locked(cur, Some(turn), orig);
                 }
                 return;
             }
@@ -1384,7 +1376,10 @@ impl VoiceOutPipeline {
                     }
                     if wait_barrier.is_none() {
                         cur.in_beat_gap.store(true, Ordering::SeqCst);
-                        self.bus.post(Topic::AiSpeaking, json!({"turn_id": turn_id, "speaking": false}));
+                        self.output_bus.post(OutputEvent::AiSpeaking {
+                            speaking: false,
+                            turn_id: Some(turn_id),
+                        });
                         self.start_follow_beat_presynth_locked(cur, &mut flushed);
                     }
                 }
@@ -1411,7 +1406,10 @@ impl VoiceOutPipeline {
                     if let Some(ref mut cur) = *guard {
                         if cur.turn_id == turn_id && !cur.cancel.load(Ordering::Relaxed) {
                             cur.in_beat_gap.store(true, Ordering::SeqCst);
-                            self.bus.post(Topic::AiSpeaking, json!({"turn_id": turn_id, "speaking": false}));
+                            self.output_bus.post(OutputEvent::AiSpeaking {
+                                speaking: false,
+                                turn_id: Some(turn_id),
+                            });
                             self.start_follow_beat_presynth_locked(cur, &mut presynth_dispatched);
                         }
                     }
@@ -1451,7 +1449,10 @@ impl VoiceOutPipeline {
                         let _ = tx.send(Some(SynthClause::BeginFollowBeat { pause_ms }));
                     }
                     if cur.follow_beat_pre_synth.is_some() {
-                        self.bus.post(Topic::AiSpeaking, json!({"turn_id": turn_id, "speaking": true}));
+                        self.output_bus.post(OutputEvent::AiSpeaking {
+                            speaking: true,
+                            turn_id: Some(turn_id),
+                        });
                     }
                 }
             }
@@ -1471,7 +1472,7 @@ impl VoiceOutPipeline {
             }
             if !cur.voiced || self.tts.is_none() {
                 drop(guard);
-                self.text(turn, tail);
+                self.text_turn(turn, tail);
                 return;
             }
             cur.text = if tail.is_empty() {
@@ -1485,25 +1486,14 @@ impl VoiceOutPipeline {
             let mut guard = self.current.lock();
             if let Some(ref mut cur) = *guard {
                 if cur.turn_id == turn.id && !cur.stream_ended && cur.voiced {
-                    let pause_ms = cur.follow_beat_pause_ms;
                     cur.playback.lock().beat(true, "text");
-                    let payload = json!({
-                        "turn_id": turn.id,
-                        "text": tail,
-                        "delta": tail,
-                        "final": false,
-                        "proactive": cur.proactive,
-                        "voiced": false,
-                        "show_subtitle": cur.show_subtitle.load(Ordering::Relaxed),
-                        "emotion": cur.emotion,
-                        "source": cur.channel,
-                        "session": cur.session,
-                        "character": cur.character,
-                        "follow_beat": true,
-                        "pause_ms": pause_ms,
-                    });
                     if self.emit_bus_replies.load(Ordering::Acquire) {
-                        self.bus.post(Topic::Reply, payload);
+                        self.output_bus.post(OutputEvent::SubtitleDelta {
+                            turn_id: turn.id,
+                            text: tail.to_string(),
+                            voiced: false,
+                            is_final: false,
+                        });
                     }
                 }
             }
@@ -1677,16 +1667,6 @@ impl VoiceOutPipeline {
                     split_spoken_unspoken(&cur.full_planned_text(), &heard)
                 };
                 self.record_heard_snapshot(cur.turn_id, spoken.clone(), unspoken.clone());
-                if self.emit_bus_replies.load(Ordering::Acquire) {
-                    self.bus.post(
-                        Topic::ReplyCancel,
-                        json!({
-                            "turn_id": cur.turn_id,
-                            "source": cur.channel,
-                            "session": cur.session,
-                        }),
-                    );
-                }
                 if !unspoken.is_empty() {
                     Some(InterruptedUtterance {
                         turn_id: cur.turn_id,
@@ -1715,7 +1695,10 @@ impl VoiceOutPipeline {
         self.clear_tts_bridge_tail();
         if let Some(id) = interrupted_id {
             self.voice_sidechain.clear();
-            self.bus.post(Topic::AiSpeaking, json!({"turn_id": id, "speaking": false}));
+            self.output_bus.post(OutputEvent::AiSpeaking {
+                speaking: false,
+                turn_id: Some(id),
+            });
         }
 
         if let Some(ref info) = interrupted {
@@ -1745,9 +1728,6 @@ impl VoiceOutPipeline {
         }
         let voiced = allowed && turn.voice;
         let wife_mind::brain::TurnRoute { channel, session } = turn.route();
-        let character = turn.context.lock().ok()
-            .and_then(|ctx| ctx.get("character_id")?.as_str().map(str::to_owned))
-            .unwrap_or_default();
 
         let cancel = Arc::new(AtomicBool::new(false));
         let heard = Arc::new(Mutex::new(Vec::new()));
@@ -1763,21 +1743,15 @@ impl VoiceOutPipeline {
         *self.last_tts_options.lock() = initial_opts.clone();
         let tts_opts = Arc::new(Mutex::new(initial_opts));
         let emotion = control.voice_emotion().to_string();
-        let proactive = turn.kind == "auto";
         let bilingual_sync = BilingualDisplaySync::new();
         let sent_tx = if voiced {
-            self.bus.post(Topic::AiSpeaking, json!({"turn_id": turn.id, "speaking": true}));
+            self.output_bus.post(OutputEvent::AiSpeaking {
+                speaking: true,
+                turn_id: Some(turn.id),
+            });
             let meta = ReplySyncMeta {
-                share_url: turn
-                    .context
-                    .lock()
-                    .ok()
-                    .and_then(|c| c.get("share_url")?.as_str().map(str::to_owned)),
                 turn_id: turn.id,
-                character: character.clone(),
-                proactive,
                 voiced,
-                show_subtitle: Arc::clone(&show_subtitle),
                 emotion: emotion.clone(),
                 channel: channel.clone(),
                 session: session.clone(),
@@ -1809,14 +1783,11 @@ impl VoiceOutPipeline {
             playback,
             wake_cancel,
             turn_id: turn.id,
-            character,
             text: String::new(),
             first_beat_text: String::new(),
             pending_display_prefix: String::new(),
-            emotion,
             channel,
             session,
-            proactive,
             voiced,
             input_is_text: turn.input_is_text,
             show_subtitle,
@@ -1849,14 +1820,12 @@ impl VoiceOutPipeline {
     pub fn begin_text_only(&self, turn: &Turn, control: &Control) -> bool {
         self.begin_inner(turn, control, false)
     }
-}
 
-impl ReplySink for VoiceOutPipeline {
-    fn begin(&self, turn: &Turn, control: &Control) -> bool {
+    pub fn begin_turn(&self, turn: &Turn, control: &Control) -> bool {
         self.begin_inner(turn, control, true)
     }
 
-    fn text(&self, turn: &Turn, piece: &str) {
+    pub fn text_turn(&self, turn: &Turn, piece: &str) {
         if piece.is_empty() {
             return;
         }
@@ -1874,7 +1843,6 @@ impl ReplySink for VoiceOutPipeline {
                 turn.output_started.store(true, Ordering::Relaxed);
             }
             if cur.voiced && self.tts.is_some() {
-                // Voiced mode: hold Topic::Reply until tts-play actually starts playing each clause.
                 for raw_s in cur.splitter.feed(piece) {
                     let cleaned = clean_tts_text(&raw_s);
                     if cleaned.chars().any(is_meaningful_char) {
@@ -1891,8 +1859,7 @@ impl ReplySink for VoiceOutPipeline {
                     }
                 }
             } else {
-                // Text-only mode or no TTS: keep immediate streaming output.
-                self.emit_unvoiced_delta_locked(cur, turn, piece);
+                self.emit_unvoiced_delta_locked(cur, Some(turn), piece);
             }
         }
         if !dispatched.is_empty() {
@@ -1900,14 +1867,22 @@ impl ReplySink for VoiceOutPipeline {
         }
     }
 
-    fn end(&self, turn: &Turn) {
+    pub fn end_turn(&self, turn: &Turn) {
+        self.end_turn_inner(turn.id, turn.cancel.load(Ordering::Relaxed));
+    }
+
+    pub fn end_turn_by_id(&self, turn_id: i64) {
+        self.end_turn_inner(turn_id, false);
+    }
+
+    fn end_turn_inner(&self, turn_id: i64, cancelled: bool) {
         let mut flushed = Vec::new();
         let done_payload = {
             let mut guard = self.current.lock();
             let Some(ref mut cur) = *guard else {
                 return;
             };
-            if cur.turn_id != turn.id || cur.stream_ended {
+            if cur.turn_id != turn_id || cur.stream_ended {
                 return;
             }
             if cur.bilingual_direct {
@@ -1915,7 +1890,7 @@ impl ReplySink for VoiceOutPipeline {
                 cur.bilingual_sync.mark_voice_closed();
             }
             cur.seal_display();
-            if cur.voiced && !turn.cancel.load(Ordering::Relaxed) {
+            if cur.voiced && !cancelled {
                 for raw_s in cur.splitter.flush() {
                     let cleaned = clean_tts_text(&raw_s);
                     if cleaned.chars().any(is_meaningful_char) {
@@ -1936,14 +1911,13 @@ impl ReplySink for VoiceOutPipeline {
             let defer_done_to_audio = cur.voiced
                 && self.tts.is_some()
                 && cur.enqueued_clauses > 0
-                && !turn.cancel.load(Ordering::Relaxed);
+                && !cancelled;
             if let Some(tx) = cur.sent_tx.take() {
                 if defer_done_to_audio {
                     let _ = tx.send(Some(SynthClause::TurnEnd));
                 }
                 let _ = tx.send(None);
             }
-            // A prepared beat that was never transferred has no remaining consumer.
             cur.follow_beat_pre_synth.take();
             cur.stream_ended = true;
             if !defer_done_to_audio {
@@ -1951,7 +1925,7 @@ impl ReplySink for VoiceOutPipeline {
             }
             let immediate_played = if !cur.voiced || cur.enqueued_clauses == 0 {
                 Some("text")
-            } else if turn.cancel.load(Ordering::Relaxed) {
+            } else if cancelled {
                 Some("partial")
             } else {
                 None
@@ -1960,38 +1934,22 @@ impl ReplySink for VoiceOutPipeline {
             if !defer_done_to_audio {
                 if let Some(status) = immediate_played {
                     end_notify = cur.playback.lock().finish_with_notify(status);
-                    crate::models::timing::mark(turn.id, "output_end", status);
+                    crate::models::timing::mark(turn_id, "output_end", status);
                 }
                 let display = cur.bilingual_sync.state.lock().complete();
                 if let Some(reply) = &display {
-                    self.turn_audio_cache.remember_voice(turn.id, reply);
-                }
-                let mut payload = json!({
-                    "turn_id": turn.id,
-                    "character": cur.character,
-                    "text": final_text,
-                    "final": true,
-                    "subtitle_unavailable": display.is_some_and(|reply| reply.subtitle_unavailable),
-                    "proactive": cur.proactive,
-                    "voiced": cur.voiced,
-                    "voice_allowed": self.turn_audio_cache.entries.lock().iter().any(|r| r.turn == turn.id),
-                    "show_subtitle": cur.show_subtitle.load(Ordering::Relaxed),
-                    "emotion": cur.emotion,
-                    "source": cur.channel,
-                    "session": cur.session,
-                });
-                if let Some(url) = turn.context.lock().ok().and_then(|c| c.get("share_url").cloned()) {
-                    payload["url"] = url;
-                }
-                if cur.follow_beat_active {
-                    payload["follow_beat"] = json!(true);
-                    payload["pause_ms"] = json!(cur.follow_beat_pause_ms);
+                    self.turn_audio_cache.remember_voice(turn_id, reply);
                 }
                 if self.emit_bus_replies.load(Ordering::Acquire) {
-                    self.bus.post(Topic::Reply, payload);
+                    self.output_bus.post(OutputEvent::SubtitleDelta {
+                        turn_id,
+                        text: final_text.clone(),
+                        voiced: cur.voiced,
+                        is_final: true,
+                    });
                 }
             }
-            (turn.id, final_text, immediate_played, end_notify)
+            (turn_id, final_text, immediate_played, end_notify)
         };
         done_payload.3.dispatch();
         if !flushed.is_empty() {
@@ -2004,62 +1962,113 @@ impl ReplySink for VoiceOutPipeline {
         }
     }
 
-    fn abort(&self, turn: &Turn) {
-        self.interrupt_turn(turn.id);
+    fn begin_from_output_event(&self, turn_id: i64, control: &TurnOutputControl) {
+        if !control.voiced {
+            return;
+        }
+        if self
+            .current
+            .lock()
+            .as_ref()
+            .is_some_and(|cur| cur.turn_id == turn_id && !cur.stream_ended)
+        {
+            return;
+        }
+        let mut turn = Turn::new(if control.proactive { "auto" } else { "user" }, "");
+        turn.id = turn_id;
+        turn.voice = control.voiced;
+        turn.input_is_text = !control.voiced;
+        turn.set_route(&wife_mind::brain::TurnRoute::new(
+            &control.route.channel,
+            &control.route.session,
+        ));
+        let mut ctrl = Control::default();
+        ctrl.speak = control.voiced;
+        if !control.emotion.is_empty() {
+            ctrl.tts_emotion = control.emotion.clone();
+        }
+        self.begin_inner(&turn, &ctrl, control.voiced);
+    }
+
+    fn apply_body_directive(&self, turn_id: i64, body: &ResolvedBodyDirective) {
+        self.update_tts_options(turn_id, |opts| {
+            if let Some(ref lr) = body.lr {
+                if !lr.trim().is_empty() {
+                    opts.side = lr.clone();
+                }
+            }
+            if let Some(ref tone) = body.tone {
+                if matches!(tone.as_str(), "whisper" | "breathy" | "close") {
+                    opts.asmr_mode = true;
+                }
+            }
+            if body.whisper_tail == Some(true) {
+                opts.asmr_mode = true;
+            }
+        });
     }
 }
 
+impl OutputSink for VoiceOutPipeline {
+    fn id(&self) -> OutputId {
+        OutputId::Voice
+    }
 
-
-/// Plug-and-play `OutputSink` adapter wrapping `VoiceOutPipeline` for Layer-2b `OutputRegistry`.
-pub struct VoiceOutputSink {
-    pipeline: Arc<VoiceOutPipeline>,
-    health: parking_lot::RwLock<crate::models::traits::CapabilityHealth>,
-}
-
-impl VoiceOutputSink {
-    pub fn new(pipeline: Arc<VoiceOutPipeline>) -> Self {
-        let health = if pipeline.tts.as_ref().is_some_and(|t| t.is_ready_sync()) {
-            crate::models::traits::CapabilityHealth::Active
+    fn health(&self) -> BusCapabilityHealth {
+        if self.tts.as_ref().is_some_and(|t| t.is_ready_sync()) {
+            BusCapabilityHealth::Active
         } else {
-            crate::models::traits::CapabilityHealth::unavailable("Zonos3 TTS engine unavailable")
-        };
-        Self {
-            pipeline,
-            health: parking_lot::RwLock::new(health),
+            BusCapabilityHealth::unavailable("Zonos3 TTS engine unavailable")
         }
     }
 
-    pub fn pipeline(&self) -> &Arc<VoiceOutPipeline> {
-        &self.pipeline
-    }
-}
-
-impl crate::outputs::OutputSink for VoiceOutputSink {
-    fn id(&self) -> crate::outputs::OutputId {
-        crate::outputs::OutputId::Voice
-    }
-
-    fn name(&self) -> &'static str {
-        "output.voice"
-    }
-
-    fn health(&self) -> crate::models::traits::CapabilityHealth {
-        self.health.read().clone()
-    }
-
-    fn emit(&self, event: &crate::outputs::ExpressionEvent) -> anyhow::Result<()> {
-        if let crate::outputs::ExpressionEvent::TurnAborted { turn_id, .. } = event {
-            self.abort_turn(*turn_id);
+    fn on_event(&self, event: &OutputEvent) -> anyhow::Result<()> {
+        match event {
+            OutputEvent::TurnStarted { turn_id, control } => {
+                self.begin_from_output_event(*turn_id, control);
+            }
+            OutputEvent::BodyPlan { turn_id, body } => {
+                self.apply_body_directive(*turn_id, body);
+            }
+            OutputEvent::VoiceDelta {
+                turn_id,
+                text,
+                kana,
+                follow_beat,
+            } => {
+                let mut dummy = Turn::new("user", "");
+                dummy.id = *turn_id;
+                if let Some(k) = kana.as_deref() {
+                    self.commit_voice_with_kana(&dummy, text, (!k.is_empty()).then_some(k));
+                } else if *follow_beat {
+                    self.deliver_follow_beat(&dummy, text);
+                } else {
+                    self.stage_voice_for_kana(&dummy, text);
+                }
+            }
+            OutputEvent::FollowBeatPause { turn_id, pause_ms } => {
+                self.begin_follow_beat(*turn_id, u64::from(*pause_ms));
+            }
+            OutputEvent::TurnStreamEnded { turn_id, .. } => {
+                self.end_turn_by_id(*turn_id);
+            }
+            OutputEvent::TurnAborted { turn_id, .. } => {
+                self.abort_turn(*turn_id);
+            }
+            OutputEvent::Shutdown => {
+                self.interrupt();
+                self.clear_turn_audio();
+            }
+            _ => {}
         }
         Ok(())
     }
 
     fn abort_turn(&self, turn_id: i64) {
         if turn_id > 0 {
-            let _ = self.pipeline.interrupt_turn(turn_id);
+            let _ = self.interrupt_turn(turn_id);
         } else {
-            self.pipeline.interrupt();
+            self.interrupt();
         }
     }
 }
