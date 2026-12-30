@@ -644,12 +644,49 @@ impl CapabilitySet {
         self.gate
     }
 
+    /// Renders the ultra-compact, 100% zero-ASCII symbolic carrier + sensor state anchor
+    /// pinned at the tail of every L5 turn (all glyphs sourced from `locales/ja/prompt_capabilities.toml`).
+    pub fn render_state_anchor(&self, her: &HerLocale<'_>) -> PromptText {
+        let carrier_key = match self.gate.carrier {
+            CarrierMode::SpatialCompanion => PromptKey::StateAnchorCarrierDaily,
+            CarrierMode::AudioIntimate => PromptKey::StateAnchorCarrierAudio,
+            CarrierMode::DollCarrier if self.gate.doll_height_restricted => {
+                PromptKey::StateAnchorCarrierDollShort
+            }
+            CarrierMode::DollCarrier => PromptKey::StateAnchorCarrierDoll,
+        };
+        let on = her.text(PromptKey::StateAnchorFlagOn);
+        let off = her.text(PromptKey::StateAnchorFlagOff);
+        let sensor_specs = [
+            (ClosedChannel::Screen, PromptKey::StateAnchorGlyphScreen),
+            (ClosedChannel::Sight, PromptKey::StateAnchorGlyphSight),
+            (ClosedChannel::Heartbeat, PromptKey::StateAnchorGlyphHr),
+            (ClosedChannel::Ambient, PromptKey::StateAnchorGlyphAmbient),
+            (ClosedChannel::Pc, PromptKey::StateAnchorGlyphPc),
+        ];
+        let mut sensors = String::new();
+        for (channel, glyph_key) in sensor_specs {
+            let glyph = her.text(glyph_key);
+            let flag = if self.is_closed(channel) {
+                off.as_str()
+            } else {
+                on.as_str()
+            };
+            sensors.push_str(her.fmt_state_anchor_sensor_pair(glyph.as_str(), flag).as_str());
+        }
+        let carrier = her.text(carrier_key);
+        her.fmt_state_anchor_line(carrier.as_str(), &sensors)
+    }
+
     pub fn render_block(&self, her: &HerLocale<'_>) -> Vec<PromptText> {
-        let mut out: Vec<PromptText> = CapabilityId::ALL
-            .into_iter()
-            .filter(|&id| self.is_enabled(id))
-            .map(|id| her.text(id.prompt_key()))
-            .collect();
+        let mut out = Vec::with_capacity(28);
+        out.push(her.text(PromptKey::StateAnchorLegend));
+        out.extend(
+            CapabilityId::ALL
+                .into_iter()
+                .filter(|&id| self.is_enabled(id))
+                .map(|id| her.text(id.prompt_key())),
+        );
         out.extend(self.closed_channels().into_iter().map(|c| her.text(c.prompt_key())));
         out.extend(self.gate.render_lines(her));
         out
@@ -889,5 +926,81 @@ mod tests {
         check("moods", MOODS);
         check("paces", PACES);
         check("pursues", PURSUES);
+    }
+
+    #[test]
+    fn state_anchor_is_zero_ascii_compact_and_tracks_carrier_and_sensors() {
+        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let her = ctx.her();
+
+        let daily_all_closed = blank();
+        let s_daily = daily_all_closed.render_state_anchor(&her).into_string();
+        assert!(!s_daily.is_empty());
+        assert!(
+            !s_daily.bytes().any(|b| b.is_ascii()),
+            "state anchor must contain zero ASCII bytes: {s_daily:?}"
+        );
+        assert!(
+            s_daily.chars().count() <= 20,
+            "state anchor must stay ultra-compact: {s_daily:?}"
+        );
+
+        let mut daily_screen_cam = blank();
+        daily_screen_cam.set_enabled(CapabilityId::ScreenVision, true);
+        daily_screen_cam.set_enabled(CapabilityId::Camera, true);
+        let s_open = daily_screen_cam.render_state_anchor(&her).into_string();
+        assert!(!s_open.bytes().any(|b| b.is_ascii()));
+        assert_ne!(s_daily, s_open);
+
+        let s_photo_turn = blank()
+            .with_turn_inputs(TurnInputPresence {
+                photo_now: true,
+                screen_now: false,
+            })
+            .render_state_anchor(&her)
+            .into_string();
+        assert!(!s_photo_turn.bytes().any(|b| b.is_ascii()));
+        assert_ne!(s_daily, s_photo_turn);
+
+        let audio = CapabilitySet::new(
+            [false; 19],
+            BodyCapabilityGate::from_flags(BodyGateFlags {
+                audio_intimate: true,
+                ..Default::default()
+            }),
+        );
+        let doll = CapabilitySet::new(
+            [false; 19],
+            BodyCapabilityGate::from_flags(BodyGateFlags {
+                doll_carrier: true,
+                ..Default::default()
+            }),
+        );
+        let doll_short = CapabilitySet::new(
+            [false; 19],
+            BodyCapabilityGate::from_flags(BodyGateFlags {
+                doll_carrier: true,
+                doll_height_restricted: true,
+                ..Default::default()
+            }),
+        );
+        let s_audio = audio.render_state_anchor(&her).into_string();
+        let s_doll = doll.render_state_anchor(&her).into_string();
+        let s_doll_short = doll_short.render_state_anchor(&her).into_string();
+        for s in [&s_audio, &s_doll, &s_doll_short] {
+            assert!(!s.bytes().any(|b| b.is_ascii()), "ASCII byte in {s:?}");
+        }
+        assert_ne!(s_daily, s_audio);
+        assert_ne!(s_audio, s_doll);
+        assert_ne!(s_doll, s_doll_short);
+
+        let legend = her.text(PromptKey::StateAnchorLegend).into_string();
+        assert!(!legend.bytes().any(|b| b.is_ascii()), "legend must be zero-ASCII: {legend:?}");
+        let block: Vec<String> = daily_all_closed
+            .render_block(&her)
+            .into_iter()
+            .map(|t| t.into_string())
+            .collect();
+        assert_eq!(block.first().map(String::as_str), Some(legend.as_str()));
     }
 }
