@@ -2525,7 +2525,18 @@ fn cerebellum_callbacks_wire_overdue_silence_and_expression_directive_to_arbiter
     assert_eq!(cm.proactive_arbiter().pending_len(), 1);
     let queued = cm.proactive_arbiter().pop_pending().unwrap();
     assert_eq!(queued.source, WakeSource::CerebellumOverdue);
-    assert!(queued.trigger_text.contains("overdue_silence:14.5s"));
+    assert!(
+        queued.reason.contains("overdue_silence:14.5s"),
+        "telemetry reason must preserve overdue_silence details, got: {}",
+        queued.reason
+    );
+    assert!(
+        !queued.trigger_text.is_empty()
+            && !queued.trigger_text.chars().any(|c| c.is_ascii_alphabetic())
+            && queued.trigger_text.chars().any(|c| !c.is_ascii()),
+        "ProactiveTrigger text must be pure JA with zero ASCII letters, got: {}",
+        queued.trigger_text
+    );
 
     on_dir(ExpressionDirectiveEvent {
         epoch: 1,
@@ -3941,6 +3952,150 @@ fn p0_12_voice_confirm_speculative_prethink_reuses_and_cancels_cleanly() {
         calls.load(Ordering::SeqCst) > calls_before_edit,
         "edited transcript must invalidate speculative pre-think and run fresh turn"
     );
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn r11_due_thread_and_requested_errand_execute_end_to_end_when_proactive_disabled() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_r11_due_errand_proactive_off_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mind = make_test_mind(&tmp.join("char_a"), "char_a", "Aoi");
+
+    // Disable passive proactive speech in persisted preferences.
+    let settings = wife_mind::policy::Settings::parse(
+        serde_json::json!({ "proactive_enabled": false }),
+    )
+    .unwrap();
+    assert!(mind.db.save_requirement(
+        "disable proactive",
+        None,
+        Some(99.0),
+        None,
+        Some(&settings),
+    ));
+    assert!(!PreferencePolicy::from_requirements(&mind.db.active_preferences()).proactive_enabled);
+
+    let bus = OutputBus::new();
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let brain: Arc<dyn BrainClient> = Arc::new(FollowBeatBrain {
+        reply_json: r#"{"interpretation":"alarm","inner_thought":"time to remind","voice":"scheduled reminder ready"}"#.into(),
+    });
+    let cm = ContinuousMind::with_client(
+        Arc::clone(&mind),
+        brain,
+        voice_out,
+        bus.clone(),
+        rt.handle().clone(),
+    );
+    assert!(!cm.policy_authority().snapshot().preferences.proactive_enabled);
+
+    let now = unix_now();
+    // 1. Scheduled DueThread alarm executes end-to-end through ProactiveArbiter when proactive_enabled == false.
+    mind.threads.apply(
+        &[json!({
+            "operation": "open",
+            "owner": "her",
+            "summary": "morning alarm",
+            "follow_up_at": now - 120.0
+        })],
+        None,
+        Some(now - 3600.0),
+    );
+    let due_list = mind.threads.due(Some(now), true);
+    assert_eq!(due_list.len(), 1);
+    let tid = due_list[0].id;
+    let due_note = wife_mind::life::due_trigger(&due_list[0]);
+
+    let mut due_cand = WakeCandidate::new(WakeSource::DueThread, due_note, 0.85);
+    due_cand.due_thread_id = Some(tid);
+    due_cand.voice = false;
+    let due_out = cm
+        .proactive_arbiter()
+        .dispatch_with_outcome(&cm, due_cand, 14, now)
+        .unwrap()
+        .expect("DueThread must pass ProactiveArbiter even when proactive_enabled == false");
+    assert_ne!(
+        due_out.reason, "suppressed_by_policy",
+        "DueThread must NOT be suppressed by run_proactive_turn_internal"
+    );
+    assert_eq!(due_out.reply, "scheduled reminder ready");
+    assert!(
+        mind.threads.due(Some(now + 10.0), true).is_empty(),
+        "completed DueThread turn must mark thread as asked"
+    );
+
+    // Also verify due_thread_id.is_some() alone exempts from proactive_enabled suppression.
+    let due_by_id_out = cm
+        .run_proactive_turn_internal(ProactiveTurnRequest {
+            beat_mode: BeatMode::Proactive,
+            trigger_note: String::new(),
+            reason: "custom_alarm_tag".into(),
+            voice: false,
+            due_thread_id: Some(tid),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_ne!(due_by_id_out.reason, "suppressed_by_policy");
+    assert_eq!(due_by_id_out.reply, "scheduled reminder ready");
+
+    // 2. RequestedErrand executes end-to-end through ProactiveArbiter when proactive_enabled == false.
+    let mut errand_cand = WakeCandidate::new(
+        WakeSource::RequestedErrand,
+        wife_i18n::global()
+            .her()
+            .text(wife_i18n::PromptKey::ProactiveTriggerKindManualWake)
+            .into_string(),
+        0.85,
+    );
+    errand_cand.voice = false;
+    let errand_out = cm
+        .proactive_arbiter()
+        .dispatch_with_outcome(&cm, errand_cand, 14, now + 5.0)
+        .unwrap()
+        .expect("RequestedErrand must pass ProactiveArbiter even when proactive_enabled == false");
+    assert_ne!(
+        errand_out.reason, "suppressed_by_policy",
+        "RequestedErrand must NOT be suppressed by run_proactive_turn_internal"
+    );
+    assert_eq!(errand_out.reply, "scheduled reminder ready");
+
+    // 3. Passive proactive wakes remain strictly suppressed when proactive_enabled == false.
+    let passive_cand = WakeCandidate::new(WakeSource::ThinkingScheduler, "idle ping", 0.70);
+    assert_eq!(
+        cm.proactive_arbiter()
+            .try_dispatch(&cm, passive_cand, 14, now + 600.0),
+        crate::mind_loop::proactive_arbiter::WakeVerdict::Rejected("proactive_disabled")
+    );
+    let passive_direct = cm
+        .run_proactive_turn_internal(ProactiveTurnRequest {
+            beat_mode: BeatMode::Proactive,
+            trigger_note: String::new(),
+            reason: "quiet_reason".into(),
+            voice: false,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(passive_direct.reason, "suppressed_by_policy");
+    assert!(passive_direct.reply.is_empty());
 
     bus.stop();
     let _ = std::fs::remove_dir_all(&tmp);

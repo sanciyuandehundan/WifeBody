@@ -472,6 +472,9 @@ impl ProactiveArbiter {
             expected_owner: candidate.expected_owner,
         };
         match mind_loop.run_proactive_turn_internal(req) {
+            Ok(outcome) if outcome.reason == "suppressed_by_policy" => {
+                WakeVerdict::Rejected("suppressed_by_policy")
+            }
             Ok(_) => {
                 lease.commit(now);
                 WakeVerdict::Approved
@@ -508,7 +511,9 @@ impl ProactiveArbiter {
             expected_owner: candidate.expected_owner,
         };
         let outcome = mind_loop.run_proactive_turn_internal(req)?;
-        lease.commit(now);
+        if outcome.reason != "suppressed_by_policy" {
+            lease.commit(now);
+        }
         Ok(Some(outcome))
     }
 

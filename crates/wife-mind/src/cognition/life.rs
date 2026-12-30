@@ -52,7 +52,7 @@ pub fn quiet_gap(db: &Database, now: f64, tz: FixedOffset, mobile: bool) -> f64 
 }
 
 pub fn due_trigger(plan: &ThreadRecord) -> String {
-    format!("due_thread T{}: {}", plan.id, plan.summary)
+    plan.summary.trim().to_string()
 }
 
 #[cfg(test)]

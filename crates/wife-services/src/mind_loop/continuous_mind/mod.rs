@@ -873,7 +873,7 @@ impl ContinuousMind {
         &self.cerebellum
     }
 
-    fn ticker_live_handles(&self) -> TickerLiveHandles {
+    pub(crate) fn ticker_live_handles(&self) -> TickerLiveHandles {
         let affective_emo = Arc::clone(&self.affective);
         let affective_axes = Arc::clone(&self.affective);
         let affective_dir = Arc::clone(&self.affective);
@@ -889,15 +889,21 @@ impl ContinuousMind {
             initial_epoch: self.activation().character_activation_epoch.max(1),
             callbacks: ContinuousTickerCallbacks {
                 on_overdue_silence: Some(Arc::new(move |ev: OverdueSilenceEvent| {
-                    let trigger = format!(
+                    let telemetry_reason = format!(
                         "overdue_silence:{:.1}s(surprise={:.2})",
                         ev.wait_elapsed_secs, ev.overdue_surprise
                     );
+                    let secs = ev.wait_elapsed_secs.max(0.0).round() as u32;
+                    let trigger = wife_i18n::global()
+                        .her()
+                        .fmt_proactive_trigger_kind_overdue_silence(secs)
+                        .into_string();
                     let mut candidate = WakeCandidate::new(
                         WakeSource::CerebellumOverdue,
                         trigger,
                         ev.overdue_surprise.clamp(0.0, 1.0),
                     );
+                    candidate.reason = telemetry_reason;
                     candidate.expected_owner = Some(Arc::clone(&owner_overdue));
                     arbiter_overdue.enqueue_candidate(candidate);
                 })),
@@ -1821,9 +1827,13 @@ impl ContinuousMind {
         }
         let now = unix_now();
         let eff_policy = self.policy.snapshot();
+        let is_due_thread = req.reason == "due_thread" || req.due_thread_id.is_some();
+        let is_requested_errand = req.reason == "requested_errand";
         if req.beat_mode != BeatMode::Silent
             && req.reason != "first_meet"
             && req.reason != "sleep_companion"
+            && !is_due_thread
+            && !is_requested_errand
             && !eff_policy.preferences.proactive_enabled
         {
             return Ok(TurnOutcome {
@@ -1875,10 +1885,29 @@ impl ContinuousMind {
         }
         let now = unix_now();
         let local_hour = self.local_hour_at(now);
-        let mut candidate = WakeCandidate::new(WakeSource::Subconscious, reason, snap.attention_tension);
+        let trigger = if snap.privacy_guarded {
+            snap.third_person_trigger_note()
+        } else {
+            let trimmed = reason.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_ascii_alphabetic()) {
+                trimmed.to_string()
+            } else {
+                wife_i18n::global()
+                    .her()
+                    .text(wife_i18n::PromptKey::ProactiveTriggerKindSensorySalience)
+                    .into_string()
+            }
+        };
+        let mut candidate =
+            WakeCandidate::new(WakeSource::Subconscious, trigger, snap.attention_tension);
         candidate.reason = reason.to_string();
-        candidate.attach_camera = true;
-        candidate.attach_screen = true;
+        if snap.privacy_guarded {
+            candidate.beat_mode = BeatMode::Silent;
+            candidate.voice = false;
+        } else {
+            candidate.attach_camera = true;
+            candidate.attach_screen = true;
+        }
         let out = self
             .proactive_arbiter
             .dispatch_with_outcome(self, candidate, local_hour, now)?;

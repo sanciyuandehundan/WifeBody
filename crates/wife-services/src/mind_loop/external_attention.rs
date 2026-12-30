@@ -547,7 +547,7 @@ impl ExternalAttention {
                     should_wake: true,
                     beat_mode: BeatMode::Silent,
                     reason: "privacy_guard".to_string(),
-                    trigger_note: ctx.sub.third_person_reason.clone(),
+                    trigger_note: ctx.sub.third_person_trigger_note(),
                     salience: ctx.sub.attention_tension,
                     attach_camera: false,
                     attach_screen: false,
@@ -614,7 +614,8 @@ impl ExternalAttention {
             let note = ctx
                 .sub
                 .last_proust_hit
-                .clone()
+                .as_deref()
+                .map(crate::mind_loop::subconscious::localize_memory_flash_trigger)
                 .unwrap_or_default();
             return ProactiveWakeDecision {
                 should_wake: true,

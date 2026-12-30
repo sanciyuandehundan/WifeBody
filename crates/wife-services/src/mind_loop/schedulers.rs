@@ -402,6 +402,7 @@ fn handle_pulse_nonblocking(
                 } else {
                     pulse_reason(&owned.pulse)
                 };
+                let trigger_note = snap.third_person_trigger_note();
                 let phase = cm.mind_phase();
                 let tts_speaking = cm.voice_out().is_speaking();
                 let directive = cm
@@ -413,7 +414,7 @@ fn handle_pulse_nonblocking(
                         owner: Arc::clone(&owned.owner),
                         req: ProactiveTurnRequest {
                             beat_mode: BeatMode::Silent,
-                            trigger_note: reason.clone(),
+                            trigger_note,
                             reason,
                             attach_camera: false,
                             attach_screen: false,
@@ -500,11 +501,16 @@ fn absorb_and_maybe_wake(
             } else {
                 BeatMode::Proactive
             };
+            let trigger_note = if snap.privacy_guarded {
+                snap.third_person_trigger_note()
+            } else {
+                vocal_burst_trigger_note(kind)
+            };
             proactive_slot.push(PendingProactive {
                 owner: Arc::clone(&owned.owner),
                 req: ProactiveTurnRequest {
                     beat_mode,
-                    trigger_note: reason.clone(),
+                    trigger_note,
                     reason,
                     attach_camera: false,
                     attach_screen: false,
@@ -540,12 +546,16 @@ fn absorb_and_maybe_wake(
             }
             return;
         }
-        let reason = if snap.privacy_guarded && !snap.third_person_reason.is_empty() {
-            snap.third_person_reason.clone()
+        let (reason, trigger_note) = if snap.privacy_guarded && !snap.third_person_reason.is_empty() {
+            (
+                snap.third_person_reason.clone(),
+                snap.third_person_trigger_note(),
+            )
         } else if let Some(hit) = snap.last_proust_hit.clone() {
-            format!("memory_flash: {hit}")
+            let note = crate::mind_loop::subconscious::localize_memory_flash_trigger(&hit);
+            (format!("memory_flash: {hit}"), note)
         } else {
-            pulse_reason(&owned.pulse)
+            (pulse_reason(&owned.pulse), pulse_trigger_note(&owned.pulse))
         };
         let beat_mode = if snap.privacy_guarded {
             BeatMode::Silent
@@ -556,7 +566,7 @@ fn absorb_and_maybe_wake(
             owner: Arc::clone(&owned.owner),
             req: ProactiveTurnRequest {
                 beat_mode,
-                trigger_note: reason.clone(),
+                trigger_note,
                 reason,
                 attach_camera: matches!(
                     owned.pulse,
@@ -573,6 +583,81 @@ fn absorb_and_maybe_wake(
             relax_factor: 0.25,
         });
     }
+}
+
+pub(crate) fn vocal_burst_trigger_note(kind: VocalEventKind) -> String {
+    let her = wife_i18n::global().her();
+    let event_key = match kind {
+        VocalEventKind::Laugh => PromptKey::VocalLaugh,
+        VocalEventKind::Chuckle => PromptKey::VocalChuckle,
+        VocalEventKind::Sigh => PromptKey::VocalSigh,
+        VocalEventKind::LongSigh => PromptKey::VocalLongSigh,
+        VocalEventKind::Cough => PromptKey::VocalCough,
+        VocalEventKind::Sneeze => PromptKey::VocalSneeze,
+        VocalEventKind::Sob => PromptKey::VocalSob,
+        VocalEventKind::Sniff => PromptKey::VocalSniff,
+        VocalEventKind::ThroatClear => PromptKey::VocalThroatClear,
+        VocalEventKind::Yawn => PromptKey::VocalYawn,
+        VocalEventKind::Gasp => PromptKey::VocalGasp,
+    };
+    let event_ja = her.text(event_key);
+    her.fmt_proactive_trigger_kind_vocal_burst(event_ja.as_str())
+        .into_string()
+}
+
+pub(crate) fn pulse_trigger_note(pulse: &SensoryPulse) -> String {
+    let her = wife_i18n::global().her();
+    match pulse {
+        SensoryPulse::CameraFrame {
+            third_person_detected: true,
+            ..
+        }
+        | SensoryPulse::CameraGlance {
+            third_person_detected: true,
+            ..
+        }
+        | SensoryPulse::ThirdPersonVisual { .. } => her
+            .text(PromptKey::ProactiveTriggerKindThirdPersonVisual)
+            .into_string(),
+        SensoryPulse::ThirdPersonAudio { .. } => her
+            .text(PromptKey::ProactiveTriggerKindThirdPersonAudio)
+            .into_string(),
+        SensoryPulse::CameraFrame { .. } | SensoryPulse::CameraGlance { .. } => her
+            .text(PromptKey::ProactiveTriggerKindCameraChange)
+            .into_string(),
+        SensoryPulse::ScreenFrame { .. } | SensoryPulse::ScreenChanged { .. } => her
+            .text(PromptKey::ProactiveTriggerKindScreenChange)
+            .into_string(),
+        SensoryPulse::GameWorldDelta { .. } => her
+            .text(PromptKey::ProactiveTriggerKindGameWorldChange)
+            .into_string(),
+        SensoryPulse::VocalBurst { kind, .. } => vocal_burst_trigger_note(*kind),
+        SensoryPulse::PcAudioGist { .. } => her
+            .text(PromptKey::ProactiveTriggerKindPcAudioChange)
+            .into_string(),
+        SensoryPulse::AmbientShift { .. } => her
+            .text(PromptKey::ProactiveTriggerKindAmbientChange)
+            .into_string(),
+        SensoryPulse::SpatiotemporalChange { .. } => String::new(),
+        _ => her
+            .text(PromptKey::ProactiveTriggerKindSensorySalience)
+            .into_string(),
+    }
+}
+
+pub(crate) fn localize_manual_wake_trigger(kind: &str, reason: &str) -> String {
+    let her = wife_i18n::global().her();
+    if kind == "first_meet" {
+        return her
+            .text(PromptKey::ProactiveTriggerKindFirstMeet)
+            .into_string();
+    }
+    let trimmed = reason.trim();
+    if !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_ascii_alphabetic()) {
+        return trimmed.to_string();
+    }
+    her.text(PromptKey::ProactiveTriggerKindManualWake)
+        .into_string()
 }
 
 fn pulse_reason(pulse: &SensoryPulse) -> String {
@@ -1028,12 +1113,12 @@ impl ThinkingScheduler {
                         return;
                     }
                     if wake.urgent || !mind_w.is_busy() {
-                        let trigger = format!("[{}] {}", wake.kind, wake.reason);
                         let source = if wake.kind == "first_meet" {
                             WakeSource::FirstMeet
                         } else {
                             WakeSource::ThinkingScheduler
                         };
+                        let trigger = localize_manual_wake_trigger(&wake.kind, &wake.reason);
                         let mut candidate = WakeCandidate::new(source, trigger, 0.80);
                         candidate.reason = wake.kind;
                         candidate.beat_mode = BeatMode::Proactive;
@@ -1858,6 +1943,377 @@ mod tests {
                 assert!(reason.chars().any(|c| !c.is_ascii()), "must be Japanese: {reason}");
             }
             other => panic!("expected quiet_reason ProactiveTrigger slot, got {other:?}"),
+        }
+
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r11_all_proactive_trigger_paths_emit_pure_ja_zero_ascii_letters() {
+        use wife_mind::slots::{SenseSlotId, SlotValue};
+        use crate::mind_loop::affective_kernel::AffectiveKernel;
+        use crate::mind_loop::external_attention::{AttentionSelectRequest, ExternalAttention};
+        use crate::mind_loop::subconscious::{
+            localize_memory_flash_trigger, SubconsciousAttention,
+        };
+        use crate::senses::spatiotemporal::{SenseDomain, SpatiotemporalKind};
+        use crate::senses::world_state::{LiveWorld, SensoryPulse};
+
+        let her = wife_i18n::global().her();
+        let assert_pure_ja_trigger = |label: &str, trigger: &str| {
+            assert!(!trigger.is_empty(), "{label}: trigger must not be empty");
+            let rendered = her.fmt_slot_proactive_trigger(trigger).into_string();
+            assert!(
+                !rendered.chars().any(|c| c.is_ascii_alphabetic()),
+                "{label}: rendered ProactiveTrigger leaked ASCII letters: {rendered}"
+            );
+            assert!(
+                rendered.chars().any(|c| !c.is_ascii()),
+                "{label}: rendered ProactiveTrigger must contain Japanese text: {rendered}"
+            );
+        };
+
+        // 1. CerebellumOverdue (on_overdue_silence callback)
+        struct SilentJsonBrain;
+        impl BrainClient for SilentJsonBrain {
+            fn stream_turn(
+                &self,
+                _req: &TurnRequest,
+                _cancel: &AtomicBool,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<(), String> {
+                on_chunk(r#"{"interpretation":"quiet","inner_thought":"watching quietly"}"#);
+                Ok(())
+            }
+            fn adapter_call(
+                &self,
+                _req: &AuxRequest,
+                _cancel: &AtomicBool,
+            ) -> std::result::Result<String, String> {
+                Ok("{}".into())
+            }
+            fn base_call(
+                &self,
+                _req: &AuxRequest,
+                _cancel: &AtomicBool,
+            ) -> std::result::Result<String, String> {
+                Ok("{}".into())
+            }
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (cm, bus, tmp) = make_test_cm(
+            "r11_pure_ja_triggers",
+            Arc::new(SilentJsonBrain),
+            rt.handle().clone(),
+        );
+        let on_overdue = cm
+            .ticker_live_handles()
+            .callbacks
+            .on_overdue_silence
+            .expect("on_overdue_silence callback wired");
+        on_overdue(crate::senses::cerebellum::OverdueSilenceEvent {
+            epoch: 1,
+            tick_count: 42,
+            wait_elapsed_secs: 18.4,
+            survival_prob: 0.10,
+            overdue_surprise: 0.85,
+            gdn_surprise_drift: 0.15,
+        });
+        let overdue_cand = cm
+            .proactive_arbiter()
+            .pop_pending()
+            .expect("CerebellumOverdue candidate queued");
+        assert!(overdue_cand.reason.contains("overdue_silence:18.4s"));
+        assert_pure_ja_trigger("CerebellumOverdue", &overdue_cand.trigger_text);
+
+        // 2. VocalBurst (all 11 VocalEventKind variants)
+        for kind in [
+            VocalEventKind::Laugh,
+            VocalEventKind::Chuckle,
+            VocalEventKind::Sigh,
+            VocalEventKind::LongSigh,
+            VocalEventKind::Cough,
+            VocalEventKind::Sneeze,
+            VocalEventKind::Sob,
+            VocalEventKind::Sniff,
+            VocalEventKind::ThroatClear,
+            VocalEventKind::Yawn,
+            VocalEventKind::Gasp,
+        ] {
+            let note = vocal_burst_trigger_note(kind);
+            assert_pure_ja_trigger(&format!("VocalBurst::{kind:?}"), &note);
+        }
+
+        // 3. absorb_and_maybe_wake / pulse_trigger_note across all pulse variants
+        let sample_frame = Arc::new(crate::models::rgb_frame::RgbFrame {
+            width: 2,
+            height: 2,
+            rgb: Arc::new(vec![0u8; 12]),
+        });
+        let pulses: Vec<(&str, SensoryPulse, bool)> = vec![
+            (
+                "CameraFrame",
+                SensoryPulse::CameraFrame {
+                    frame: Arc::clone(&sample_frame),
+                    description: "user leaning back".into(),
+                    third_person_detected: false,
+                    at: 100.0,
+                },
+                false,
+            ),
+            (
+                "CameraGlance",
+                SensoryPulse::CameraGlance {
+                    description: "desk lamp turned off".into(),
+                    third_person_detected: false,
+                    at: 101.0,
+                },
+                false,
+            ),
+            (
+                "ScreenFrame",
+                SensoryPulse::ScreenFrame {
+                    frame: Arc::clone(&sample_frame),
+                    process: "code.exe".into(),
+                    title: "main.rs".into(),
+                    ocr: "error E0308".into(),
+                    at: 102.0,
+                },
+                false,
+            ),
+            (
+                "ScreenChanged",
+                SensoryPulse::ScreenChanged {
+                    process: "chrome.exe".into(),
+                    title: "docs".into(),
+                    switched: true,
+                    at: 103.0,
+                },
+                false,
+            ),
+            (
+                "GameWorldDelta",
+                SensoryPulse::GameWorldDelta {
+                    addon_id: "minecraft".into(),
+                    delta: "creeper nearby".into(),
+                    at: 104.0,
+                },
+                false,
+            ),
+            (
+                "VocalBurstPulse",
+                SensoryPulse::VocalBurst {
+                    description: "cough x2".into(),
+                    kind: VocalEventKind::Cough,
+                    at: 105.0,
+                },
+                false,
+            ),
+            (
+                "PcAudioGist",
+                SensoryPulse::PcAudioGist {
+                    generation: 1,
+                    gist: "boss music playing".into(),
+                    kind: wife_mind::slots::AudioKind::Music,
+                    at: 106.0,
+                },
+                false,
+            ),
+            (
+                "AmbientShift",
+                SensoryPulse::AmbientShift {
+                    description: "ambient_detected".into(),
+                    at: 107.0,
+                },
+                false,
+            ),
+            (
+                "ThirdPersonVisual",
+                SensoryPulse::ThirdPersonVisual {
+                    description: "guest behind desk".into(),
+                    at: 108.0,
+                },
+                false,
+            ),
+            (
+                "ThirdPersonAudio",
+                SensoryPulse::ThirdPersonAudio {
+                    speaker_cluster: "roommate_1".into(),
+                    at: 109.0,
+                },
+                false,
+            ),
+            (
+                "SpatiotemporalChange",
+                SensoryPulse::SpatiotemporalChange {
+                    domain: SenseDomain::Screen,
+                    kind: SpatiotemporalKind::ScreenStagnation,
+                    subject_key: "screen:main".into(),
+                    observation: "screen frozen".into(),
+                    elapsed_secs: 600.0,
+                    salience: 0.80,
+                    at: 110.0,
+                },
+                true,
+            ),
+            (
+                "FallbackSalience",
+                SensoryPulse::DesktopWindowDwell {
+                    app: "editor.exe".into(),
+                    title: "notes".into(),
+                    at: 111.0,
+                },
+                false,
+            ),
+        ];
+        for (label, pulse, expect_empty) in &pulses {
+            let note = pulse_trigger_note(pulse);
+            if *expect_empty {
+                assert!(note.is_empty(), "{label}: expected empty trigger_note, got: {note}");
+            } else {
+                assert_pure_ja_trigger(label, &note);
+            }
+        }
+
+        // 4. Memory flash (both ASCII hit fallback and pure-JA hit preservation)
+        let ascii_flash = localize_memory_flash_trigger("old vacation photo");
+        assert_pure_ja_trigger("MemoryFlash::AsciiFallback", &ascii_flash);
+        let ja_sample = her.text(PromptKey::ProactiveTriggerKindMealLunch).into_string();
+        let ja_flash = localize_memory_flash_trigger(&ja_sample);
+        assert!(ja_flash.contains(&ja_sample));
+        assert_pure_ja_trigger("MemoryFlash::PureJa", &ja_flash);
+
+        // 5. ThinkingScheduler manual wake (first_meet, generic ASCII reason, pure-JA reason)
+        let fm_note = localize_manual_wake_trigger("first_meet", "first meet greeting");
+        assert_pure_ja_trigger("ManualWake::FirstMeet", &fm_note);
+        let ascii_manual = localize_manual_wake_trigger("check", "manual ascii reason");
+        assert_pure_ja_trigger("ManualWake::AsciiReason", &ascii_manual);
+        let ja_manual = localize_manual_wake_trigger("check", &ja_sample);
+        assert_eq!(ja_manual, ja_sample);
+        assert_pure_ja_trigger("ManualWake::PureJaReason", &ja_manual);
+
+        // 6. ThirdPersonAudio & ThirdPersonVisual through SubconsciousAttention + ExternalAttention
+        let world = Arc::new(LiveWorld::new());
+        let affective = Arc::new(AffectiveKernel::new(Arc::clone(&world), Arc::new(DummyBrain)));
+        let sub = SubconsciousAttention::new(Arc::clone(&world), affective, None, None);
+        let attn = ExternalAttention::new(Arc::clone(&world), None, None);
+        let t0 = 1_750_000_000.0;
+
+        let s_audio = sub.absorb_pulse(
+            &SensoryPulse::ThirdPersonAudio {
+                speaker_cluster: "roommate_1".into(),
+                at: t0,
+            },
+            None,
+            None,
+            t0,
+        );
+        assert!(s_audio.privacy_guarded);
+        assert_eq!(s_audio.third_person_reason, "third_person_voice:roommate_1");
+        assert_pure_ja_trigger("ThirdPersonAudio::Subconscious", &s_audio.third_person_trigger_note());
+
+        let mut high_tension_audio = s_audio.clone();
+        high_tension_audio.attention_tension = 0.95;
+        let slots = world.snapshot_sense_slots();
+        let sel_audio = attn.select(&AttentionSelectRequest {
+            her: &her,
+            slots: &slots,
+            epoch: None,
+            query_text: "",
+            trigger_note: None,
+            recalled_memories: &[],
+            subconscious: &high_tension_audio,
+            policy: None,
+            local_hour: 14,
+            db: None,
+            now: t0 + 1.0,
+        });
+        assert!(sel_audio.proactive_wake.should_wake);
+        assert_eq!(sel_audio.proactive_wake.beat_mode, BeatMode::Silent);
+        assert_pure_ja_trigger("ThirdPersonAudio::ExternalAttention", &sel_audio.proactive_wake.trigger_note);
+
+        let s_visual = sub.absorb_pulse(
+            &SensoryPulse::ThirdPersonVisual {
+                description: "someone walked in".into(),
+                at: t0 + 2.0,
+            },
+            None,
+            None,
+            t0 + 2.0,
+        );
+        assert_pure_ja_trigger("ThirdPersonVisual::Subconscious", &s_visual.third_person_trigger_note());
+
+        // 7. DueThread trigger (zero "due_thread T{id}:" ASCII prefix leak)
+        let thread = wife_mind::threads::ThreadRecord {
+            id: 7,
+            subject: "plan".into(),
+            owner: "her".into(),
+            summary: ja_sample.clone(),
+            status: "open".into(),
+            weight: 1.0,
+            follow_up_at: Some(t0),
+            follow_up_until: None,
+            due_at: Some(t0),
+            created_at: t0,
+            updated_at: t0,
+            asked_at: None,
+            source_event_id: None,
+            wake: String::new(),
+        };
+        let due_text = life::due_trigger(&thread);
+        let due_rendered = her.fmt_slot_due_thread(&due_text).into_string();
+        assert!(
+            !due_rendered.chars().any(|c| c.is_ascii_alphabetic()),
+            "DueThread rendered slot leaked ASCII letters: {due_rendered}"
+        );
+
+        // 8. SleepCompanion snapshot line rendered in ProactiveTrigger
+        let sleep_snap = crate::outputs::voice::sleep_ambience_dsp::SleepCompanionSnapshot {
+            active: true,
+            phase: crate::outputs::voice::sleep_ambience_dsp::SleepCompanionPhase::Phase1,
+            elapsed_mins: 5,
+            sleep_story_memo: String::new(),
+            recent_segments: Vec::new(),
+            voice_silenced: false,
+        };
+        assert_pure_ja_trigger("SleepCompanion", &sleep_snap.format_snapshot_line());
+
+        // 9. Live handle_subconscious_wake with raw ASCII reason writes pure-JA ProactiveTrigger
+        let live_now = unix_now();
+        cm.subconscious().absorb_pulse(
+            &SensoryPulse::ThirdPersonAudio {
+                speaker_cluster: "guest_9".into(),
+                at: live_now,
+            },
+            None,
+            None,
+            live_now,
+        );
+        cm.subconscious().absorb_pulse(
+            &SensoryPulse::VocalBurst {
+                description: "cough".into(),
+                kind: VocalEventKind::Cough,
+                at: live_now + 0.1,
+            },
+            None,
+            None,
+            live_now + 0.1,
+        );
+        let sub_out = cm
+            .handle_subconscious_wake("raw_ascii_subconscious_tag")
+            .unwrap();
+        assert!(sub_out.is_some(), "expected privacy-guarded silent wake to execute");
+        if let Some(SlotValue::ProactiveTrigger { reason }) =
+            cm.world().get_sense_value(SenseSlotId::ProactiveTrigger, live_now + 1.0)
+        {
+            assert_pure_ja_trigger("LiveHandleSubconsciousWake", &reason);
+        } else {
+            panic!("expected stored ProactiveTrigger slot after handle_subconscious_wake");
         }
 
         bus.stop();

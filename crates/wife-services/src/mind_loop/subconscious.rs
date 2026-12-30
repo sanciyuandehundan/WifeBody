@@ -45,11 +45,35 @@ pub fn emotion_dim_index(feeling: &str) -> Option<usize> {
     wife_mind::steering::emotion_dim_index(feeling)
 }
 
+/// Modality that triggered the active third-person privacy guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThirdPersonKind {
+    #[default]
+    None,
+    Visual,
+    Audio,
+}
+
+/// Format a pure-Japanese memory-flash trigger string for `SenseSlotId::ProactiveTrigger`.
+/// Avoids leaking raw ASCII tokens into L5 while preserving pure-Japanese memory summaries.
+pub(crate) fn localize_memory_flash_trigger(hit: &str) -> String {
+    let her = wife_i18n::global().her();
+    let trimmed = hit.trim();
+    if !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_ascii_alphabetic()) {
+        her.fmt_proactive_trigger_kind_memory_flash_with_hit(trimmed)
+            .into_string()
+    } else {
+        her.text(wife_i18n::PromptKey::ProactiveTriggerKindMemoryFlash)
+            .into_string()
+    }
+}
+
 /// Snapshot of live subconscious attention & privacy state read by `ContinuousMind`.
 #[derive(Debug, Clone, Default)]
 pub struct SubconsciousSnapshot {
     pub attention_tension: f32,
     pub privacy_guarded: bool,
+    pub third_person_kind: ThirdPersonKind,
     pub third_person_reason: String,
     pub last_proust_hit: Option<String>,
     pub last_habituation_summary: Option<String>,
@@ -61,11 +85,27 @@ impl SubconsciousSnapshot {
     pub fn should_wake_conscious(&self) -> bool {
         self.attention_tension >= ServicesSpec::global().subconscious.novelty_attention_threshold
     }
+
+    /// Pure-Japanese localized trigger text for `SenseSlotId::ProactiveTrigger` when privacy-guarded.
+    pub fn third_person_trigger_note(&self) -> String {
+        if !self.privacy_guarded {
+            return String::new();
+        }
+        let her = wife_i18n::global().her();
+        let key = match self.third_person_kind {
+            ThirdPersonKind::Audio => wife_i18n::PromptKey::ProactiveTriggerKindThirdPersonAudio,
+            ThirdPersonKind::Visual | ThirdPersonKind::None => {
+                wife_i18n::PromptKey::ProactiveTriggerKindThirdPersonVisual
+            }
+        };
+        her.text(key).into_string()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 struct SubconsciousState {
     attention_tension: f32,
+    third_person_kind: ThirdPersonKind,
     third_person_reason: String,
     last_proust_hit: Option<String>,
     last_habituation_summary: Option<String>,
@@ -105,14 +145,15 @@ impl SubconsciousAttention {
     pub fn snapshot_at(&self, now: f64) -> SubconsciousSnapshot {
         let privacy_guarded = self.world.third_person_present(now);
         let st = self.state.read();
-        let third_person_reason = if privacy_guarded {
-            st.third_person_reason.clone()
+        let (third_person_kind, third_person_reason) = if privacy_guarded {
+            (st.third_person_kind, st.third_person_reason.clone())
         } else {
-            String::new()
+            (ThirdPersonKind::None, String::new())
         };
         SubconsciousSnapshot {
             attention_tension: st.attention_tension,
             privacy_guarded,
+            third_person_kind,
             third_person_reason,
             last_proust_hit: st.last_proust_hit.clone(),
             last_habituation_summary: st.last_habituation_summary.clone(),
@@ -309,6 +350,7 @@ impl SubconsciousAttention {
                         .mark_third_person_present(spec.third_person_privacy_hold_secs, *at);
                     {
                         let mut st = self.state.write();
+                        st.third_person_kind = ThirdPersonKind::Visual;
                         st.third_person_reason = description.clone();
                         st.attention_tension = (st.attention_tension + 0.72).clamp(0.0, 1.0);
                     }
@@ -330,6 +372,7 @@ impl SubconsciousAttention {
                     .mark_third_person_present(spec.third_person_privacy_hold_secs, *at);
                 {
                     let mut st = self.state.write();
+                    st.third_person_kind = ThirdPersonKind::Visual;
                     st.third_person_reason = description.clone();
                     st.attention_tension = (st.attention_tension + 0.75).clamp(0.0, 1.0);
                 }
@@ -342,6 +385,7 @@ impl SubconsciousAttention {
                     .mark_third_person_present(spec.third_person_privacy_hold_secs, *at);
                 {
                     let mut st = self.state.write();
+                    st.third_person_kind = ThirdPersonKind::Audio;
                     st.third_person_reason = format!("third_person_voice:{speaker_cluster}");
                     st.attention_tension = (st.attention_tension + 0.65).clamp(0.0, 1.0);
                 }
@@ -431,6 +475,7 @@ impl SubconsciousAttention {
                         .mark_third_person_present(spec.third_person_privacy_hold_secs, *at);
                     {
                         let mut st = self.state.write();
+                        st.third_person_kind = ThirdPersonKind::Visual;
                         st.third_person_reason = description.clone();
                         st.attention_tension = (st.attention_tension + 0.70).clamp(0.0, 1.0);
                     }
