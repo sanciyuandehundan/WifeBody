@@ -186,7 +186,7 @@ object Wife {
     private fun syncSensors() {
         val s = screen.value
         sensors?.configure(
-            spatialAudio = s.spatialAudioEnabled,
+            spatialAudio = s.spatialAudioEnabled && s.hostAllows("motion_activity"),
             haptics = s.hapticsEnabled,
             sleep = s.sleepSenseEnabled && s.hostAllows("health_sleep"),
             heartRate = s.heartRateSenseEnabled && s.hostAllows("heart_rate"),
@@ -789,7 +789,6 @@ object Wife {
 
     fun sendPhoto(data: ByteArray, owner: Chat) {
         if (owner !== chat) return note(str(R.string.note_role_switched_photo))
-        if (screen.value.cameraSenseEnabled && !hostAllows("camera")) return
         scope.launch(Dispatchers.IO) {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(data, 0, data.size, bounds)

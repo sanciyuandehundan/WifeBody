@@ -62,6 +62,7 @@ enum MobileUplinkCmd {
     ClearPeer {
         peer_id: u64,
     },
+    ClearAllPeers,
 }
 
 struct MobileUplinkStreamState {
@@ -84,6 +85,7 @@ struct MobileUplinkMailboxState {
     queue: VecDeque<MobileUplinkCmd>,
     audio_chunk_count: usize,
     pending_clear_peers: HashSet<u64>,
+    pending_clear_all: bool,
     pending_eof_streams: HashSet<(u64, u64)>,
     shutdown: bool,
 }
@@ -157,6 +159,24 @@ impl MobileUplinkMailbox {
         self.wake.notify_one();
     }
 
+    fn push_clear_all(&self) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if st.shutdown {
+            return;
+        }
+        // Drop all queued audio chunks, pending EOFs, and per-peer clears so stale frames
+        // can never re-insert a stream entry after ClearAllPeers executes.
+        st.queue.clear();
+        st.audio_chunk_count = 0;
+        st.pending_eof_streams.clear();
+        st.pending_clear_peers.clear();
+        st.pending_clear_all = true;
+        st.queue.push_back(MobileUplinkCmd::ClearAllPeers);
+        self.wake.notify_one();
+    }
+
     pub(super) fn shutdown(&self) {
         if let Ok(mut st) = self.state.lock() {
             st.shutdown = true;
@@ -182,6 +202,9 @@ impl MobileUplinkMailbox {
                     }
                     MobileUplinkCmd::ClearPeer { peer_id } => {
                         st.pending_clear_peers.remove(peer_id);
+                    }
+                    MobileUplinkCmd::ClearAllPeers => {
+                        st.pending_clear_all = false;
                     }
                 }
                 return Some(cmd);
@@ -293,6 +316,12 @@ impl MicVoiceCore {
                     streams.retain(|&(pid, _), _| pid != peer_id);
                     core.mobile_stream_count
                         .store(streams.len(), Ordering::Release);
+                }
+                MobileUplinkCmd::ClearAllPeers => {
+                    // Dropping all stream entries releases every stream's isolated VAD state
+                    // and RAII `DuckLease` immediately on `mic_enabled` policy revocation.
+                    streams.clear();
+                    core.mobile_stream_count.store(0, Ordering::Release);
                 }
                 MobileUplinkCmd::Eof {
                     peer_id,
@@ -652,6 +681,19 @@ impl MicVoiceSense {
             .map(|h| Arc::clone(&h.mailbox));
         if let Some(mailbox) = mailbox {
             mailbox.push_clear_peer(peer_id);
+        }
+    }
+
+    /// Cleanly drop ALL buffered mobile call uplink streams across every peer via the
+    /// non-lossy control path (used immediately when `mic_enabled` is revoked by policy).
+    pub fn clear_all_mobile_uplink_peers(&self) {
+        let mailbox = self
+            .mobile_uplink
+            .lock()
+            .as_ref()
+            .map(|h| Arc::clone(&h.mailbox));
+        if let Some(mailbox) = mailbox {
+            mailbox.push_clear_all();
         }
     }
 

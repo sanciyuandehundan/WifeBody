@@ -422,6 +422,14 @@ impl MobileHostSink for DirectMobileHostSink {
         wav_bytes: Vec<u8>,
     ) -> RelayBoxFuture<'a, Result<SttResult>> {
         Box::pin(async move {
+            let mic_allowed = self
+                .policy
+                .read()
+                .as_ref()
+                .is_some_and(|pol| pol.snapshot().preferences.mic_enabled);
+            if !mic_allowed {
+                bail!("mobile stt blocked: mic disabled or policy unbound");
+            }
             let sink = self.require_inbound()?;
             let body = json!({
                 "session": session_hex,
@@ -479,6 +487,18 @@ impl MobileHostSink for DirectMobileHostSink {
     }
 
     fn on_call_audio_uplink(&self, session_hex: &str, stream_id: u32, pcm_16k_mono_le: Vec<u8>) {
+        // Fail closed on non-empty PCM frames whenever mic_enabled is false or policy is unbound;
+        // always permit 0-byte EOF teardown so active streams close cleanly.
+        if !pcm_16k_mono_le.is_empty() {
+            let mic_allowed = self
+                .policy
+                .read()
+                .as_ref()
+                .is_some_and(|pol| pol.snapshot().preferences.mic_enabled);
+            if !mic_allowed {
+                return;
+            }
+        }
         if let Some(ref sink) = *self.inbound.read() {
             sink.on_mobile_audio_uplink(MobileAudioUplinkChunk {
                 peer_id: peer_id_from_session_hex(session_hex),

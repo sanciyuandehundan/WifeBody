@@ -785,6 +785,9 @@ impl InboundSenseSink for BootstrapInboundSink {
                 .get("verified_mobile")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+        if is_phone && !self.policy.snapshot().preferences.mic_enabled {
+            return Err((403, "policy_disabled: mic_enabled".into()));
+        }
         let pcm_f32 = decode_wav_or_pcm16_to_f32(&bytes);
         let vp_required = is_phone && self.policy.snapshot().preferences.voiceprint_check;
         let (master, transcript) = self
@@ -1071,6 +1074,9 @@ impl InboundSenseSink for BootstrapInboundSink {
         chunk: crate::senses::inbound::MobileAudioUplinkChunk,
     ) {
         if chunk.pcm.len() == 1 {
+            return;
+        }
+        if !chunk.pcm.is_empty() && !self.policy.snapshot().preferences.mic_enabled {
             return;
         }
         let pcm_16k = if chunk.pcm.is_empty() {
@@ -2131,6 +2137,7 @@ impl CharacterSession {
         let pc_audio_rev = Arc::clone(&pc_audio);
         let mobile_sense_rev = Arc::clone(&mobile_sense);
         let voice_gate_rev = Arc::clone(&voice_in_gate);
+        let mic_voice_rev = Arc::clone(&mic_voice);
         let voice_out_rev = Arc::clone(&voice_out);
         let audio_input_rev = Arc::clone(&audio_input);
         let addon_rev = Arc::clone(&host.addon);
@@ -2167,6 +2174,9 @@ impl CharacterSession {
                     pc_audio_rev.on_policy_update(&eff);
                     mobile_sense_rev.on_policy_update(&eff);
                     voice_gate_rev.write().sync_policy(&eff.preferences);
+                    if !eff.preferences.mic_enabled {
+                        mic_voice_rev.clear_all_mobile_uplink_peers();
+                    }
                     voice_out_rev.sync_policy(&eff.preferences);
                     addon_rev.on_policy_update(&eff);
                     mobile_rev.notify_policy_changed();
