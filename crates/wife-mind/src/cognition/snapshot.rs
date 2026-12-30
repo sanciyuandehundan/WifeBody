@@ -1477,7 +1477,7 @@ pub fn build_turn_context(req: &TurnContextRequest<'_>) -> TurnContext {
     let her_lang_code = req.character_profile["her_lang"].as_str().unwrap_or("");
     let her_locale_ctx = wife_i18n::LocaleContext::new(
         wife_i18n::Lang::try_from_code(normalize_primary_language(her_lang_code))
-            .unwrap_or(wife_i18n::Lang::Zh),
+            .unwrap_or(wife_i18n::Lang::Ja),
         wife_i18n::global().his().lang(),
     );
     if let Some(away_cue) =
@@ -2809,7 +2809,7 @@ impl CharacterCardV6View {
             primary_language: profile
                 .get("her_lang")
                 .and_then(|v| v.as_str())
-                .unwrap_or("zh")
+                .unwrap_or("ja")
                 .to_string(),
         };
         Self::from_character(&ch)
@@ -2884,7 +2884,7 @@ pub struct CurrentTurnInput<'a> {
 /// Typed 1-parameter request struct for `assemble_5layer_messages`.
 pub struct Assemble5LayerRequest<'a> {
     pub her: &'a wife_i18n::HerLocale<'a>,
-    /// Active user language (`his_lang`); gates the `P3` `zh -> ja` tail bridge strictly to `his_lang == Lang::Zh`.
+    /// Active user language (`his_lang`); companion prompt assembly remains 100% pure Japanese.
     pub his_lang: wife_i18n::Lang,
     pub caps: &'a CapabilitySet,
     pub slots: &'a SensorySlotStore,
@@ -3212,41 +3212,30 @@ pub fn assemble_5layer_messages(req: &Assemble5LayerRequest<'_>) -> Assembled5La
         }
     }
 
-    let use_zh_to_ja_bridge =
-        her.lang() == wife_i18n::Lang::Ja && req.his_lang == wife_i18n::Lang::Zh;
-    let beat_line = if use_zh_to_ja_bridge {
-        match turn.beat_mode {
-            BeatMode::Single => her.text(PromptKey::BeatZhBridgeSingle).into_string(),
-            BeatMode::Double => her.text(PromptKey::BeatZhBridgeDouble).into_string(),
-            BeatMode::Silent => her.text(PromptKey::BeatZhBridgeSilent).into_string(),
-            BeatMode::Continue => her.text(PromptKey::BeatZhBridgeContinue).into_string(),
-            BeatMode::Proactive => her.text(PromptKey::BeatZhBridgeProactive).into_string(),
-        }
-    } else {
-        match turn.beat_mode {
-            BeatMode::Single => format!(
-                "{} {}",
-                her.text(PromptKey::BeatSingle).as_str(),
-                her.text(PromptKey::CoreJsonSingleVoice).as_str()
-            ),
-            BeatMode::Double => her.text(PromptKey::CoreJsonDoubleVoice).into_string(),
-            BeatMode::Silent => her.text(PromptKey::BeatSilent).into_string(),
-            BeatMode::Continue => format!(
-                "{} {}",
-                her.text(PromptKey::BeatContinue).as_str(),
-                her.text(PromptKey::CoreJsonSingleVoice).as_str()
-            ),
-            BeatMode::Proactive => format!(
-                "{} {}",
-                her.text(PromptKey::BeatProactive).as_str(),
-                her.text(PromptKey::CoreJsonProactiveVoice).as_str()
-            ),
-        }
+    let beat_line = match turn.beat_mode {
+        BeatMode::Single => format!(
+            "{} {}",
+            her.text(PromptKey::BeatSingle).as_str(),
+            her.text(PromptKey::CoreJsonSingleVoice).as_str()
+        ),
+        BeatMode::Double => her.text(PromptKey::CoreJsonDoubleVoice).into_string(),
+        BeatMode::Silent => her.text(PromptKey::BeatSilent).into_string(),
+        BeatMode::Continue => format!(
+            "{} {}",
+            her.text(PromptKey::BeatContinue).as_str(),
+            her.text(PromptKey::CoreJsonSingleVoice).as_str()
+        ),
+        BeatMode::Proactive => format!(
+            "{} {}",
+            her.text(PromptKey::BeatProactive).as_str(),
+            her.text(PromptKey::CoreJsonProactiveVoice).as_str()
+        ),
     };
     l5_sections.push(format!(
         "[{}] {beat_line}",
         her.text(PromptKey::SectionBeat).as_str()
     ));
+    l5_sections.push(caps.render_state_anchor(her).into_string());
 
     let current_user_content = l5_sections.join("\n");
     messages.push(("user".to_string(), current_user_content.clone()));
@@ -3361,6 +3350,11 @@ mod tests {
             } else {
                 assert_eq!(out.system_l1, ref_l1, "L1 drifted on {mode:?}");
             }
+            assert!(
+                approx_token_count(&ref_l1) <= 1500,
+                "L1 must remain within 1500-token budget: {}",
+                approx_token_count(&ref_l1)
+            );
             assert!(!ref_l1.contains("follow_beat"));
             assert!(!ref_l1.contains("interpretation"));
             let beat_header = format!("[{}]", her.text(PromptKey::SectionBeat).as_str());
@@ -3369,41 +3363,60 @@ mod tests {
                 .find(&beat_header)
                 .expect("L5 must include [beat] section");
             let beat_block = &out.current_user_content[beat_pos..];
-            let schema_start = beat_block.find('{').expect("beat JSON example");
-            let schema_tail = &beat_block[schema_start..];
+            let schema_start = beat_block.find("{\"").expect("beat JSON example");
+            let schema_end = match mode {
+                BeatMode::Double => {
+                    let first_close = beat_block[schema_start..].find('}').expect("inner close");
+                    let rest = &beat_block[schema_start + first_close + 1..];
+                    schema_start + first_close + 1 + rest.find('}').expect("outer close") + 1
+                }
+                _ => schema_start + beat_block[schema_start..].find('}').expect("json close") + 1,
+            };
+            let default_template = &beat_block[schema_start..schema_end];
+            assert!(
+                !default_template.contains("voice_kana"),
+                "default JSON template must never include voice_kana on {mode:?}: {default_template}"
+            );
+            assert!(
+                !default_template.contains("\"body\""),
+                "default JSON template must never include optional body on {mode:?}: {default_template}"
+            );
             match mode {
                 BeatMode::Single | BeatMode::Continue => {
-                    let p_t = schema_tail.find("inner_thought").expect("thought in beat");
-                    let p_b = schema_tail.find("\"body\"").expect("body in beat");
-                    let p_s = schema_tail.find("\"voice\"").expect("voice in beat");
-                    assert!(p_t < p_b && p_b < p_s, "expected inner_thought < body < voice: {schema_tail}");
+                    let p_t = default_template.find("inner_thought").expect("thought in beat");
+                    let p_s = default_template.find("\"voice\"").expect("voice in beat");
+                    assert!(p_t < p_s, "expected inner_thought < voice: {default_template}");
                     assert!(!beat_block.contains("interpretation"));
                     assert!(!beat_block.contains("follow_beat"));
                 }
                 BeatMode::Double => {
-                    let p_s = schema_tail.find("\"voice\"").expect("voice in double beat");
-                    let p_f = schema_tail.find("follow_beat").expect("follow_beat in double beat");
-                    let p_t = schema_tail.rfind("inner_thought").expect("thought in double beat");
+                    let p_s = default_template.find("\"voice\"").expect("voice in double beat");
+                    let p_f = default_template.find("follow_beat").expect("follow_beat in double beat");
+                    let p_t = default_template.rfind("inner_thought").expect("thought in double beat");
                     assert!(p_s < p_f && p_f < p_t);
                 }
                 BeatMode::Proactive => {
-                    let p_i = schema_tail.find("interpretation").expect("interpretation in beat");
-                    let p_t = schema_tail.find("inner_thought").expect("thought in beat");
-                    let p_b = schema_tail.find("\"body\"").expect("body in proactive beat");
-                    let p_s = schema_tail.find("\"voice\"").expect("voice in beat");
-                    assert!(p_i < p_t && p_t < p_b && p_b < p_s);
+                    let p_i = default_template.find("interpretation").expect("interpretation in beat");
+                    let p_t = default_template.find("inner_thought").expect("thought in beat");
+                    let p_s = default_template.find("\"voice\"").expect("voice in beat");
+                    assert!(p_i < p_t && p_t < p_s);
                 }
                 BeatMode::Silent => {
-                    let p_i = schema_tail.find("interpretation").expect("interpretation in silent beat");
-                    let p_t = schema_tail.find("inner_thought").expect("thought in silent beat");
+                    let p_i = default_template.find("interpretation").expect("interpretation in silent beat");
+                    let p_t = default_template.find("inner_thought").expect("thought in silent beat");
                     assert!(p_i < p_t);
                 }
             }
+            let anchor = caps.render_state_anchor(&her).into_string();
+            assert!(
+                out.current_user_content.ends_with(&anchor),
+                "L5 must end with symbolic state anchor on {mode:?}"
+            );
         }
     }
 
     #[test]
-    fn p3_zh_to_ja_tail_bridge_gates_strictly_on_his_lang_zh() {
+    fn l5_pure_ja_beat_anchor_has_zero_chinese_bridge_and_stays_identical_across_his_lang() {
         let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
         let her = ctx.her();
         let caps = CapabilitySet::new([false; 19], empty_gate());
@@ -3413,13 +3426,17 @@ mod tests {
             name: "Hana".into(),
             ..Default::default()
         };
-        let beat_prefix = format!("[{}] ", her.text(PromptKey::SectionBeat).as_str());
-        for (mode, bridge_key) in [
-            (BeatMode::Single, PromptKey::BeatZhBridgeSingle),
-            (BeatMode::Continue, PromptKey::BeatZhBridgeContinue),
-            (BeatMode::Proactive, PromptKey::BeatZhBridgeProactive),
-            (BeatMode::Silent, PromptKey::BeatZhBridgeSilent),
-            (BeatMode::Double, PromptKey::BeatZhBridgeDouble),
+        let fx: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/snapshot.json")).unwrap();
+        let zh_marker = fx["zh_p3_bridge_marker"].as_str().unwrap();
+        let zh_phrase = fx["zh_p3_bridge_cn_phrase"].as_str().unwrap();
+
+        for mode in [
+            BeatMode::Single,
+            BeatMode::Continue,
+            BeatMode::Proactive,
+            BeatMode::Silent,
+            BeatMode::Double,
         ] {
             let turn = CurrentTurnInput {
                 now: 100.0,
@@ -3449,24 +3466,257 @@ mod tests {
             let en = run(Lang::En);
             let ja = run(Lang::Ja);
 
-            // L1 system message stays byte-identical regardless of his_lang.
             assert_eq!(zh.system_l1, en.system_l1);
             assert_eq!(zh.system_l1, ja.system_l1);
-
-            let expected_bridge = format!("{beat_prefix}{}", her.text(bridge_key).as_str());
-            assert!(
-                zh.current_user_content.ends_with(&expected_bridge),
-                "his_lang=zh must emit exact P3 bridge tail for {mode:?}"
-            );
-            // Non-Chinese his_lang (en / ja) must NEVER receive the Chinese bridge tail.
+            assert_eq!(zh.current_user_content, en.current_user_content);
             assert_eq!(en.current_user_content, ja.current_user_content);
-            assert_ne!(en.current_user_content, zh.current_user_content);
-            let bridge_text = her.text(bridge_key).into_string();
-            let bridge_lines: Vec<&str> = bridge_text.lines().collect();
-            assert_eq!(bridge_lines.len(), 3, "P3 bridge must have 3 lines (JA spec + ZH lock + JA trigger)");
-            assert!(!en.current_user_content.contains(bridge_lines[1]));
-            assert!(!ja.current_user_content.contains(bridge_lines[1]));
+            assert!(
+                !zh.current_user_content.contains(zh_marker),
+                "L5 must never contain retired Chinese P3 bridge marker on {mode:?}"
+            );
+            assert!(
+                !zh.current_user_content.contains(zh_phrase),
+                "L5 must never contain retired Chinese P3 prose on {mode:?}"
+            );
         }
+    }
+
+    #[test]
+    fn l5_pins_zero_ascii_symbolic_state_anchor_on_1_turn_and_200_turn_long_context() {
+        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let her = ctx.her();
+        let mut flags = [false; 19];
+        flags[CapabilityId::ScreenVision as usize] = true;
+        flags[CapabilityId::AmbientAudio as usize] = true;
+        let caps_daily = CapabilitySet::new(flags, empty_gate());
+        let caps_doll = CapabilitySet::new(
+            [false; 19],
+            BodyCapabilityGate::from_flags(BodyGateFlags {
+                doll_carrier: true,
+                ..Default::default()
+            }),
+        );
+        let slots = SensorySlotStore::default();
+        let card = CharacterCardV6View {
+            name: "Hana".into(),
+            ..Default::default()
+        };
+
+        let mut epoch =
+            ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-30".into());
+
+        // Turn 1 (short context)
+        let t1 = assemble_5layer_messages(&Assemble5LayerRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &caps_daily,
+            slots: &slots,
+            epoch: &epoch,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 2,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &CurrentTurnInput {
+                user_text: "hello",
+                beat_mode: BeatMode::Single,
+                now: 100.0,
+                ..Default::default()
+            },
+            attention_focus_slots: None,
+            spatiotemporal_cues: Vec::new(),
+        });
+        let daily_anchor = caps_daily.render_state_anchor(&her).into_string();
+        assert!(!daily_anchor.bytes().any(|b| b.is_ascii()));
+        assert!(t1.current_user_content.ends_with(&daily_anchor));
+
+        // Simulate 200-turn long-context history
+        for idx in 1..=200u32 {
+            epoch.append_turn(HistoryTurn::new(HistoryTurnInput {
+                event_id: Some(idx as i64),
+                ts: 100.0 + (idx as f64) * 30.0,
+                user_msg_content: format!("turn {idx} filler context"),
+                assistant_raw_json: r#"{"inner_thought":"ok","voice":"ok"}"#.into(),
+                memory_ids: Vec::new(),
+                approx_tokens: 180,
+                is_topic_boundary: false,
+                is_epoch_head: idx == 1,
+            }));
+        }
+        assert_eq!(epoch.turns.len(), 200);
+
+        let t201_daily = assemble_5layer_messages(&Assemble5LayerRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &caps_daily,
+            slots: &slots,
+            epoch: &epoch,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 2,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &CurrentTurnInput {
+                user_text: "turn 201",
+                beat_mode: BeatMode::Single,
+                now: 7000.0,
+                ..Default::default()
+            },
+            attention_focus_slots: None,
+            spatiotemporal_cues: Vec::new(),
+        });
+        assert!(!t201_daily.is_epoch_head);
+        assert_eq!(t201_daily.messages.len(), 200 * 2 + 2);
+        assert!(t201_daily.current_user_content.ends_with(&daily_anchor));
+
+        let t201_doll = assemble_5layer_messages(&Assemble5LayerRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &caps_doll,
+            slots: &slots,
+            epoch: &epoch,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 3,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &CurrentTurnInput {
+                user_text: "turn 201",
+                beat_mode: BeatMode::Single,
+                now: 7000.0,
+                ..Default::default()
+            },
+            attention_focus_slots: None,
+            spatiotemporal_cues: Vec::new(),
+        });
+        let doll_anchor = caps_doll.render_state_anchor(&her).into_string();
+        assert!(!doll_anchor.bytes().any(|b| b.is_ascii()));
+        assert_ne!(daily_anchor, doll_anchor);
+        assert!(t201_doll.current_user_content.ends_with(&doll_anchor));
+    }
+
+    #[test]
+    fn l5_sensory_and_spatiotemporal_cues_are_compact_pure_ja_without_telemetry_clutter() {
+        use crate::core_types::slots::{
+            AmbientSoundKind, EarbudStateKind, ExpressionKind, InputKind, PostureKind,
+        };
+        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let her = ctx.her();
+        let caps = CapabilitySet::new([false; 19], empty_gate());
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, Lang::Ja, "2026-12-30".into());
+        let card = CharacterCardV6View {
+            name: "Hana".into(),
+            ..Default::default()
+        };
+        let fx: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/snapshot.json")).unwrap();
+        let mut slots = SensorySlotStore::new();
+        slots.set(SlotId::InputMode, SlotValue::InputMode(InputKind::Voice), 100.0);
+        slots.set(
+            SlotId::CameraScene,
+            SlotValue::CameraScene {
+                description: "desk".into(),
+            },
+            100.0,
+        );
+        slots.set(
+            SlotId::MicroExpr,
+            SlotValue::MicroExpr(ExpressionKind::SilentSmile),
+            100.0,
+        );
+        slots.set(
+            SlotId::AmbientSound,
+            SlotValue::AmbientSounds(vec![AmbientSoundKind::Rain]),
+            100.0,
+        );
+        slots.set(
+            SlotId::HeadPosture,
+            SlotValue::HeadPosture {
+                posture: PostureKind::Sitting,
+                secs: 600,
+            },
+            100.0,
+        );
+        slots.set(
+            SlotId::Earbud,
+            SlotValue::Earbud(EarbudStateKind::Connected),
+            100.0,
+        );
+
+        let all_st_cues = vec![
+            SpatiotemporalCue::AmbientDarkening { mins: 45 },
+            SpatiotemporalCue::ProlongedStillPosture { mins: 90 },
+            SpatiotemporalCue::DesktopContinuousDwell { mins: 60 },
+            SpatiotemporalCue::PcAudioLoop { mins: 30 },
+            SpatiotemporalCue::PcAudioProlongedSilence { mins: 20 },
+            SpatiotemporalCue::VoiceFatiguePersistence { count: 3, mins: 25 },
+        ];
+        for cue in &all_st_cues {
+            let line = render_spatiotemporal_cue(&her, cue);
+            assert!(
+                !line.bytes().any(|b| b.is_ascii_alphabetic()),
+                "spatiotemporal cue must contain zero ASCII letters: {line:?}"
+            );
+            assert!(
+                !line.contains(fx["ja_telemetry_elapsed"].as_str().unwrap()),
+                "spatiotemporal cue must not use raw telemetry elapsed wording: {line:?}"
+            );
+        }
+
+        let out = assemble_5layer_messages(&Assemble5LayerRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &caps,
+            slots: &slots,
+            epoch: &epoch,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 2,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &CurrentTurnInput {
+                user_text: "hi",
+                beat_mode: BeatMode::Single,
+                now: 120.0,
+                ..Default::default()
+            },
+            attention_focus_slots: None,
+            spatiotemporal_cues: all_st_cues,
+        });
+        assert!(
+            !out.current_user_content.contains(fx["ja_camera_jargon"].as_str().unwrap()),
+            "L5 camera slot must avoid hardware jargon: {}",
+            out.current_user_content
+        );
+        assert!(
+            !out.current_user_content.contains(fx["ja_input_method_jargon"].as_str().unwrap()),
+            "L5 input_mode slot must avoid telemetry label: {}",
+            out.current_user_content
+        );
+    }
+
+    #[test]
+    fn character_card_from_profile_handles_missing_her_lang_as_ja() {
+        let profile = json!({
+            "runtime_persona": {
+                "summary": "warm partner",
+                "tags": {
+                    "personality": ["gentle"]
+                }
+            }
+        });
+        let card = CharacterCardV6View::from_profile("Hana", "you", "dear", &profile);
+        assert_eq!(card.name, "Hana");
+        assert_eq!(card.summary, "warm partner");
+        assert_eq!(card.personality, vec!["gentle"]);
+        let ctx = LocaleContext::new(Lang::Ja, Lang::Zh);
+        let rendered = card.render_l3(&ctx.her(), false);
+        assert!(rendered.contains("name: Hana"));
+        assert!(rendered.contains("address: you"));
     }
 
     #[test]
