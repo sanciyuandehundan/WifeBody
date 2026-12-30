@@ -2088,9 +2088,17 @@ impl SenseSlotStore {
     }
 
     /// Sets explicit power state on a slot. Transitioning to `Off` immediately purges any live payload.
+    /// Transitioning `Off(reason1) -> Off(reason2)` preserves `power_revision` so delta rendering
+    /// does not spuriously re-emit identical OFF anti-hallucination text.
     pub fn set_power(&mut self, id: SenseSlotId, power: SlotPowerState) -> u64 {
         let idx = id.index();
-        if self.slots[idx].power == power {
+        let prev = self.slots[idx].power;
+        if prev == power {
+            return self.slots[idx].power_revision;
+        }
+        if prev.is_off() && power.is_off() {
+            self.slots[idx].power = power;
+            self.slots[idx].payload = None;
             return self.slots[idx].power_revision;
         }
         let rev = self.bump_rev();
@@ -2104,7 +2112,12 @@ impl SenseSlotStore {
     }
 
     /// Enables a slot strictly for `turn_id` (e.g. one-shot phone photo or screen share).
+    /// Never downgrades an already persistently-`On` slot to `TurnScopedOn`.
     pub fn set_turn_scoped_on(&mut self, id: SenseSlotId, turn_id: u64) -> u64 {
+        let idx = id.index();
+        if self.slots[idx].power == SlotPowerState::On {
+            return self.slots[idx].power_revision;
+        }
         self.set_power(id, SlotPowerState::TurnScopedOn { turn_id })
     }
 
@@ -2435,5 +2448,55 @@ mod tests {
         // Once parent trend expires (TTL 600s -> at 800s), child suppression clears
         assert!(!store.is_suppressed(SenseSlotId::HeadPosture, 800.0));
         assert!(!store.is_suppressed(SenseSlotId::PcRhythm, 800.0));
+    }
+
+    #[test]
+    fn turn_scoped_on_never_downgrades_persistently_on_slot() {
+        let mut store = SenseSlotStore::new();
+        store.set_power(SenseSlotId::CameraScene, SlotPowerState::On);
+        store
+            .set_payload(
+                SenseSlotId::CameraScene,
+                SensePayload::Value(SlotValue::CameraScene {
+                    description: "live desk".into(),
+                }),
+                100.0,
+            )
+            .unwrap();
+        let rev_before = store.slot(SenseSlotId::CameraScene).power_revision;
+        let rev_after = store.set_turn_scoped_on(SenseSlotId::CameraScene, 55);
+        assert_eq!(rev_after, rev_before);
+        assert_eq!(store.slot(SenseSlotId::CameraScene).power, SlotPowerState::On);
+
+        let reverted = store.end_turn(55);
+        assert!(reverted.is_empty());
+        assert_eq!(store.slot(SenseSlotId::CameraScene).power, SlotPowerState::On);
+        assert!(store.slot(SenseSlotId::CameraScene).payload.is_some());
+    }
+
+    #[test]
+    fn off_to_off_reason_change_does_not_reemit_identical_delta_notice() {
+        let mut store = SenseSlotStore::new();
+        let ctx = LocaleContext::new(Lang::Zh);
+        let her = ctx.her();
+        let rev1 = store.set_power(
+            SenseSlotId::CameraScene,
+            SlotPowerState::off(OffReason::DisabledByUser),
+        );
+        let rev2 = store.set_power(
+            SenseSlotId::CameraScene,
+            SlotPowerState::off(OffReason::HardwareUnavailable),
+        );
+        assert_eq!(rev1, rev2);
+        assert_eq!(
+            store.slot(SenseSlotId::CameraScene).power,
+            SlotPowerState::off(OffReason::HardwareUnavailable)
+        );
+        let q = SlotRenderQuery {
+            now: 100.0,
+            mode: RenderMode::Delta,
+            last_emitted_rev: rev1,
+        };
+        assert!(store.render_slot(SenseSlotId::CameraScene, &her, &q).is_none());
     }
 }

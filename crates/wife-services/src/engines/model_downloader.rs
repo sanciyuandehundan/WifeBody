@@ -748,16 +748,27 @@ pub fn runtime_manifest(home: &AppHome, slot: &str) -> Result<Option<PathBuf>> {
         }
     }
     if metadata.is_file() {
+        let manifest_dir = metadata.parent().unwrap_or(&base);
         let bytes = std::fs::read_to_string(&metadata)?;
-        let value: serde_json::Value = serde_json::from_str(bytes.trim_start_matches(wife_core::text::BOM))?;
+        let value: serde_json::Value =
+            serde_json::from_str(bytes.trim_start_matches(wife_core::text::BOM))?;
         let complete = value["model_files"].as_array().is_some_and(|list| {
-            list.len() == paths.len() && list.iter().zip(&paths).all(|(found, expected)| {
-                found["path"].as_str().and_then(|s| std::fs::canonicalize(base.join(s)).ok())
-                    .is_some_and(|abs| Some(abs.as_path()) == expected["path"].as_str().map(Path::new))
-            })
+            list.len() == paths.len()
+                && list.iter().zip(&paths).all(|(found, expected)| {
+                    found["path"]
+                        .as_str()
+                        .and_then(|s| std::fs::canonicalize(manifest_dir.join(s)).ok())
+                        .is_some_and(|abs| {
+                            Some(abs.as_path()) == expected["path"].as_str().map(Path::new)
+                        })
+                })
         });
-        let lora = value["lora_file"].as_str().and_then(|path| std::fs::canonicalize(base.join(path)).ok());
-        if complete && lora == adapter { return Ok(Some(metadata)); }
+        let lora = value["lora_file"]
+            .as_str()
+            .and_then(|path| std::fs::canonicalize(manifest_dir.join(path)).ok());
+        if complete && lora == adapter {
+            return Ok(Some(metadata));
+        }
     }
     let value = serde_json::json!({"model":entry.id, "model_files":paths, "lora_file":adapter});
     let path = home.cache_dir().join("model-metadata").join(sidecar);
@@ -1543,6 +1554,93 @@ mod tests {
             );
             assert_eq!(lora, "e4b-audio-lora.gguf");
         }
+    }
+
+    #[test]
+    fn runtime_manifest_returns_in_folder_manifest_directly_for_e4b_and_embedding() {
+        let ws = wife_core::TestWorkspace::new("folder_manifest_direct");
+        let root = ws.path();
+        let home = AppHome::from_root(&root);
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+
+        let seed_slot = |slot: &str| {
+            let entry = catalog_entry(slot).expect("catalog slot exists");
+            let dir = home.models_dir().join(&entry.rel_dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in &entry.files {
+                let p = dir.join(&f.rel_path);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                let file = std::fs::File::create(&p).unwrap();
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::AsRawHandle;
+                    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+                    #[link(name = "kernel32")]
+                    extern "system" {
+                        fn DeviceIoControl(
+                            handle: *mut core::ffi::c_void,
+                            io_control_code: u32,
+                            in_buf: *const core::ffi::c_void,
+                            in_size: u32,
+                            out_buf: *mut core::ffi::c_void,
+                            out_size: u32,
+                            bytes_returned: *mut u32,
+                            overlapped: *mut core::ffi::c_void,
+                        ) -> i32;
+                    }
+                    let mut returned = 0u32;
+                    unsafe {
+                        let _ = DeviceIoControl(
+                            file.as_raw_handle(),
+                            FSCTL_SET_SPARSE,
+                            core::ptr::null(),
+                            0,
+                            core::ptr::null_mut(),
+                            0,
+                            &mut returned,
+                            core::ptr::null_mut(),
+                        );
+                    }
+                }
+                file.set_len(f.expected_bytes.max(4)).unwrap();
+            }
+            dir
+        };
+
+        // Populate e4b audio folder with exact catalog sizes + repo manifest.json
+        let e4b_dir = seed_slot("asr_audio_frontend");
+        let e4b_manifest = e4b_dir.join("manifest.json");
+        std::fs::copy(
+            repo_root.join("models/asr/gemma4-e4b-audio/manifest.json"),
+            &e4b_manifest,
+        )
+        .unwrap();
+        let resolved_e4b = runtime_manifest(&home, "asr_audio_frontend")
+            .unwrap()
+            .expect("e4b runtime_manifest should resolve");
+        assert_eq!(resolved_e4b, e4b_manifest);
+        assert!(!resolved_e4b.to_string_lossy().contains("model-metadata"));
+
+        // Populate embedding + projector folders with exact catalog sizes + repo manifest.json
+        let emb_dir = seed_slot("embedding");
+        let _ = seed_slot("embedding_projector");
+        let emb_manifest = emb_dir.join("manifest.json");
+        std::fs::copy(
+            repo_root.join("models/embedding/embeddinggemma-2-gguf/manifest.json"),
+            &emb_manifest,
+        )
+        .unwrap();
+        let resolved_emb = runtime_manifest(&home, "embedding")
+            .unwrap()
+            .expect("embedding runtime_manifest should resolve");
+        assert_eq!(resolved_emb, emb_manifest);
+        assert!(!resolved_emb.to_string_lossy().contains("model-metadata"));
     }
 
     fn stub_w4m_bytes() -> Vec<u8> {

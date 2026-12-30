@@ -365,11 +365,28 @@ impl OutputBus {
         }
     }
 
+    fn probe_sink_health(id: OutputId, sink: &Arc<dyn OutputSink>) -> CapabilityHealth {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.health())) {
+            Ok(health) => health,
+            Err(_) => {
+                tracing::error!(sink = ?id, "output sink panicked during health()");
+                CapabilityHealth::unavailable("output sink panicked during health()")
+            }
+        }
+    }
+
+    fn update_health_if_registered(&self, id: OutputId, health: CapabilityHealth) {
+        let sinks = self.inner.sinks.read();
+        if sinks.iter().any(|entry| entry.id == id) {
+            self.inner.recorded_health.write().insert(id, health);
+        }
+    }
+
     /// Registers a sink in deterministic fan-out order. Re-registering an existing `OutputId`
     /// replaces it in place while preserving fan-out order.
     pub fn register_sink(&self, sink: Arc<dyn OutputSink>) {
         let id = sink.id();
-        let health = sink.health();
+        let health = Self::probe_sink_health(id, &sink);
         {
             let mut sinks = self.inner.sinks.write();
             if let Some(slot) = sinks.iter_mut().find(|entry| entry.id == id) {
@@ -377,8 +394,8 @@ impl OutputBus {
             } else {
                 sinks.push(RegisteredSink { id, sink });
             }
+            self.inner.recorded_health.write().insert(id, health);
         }
-        self.inner.recorded_health.write().insert(id, health);
     }
 
     /// Unregisters a sink and records its explicit `Unavailable(reason)` status.
@@ -442,22 +459,28 @@ impl OutputBus {
 
     fn notify_subscribers(&self, event: &OutputEvent) {
         let kind = event.kind();
-        let callbacks: Vec<OutputCallback> = {
+        let callbacks: Vec<(OutputSubscriptionId, OutputCallback)> = {
             let guard = self.inner.subscribers.lock();
             guard
                 .iter()
                 .filter(|entry| entry.filter.matches(kind))
-                .map(|entry| Arc::clone(&entry.cb))
+                .map(|entry| (entry.id, Arc::clone(&entry.cb)))
                 .collect()
         };
-        for cb in callbacks {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(event)));
+        for (sub_id, cb) in callbacks {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(event))).is_err() {
+                tracing::error!(
+                    sub_id = sub_id.0,
+                    kind = ?kind,
+                    "output_bus subscriber panicked while handling event"
+                );
+            }
         }
     }
 
     /// Synchronously fans out `event` to all registered sinks in registration order, then to
-    /// matching typed subscribers. Sink errors mark that sink `Unavailable` without blocking
-    /// sibling sinks.
+    /// matching typed subscribers. Sink errors or panics are logged explicitly and mark that
+    /// sink `Unavailable` without blocking sibling sinks or holding locks across callbacks.
     pub fn emit(&self, event: &OutputEvent) -> Vec<(OutputId, Result<()>)> {
         let sinks: Vec<(OutputId, Arc<dyn OutputSink>)> = self
             .inner
@@ -472,20 +495,31 @@ impl OutputBus {
                 sink.on_event(event)
             })) {
                 Ok(res) => res,
-                Err(_) => Err(anyhow::anyhow!("output sink {id:?} panicked during on_event")),
+                Err(_) => {
+                    tracing::error!(
+                        sink = ?id,
+                        kind = ?event.kind(),
+                        "output sink panicked during on_event"
+                    );
+                    Err(anyhow::anyhow!("output sink {id:?} panicked during on_event"))
+                }
             };
             match &outcome {
                 Ok(()) => {
-                    self.inner
-                        .recorded_health
-                        .write()
-                        .insert(id, sink.health());
+                    let health = Self::probe_sink_health(id, &sink);
+                    self.update_health_if_registered(id, health);
                 }
                 Err(err) => {
-                    self.inner
-                        .recorded_health
-                        .write()
-                        .insert(id, CapabilityHealth::unavailable(err.to_string()));
+                    tracing::error!(
+                        sink = ?id,
+                        kind = ?event.kind(),
+                        error = %err,
+                        "output sink failed during on_event"
+                    );
+                    self.update_health_if_registered(
+                        id,
+                        CapabilityHealth::unavailable(err.to_string()),
+                    );
                 }
             }
             results.push((id, outcome));
@@ -498,7 +532,14 @@ impl OutputBus {
     pub fn post(&self, event: OutputEvent) {
         let tx = self.inner.tx.lock().clone();
         if let Some(sender) = tx {
-            let _ = sender.send(event);
+            let kind = event.kind();
+            if let Err(err) = sender.send(event) {
+                tracing::error!(
+                    kind = ?kind,
+                    error = %err,
+                    "output_bus background channel closed; dropping event"
+                );
+            }
         } else {
             let _ = self.emit(&event);
         }
@@ -507,17 +548,29 @@ impl OutputBus {
     /// Aborts `turn_id` across every registered sink in deterministic order and notifies
     /// typed subscribers with `OutputEvent::TurnAborted`.
     pub fn abort_turn(&self, turn_id: i64, reason: impl Into<String>) {
-        let sinks: Vec<Arc<dyn OutputSink>> = self
+        let sinks: Vec<(OutputId, Arc<dyn OutputSink>)> = self
             .inner
             .sinks
             .read()
             .iter()
-            .map(|entry| Arc::clone(&entry.sink))
+            .map(|entry| (entry.id, Arc::clone(&entry.sink)))
             .collect();
-        for sink in sinks {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for (id, sink) in sinks {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 sink.abort_turn(turn_id);
-            }));
+            }))
+            .is_err()
+            {
+                tracing::error!(
+                    sink = ?id,
+                    turn_id,
+                    "output sink panicked during abort_turn"
+                );
+                self.update_health_if_registered(
+                    id,
+                    CapabilityHealth::unavailable("output sink panicked during abort_turn"),
+                );
+            }
         }
         let aborted = OutputEvent::TurnAborted {
             turn_id,
@@ -528,25 +581,27 @@ impl OutputBus {
 
     /// Returns per-sink health in deterministic order (active sinks in registration order,
     /// followed by any unregistered sinks in `OutputId::ALL` order).
+    /// Drops `sinks` lock before invoking `sink.health()` so re-entrant health checks never deadlock.
     pub fn health_report(&self) -> Vec<(OutputId, CapabilityHealth)> {
-        let live: Vec<(OutputId, CapabilityHealth)> = self
+        let sinks: Vec<(OutputId, Arc<dyn OutputSink>)> = self
             .inner
             .sinks
             .read()
             .iter()
-            .map(|entry| {
-                let recorded = self.inner.recorded_health.read().get(&entry.id).cloned();
-                let current = entry.sink.health();
-                let health = match recorded {
-                    Some(CapabilityHealth::Unavailable(reason)) if current.is_active() => {
-                        CapabilityHealth::Unavailable(reason)
-                    }
-                    _ => current,
-                };
-                (entry.id, health)
-            })
+            .map(|entry| (entry.id, Arc::clone(&entry.sink)))
             .collect();
-        let mut out = live;
+        let mut out = Vec::with_capacity(sinks.len());
+        for (id, sink) in sinks {
+            let current = Self::probe_sink_health(id, &sink);
+            let recorded = self.inner.recorded_health.read().get(&id).cloned();
+            let health = match recorded {
+                Some(CapabilityHealth::Unavailable(reason)) if current.is_active() => {
+                    CapabilityHealth::Unavailable(reason)
+                }
+                _ => current,
+            };
+            out.push((id, health));
+        }
         let recorded = self.inner.recorded_health.read();
         for id in OutputId::ALL {
             if out.iter().any(|(existing, _)| *existing == id) {
@@ -578,7 +633,17 @@ impl OutputBus {
             .name("output_bus".to_string())
             .spawn(move || {
                 while let Some(event) = rx.blocking_recv() {
-                    let _ = bus.emit(&event);
+                    let results = bus.emit(&event);
+                    for (id, outcome) in results {
+                        if let Err(err) = outcome {
+                            tracing::warn!(
+                                sink = ?id,
+                                kind = ?event.kind(),
+                                error = %err,
+                                "output_bus background dispatch recorded sink failure"
+                            );
+                        }
+                    }
                 }
             })
             .expect("failed to spawn output_bus worker");
@@ -856,5 +921,129 @@ mod tests {
         let encoded = serde_json::to_string(&started).unwrap();
         let decoded: OutputEvent = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, started);
+    }
+
+    struct ReentrantHealthSink {
+        id: OutputId,
+        bus: OutputBus,
+        reentered: AtomicBool,
+    }
+
+    impl OutputSink for ReentrantHealthSink {
+        fn id(&self) -> OutputId {
+            self.id
+        }
+
+        fn health(&self) -> CapabilityHealth {
+            if !self.reentered.swap(true, Ordering::SeqCst) {
+                let _ = self.bus.health_report();
+                self.reentered.store(false, Ordering::SeqCst);
+            }
+            CapabilityHealth::Active
+        }
+
+        fn on_event(&self, _event: &OutputEvent) -> Result<()> {
+            Ok(())
+        }
+
+        fn abort_turn(&self, _turn_id: i64) {}
+    }
+
+    struct PanickingSink {
+        id: OutputId,
+        panic_on_event: bool,
+        panic_on_abort: bool,
+    }
+
+    impl OutputSink for PanickingSink {
+        fn id(&self) -> OutputId {
+            self.id
+        }
+
+        fn health(&self) -> CapabilityHealth {
+            CapabilityHealth::Active
+        }
+
+        fn on_event(&self, _event: &OutputEvent) -> Result<()> {
+            if self.panic_on_event {
+                panic!("boom in on_event");
+            }
+            Ok(())
+        }
+
+        fn abort_turn(&self, _turn_id: i64) {
+            if self.panic_on_abort {
+                panic!("boom in abort_turn");
+            }
+        }
+    }
+
+    #[test]
+    fn reentrant_sink_health_never_deadlocks_during_emit_or_health_report() {
+        let bus = OutputBus::new();
+        let sink = Arc::new(ReentrantHealthSink {
+            id: OutputId::Voice,
+            bus: bus.clone(),
+            reentered: AtomicBool::new(false),
+        });
+        bus.register_sink(sink);
+        let outcomes = bus.emit(&OutputEvent::ShowSpotlight);
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].1.is_ok());
+        assert_eq!(bus.sink_health(OutputId::Voice), Some(CapabilityHealth::Active));
+    }
+
+    #[test]
+    fn panicking_sinks_in_emit_and_abort_mark_unavailable_without_killing_worker() {
+        let bus = OutputBus::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bad = Arc::new(PanickingSink {
+            id: OutputId::Tools,
+            panic_on_event: true,
+            panic_on_abort: true,
+        });
+        let good = Arc::new(RecordingSink::new(OutputId::DesktopUi, Arc::clone(&log)));
+        bus.register_sink(bad);
+        bus.register_sink(good);
+
+        bus.start();
+        bus.post(OutputEvent::ShowSpotlight);
+        for _ in 0..100 {
+            if !log.lock().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*log.lock(), vec!["DesktopUi:ShowSpotlight".to_string()]);
+        assert!(bus
+            .sink_health(OutputId::Tools)
+            .is_some_and(|h| h.is_unavailable()));
+
+        // Worker thread is still alive for subsequent events
+        bus.post(OutputEvent::ShowSpotlight);
+        for _ in 0..100 {
+            if log.lock().len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(log.lock().len(), 2);
+        bus.stop();
+
+        // Register a fresh panicking-on-abort sink and verify abort_turn marks it Unavailable
+        let bad_abort = Arc::new(PanickingSink {
+            id: OutputId::Addons,
+            panic_on_event: false,
+            panic_on_abort: true,
+        });
+        bus.register_sink(bad_abort);
+        assert_eq!(
+            bus.sink_health(OutputId::Addons),
+            Some(CapabilityHealth::Active)
+        );
+        bus.abort_turn(99, "cancel");
+        assert!(bus
+            .sink_health(OutputId::Addons)
+            .is_some_and(|h| h.is_unavailable()));
     }
 }

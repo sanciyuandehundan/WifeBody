@@ -69,6 +69,28 @@ pub struct UpsertThreadRow<'a> {
     pub wake: &'a str,
 }
 
+#[derive(Debug, Clone)]
+pub struct ReflectPlanDb<'a> {
+    pub source_event_id: i64,
+    pub owner: &'a str,
+    pub summary: &'a str,
+    pub follow_up_at: Option<f64>,
+    pub over_after_secs: f64,
+    pub now: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RescheduleThreadDb<'a> {
+    pub thread_id: i64,
+    pub source_event_id: i64,
+    pub summary: &'a str,
+    pub follow_up_at: f64,
+    pub over_after_secs: f64,
+    pub owner_override: Option<&'a str>,
+    pub wake_override: Option<&'a str>,
+    pub now: f64,
+}
+
 fn thread_from_row(r: &Row<'_>) -> rusqlite::Result<ThreadDbRow> {
     Ok(ThreadDbRow {
         id: r.get(0)?,
@@ -312,6 +334,169 @@ impl Database {
             .flatten()
             .is_some()
     }
+
+    pub fn get_open_thread(&self, thread_id: i64) -> Option<ThreadDbRow> {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT id, subject, summary, status, weight, follow_up_at, follow_up_until, due_at, \
+                 created_at, updated_at, asked_at, source_event_id, owner, wake \
+                 FROM threads WHERE id=?1 AND status='open'",
+                [thread_id],
+                thread_from_row,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn list_hot_open_threads(&self, limit: usize) -> Vec<ThreadDbRow> {
+        let guard = self.conn.lock();
+        let Ok(mut stmt) = guard.prepare(
+            "SELECT id, subject, summary, status, weight, follow_up_at, follow_up_until, due_at, \
+             created_at, updated_at, asked_at, source_event_id, owner, wake \
+             FROM threads WHERE status='open' \
+             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id=threads.source_event_id AND e.kind='user' \
+                AND (coalesce(json_extract(e.meta,'$.misheard'),0)<>0 \
+                    OR coalesce(json_extract(e.meta,'$.unsure'),0)<>0 \
+                    OR coalesce(json_extract(e.meta,'$.disputed'),0)<>0)) \
+             ORDER BY (wake<>'') DESC, (due_at IS NOT NULL) DESC, weight DESC, updated_at DESC, id DESC \
+             LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([limit as i64], thread_from_row)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .collect()
+    }
+
+    /// Atomic claim-or-insert for reflection-extracted plans (`threads.rs::reflect_plan`).
+    pub fn reflect_plan_tx(&self, req: &ReflectPlanDb<'_>) -> bool {
+        let summary: String = req.summary.trim().chars().take(500).collect();
+        if summary.is_empty() || !matches!(req.owner, "shared" | "user") {
+            return false;
+        }
+        let changed = self.with_conn(|conn| {
+            if self.verified_owner_event(req.source_event_id).is_none() {
+                return false;
+            }
+            let base = format!("E{}", req.source_event_id);
+            let claimed = conn.execute(
+                "UPDATE threads SET subject=?1||':listen', summary=?3 \
+                 WHERE source_event_id=?2 AND owner=?5 AND subject=?1 AND follow_up_at IS ?4 \
+                   AND status='open' AND wake=''",
+                params![base, req.source_event_id, summary, req.follow_up_at, req.owner],
+            );
+            match claimed {
+                Ok(0) => {}
+                Ok(_) => return true,
+                Err(_) => return false,
+            }
+            conn.execute(
+                "INSERT INTO threads(subject,summary,status,weight,follow_up_at,follow_up_until,due_at, \
+                                     created_at,updated_at,source_event_id,owner) \
+                 SELECT ?1||':plan:'||(SELECT count(*)+1 FROM threads WHERE source_event_id=?2), \
+                        ?3,'open',0.5,?4,?5,?4,?6,?6,?2,?7 \
+                 WHERE NOT EXISTS ( \
+                    SELECT 1 FROM threads WHERE source_event_id=?2 AND owner=?7 \
+                    AND ((wake='daily' AND cast(follow_up_at-?4 AS INTEGER)%86400=0) \
+                         OR (follow_up_at IS ?4 AND (summary=?3 OR subject=?1))))",
+                params![
+                    base,
+                    req.source_event_id,
+                    summary,
+                    req.follow_up_at,
+                    req.follow_up_at.map(|t| t + req.over_after_secs),
+                    req.now,
+                    req.owner
+                ],
+            )
+            .is_ok_and(|rows| rows == 1)
+        });
+        if changed {
+            self.notify_changed();
+        }
+        changed
+    }
+
+    /// Atomic reschedule transaction: closes the prior open thread and inserts the replacement plan.
+    /// Returns `Some(is_wake_or_hers)` on success, `None` when validation or state check fails.
+    pub fn reschedule_thread_tx(&self, req: &RescheduleThreadDb<'_>) -> Option<bool> {
+        let summary: String = req.summary.trim().chars().take(500).collect();
+        if summary.is_empty() || !req.follow_up_at.is_finite() || req.follow_up_at < req.now {
+            return None;
+        }
+        let saved = self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction().ok()?;
+            self.verified_owner_event(req.source_event_id)?;
+            let (prior_owner, prior_wake, weight, prior_source) = tx
+                .query_row(
+                    "SELECT owner, wake, weight, source_event_id FROM threads \
+                     WHERE id=?1 AND status='open' AND created_at<=?2 \
+                       AND (source_event_id IS NULL OR source_event_id<?3)",
+                    params![req.thread_id, req.now, req.source_event_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, f64>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                        ))
+                    },
+                )
+                .ok()?;
+            if prior_source
+                .and_then(|id| self.event(id))
+                .is_some_and(|e| !e.reliable())
+            {
+                return None;
+            }
+            let owner = req.owner_override.unwrap_or(&prior_owner);
+            let wake = req.wake_override.unwrap_or(&prior_wake);
+            if !matches!(owner, "user" | "shared" | "her")
+                || !matches!(wake, "" | "once" | "daily")
+                || (owner == "her" && !wake.is_empty())
+            {
+                return None;
+            }
+            tx.execute(
+                "INSERT INTO threads(subject,summary,status,weight,follow_up_at,follow_up_until,due_at, \
+                                     created_at,updated_at,source_event_id,owner,wake) \
+                 VALUES(?1,?2,'open',?3,?4,?5,?4,?6,?6,?7,?8,?9)",
+                params![
+                    format!("E{}", req.source_event_id),
+                    summary,
+                    weight,
+                    req.follow_up_at,
+                    req.follow_up_at + req.over_after_secs,
+                    req.now,
+                    req.source_event_id,
+                    owner,
+                    wake
+                ],
+            )
+            .ok()?;
+            if tx
+                .execute(
+                    "UPDATE threads SET status='closed', updated_at=?1 WHERE id=?2 AND status='open'",
+                    params![req.now, req.thread_id],
+                )
+                .ok()?
+                != 1
+            {
+                return None;
+            }
+            tx.commit().ok()?;
+            Some(!wake.is_empty() || owner == "her")
+        });
+        if saved.is_some() {
+            self.notify_changed();
+        }
+        saved
+    }
 }
 
 #[cfg(test)]
@@ -368,5 +553,55 @@ mod tests {
         assert_eq!(db.count_asked_threads_since(now), 1);
         assert!(db.close_thread(tid, true, now + 400.0));
         assert!(!db.open_thread_exists(tid));
+    }
+
+    #[test]
+    fn threads_repo_get_open_reflect_plan_and_reschedule_tx() {
+        let db = Database::open(":memory:").unwrap();
+        let now = 1_770_000_000.0;
+        let e1 = db
+            .add_event("user", "meet at 3pm", "master", Some(now), Default::default())
+            .unwrap();
+        let e2 = db
+            .add_event("user", "move to 5pm", "master", Some(now + 10.0), Default::default())
+            .unwrap();
+        assert!(db.reflect_plan_tx(&ReflectPlanDb {
+            source_event_id: e1,
+            owner: "user",
+            summary: "meeting at 3pm",
+            follow_up_at: Some(now + 3600.0),
+            over_after_secs: 43200.0,
+            now,
+        }));
+        // Duplicate reflection of same item is deduplicated
+        assert!(!db.reflect_plan_tx(&ReflectPlanDb {
+            source_event_id: e1,
+            owner: "user",
+            summary: "meeting at 3pm",
+            follow_up_at: Some(now + 3600.0),
+            over_after_secs: 43200.0,
+            now: now + 1.0,
+        }));
+        let open = db.list_hot_open_threads(5);
+        assert_eq!(open.len(), 1);
+        let old_id = open[0].id;
+        assert_eq!(db.get_open_thread(old_id).unwrap().summary, "meeting at 3pm");
+
+        let rescheduled = db.reschedule_thread_tx(&RescheduleThreadDb {
+            thread_id: old_id,
+            source_event_id: e2,
+            summary: "meeting moved to 5pm",
+            follow_up_at: now + 7200.0,
+            over_after_secs: 43200.0,
+            owner_override: None,
+            wake_override: Some("once"),
+            now: now + 10.0,
+        });
+        assert_eq!(rescheduled, Some(true));
+        assert!(db.get_open_thread(old_id).is_none());
+        let open_after = db.open_threads(now + 10.0, 5);
+        assert_eq!(open_after.len(), 1);
+        assert_eq!(open_after[0].summary, "meeting moved to 5pm");
+        assert_eq!(open_after[0].wake, "once");
     }
 }

@@ -745,6 +745,36 @@ impl Database {
         )
     }
 
+    /// Deduplicated milestone insert into `narrative` (replaces raw SQL in `reflection.rs:687-701`).
+    pub fn insert_narrative_if_new(&self, at: f64, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let inserted = {
+            let guard = self.conn.lock();
+            let exists = guard
+                .query_row("SELECT 1 FROM narrative WHERE text=? LIMIT 1", [trimmed], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .is_ok();
+            if exists {
+                false
+            } else {
+                guard
+                    .execute(
+                        "INSERT INTO narrative(at, text, thought_id) VALUES(?, ?, 0)",
+                        params![at, trimmed],
+                    )
+                    .is_ok()
+            }
+        };
+        if inserted {
+            self.notify_changed();
+        }
+        inserted
+    }
+
     pub fn record_life_activity(&self, key: &str, payload: &Value) -> anyhow::Result<()> {
         anyhow::ensure!(!key.trim().is_empty(), "life activity key must not be empty");
         self.set_kv(key, payload);
@@ -823,5 +853,9 @@ mod tests {
         db.record_life_activity("life:tea", &json!({"topic": "green tea"}))
             .unwrap();
         assert_eq!(db.get_kv("life:tea"), Some(json!({"topic": "green tea"})));
+
+        assert!(db.insert_narrative_if_new(now + 5.0, "first milestone"));
+        assert!(!db.insert_narrative_if_new(now + 6.0, "first milestone"));
+        assert!(!db.insert_narrative_if_new(now + 7.0, "   "));
     }
 }

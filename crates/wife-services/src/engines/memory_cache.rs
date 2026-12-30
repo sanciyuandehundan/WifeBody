@@ -78,17 +78,9 @@ fn resolve_gguf_and_mmproj_from_manifest(
         }
     }
     let ctx_cap = val
-        .get("fixed_args")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|args| {
-            args.windows(2).find_map(|w| {
-                if w[0].as_str() == Some("--ctx-size") {
-                    w[1].as_str().and_then(|s| s.parse::<usize>().ok())
-                } else {
-                    None
-                }
-            })
-        });
+        .get("ctx_size")
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n as usize);
     let main = main_gguf
         .ok_or_else(|| anyhow::anyhow!("no main .gguf weight found in {}", manifest_path.display()))?;
     if mmproj_gguf.is_none() {
@@ -1036,6 +1028,33 @@ mod tests {
             cache.format_task_input("title: none | text: hello", GEMMA_DOC),
             "title: none | text: hello"
         );
+    }
+
+    #[test]
+    fn resolve_gguf_and_mmproj_reads_folder_manifest_ctx_size() {
+        let ws = wife_core::TestWorkspace::new("emb_manifest_ctx");
+        let dir = ws.path().join("embedding/embeddinggemma-2-gguf");
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("embeddinggemma-2-BF16.gguf");
+        let mmproj = dir.join("mmproj-embeddinggemma-2-BF16.gguf");
+        std::fs::write(&main, b"gguf").unwrap();
+        std::fs::write(&mmproj, b"mmproj").unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let manifest = dir.join("manifest.json");
+        std::fs::copy(
+            repo_root.join("models/embedding/embeddinggemma-2-gguf/manifest.json"),
+            &manifest,
+        )
+        .unwrap();
+        let (got_main, got_mmproj, got_ctx) =
+            resolve_gguf_and_mmproj_from_manifest(&manifest).unwrap();
+        assert_eq!(got_main, std::fs::canonicalize(&main).unwrap());
+        assert_eq!(got_mmproj, Some(std::fs::canonicalize(&mmproj).unwrap()));
+        assert_eq!(got_ctx, Some(2048));
     }
 
     /// Manually triggered local CPU acceptance test. Connects only to the in-process embedding service.

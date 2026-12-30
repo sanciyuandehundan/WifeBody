@@ -385,7 +385,7 @@
       "slot": "embedding",
       "id": "embeddinggemma-2-bf16",
       "rel_dir": "embedding/embeddinggemma-2-gguf",
-      "managed_manifest": "embedding/gemma/manifest.json",
+      "managed_manifest": "embedding/embeddinggemma-2-gguf/manifest.json",
       "files": [
         {
           "rel_path": "embeddinggemma-2-BF16.gguf",

@@ -16,15 +16,20 @@ pub use events_repo::{
     MediaPerceptionQuery, NewThought, ThoughtRow, ThoughtSummaryRow, UnsaidRow, VerbatimWindow,
 };
 pub use memory_repo::{
-    ActiveMemorySummary, CommitEpisodicArchiveRow, EmotionPeakDecayParams, HotIndexRow,
-    MemoryAssociationRow, MemoryBackfillRow, MemoryLinkWrite, ProfileMemoryCursor,
+    ActiveMemorySummary, CommitEpisodicArchiveRow, EligibleRecallQuery, EmotionPeakDecayParams,
+    ExistingMemoryQuery, ExistingMemorySnapshot, HabituatedDupQuery, HotIndexRow,
+    MemoryAssociationRow, MemoryBackfillRow, MemoryEditSnapshot, MemoryEditUpdate,
+    MemoryHabituatedUpdate, MemoryInsertRow, MemoryLinkCandidateRow, MemoryLinkWrite,
+    MemoryMergeUpdate, MemoryReviseTx, MemorySupersedeSnapshot, ProfileMemoryCursor, RecallDbRow,
     ReconsolidationDbStats, ReconsolidationDbUpdate,
 };
 pub use profile_repo::{
     ActivePreferenceSummary, NarrativeWindowQuery, NewUserUnderstanding, ProfileOp,
     SelfNarrativeRow, UserUnderstandingPatch, UserUnderstandingRow,
 };
-pub use threads_repo::{OpenThreadsQuery, ThreadDbRow, UpsertThreadRow};
+pub use threads_repo::{
+    OpenThreadsQuery, ReflectPlanDb, RescheduleThreadDb, ThreadDbRow, UpsertThreadRow,
+};
 
 use crate::core_types::clock::KvStore;
 use crate::core_types::policy::PreferenceStore;

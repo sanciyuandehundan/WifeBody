@@ -1212,6 +1212,43 @@ impl Database {
             .ok()
             .flatten()
     }
+
+    /// Monotonically raises `events.meta.emotion_peak` (and optional `emotion_name`) when `peak`
+    /// exceeds the currently stored peak (replaces raw SQL in `emotions.rs:691-707`).
+    pub fn update_event_emotion_peak_max(
+        &self,
+        event_id: i64,
+        peak: f64,
+        emo_name: &str,
+    ) -> usize {
+        if !peak.is_finite() {
+            return 0;
+        }
+        let changed = {
+            let guard = self.conn.lock();
+            if !emo_name.is_empty() {
+                guard
+                    .execute(
+                        "UPDATE events SET meta=json_set(meta,'$.emotion_peak',?1,'$.emotion_name',?2) \
+                         WHERE id=?3 AND COALESCE(json_extract(meta,'$.emotion_peak'),0)<?1",
+                        params![peak, emo_name, event_id],
+                    )
+                    .unwrap_or(0)
+            } else {
+                guard
+                    .execute(
+                        "UPDATE events SET meta=json_set(meta,'$.emotion_peak',?1) \
+                         WHERE id=?2 AND COALESCE(json_extract(meta,'$.emotion_peak'),0)<?1",
+                        params![peak, event_id],
+                    )
+                    .unwrap_or(0)
+            }
+        };
+        if changed > 0 {
+            self.notify_changed();
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -1259,5 +1296,11 @@ mod tests {
         let unsaid = db.recent_unsaid(5);
         assert_eq!(unsaid.len(), 1);
         assert_eq!(unsaid[0].reason, "busy");
+
+        assert_eq!(db.update_event_emotion_peak_max(e1, 0.72, "happy"), 1);
+        assert_eq!(db.update_event_emotion_peak_max(e1, 0.50, "calm"), 0);
+        let updated = db.event(e1).unwrap();
+        assert_eq!(updated.meta["emotion_peak"].as_f64(), Some(0.72));
+        assert_eq!(updated.meta["emotion_name"].as_str(), Some("happy"));
     }
 }
