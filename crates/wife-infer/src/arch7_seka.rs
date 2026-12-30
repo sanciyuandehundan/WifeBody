@@ -1154,7 +1154,7 @@ pub fn rotate_memory_inception_keys_cpu(k_pre: &[f32], p: &MemRopeCpuParams) -> 
 }
 
 // ===========================================================================
-// 4. .w4cv v1/v2 Binary Codec + Angular Tangent-Space Rotation + GCAD Cropping
+// 4. .w4cv v2 Binary Codec + Angular Tangent-Space Rotation + GCAD Cropping
 // ===========================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1495,6 +1495,11 @@ pub fn serialize_w4cv_v2_bytes(bundle: &W4CvV2Bundle) -> Result<Vec<u8>> {
         h.format_version == W4CV_V2_CONTAINER_VERSION,
         "cannot serialize unsupported .w4cv format_version {} (strictly requires v2 version {W4CV_V2_CONTAINER_VERSION})",
         h.format_version
+    );
+    ensure!(
+        h.cvec_schema_version == W4CV_V2_SCHEMA_VERSION,
+        "cannot serialize unsupported .w4cv cvec_schema_version {} (strictly requires v2 schema {W4CV_V2_SCHEMA_VERSION})",
+        h.cvec_schema_version
     );
     ensure!(
         h.steering_mode == STEERING_MODE_ANGULAR_GCAD,

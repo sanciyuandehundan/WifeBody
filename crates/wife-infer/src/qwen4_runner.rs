@@ -2156,21 +2156,10 @@ impl Qwen4GpuRunner {
 
     pub fn load_from_w4m(
         w4m_path: impl AsRef<Path>,
-        ple_companion_path: Option<&Path>,
         union_plan: &ActiveUnionPlan,
-        cvec_path: Option<&Path>,
-        lora_paths: &[&Path],
-        max_seq_len: usize,
+        opts: &Qwen4LoadOptions<'_>,
     ) -> Result<Self> {
-        let opts = Qwen4LoadOptions {
-            ple_companion_path,
-            cvec_path,
-            lora_paths,
-            max_seq_len,
-            initial_game: false,
-            with_vision: true,
-        };
-        Self::load_opened_w4m(W4mFile::open(w4m_path)?, union_plan, &opts)
+        Self::load_opened_w4m(W4mFile::open(w4m_path)?, union_plan, opts)
     }
 
     /// Consume the same validated mapping used for the tokenizer and mask digest.
@@ -11340,7 +11329,7 @@ mod arch56_r2_gpu_tests {
             "router beta_only",
         )
         .unwrap();
-        let d_h_act = DeviceBuffer::<f32>::alloc(top_k * inter).unwrap();
+        let d_h_act = DeviceBuffer::<f32>::alloc(top_k * 2 * inter).unwrap();
         let d_y_tmp = DeviceBuffer::<f32>::alloc(top_k * hidden).unwrap();
         let d_sh_gate = DeviceBuffer::<f32>::alloc(inter).unwrap();
         let d_sh_up = DeviceBuffer::<f32>::alloc(inter).unwrap();
@@ -11673,7 +11662,7 @@ mod arch56_r2_gpu_tests {
         let d_ref_ptrs = DeviceBuffer::from_slice(&[0u64, d_s1.as_ptr() as u64, d_s2.as_ptr() as u64]).unwrap();
         let d_top_ids = DeviceBuffer::from_slice(&top_ids).unwrap();
         let mut d_y_ref = DeviceBuffer::<f32>::alloc(hidden).unwrap();
-        let d_h_act_ref = DeviceBuffer::<f32>::alloc(top_k * inter).unwrap();
+        let d_h_act_ref = DeviceBuffer::<f32>::alloc(top_k * 2 * inter).unwrap();
         let d_y_tmp_ref = DeviceBuffer::<f32>::alloc(top_k * hidden).unwrap();
         let d_sh_gate_ref = DeviceBuffer::<f32>::alloc(inter).unwrap();
         let d_sh_up_ref = DeviceBuffer::<f32>::alloc(inter).unwrap();

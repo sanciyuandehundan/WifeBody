@@ -84,7 +84,7 @@ pub use kv_cache::{KvPage, LayerPagedKv, PagedKvPool, PAGE_TOKENS};
 pub use onnx_simd::{NativeOnnxSession, OnnxInput, SUPPORTED_ONNX_OPS};
 pub use qwen4_runner::{load_vit_from_w4m, load_w4lora, Qwen4RuntimeConfig};
 #[cfg(not(cpu_only))]
-pub use qwen4_runner::{GpuStateSnapshot, Qwen4GpuRunner};
+pub use qwen4_runner::{GpuStateSnapshot, Qwen4GpuRunner, Qwen4LoadOptions};
 pub use repeat_breaker::RepeatLoopBreaker;
 pub use sampler::{
     apply_min_p, compute_dry_penalties_with_breakers, distribution_from_logits_enhanced,

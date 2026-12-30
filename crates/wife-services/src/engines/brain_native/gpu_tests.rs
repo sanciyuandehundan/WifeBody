@@ -102,14 +102,13 @@ fn wife_brain_kernel_e2e_gpu_native_coupled() {
     let model_dir = tmp_dir.join("hf_tiny");
     std::fs::create_dir_all(&model_dir).unwrap();
 
-    // Build a REAL compressed `.w4m` v2 (HuffQ4 + HuffQ5MagSign + PLE + blk.40 MTP) + 16-dim `.w4cv`
+    // Build a REAL compressed `.w4m` v2 (HuffQ4 + HuffQ5MagSign + PLE + blk.40 MTP)
     let script = format!(
         r#"
 import os, sys, json, numpy as np, torch
 from pathlib import Path
 from safetensors.torch import save_file
 sys.path.insert(0, os.environ['WIFE_BRAIN_TOOLS_DIR'])
-from qwen4_engine import w4m_format as wf
 from qwen4_engine.pack_w4m import pack_w4m
 
 model_dir = Path(r"{}")
@@ -118,14 +117,14 @@ num_experts = 4
 top_k = 2
 hidden = 128
 inter = 128
-vocab = 256
+vocab = 264
 nk, nv, gd = 2, 4, 16
 nh, nkvh, hd = 4, 2, 16
 idx_h, idx_d = 2, 16
 hc_lr = 16
 layer_types = ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(num_layers)]
 config = {{
-    "vision_start_token_id":252,"vision_end_token_id":253,"image_token_id":254,
+    "vision_start_token_id":260,"vision_end_token_id":261,"image_token_id":262,
     "text_config": {{
         "num_hidden_layers": num_layers,
         "mtp_num_hidden_layers": 1,
@@ -136,17 +135,19 @@ config = {{
         "vocab_size": vocab,
         "eos_token_id": 248044,
         "hc_count": 4,
-        "hc_low_rank": hc_lr,
+        "hc_lowrank": hc_lr,
         "linear_num_key_heads": nk,
         "linear_num_value_heads": nv,
         "linear_key_head_dim": gd,
         "num_attention_heads": nh,
         "num_key_value_heads": nkvh,
         "head_dim": hd,
-        "index_n_heads": idx_h,
-        "index_head_dim": idx_d,
-        "index_compress_ratio": 4,
-        "index_topk": 8,
+        "indexer_n_heads": idx_h,
+        "indexer_head_dim": idx_d,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 8,
+        "rope_theta": 10000000.0,
+        "rms_norm_eps": 1e-6,
         "layer_types": layer_types,
         "ple_layer_ids": [2],
         "ple_embed_dim": 512,
@@ -258,28 +259,10 @@ summary = pack_w4m(
     verify_sample=2,
     strict_norm_audit=False,
 )
-
-# Write 16-dim .w4cv (17 layers x 16 emotions x hidden FP16)
-cv_data = rng.normal(0, 0.2, (17, 16, hidden)).astype(np.float16).tobytes()
-cv_names = json.dumps(["love","longing","happy","shy","excited","relaxed","aroused","aggrieved","worried","anxious","scared","sad","frustrated","sleepy","puzzled","angry"]).encode("utf-8")
-names_off = 128
-data_off = wf.align_up(names_off + len(cv_names), 4096)
-cv_hdr = wf.W4CvHeader(
-    hidden_size=hidden,
-    base_model_blake3=bytes.fromhex(summary["header_blake3"]),
-    names_offset=names_off, names_bytes=len(cv_names),
-    data_offset=data_off, data_bytes=len(cv_data),
-    total_file_bytes=data_off + len(cv_data),
-)
-with open(r"{}", "wb") as f:
-    f.write(cv_hdr.pack())
-    f.write(cv_names + b"\x00" * (data_off - names_off - len(cv_names)))
-    f.write(cv_data)
 "#,
         model_dir.display(),
         w4m_path.display(),
-        ple_path.display(),
-        cvec_path.display()
+        ple_path.display()
     );
     let out = std::process::Command::new(py)
         .env("WIFE_BRAIN_TOOLS_DIR", &tools_dir)
@@ -293,6 +276,58 @@ with open(r"{}", "wb") as f:
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // Write native 16-dim `.w4cv v2` (layers 1..=3 x 16 emotions x hidden=128 FP16) in Rust
+    let w4m_digest = wife_infer::W4mFile::open(&w4m_path).unwrap().header.header_blake3;
+    let cv_names: Vec<String> = wife_infer::qwen4_runner::W4CV_ORDER
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let cv_cfgs: std::collections::BTreeMap<String, wife_infer::GcadAxisConfig> = cv_names
+        .iter()
+        .map(|n| {
+            (
+                n.clone(),
+                wife_infer::default_axis_gcad_config(n, wife_infer::DEFAULT_GCAD_MAX_ANGLE_RAD),
+            )
+        })
+        .collect();
+    let cv_vecs: Vec<f32> = (0..3 * 16 * 128)
+        .map(|i| (((i * 37 + 11) % 97) as f32) * 0.004 - 0.19)
+        .collect();
+    let cv_bytes = wife_infer::serialize_w4cv_v2_bytes(&wife_infer::W4CvV2Bundle {
+        header: wife_infer::W4CvV2Header {
+            magic: wife_infer::w4m::W4CV_MAGIC,
+            format_version: wife_infer::W4CV_V2_CONTAINER_VERSION,
+            arch_id: wife_infer::w4m::ARCH_ID_QWEN4_35B_A3B,
+            flags: wife_infer::W4CV_FLAG_ANGULAR_ROTATION
+                | wife_infer::W4CV_FLAG_GCAD_CROPPING
+                | wife_infer::W4CV_FLAG_HAS_AXIS_META,
+            layer_start: 1,
+            layer_end_inclusive: 3,
+            num_layers: 3,
+            num_channels: 16,
+            hidden_size: 128,
+            dtype: wife_infer::WeightCodec::Fp16 as u16,
+            _pad0: 0,
+            default_total_l1_cap: wife_infer::w4m::DEFAULT_TOTAL_L1_CAP,
+            base_model_blake3: w4m_digest,
+            names_offset: 0,
+            names_bytes: 0,
+            data_offset: 0,
+            data_bytes: 0,
+            total_file_bytes: 0,
+            cvec_schema_version: wife_infer::W4CV_V2_SCHEMA_VERSION,
+            steering_mode: wife_infer::STEERING_MODE_ANGULAR_GCAD,
+            meta_bytes: 0,
+            max_angle_rad: wife_infer::DEFAULT_GCAD_MAX_ANGLE_RAD,
+        },
+        axis_names: cv_names,
+        vectors: cv_vecs,
+        axis_configs: cv_cfgs,
+    })
+    .unwrap();
+    std::fs::write(&cvec_path, cv_bytes).unwrap();
+
     let mut plan = load_union_plan(None, "ja", "zh", None).unwrap();
     plan.task_bitmasks.insert(TaskId("subtitle".into()), vec![[u64::MAX; 4]; 41]);
     let emo = EmotionStateLink::new(7.5);
@@ -303,16 +338,48 @@ with open(r"{}", "wb") as f:
     lb_cfg.gdn_conv_elems = 6;
     lb_cfg.ple_hist_elems = 9;
     let mut living = LivingBrain::new(lb_cfg, plan, emo.clone());
-    living.set_tokenizer(wife_infer::Qwen4Tokenizer::from_w4m_config(&json!({"tokenizer":{"model":{"vocab":{"a":1},"merges":[]},"added_tokens":[
-        {"content":"<think>","id":248},{"content":"</think>","id":249},
-        {"content":"<|im_start|>","id":250},{"content":"<|im_end|>","id":251}]}})).unwrap());
+    let mut vocab = serde_json::Map::new();
+    let mut bs: Vec<u8> = (b'!'..=b'~')
+        .chain(0xA1..=0xAC)
+        .chain(0xAE..=0xFF)
+        .collect();
+    let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+    let mut extra = 0u32;
+    for b in 0u8..=255u8 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + extra);
+            extra += 1;
+        }
+    }
+    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+        vocab.insert(char::from_u32(c).unwrap().to_string(), json!(b as u64));
+    }
+    living.set_tokenizer(
+        wife_infer::Qwen4Tokenizer::from_w4m_config(&json!({
+            "tokenizer": {
+                "model": { "vocab": vocab, "merges": [] },
+                "added_tokens": [
+                    { "content": "<think>", "id": 256 },
+                    { "content": "</think>", "id": 257 },
+                    { "content": "<|im_start|>", "id": 258 },
+                    { "content": "<|im_end|>", "id": 259 }
+                ]
+            }
+        }))
+        .unwrap(),
+    );
     let runner = Qwen4GpuRunner::load_from_w4m(
         &w4m_path,
-        Some(&ple_path),
         &living.union_plan,
-        Some(&cvec_path),
-        &[],
-        128,
+        &wife_infer::Qwen4LoadOptions {
+            ple_companion_path: Some(&ple_path),
+            cvec_path: Some(&cvec_path),
+            lora_paths: &[],
+            max_seq_len: 128,
+            initial_game: false,
+            with_vision: true,
+        },
     )
     .unwrap();
     living.attach_gpu_runner(runner);
@@ -714,12 +781,7 @@ fn shelf_kernel_in_tier(game: bool) -> Option<WifeBrainKernel> {
     let offered = crate::models_shelf::offered_brains(shelf).expect("offered_brains failed");
     let item = offered
         .iter()
-        .find(|b| {
-            b.manifest_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == manifest_name.as_str())
-        })
+        .find(|b| crate::models_shelf::brain_folder_name(&b.manifest_path) == manifest_name)
         .unwrap_or_else(|| panic!("{manifest_name} not found in offered_brains"));
     assert!(item.startable, "manifest must be startable");
     assert_eq!(item.layout_error, None, "manifest layout_error must be None");

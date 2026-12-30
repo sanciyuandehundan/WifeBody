@@ -1663,7 +1663,7 @@ print(json.dumps({
             .map(|d| top_w[0] * y_e0[d] + top_w[1] * y_e1[d])
             .collect();
 
-        let d_h_act = DeviceBuffer::<f32>::alloc(2 * inter).unwrap();
+        let d_h_act = DeviceBuffer::<f32>::alloc(2 * 2 * inter).unwrap();
         let d_y_tmp = DeviceBuffer::<f32>::alloc(2 * hidden).unwrap();
         let moe_ws = Qwen4MoeWorkspace {
             h_act: d_h_act.as_ptr().cast_mut(),
@@ -2673,11 +2673,15 @@ print("OK")
 
         let mut runner = crate::qwen4_runner::Qwen4GpuRunner::load_from_w4m(
             &w4m_path,
-            Some(&ple_path),
             &plan,
-            Some(&cv_path),
-            &[lora_path.as_path()],
-            64,
+            &crate::qwen4_runner::Qwen4LoadOptions {
+                ple_companion_path: Some(&ple_path),
+                cvec_path: Some(&cv_path),
+                lora_paths: &[lora_path.as_path()],
+                max_seq_len: 64,
+                initial_game: false,
+                with_vision: true,
+            },
         )
         .unwrap();
         assert!(runner.forward_tokens_graphed(&[1],"unknown",false,&[0.;16],&[0.;4]).is_err());
@@ -2814,8 +2818,22 @@ print("OK")
         lb_cfg.ple_hist_elems = 9;
         let mut brain = LivingBrain::new(lb_cfg, plan, emo.clone());
         let mut vocab = serde_json::Map::new();
-        for b in 0..=255u8 {
-            vocab.insert(format!("b{b:02x}"), serde_json::json!(b as u64));
+        let mut bs: Vec<u8> = (b'!'..=b'~')
+            .chain(0xA1..=0xAC)
+            .chain(0xAE..=0xFF)
+            .collect();
+        let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+        let mut extra = 0u32;
+        for b in 0u8..=255u8 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + extra);
+                extra += 1;
+            }
+        }
+        for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+            let ch = char::from_u32(c).unwrap();
+            vocab.insert(ch.to_string(), serde_json::json!(b as u64));
         }
         brain.set_tokenizer(
             Qwen4Tokenizer::from_tokenizer_json_value(&serde_json::json!({

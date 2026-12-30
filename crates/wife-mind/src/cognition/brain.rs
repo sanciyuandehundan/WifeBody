@@ -219,7 +219,7 @@ pub trait BrainClient: Send + Sync {
     ) -> Result<(), String> {
         Ok(())
     }
-    /// Opt-in Arch-7: install or clear a unified `.w4cv` v1/v2 bundle (18-axis tangent-space angular steering).
+    /// Opt-in Arch-7: install or clear a unified `.w4cv v2` bundle (18-axis tangent-space angular steering).
     fn set_cvec_v2_bundle(
         &self,
         _bundle: Option<&wife_infer::arch7_seka::W4CvV2Bundle>,

@@ -394,7 +394,16 @@ fn real_w4m_warm_prefill_and_decode() -> anyhow::Result<()> {
         .flat_map(std::env::split_paths).collect();
     let paths: Vec<_> = adapters.iter().map(|p| p.as_path()).collect();
     let mut runner = Qwen4GpuRunner::load_from_w4m(
-        Path::new(&w4m), Some(Path::new(&ple)), &plan, Some(Path::new(&cvec)), &paths, 131_072,
+        Path::new(&w4m),
+        &plan,
+        &wife_infer::Qwen4LoadOptions {
+            ple_companion_path: Some(Path::new(&ple)),
+            cvec_path: Some(Path::new(&cvec)),
+            lora_paths: &paths,
+            max_seq_len: 131_072,
+            initial_game: false,
+            with_vision: true,
+        },
     )?;
     let tokenizer = Qwen4Tokenizer::load(runner.tokenizer_config_json())?;
     let prompt = tokenizer.encode(&verification_fixture().prompt_text);
@@ -542,11 +551,15 @@ fn real_35b_rtx4070tis_golden_daily_and_game_verification() {
         let t_load = Instant::now();
         let mut runner = Qwen4GpuRunner::load_from_w4m(
             w4m_path,
-            Some(ple_path),
             &full_plan,
-            None,
-            &[],
-            4096,
+            &wife_infer::Qwen4LoadOptions {
+                ple_companion_path: Some(ple_path),
+                cvec_path: None,
+                lora_paths: &[],
+                max_seq_len: 4096,
+                initial_game: false,
+                with_vision: true,
+            },
         )
         .expect("load full-256e 35B runner for Golden failed");
         let load_s = t_load.elapsed().as_secs_f64();
@@ -639,11 +652,15 @@ fn real_35b_rtx4070tis_golden_daily_and_game_verification() {
     // Use full 131K context to verify on-demand 2 MiB VMM KV mapping stays <= 400 MiB initially!
     let mut runner = Qwen4GpuRunner::load_from_w4m(
         w4m_path,
-        Some(ple_path),
         &ja_plan,
-        Some(cvec_ja_path),
-        &[],
-        131_072,
+        &wife_infer::Qwen4LoadOptions {
+            ple_companion_path: Some(ple_path),
+            cvec_path: Some(cvec_ja_path),
+            lora_paths: &[],
+            max_seq_len: 131_072,
+            initial_game: false,
+            with_vision: true,
+        },
     )
     .expect("load Daily Mode 35B runner failed");
     let daily_load_s = t_daily_load.elapsed().as_secs_f64();
