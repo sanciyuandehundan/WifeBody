@@ -230,20 +230,8 @@ fn sanitize_group_key(raw: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
-fn is_negative_label_or_role(label: &str, role: Option<&str>) -> bool {
-    if let Some(r) = role.map(str::trim).filter(|s| !s.is_empty()) {
-        let low = r.to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "negative" | "neg" | "contrastive_negative" | "toxic"
-        ) {
-            return true;
-        }
-        if matches!(low.as_str(), "positive" | "pos" | "task") {
-            return false;
-        }
-    }
-    let low = label.trim().to_ascii_lowercase();
+fn is_negative_name(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
     low.starts_with("neg_")
         || matches!(
             low.as_str(),
@@ -260,6 +248,15 @@ fn is_negative_label_or_role(label: &str, role: Option<&str>) -> bool {
         )
 }
 
+fn explicit_role_override(role: Option<&str>) -> Option<bool> {
+    let r = role.map(str::trim).filter(|s| !s.is_empty())?;
+    match r.to_ascii_lowercase().as_str() {
+        "negative" | "neg" | "contrastive_negative" | "toxic" => Some(true),
+        "positive" | "pos" | "task" => Some(false),
+        _ => None,
+    }
+}
+
 /// Produce a clean Windows-safe (zero colons) group key and role (`"positive"` | `"negative"`)
 /// aligned verbatim with `calibrate_local_quant_masks.py::load_wife_eval_router_stats`.
 fn classify_router_stats_group(
@@ -268,13 +265,21 @@ fn classify_router_stats_group(
     group: &str,
     role: Option<&str>,
 ) -> (String, &'static str) {
-    let negative = is_negative_label_or_role(label, role)
-        || (label.trim().is_empty() && is_negative_label_or_role(group, role));
+    let label_neg = is_negative_name(label);
+    let group_neg = is_negative_name(group);
+    let task_neg = is_negative_name(task_id);
+    let negative = explicit_role_override(role).unwrap_or(label_neg || group_neg || task_neg);
     if negative {
-        let raw_key = if !label.trim().is_empty() {
+        let raw_key = if label_neg {
             label
+        } else if group_neg {
+            group
+        } else if task_neg {
+            task_id
         } else if !group.trim().is_empty() {
             group
+        } else if !label.trim().is_empty() {
+            label
         } else if !task_id.trim().is_empty() {
             task_id
         } else {
@@ -693,6 +698,26 @@ mod tests {
             classify_router_stats_group("speech_ja", "custom_bad:case", "", Some("negative")),
             ("custom_bad_case".to_string(), "negative")
         );
+        // Case A: negative pattern in `group` while `label` is a non-negative per-sample id.
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "case_01", "neg_refusal", None),
+            ("neg_refusal".to_string(), "negative")
+        );
+        // Case B: negative pattern in `task_id` with empty `label` and `group`.
+        assert_eq!(
+            classify_router_stats_group("neg_refusal", "", "", None),
+            ("neg_refusal".to_string(), "negative")
+        );
+        // Case C: explicit `role="negative"` with non-matching `group` and `label` prefers `group`.
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "case_01", "toxic_bucket", Some("negative")),
+            ("toxic_bucket".to_string(), "negative")
+        );
+        // Explicit `role="positive"` overrides negative-looking names.
+        assert_eq!(
+            classify_router_stats_group("speech_ja", "neg_refusal", "neg_refusal", Some("positive")),
+            ("speech_ja".to_string(), "positive")
+        );
         // Guarantee zero colons across all outputs.
         for (k, _) in [
             classify_router_stats_group("speech_ja:v2", "daily", "", None),
@@ -700,6 +725,22 @@ mod tests {
         ] {
             assert!(!k.contains(':'), "group key must not contain colons: {k}");
         }
+    }
+
+    fn discover_wife_brain_tools_dir() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("WIFE_BRAIN_TOOLS_DIR").map(PathBuf::from) {
+            if dir.join("qwen4_engine/calibrate_local_quant_masks.py").is_file() {
+                return Some(dir);
+            }
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for anc in manifest_dir.ancestors() {
+            let cand = anc.join("WifeBrain").join("tools");
+            if cand.join("qwen4_engine/calibrate_local_quant_masks.py").is_file() {
+                return Some(cand);
+            }
+        }
+        None
     }
 
     #[test]
@@ -736,8 +777,37 @@ mod tests {
         let dump = builder.finish();
         let json_bytes = serde_json::to_vec(&dump).unwrap();
 
-        let py_script = Path::new(r"D:\Wife\WifeBrain\tools\qwen4_engine\calibrate_local_quant_masks.py");
-        if py_script.is_file() {
+        // Unconditional Rust schema assertions (exact field names, types, shapes, and finite values).
+        let parsed: Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(parsed["base_model_blake3"].as_str(), Some("0".repeat(64).as_str()));
+        assert_eq!(parsed["hidden_size"].as_u64(), Some(2048));
+        assert_eq!(parsed["moe_intermediate"].as_u64(), Some(512));
+        assert_eq!(parsed["num_layers"].as_u64(), Some(2));
+        assert_eq!(parsed["num_experts"].as_u64(), Some(4));
+        for (name, expected_role) in [("speech_ja", "positive"), ("neg_refusal", "negative")] {
+            let g = &parsed["groups"][name];
+            assert_eq!(g["role"].as_str(), Some(expected_role));
+            assert_eq!(g["count"].as_u64(), Some(1));
+            assert_eq!(g["prefill_tokens"].as_u64(), Some(1));
+            assert_eq!(g["decode_tokens"].as_u64(), Some(1));
+            assert!(g.get("prefill_mass_sum").is_none());
+            assert!(g.get("decode_mass_sum").is_none());
+            for key in ["prefill_mass", "decode_mass"] {
+                let rows = g[key].as_array().expect("2D mass matrix");
+                assert_eq!(rows.len(), 2);
+                for row in rows {
+                    let vals = row.as_array().expect("row array");
+                    assert_eq!(vals.len(), 4);
+                    for v in vals {
+                        let f = v.as_f64().expect("finite float");
+                        assert!(f.is_finite() && f >= 0.0);
+                    }
+                }
+            }
+        }
+
+        // Optional live Python interoperability check when sibling WifeBrain/tools is present.
+        if let Some(tools_dir) = discover_wife_brain_tools_dir() {
             let tmp = std::env::temp_dir().join(format!(
                 "wife_eval_router_stats_schema_{}_{}.json",
                 std::process::id(),
@@ -747,9 +817,9 @@ mod tests {
             let check_code = r#"
 import sys
 from pathlib import Path
-sys.path.insert(0, r"D:\Wife\WifeBrain\tools")
+sys.path.insert(0, sys.argv[1])
 from qwen4_engine.calibrate_local_quant_masks import load_wife_eval_router_stats
-pos, neg, meta = load_wife_eval_router_stats([Path(sys.argv[1])])
+pos, neg, meta = load_wife_eval_router_stats([Path(sys.argv[2])])
 assert list(pos.keys()) == ["speech_ja"], f"unexpected pos: {pos.keys()}"
 assert list(neg.keys()) == ["neg_refusal"], f"unexpected neg: {neg.keys()}"
 assert meta["base_model_blake3"] == "0" * 64
@@ -761,7 +831,14 @@ assert neg["neg_refusal"].prefill_mass.shape == (2, 4)
 assert neg["neg_refusal"].decode_mass.shape == (2, 4)
 "#;
             let out = std::process::Command::new("python")
-                .args(["-X", "utf8", "-c", check_code, tmp.to_str().unwrap()])
+                .args([
+                    "-X",
+                    "utf8",
+                    "-c",
+                    check_code,
+                    tools_dir.to_str().unwrap(),
+                    tmp.to_str().unwrap(),
+                ])
                 .output();
             let _ = fs::remove_file(&tmp);
             if let Ok(output) = out {

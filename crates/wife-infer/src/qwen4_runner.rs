@@ -2155,6 +2155,26 @@ pub struct Qwen4GpuRunner {
     pub last_two_tokens: [i64; 2],
 }
 
+fn plan_has_active_tier2(
+    rt_plan: &crate::w4m::ThreeTierExpertPlan,
+    mirror_offsets: &[Vec<Option<usize>>],
+    active_layers: usize,
+) -> bool {
+    let layers = active_layers.min(rt_plan.num_layers).min(mirror_offsets.len());
+    for l in 0..layers {
+        for e in 0..rt_plan.num_experts {
+            if rt_plan
+                .tier_of(l, e)
+                .is_some_and(crate::w4m::ExpertTier::is_pinned_ram_offload)
+                && mirror_offsets[l].get(e).copied().flatten().is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn all_assigned_experts_resident<'a>(
     layer_offsets: impl Iterator<Item = &'a [Option<usize>]>,
     aligned_lens: &[Vec<usize>],
@@ -4270,7 +4290,17 @@ impl Qwen4GpuRunner {
                         }
                     })
                     .and_then(|_| this.refresh_tables())
-                    .and_then(|_| if was_game && !was_nested_resident { this.restore_game_offload() } else { Ok(()) });
+                    .and_then(|_| {
+                        if !was_nested_resident {
+                            if was_game {
+                                this.restore_game_offload()
+                            } else {
+                                this.sync_runtime_three_tier_and_promoe()
+                            }
+                        } else {
+                            Ok(())
+                        }
+                    });
                 if let Err(rec_err) = rec {
                     this.poisoned = Some(format!("switch_plan failed ({cause:#}); rollback failed ({rec_err:#})"));
                 }
@@ -4283,10 +4313,15 @@ impl Qwen4GpuRunner {
                         "partial resize_mapped(0) failure ({now_mapped}/{old_mapped} bytes remain): {err:#}"
                     ));
                 }
-                if was_game && !was_nested_resident {
-                    if let Err(rebind_err) = self.restore_game_offload() {
-                        self.poisoned = Some(format!("resize_mapped(0) failed ({err:#}); game offload rollback failed ({rebind_err:#})"));
-                        return Err(err.context(format!("game offload rollback failed: {rebind_err:#}")));
+                if !was_nested_resident {
+                    let rebind_res = if was_game {
+                        self.restore_game_offload()
+                    } else {
+                        self.sync_runtime_three_tier_and_promoe()
+                    };
+                    if let Err(rebind_err) = rebind_res {
+                        self.poisoned = Some(format!("resize_mapped(0) failed ({err:#}); offload rollback failed ({rebind_err:#})"));
+                        return Err(err.context(format!("offload rollback failed: {rebind_err:#}")));
                     }
                 }
                 return Err(err);
@@ -4733,24 +4768,32 @@ impl Qwen4GpuRunner {
         let host = self.host_expert_mirror.host_ptr() as usize;
         let n = self.cfg.num_experts;
         let total_layers = rt_plan.num_layers;
+        // Game Mode disables blk.40 MTP; exclude inactive MTP layer so unmapped MTP experts
+        // never trigger spurious ProMoE staging or bypass M=1 CUDA Graphs when trunk is 100% resident.
+        let active_layers = if self.game {
+            self.blocks.len().min(total_layers)
+        } else {
+            total_layers
+        };
+        let has_tier2 = plan_has_active_tier2(&rt_plan, &self.mirror_offsets, active_layers);
         let mut promoe_bindings = Vec::with_capacity(total_layers);
         let mut max_stride = 256usize;
-        let mut has_tier2 = false;
         for l in 0..total_layers {
             max_stride = max_stride.max(self.strides[l] as usize);
             let mut pinned = vec![0usize; n];
             let mut clean_offload_allowed = [0u64; 4];
-            for e in 0..n {
-                if rt_plan
-                    .tier_of(l, e)
-                    .is_some_and(crate::w4m::ExpertTier::is_pinned_ram_offload)
-                {
-                    if let Some(moff) = self.mirror_offsets[l][e] {
-                        pinned[e] = host + moff;
-                        let w = e >> 6;
-                        if w < 4 {
-                            clean_offload_allowed[w] |= 1u64 << (e & 63);
-                            has_tier2 = true;
+            if l < active_layers {
+                for e in 0..n {
+                    if rt_plan
+                        .tier_of(l, e)
+                        .is_some_and(crate::w4m::ExpertTier::is_pinned_ram_offload)
+                    {
+                        if let Some(moff) = self.mirror_offsets[l][e] {
+                            pinned[e] = host + moff;
+                            let w = e >> 6;
+                            if w < 4 {
+                                clean_offload_allowed[w] |= 1u64 << (e & 63);
+                            }
                         }
                     }
                 }
@@ -5488,18 +5531,26 @@ impl Qwen4GpuRunner {
         self.transfer_branch(true, self.last_m, self.last_logits_valid)
     }
 
-    /// Exact integer count check: returns true iff every union expert assigned to any layer
+    /// Exact integer count check: returns true iff every union expert assigned to any active layer
     /// (aligned_lens[l][e] > 0) is currently mapped inside `0..self.active_hot_bytes`.
-    /// Never compares decompressed VRAM bytes against compressed host-mirror bytes.
+    /// In Game Mode, disabled `blk.40` MTP is excluded so trunk-only residency is evaluated cleanly.
     fn all_union_resident_vram(&self) -> bool {
         if self.game && self.game_nested_resident {
             return self.game_cache.is_none();
         }
-        all_assigned_experts_resident(
-            self.blocks.iter().chain(&self.mtp_block).map(|b| b.moe.offsets.as_slice()),
-            &self.aligned_lens,
-            self.active_hot_bytes,
-        )
+        if self.game {
+            all_assigned_experts_resident(
+                self.blocks.iter().map(|b| b.moe.offsets.as_slice()),
+                &self.aligned_lens,
+                self.active_hot_bytes,
+            )
+        } else {
+            all_assigned_experts_resident(
+                self.blocks.iter().chain(&self.mtp_block).map(|b| b.moe.offsets.as_slice()),
+                &self.aligned_lens,
+                self.active_hot_bytes,
+            )
+        }
     }
 
     fn can_use_post_row0_snap(&self, m: usize) -> bool {
@@ -10030,7 +10081,7 @@ impl Qwen4GpuRunner {
             Some((span, &pt, &ph, &pw)),
             cancel,
         );
-        if self.has_game_offload() && count > 3 {
+        if self.has_game_offload() {
             drop(workspace);
             self.return_game_pages(previous).inspect_err(|e| {
                 self.poisoned = Some(format!("game expert restore failed after vision prefill: {e:#}"));
@@ -12971,5 +13022,67 @@ mod arch56_r2_gpu_tests {
             &empty_lens,
             4096
         ));
+    }
+
+    #[test]
+    fn game_mode_excludes_disabled_mtp_layer_from_residency_and_tier2_detection() {
+        // 40 trunk layers fully resident in [0..game_hot_bytes), plus 1 blk.40 MTP layer
+        // placed at >= game_hot_bytes (the exact layout produced by expert_layout_tiered).
+        let num_trunk = 40usize;
+        let num_total = 41usize;
+        let num_experts = 4usize;
+        let slab = 1024usize;
+        let mut offsets = Vec::with_capacity(num_total);
+        let mut lens = Vec::with_capacity(num_total);
+        let mut mirror_offsets = Vec::with_capacity(num_total);
+        let mut cursor = 0usize;
+        for _ in 0..num_trunk {
+            offsets.push(vec![Some(cursor), Some(cursor + slab), None, None]);
+            lens.push(vec![slab, slab, 0, 0]);
+            mirror_offsets.push(vec![Some(cursor), Some(cursor + slab), None, None]);
+            cursor += 2 * slab;
+        }
+        let game_hot_bytes = cursor;
+        // blk.40 MTP starts at game_hot_bytes (outside Game VRAM mapping).
+        offsets.push(vec![Some(game_hot_bytes), Some(game_hot_bytes + slab), None, None]);
+        lens.push(vec![slab, slab, 0, 0]);
+        mirror_offsets.push(vec![Some(game_hot_bytes), Some(game_hot_bytes + slab), None, None]);
+
+        // Trunk-only (Game Mode) is 100% VRAM resident, whereas 41-layer (Daily) is not at game_hot_bytes.
+        assert!(all_assigned_experts_resident(
+            offsets[..num_trunk].iter().map(Vec::as_slice),
+            &lens,
+            game_hot_bytes
+        ));
+        assert!(!all_assigned_experts_resident(
+            offsets.iter().map(Vec::as_slice),
+            &lens,
+            game_hot_bytes
+        ));
+
+        // Build static 3-tier plan with all assigned experts as VramResident, then derive runtime plan at game_hot_bytes.
+        let mut tiers = vec![vec![crate::w4m::ExpertTier::PrunedDead; num_experts]; num_total];
+        let mut codecs = vec![vec![WeightCodec::PrunedDead; num_experts]; num_total];
+        for l in 0..num_total {
+            tiers[l][0] = crate::w4m::ExpertTier::VramResident;
+            tiers[l][1] = crate::w4m::ExpertTier::VramResident;
+            codecs[l][0] = WeightCodec::HuffQ4;
+            codecs[l][1] = WeightCodec::HuffQ4;
+        }
+        let static_plan = crate::w4m::ThreeTierExpertPlan::from_grids(tiers, codecs).unwrap();
+        let vram_refs: Vec<&[Option<usize>]> = offsets.iter().map(Vec::as_slice).collect();
+        let rt_plan = derive_runtime_three_tier_plan(
+            &static_plan,
+            &vram_refs,
+            &lens,
+            &mirror_offsets,
+            game_hot_bytes,
+        )
+        .unwrap();
+
+        // Layer 40 became PinnedRamCleanOffload at game_hot_bytes, but Game Mode (active_layers=40)
+        // must report has_tier2 == false while Daily Mode (active_layers=41) reports has_tier2 == true.
+        assert!(!plan_has_active_tier2(&rt_plan, &mirror_offsets, num_trunk));
+        assert!(plan_has_active_tier2(&rt_plan, &mirror_offsets, num_total));
     }
 }
