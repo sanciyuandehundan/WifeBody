@@ -1645,8 +1645,8 @@ pub use telemetry::{
     ConceptBank, ConceptDirectionSpec, ConceptLayerProjection, ConceptScore, ContrastDlaScore,
     ContrastTokenPair, ExpertDlaEntry, GdnLayerDynamicsTrace, LogitLensLayerTrace,
     LogitLensTokenProb, MoeLayerDlaTrace, NormalizedConceptDirection, QsaLayerMassTrace,
-    WhiteboxSpanContext, WhiteboxStepRecord, WhiteboxTraceConfig, WhiteboxTraceWriter,
-    WHITEBOX_SCHEMA_VERSION,
+    WhiteboxSpanContext, WhiteboxStepClock, WhiteboxStepRecord, WhiteboxTraceConfig,
+    WhiteboxTraceWriter, WHITEBOX_SCHEMA_VERSION,
 };
 
 #[cfg(not(cpu_only))]
@@ -7731,6 +7731,63 @@ impl Qwen4GpuRunner {
         &mut self, tokens: &[u32], task: &str, steer: bool, cv: &[f32; 16],
         lora: &[f32; 4], read: bool, cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<f32>> {
+        if self.whitebox_tracer.is_some()
+            && tokens.len() > 1
+            && !self
+                .arch7
+                .seka
+                .as_ref()
+                .is_some_and(|s| self.seq_pos + tokens.len() - 1 < s.prefix_tokens)
+        {
+            self.check_not_poisoned()?;
+            if self.seq_pos.checked_add(tokens.len()).is_none_or(|end| end > self.capacity()) {
+                bail!("context length exceeded in prefill_tokens");
+            }
+            if tokens.iter().any(|&t| t as usize >= self.cfg.vocab_size) {
+                bail!("token outside embedding vocabulary");
+            }
+            let split = tokens.len() - 1;
+            let mut workspace = std::mem::take(&mut self.prefill_workspace);
+            let previous = self.active_hot_bytes;
+            let prefix_res = self.prefill_with_workspace(
+                &mut workspace,
+                &tokens[..split],
+                task,
+                steer,
+                cv,
+                lora,
+                false,
+                None,
+                cancel,
+            );
+            if self.has_game_offload() && split > 3 {
+                drop(workspace);
+                self.return_game_pages(previous).inspect_err(|e| {
+                    self.poisoned = Some(format!("game expert restore failed: {e:#}"));
+                })?;
+            } else if prefix_res.is_ok() {
+                self.prefill_workspace = workspace;
+            }
+            prefix_res?;
+            if cancel() {
+                return Ok(Vec::new());
+            }
+            self.forward_in_flight(
+                &tokens[split..],
+                task,
+                steer,
+                cv,
+                lora,
+                None,
+                true,
+                |_| Ok(()),
+            )?;
+            return if read {
+                self.read_last_logits()
+            } else {
+                Ok(Vec::new())
+            };
+        }
         let mut workspace = std::mem::take(&mut self.prefill_workspace);
         let previous = self.active_hot_bytes;
         let result = self.prefill_with_workspace(
@@ -9245,7 +9302,11 @@ impl Qwen4GpuRunner {
             r.queue_distribution(r.d_logits.as_ptr(), 0, sampling, 0.0, history, None, Some(&allowed))?;
             r.queue_read_ids(1)
         })?;
-        self.sample_id()
+        let tok = self.sample_id()?;
+        if self.whitebox_tracer.is_some() {
+            self.maybe_finalize_whitebox_step(tok)?;
+        }
+        Ok(tok)
     }
 
     /// Run CPU mask construction while the graph executes. No outstanding
@@ -10088,7 +10149,12 @@ impl Qwen4GpuRunner {
 
     /// Check whether `blk.40` MTP history is currently complete and aligned for drafting.
     pub fn mtp_can_draft(&self) -> bool {
-        if !self.has_mtp() || self.branching || self.isolated || !self.mtp_history_valid {
+        if self.whitebox_tracer.is_some()
+            || !self.has_mtp()
+            || self.branching
+            || self.isolated
+            || !self.mtp_history_valid
+        {
             return false;
         }
         self.cursor().draft_aligned()

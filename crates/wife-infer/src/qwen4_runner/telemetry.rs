@@ -303,6 +303,62 @@ pub struct GdnLayerDynamicsTrace {
     pub head_state_l2_max: f32,
 }
 
+/// Deterministic step-stride tracker ensuring un-sampled prefills never skew `decode_step`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WhiteboxStepClock {
+    step_stride: usize,
+    step_counter: usize,
+    step_armed: bool,
+}
+
+impl WhiteboxStepClock {
+    pub fn new(step_stride: usize) -> Self {
+        Self {
+            step_stride: step_stride.max(1),
+            step_counter: 0,
+            step_armed: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.step_counter = 0;
+        self.step_armed = false;
+    }
+
+    /// Arm a forward step (`m == 1 && project_logits`). Returns `Some(decode_step)` when
+    /// this step should be captured, or `None` when skipped by `step_stride`.
+    /// Never increments `step_counter` until `commit_sampled_step` is called.
+    pub fn arm_forward(&mut self) -> Option<usize> {
+        self.step_armed = true;
+        let idx = self.step_counter;
+        if idx % self.step_stride == 0 {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Clear armed state without advancing `step_counter` (e.g. non-traced `m != 1` step).
+    pub fn disarm(&mut self) {
+        self.step_armed = false;
+    }
+
+    /// Advance `step_counter` exactly once when the armed forward step is actually sampled.
+    /// Returns `true` if a previously armed step was committed.
+    pub fn commit_sampled_step(&mut self) -> bool {
+        if !self.step_armed {
+            return false;
+        }
+        self.step_armed = false;
+        self.step_counter += 1;
+        true
+    }
+
+    pub fn next_step(&self) -> usize {
+        self.step_counter
+    }
+}
+
 /// Complete white-box internal-state NDJSON record emitted per traced step.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WhiteboxStepRecord {
@@ -1062,7 +1118,7 @@ pub(super) struct WhiteboxTracer {
     concepts: Vec<NormalizedConceptDirection>,
     span_ctx: WhiteboxSpanContext,
     writer: WhiteboxTraceWriter,
-    step_counter: usize,
+    clock: WhiteboxStepClock,
     pending: Option<PendingWhiteboxStep>,
     d_lens_res_hc: DeviceBuffer<f32>,
     d_lens_mixed: DeviceBuffer<f32>,
@@ -1108,12 +1164,13 @@ impl WhiteboxTracer {
             "whitebox final_hc_norm D2H",
         )?;
         stream.sync()?;
+        let clock = WhiteboxStepClock::new(config.step_stride);
         Ok(Self {
             config,
             concepts,
             span_ctx: WhiteboxSpanContext::default(),
             writer,
-            step_counter: 0,
+            clock,
             pending: None,
             d_lens_res_hc,
             d_lens_mixed,
@@ -1123,12 +1180,10 @@ impl WhiteboxTracer {
     }
 
     fn begin_step(&mut self, seq_pos: usize) -> bool {
-        let step_idx = self.step_counter;
-        self.step_counter += 1;
-        if step_idx % self.config.step_stride != 0 {
+        let Some(step_idx) = self.clock.arm_forward() else {
             self.pending = None;
             return false;
-        }
+        };
         self.pending = Some(PendingWhiteboxStep {
             decode_step: step_idx,
             seq_pos,
@@ -1206,7 +1261,7 @@ impl Qwen4GpuRunner {
     pub fn set_whitebox_span_context(&mut self, ctx: WhiteboxSpanContext) {
         if let Some(ref mut tracer) = self.whitebox_tracer {
             tracer.span_ctx = ctx;
-            tracer.step_counter = 0;
+            tracer.clock.reset();
             tracer.pending = None;
         }
     }
@@ -1230,6 +1285,7 @@ impl Qwen4GpuRunner {
                 .is_some_and(|t| t.begin_step(self.seq_pos))
         } else {
             if let Some(ref mut t) = self.whitebox_tracer {
+                t.clock.disarm();
                 t.pending = None;
             }
             false
@@ -1708,8 +1764,17 @@ impl Qwen4GpuRunner {
 
     /// Finalize and emit the pending white-box NDJSON record once `sampled_token_id` is chosen.
     pub(super) fn maybe_finalize_whitebox_step(&mut self, sampled_token_id: u32) -> Result<()> {
-        let pending = match self.whitebox_tracer.as_mut().and_then(|t| t.pending.take()) {
-            Some(p) => p,
+        let pending = match self.whitebox_tracer.as_mut() {
+            Some(tracer) => {
+                if !tracer.clock.commit_sampled_step() {
+                    tracer.pending = None;
+                    return Ok(());
+                }
+                match tracer.pending.take() {
+                    Some(p) => p,
+                    None => return Ok(()),
+                }
+            }
             None => return Ok(()),
         };
 
@@ -2242,6 +2307,31 @@ mod tests {
         assert!((loaded[0].unit_vector[1] - 0.6).abs() < 1e-6);
         assert!((loaded[0].unit_vector[2] - 0.8).abs() < 1e-6);
         Ok(())
+    }
+
+    #[test]
+    fn step_clock_ignores_unsampled_prefills_and_honors_stride() {
+        let mut clock = WhiteboxStepClock::new(2);
+        // Multiple un-sampled forward passes (e.g. intermediate prefills) never advance step_counter.
+        assert_eq!(clock.arm_forward(), Some(0));
+        assert_eq!(clock.arm_forward(), Some(0));
+        assert_eq!(clock.next_step(), 0);
+        // Sampling step 0 commits and advances to step 1; duplicate commit is a no-op.
+        assert!(clock.commit_sampled_step());
+        assert!(!clock.commit_sampled_step());
+        assert_eq!(clock.next_step(), 1);
+        // Step 1 is skipped by stride=2, yet sampling it still advances step_counter to 2.
+        assert_eq!(clock.arm_forward(), None);
+        assert!(clock.commit_sampled_step());
+        assert_eq!(clock.next_step(), 2);
+        // Step 2 is captured cleanly; disarm prevents accidental commit.
+        assert_eq!(clock.arm_forward(), Some(2));
+        clock.disarm();
+        assert!(!clock.commit_sampled_step());
+        assert_eq!(clock.next_step(), 2);
+        assert_eq!(clock.arm_forward(), Some(2));
+        assert!(clock.commit_sampled_step());
+        assert_eq!(clock.next_step(), 3);
     }
 
     #[cfg(not(cpu_only))]
