@@ -1415,12 +1415,22 @@ impl WifeUiState {
         self.spotlight.close_typing();
     }
 
+    fn stop_her_pc_preview_if_active(&mut self) {
+        let was_active = self.her_pc_preview.open || self.her_pc_preview.polling;
+        self.her_pc_preview.open = false;
+        self.her_pc_preview.polling = false;
+        if was_active {
+            self.send_command(RuntimeCommand::CloseHerPc);
+        }
+    }
+
     pub fn open_settings_modal(&mut self, tab: &str) {
         let t = if tab.trim().is_empty() {
             "character".to_string()
         } else {
             tab.trim().to_string()
         };
+        self.stop_her_pc_preview_if_active();
         self.first_launch.open = false;
         self.reset_first_launch_draft();
         self.modal_mode = ModalMode::Settings { tab: t };
@@ -1429,6 +1439,7 @@ impl WifeUiState {
     }
 
     pub fn open_first_launch_modal(&mut self, step: FirstLaunchStep) {
+        self.stop_her_pc_preview_if_active();
         self.first_launch.open_at(step);
         self.reset_first_launch_draft();
         self.modal_mode = ModalMode::FirstLaunch;
@@ -1436,10 +1447,10 @@ impl WifeUiState {
     }
 
     pub fn close_modal(&mut self) {
+        self.stop_her_pc_preview_if_active();
         self.first_launch.open = false;
         self.reset_first_launch_draft();
         self.inspector_open = false;
-        self.her_pc_preview.open = false;
         self.modal_mode = ModalMode::Closed;
         self.mobile.leave_settings();
     }
@@ -1870,6 +1881,7 @@ impl WifeUiState {
 
     /// Opens the inspector view focused on the human-readable "What She Thinks" view.
     pub fn open_mind_inspector(&mut self) {
+        self.stop_her_pc_preview_if_active();
         self.first_launch.open = false;
         self.reset_first_launch_draft();
         self.request_projection_refresh();

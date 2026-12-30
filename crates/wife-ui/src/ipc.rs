@@ -748,7 +748,7 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
         "space": {
             "her_life_enabled": st.policy.her_life_enabled,
             "her_pc_enabled": st.policy.her_pc_enabled,
-            "her_sandbox_enabled": st.config.get_bool("her_sandbox_enabled", false),
+            "her_sandbox_enabled": st.policy.her_sandbox_enabled,
             "sandbox_available": st.devices.sandbox_available,
             "her_sandbox_install_allowed": st.policy.her_sandbox_install_allowed,
             "his_pc_control_allowed": st.policy.his_pc_control_allowed,
@@ -1463,7 +1463,6 @@ pub fn handle_ui_command(
                 match action.as_str() {
                     "set_enabled" => {
                         let en = p["enabled"].as_bool().unwrap_or(true);
-                        st.config.values.insert("mobile_enabled".into(), json!(en));
                         st.mobile.set_enabled(en);
                         let mut patch = serde_json::Map::new();
                         patch.insert("mobile_enabled".into(), json!(en));
@@ -1540,6 +1539,10 @@ pub fn handle_ui_command(
                     disabled.push(addon_id);
                 }
                 st.emit_config_key("disabled_addons", json!(disabled), true);
+                fx.sync_modal = true;
+            }
+            UiCommand::OpenAddonSettings { addon_id } => {
+                st.send_command(crate::RuntimeCommand::OpenAddonSettings { addon_id });
                 fx.sync_modal = true;
             }
             UiCommand::ModelDownloadSlot { slot_id } => {

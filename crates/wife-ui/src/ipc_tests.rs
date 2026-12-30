@@ -714,3 +714,72 @@ fn settings_snapshot_projects_compiled_policy_and_edits_emit_minimal_delta_patch
     assert_eq!(patches[3].0.get("glass_blur_px"), Some(&json!(18)));
     assert!(!patches[3].1);
 }
+
+#[test]
+fn ipc_r9_projects_folded_her_sandbox_emits_open_addon_settings_and_close_her_pc() {
+    let ws = wife_core::TestWorkspace::new("ipc_r9_unidirectional");
+    let root = ws.path();
+    let mut h = open_ipc_harness(&root);
+    let _ = drain_cmds(&mut h.cmd_rx);
+
+    // 1. Folded her_sandbox_enabled comes from EffectivePolicy, NOT raw config.
+    {
+        let mut st = h.state.lock();
+        st.config
+            .values
+            .insert("her_sandbox_enabled".into(), json!(true));
+        st.policy.her_pc_enabled = false;
+        st.policy.her_sandbox_enabled = false;
+    }
+    let snap_revoked = build_modal_snapshot(&h.state.lock(), false);
+    assert_eq!(snap_revoked["space"]["her_sandbox_enabled"], json!(false));
+
+    let mut proj = (*h.desktop_tx.borrow()).as_ref().clone();
+    proj.revision += 1;
+    proj.policy.her_pc_enabled = true;
+    proj.policy.her_sandbox_enabled = true;
+    let _ = h.desktop_tx.send(Arc::new(proj));
+    assert!(h.state.lock().sync_from_projection());
+    let snap_allowed = build_modal_snapshot(&h.state.lock(), false);
+    assert_eq!(snap_allowed["space"]["her_sandbox_enabled"], json!(true));
+
+    // 2. OpenAddonSettings delegates to LifecycleActor via RuntimeCommand (zero spawn in wife-ui).
+    let fx_addon = handle_ui_command(
+        &h.state,
+        UiCommand::OpenAddonSettings {
+            addon_id: "sample-addon".into(),
+        },
+        false,
+    );
+    assert!(fx_addon.sync_modal);
+    let addon_cmds = drain_cmds(&mut h.cmd_rx);
+    assert!(addon_cmds.iter().any(|c| matches!(
+        c,
+        RuntimeCommand::OpenAddonSettings { addon_id } if addon_id == "sample-addon"
+    )));
+
+    // 3. Opening HerPc emits OpenHerPc and closing modal emits CloseHerPc.
+    handle_ui_command(
+        &h.state,
+        UiCommand::OpenModal {
+            mode: "her_pc".into(),
+            tab: None,
+            step: None,
+        },
+        false,
+    );
+    let open_cmds = drain_cmds(&mut h.cmd_rx);
+    assert!(open_cmds
+        .iter()
+        .any(|c| matches!(c, RuntimeCommand::OpenHerPc)));
+    assert!(h.state.lock().her_pc_preview.open);
+    assert!(h.state.lock().her_pc_preview.polling);
+
+    handle_ui_command(&h.state, UiCommand::CloseModal, false);
+    let close_cmds = drain_cmds(&mut h.cmd_rx);
+    assert!(close_cmds
+        .iter()
+        .any(|c| matches!(c, RuntimeCommand::CloseHerPc)));
+    assert!(!h.state.lock().her_pc_preview.open);
+    assert!(!h.state.lock().her_pc_preview.polling);
+}

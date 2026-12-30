@@ -55,7 +55,31 @@ fn filter_telemetry_by_policy(
 ) -> Option<Value> {
     match kind {
         "biometrics" => prefs.heart_rate_enabled.then(|| payload.clone()),
-        "health" => prefs.health_sleep_enabled.then(|| payload.clone()),
+        "health" => {
+            let obj = payload.as_object()?;
+            let mut out = serde_json::Map::new();
+            for meta in ["ts", "timestamp"] {
+                if let Some(v) = obj.get(meta) {
+                    out.insert(meta.to_owned(), v.clone());
+                }
+            }
+            let mut kept_sections = 0usize;
+            if prefs.health_sleep_enabled {
+                for key in ["sleep", "activity", "workout", "audio_exposure"] {
+                    if let Some(v) = obj.get(key) {
+                        out.insert(key.to_owned(), v.clone());
+                        kept_sections += 1;
+                    }
+                }
+            }
+            if prefs.heart_rate_enabled {
+                if let Some(v) = obj.get("vitals") {
+                    out.insert("vitals".to_owned(), v.clone());
+                    kept_sections += 1;
+                }
+            }
+            (kept_sections > 0).then_some(Value::Object(out))
+        }
         "motion" | "head" => prefs.motion_activity_enabled.then(|| payload.clone()),
         "location" => prefs.location_enabled.then(|| payload.clone()),
         "device" => {
@@ -463,10 +487,13 @@ impl MobileHostSink for DirectMobileHostSink {
         frame: CameraFrameInput,
     ) -> RelayBoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if let Some(ref pol) = *self.policy.read() {
-                if !pol.snapshot().preferences.camera_enabled {
-                    return Ok(());
-                }
+            let allowed = self
+                .policy
+                .read()
+                .as_ref()
+                .is_some_and(|pol| pol.snapshot().preferences.camera_enabled);
+            if !allowed {
+                return Ok(());
             }
             let sink = self.require_inbound()?;
             let peer_id = peer_id_from_session_hex(&frame.session_hex);

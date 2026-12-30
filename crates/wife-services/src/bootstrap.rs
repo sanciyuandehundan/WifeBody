@@ -601,9 +601,16 @@ impl InboundSenseSink for BootstrapInboundSink {
         opts.input_kind = InputKind::Photo;
         opts.visual_requested = true;
         opts.extra_images.push(frame);
+        let utterance = VerifiedOwnerUtterance::from_verified_mobile(
+            MobileOwnerChannel::PairedPhoto,
+            &opts.route.session,
+            caption,
+            unix_now(),
+        )
+        .map_err(|e| (400, format!("invalid_mobile_photo_utterance: {e}")))?;
         let outcome = self
             .mind
-            .handle_user_input(caption, opts)
+            .handle_verified_owner_turn(utterance, opts)
             .map_err(|e| {
                 let msg = e.to_string();
                 let code = if msg.contains("recipient mismatch")
@@ -681,6 +688,10 @@ impl InboundSenseSink for BootstrapInboundSink {
         bytes: Vec<u8>,
         body: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
+        let prefs = self.policy.snapshot().preferences.clone();
+        if !prefs.mic_enabled {
+            return Err((403, "mic_disabled".into()));
+        }
         let provided = body
             .get("text")
             .and_then(Value::as_str)
@@ -695,6 +706,7 @@ impl InboundSenseSink for BootstrapInboundSink {
                 "mobile",
                 body.get("session").and_then(Value::as_str).unwrap_or(""),
             );
+            let voiceprint_required = prefs.voiceprint_check;
             self.mic_voice
                 .ingest_mobile_uplink_pcm(MobileUplinkPcmRequest {
                     pcm_16k: pcm_f32,
@@ -780,18 +792,14 @@ impl InboundSenseSink for BootstrapInboundSink {
         &self,
         _addon_id: &str,
         bytes: Vec<u8>,
-        body: &Value,
+        _body: &Value,
     ) -> std::result::Result<Value, (u16, String)> {
-        let is_phone = body.get("speaker").and_then(Value::as_str) == Some("phone")
-            || body
-                .get("verified_mobile")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-        if !self.policy.snapshot().preferences.mic_enabled {
+        let prefs = self.policy.snapshot().preferences.clone();
+        if !prefs.mic_enabled {
             return Err((403, "policy_disabled: mic_enabled".into()));
         }
         let pcm_f32 = decode_wav_or_pcm16_to_f32(&bytes);
-        let vp_required = is_phone && self.policy.snapshot().preferences.voiceprint_check;
+        let vp_required = prefs.voiceprint_check;
         let (master, transcript) = self
             .mic_voice
             .transcribe_mobile_clip(&pcm_f32, vp_required, unix_now())
@@ -1131,9 +1139,9 @@ struct SharedSpeechEngines {
 }
 
 fn load_layer0_speech_engines(
+    models: &SpeechModels,
     asr_paths: &NativeAsrPaths,
 ) -> (SharedSpeechEngines, HashMap<String, CapabilityHealth>) {
-    let models = SpeechModels::default();
     let mut health = HashMap::new();
     let mut bundle = SharedSpeechEngines {
         turn_sense: None,
@@ -1276,6 +1284,7 @@ pub struct HostHardwareContext {
     pub embed_cache: Option<Arc<EmbeddingCache>>,
     pub tts_manager: Arc<TtsManager>,
     pub asr_paths: NativeAsrPaths,
+    pub speech_models: Arc<SpeechModels>,
     speech_engines: SharedSpeechEngines,
     speech_engine_health: HashMap<String, CapabilityHealth>,
     pub ocr_engine: Arc<NativeOcrEngine>,
@@ -1910,12 +1919,13 @@ impl CharacterSession {
                 q3.set_hotwords(hotwords);
             }
         }
-        let models = SpeechModels::default();
-        let mic_vad = models
+        let mic_vad = host
+            .speech_models
             .vad_instance(&host.asr_paths)
             .ok()
             .map(|v| Arc::new(Mutex::new(v)) as Arc<Mutex<dyn VadEngine>>);
-        let pc_vad = models
+        let pc_vad = host
+            .speech_models
             .vad_instance(&host.asr_paths)
             .ok()
             .map(|v| Arc::new(Mutex::new(v)) as Arc<Mutex<dyn VadEngine>>);
@@ -2658,7 +2668,9 @@ impl WifeRuntime {
         let _ = start_background_addons(&addon, &addon_roots, &registered_addons);
 
         let asr_paths = NativeAsrPaths::from_env_or_base(home.root());
-        let (speech_engines, speech_engine_health) = load_layer0_speech_engines(&asr_paths);
+        let speech_models = Arc::new(SpeechModels::default());
+        let (speech_engines, speech_engine_health) =
+            load_layer0_speech_engines(&speech_models, &asr_paths);
         let ocr_dir = NativeOcrEngine::default_model_dir_in(&home);
         let ocr_engine = Arc::new(NativeOcrEngine::new(&ocr_dir, 2));
         let siglip2 = Siglip2Config::default_discovered_in(&home)
@@ -2682,6 +2694,7 @@ impl WifeRuntime {
             embed_cache,
             tts_manager,
             asr_paths,
+            speech_models,
             speech_engines,
             speech_engine_health,
             ocr_engine,

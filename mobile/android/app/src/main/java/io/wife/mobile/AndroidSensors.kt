@@ -194,22 +194,24 @@ class AndroidSensors(
         mediaSession = session
     }
 
-    fun configure(
-        spatialAudio: Boolean,
-        haptics: Boolean,
-        sleep: Boolean,
-        heartRate: Boolean,
-        steps: Boolean,
-        deviceState: Boolean,
-        location: Boolean,
-    ) {
-        spatialEnabled = spatialAudio
-        hapticsEnabled = haptics
-        sleepEnabled = sleep
-        heartRateEnabled = heartRate
-        stepsEnabled = steps
-        deviceStateEnabled = deviceState
-        locationEnabled = location
+    data class SensorConfig(
+        val spatialAudio: Boolean,
+        val haptics: Boolean,
+        val sleep: Boolean,
+        val heartRate: Boolean,
+        val steps: Boolean,
+        val deviceState: Boolean,
+        val location: Boolean,
+    )
+
+    fun configure(config: SensorConfig) {
+        spatialEnabled = config.spatialAudio
+        hapticsEnabled = config.haptics
+        sleepEnabled = config.sleep
+        heartRateEnabled = config.heartRate
+        stepsEnabled = config.steps
+        deviceStateEnabled = config.deviceState
+        locationEnabled = config.location
 
         startMediaSession()
         syncSpatializerAndHeadTracker()
@@ -277,18 +279,29 @@ class AndroidSensors(
                     val listener = object : Spatializer.OnSpatializerStateChangedListener {
                         override fun onSpatializerEnabledChanged(s: Spatializer, enabled: Boolean) {
                             spatializerAvailable = s.isAvailable && enabled
-                            emitSpatialState()
+                            if (spatialEnabled) {
+                                emitSpatialState()
+                            }
                         }
 
                         override fun onSpatializerAvailableChanged(s: Spatializer, available: Boolean) {
                             spatializerAvailable = available && s.isEnabled
-                            emitSpatialState()
+                            if (spatialEnabled) {
+                                emitSpatialState()
+                            }
                         }
                     }
                     runCatching {
                         sp.addOnSpatializerStateChangedListener(context.mainExecutor, listener)
                         spatializerListener = listener
                     }.onFailure { Log.w(TAG, "Failed to add spatializer listener", it) }
+                } else if (!spatialEnabled && spatializerListener != null) {
+                    val listener = spatializerListener as? Spatializer.OnSpatializerStateChangedListener
+                    if (listener != null) {
+                        runCatching { sp.removeOnSpatializerStateChangedListener(listener) }
+                            .onFailure { Log.w(TAG, "Failed to remove spatializer listener", it) }
+                    }
+                    spatializerListener = null
                 }
             }
         }
@@ -314,7 +327,9 @@ class AndroidSensors(
             }
             headTrackerActive = false
         }
-        emitSpatialState()
+        if (spatialEnabled) {
+            emitSpatialState()
+        }
     }
 
     private fun emitSpatialState() {

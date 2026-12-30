@@ -93,7 +93,7 @@ data class Screen(
     val enabledSensorCount: Int get() = listOf(
         sleepSenseEnabled && hostAllows("health_sleep"),
         heartRateSenseEnabled && hostAllows("heart_rate"),
-        stepsSenseEnabled && hostAllows("motion_activity"),
+        stepsSenseEnabled && hostAllows("health_sleep"),
         batteryScreenSenseEnabled && hostAllows("device_state"),
         locationSenseEnabled && hostAllows("location"),
         cameraSenseEnabled && hostAllows("camera"),
@@ -187,13 +187,15 @@ object Wife {
     private fun syncSensors() {
         val s = screen.value
         sensors?.configure(
-            spatialAudio = s.spatialAudioEnabled && s.hostAllows("motion_activity"),
-            haptics = s.hapticsEnabled,
-            sleep = s.sleepSenseEnabled && s.hostAllows("health_sleep"),
-            heartRate = s.heartRateSenseEnabled && s.hostAllows("heart_rate"),
-            steps = s.stepsSenseEnabled && s.hostAllows("motion_activity"),
-            deviceState = s.batteryScreenSenseEnabled && s.hostAllows("device_state"),
-            location = s.locationSenseEnabled && s.hostAllows("location"),
+            AndroidSensors.SensorConfig(
+                spatialAudio = s.spatialAudioEnabled && s.hostAllows("motion_activity"),
+                haptics = s.hapticsEnabled,
+                sleep = s.sleepSenseEnabled && s.hostAllows("health_sleep"),
+                heartRate = s.heartRateSenseEnabled && s.hostAllows("heart_rate"),
+                steps = s.stepsSenseEnabled && s.hostAllows("health_sleep"),
+                deviceState = s.batteryScreenSenseEnabled && s.hostAllows("device_state"),
+                location = s.locationSenseEnabled && s.hostAllows("location"),
+            ),
         )
     }
 

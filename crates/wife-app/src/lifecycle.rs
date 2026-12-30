@@ -44,6 +44,9 @@ use wife_services::mind_loop::characters::{
 };
 use wife_services::mind_loop::continuous_mind::{ContinuousMind, UserInputOptions};
 use wife_services::models::NativeAsrPaths;
+use wife_services::outputs::addons::process_mgr::{
+    desktop_addons, AddonProcessManager, LaunchKind,
+};
 use wife_services::senses::mobile::{DirectMobileHostSink, MobileService};
 use wife_ui::{
     extract_event_media, format_timestamp, humanize_speak_strategy, humanize_thought_trigger,
@@ -230,6 +233,7 @@ pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
     let channels = UiRuntimeChannels::new(cmd_tx.clone(), ui_rx, desktop_rx);
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
+    let addon_processes = AddonProcessManager::new(Some(cfg.home.root().to_path_buf()));
     let actor = LifecycleActor {
         cfg,
         wife_cfg,
@@ -238,6 +242,7 @@ pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
         offline_policy: policy,
         runtime: None,
         mobile_standby,
+        addon_processes,
         ui_tx,
         desktop_tx,
         last_desktop: initial_desktop,
@@ -248,7 +253,7 @@ pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
         ui_state: None,
         ui_forward_task: None,
         her_pc_bus_sub: None,
-        her_pc_preview_cancel: None,
+        her_pc_preview_task: None,
     };
 
     Ok(PreparedLifecycle {
@@ -269,6 +274,7 @@ struct LifecycleActor {
     offline_policy: Arc<PolicyAuthority>,
     runtime: Option<Arc<WifeRuntime>>,
     mobile_standby: Option<MobileService>,
+    addon_processes: AddonProcessManager,
     ui_tx: watch::Sender<Arc<UiProjection>>,
     desktop_tx: watch::Sender<Arc<DesktopProjection>>,
     last_desktop: Arc<DesktopProjection>,
@@ -279,7 +285,7 @@ struct LifecycleActor {
     ui_state: Option<Weak<Mutex<WifeUiState>>>,
     ui_forward_task: Option<tokio::task::JoinHandle<()>>,
     her_pc_bus_sub: Option<OutputSubscriptionId>,
-    her_pc_preview_cancel: Option<Arc<AtomicBool>>,
+    her_pc_preview_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl LifecycleActor {
@@ -295,8 +301,8 @@ impl LifecycleActor {
     }
 
     fn cancel_her_pc_preview(&mut self) {
-        if let Some(cancel) = self.her_pc_preview_cancel.take() {
-            cancel.store(true, Ordering::Release);
+        if let Some(handle) = self.her_pc_preview_task.take() {
+            handle.abort();
         }
         if let Some(ui) = self.ui_state.as_ref().and_then(Weak::upgrade) {
             let mut st = ui.lock();
@@ -307,6 +313,7 @@ impl LifecycleActor {
 
     fn teardown_all(&mut self) {
         self.cancel_her_pc_preview();
+        self.addon_processes.stop_all();
         if let Some(id) = self.her_pc_bus_sub.take() {
             self.cfg.bus.unsubscribe(id);
         }
@@ -430,6 +437,10 @@ impl LifecycleActor {
                 self.publish_projection(None);
             }
             RuntimeCommand::OpenHerPc => self.handle_open_her_pc(),
+            RuntimeCommand::CloseHerPc => self.cancel_her_pc_preview(),
+            RuntimeCommand::OpenAddonSettings { addon_id } => {
+                self.handle_open_addon_settings(&addon_id);
+            }
             RuntimeCommand::OpenClip { path, .. } => open_shell_path(&path),
             RuntimeCommand::PreviewVoice(path) => {
                 if let Some(ui) = self.ui_state.as_ref().and_then(Weak::upgrade) {
@@ -1027,6 +1038,80 @@ impl LifecycleActor {
                 Err(e) => self.publish_projection(Some(e.to_string())),
             }
         }
+    }
+
+    fn handle_open_addon_settings(&mut self, addon_id: &str) {
+        let Some(addon) = desktop_addons(&self.wife_cfg)
+            .into_iter()
+            .find(|a| a.addon_id == addon_id)
+        else {
+            return;
+        };
+        let msg = match self.addon_processes.start_addon(&addon, LaunchKind::Settings) {
+            Ok(_) => None,
+            Err(err) => Some(
+                his()
+                    .fmt_settings_addon_open_settings_fail(&err.to_string())
+                    .into_string(),
+            ),
+        };
+        self.publish_projection(msg);
+    }
+
+    fn handle_open_her_pc(&mut self) {
+        if let Some(prev) = self.her_pc_preview_task.take() {
+            prev.abort();
+        }
+        let Some(ref rt) = self.runtime else {
+            if let Some(ui) = self.ui_state.as_ref().and_then(Weak::upgrade) {
+                ui.lock().her_pc_preview.polling = false;
+            }
+            return;
+        };
+        let her_pc = rt.her_pc();
+        let Some(ui_weak) = self.ui_state.clone() else {
+            return;
+        };
+        let handle = self.cfg.rt_handle.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(850));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let Some(ui) = ui_weak.upgrade() else {
+                    break;
+                };
+                if !ui.lock().her_pc_preview.open {
+                    break;
+                }
+                drop(ui);
+                let her_pc_poll = Arc::clone(&her_pc);
+                let Ok((status, frame)) = tokio::task::spawn_blocking(move || {
+                    let status = her_pc_poll.status();
+                    let frame = if status.allowed && status.running {
+                        her_pc_poll.screenshot_base64().ok()
+                    } else {
+                        None
+                    };
+                    (status, frame)
+                })
+                .await
+                else {
+                    break;
+                };
+                let Some(ui) = ui_weak.upgrade() else {
+                    break;
+                };
+                let mut st = ui.lock();
+                if !st.her_pc_preview.open {
+                    break;
+                }
+                st.her_pc_preview.update_frame(&status, frame);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.lock().her_pc_preview.polling = false;
+            }
+        });
+        self.her_pc_preview_task = Some(handle);
     }
 
     fn handle_commit_voice_extraction(&mut self, voice_dir: &Path) {
@@ -1962,23 +2047,53 @@ mod tests {
         let mut actor = prepared.actor;
         actor.ui_state = Some(Arc::downgrade(&ui_state));
 
-        // 1. handle_rest closes her_pc_preview and sets its cancel token true.
-        let rest_cancel = Arc::new(AtomicBool::new(false));
-        actor.her_pc_preview_cancel = Some(Arc::clone(&rest_cancel));
+        fn spawn_tracked_preview_task(
+            rt: &tokio::runtime::Runtime,
+        ) -> (tokio::task::JoinHandle<()>, Arc<AtomicBool>) {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let dropped_guard = Arc::clone(&dropped);
+            let task = rt.spawn(async move {
+                struct DropMark(Arc<AtomicBool>);
+                impl Drop for DropMark {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _mark = DropMark(dropped_guard);
+                let _ = started_tx.send(());
+                let mut ticker = tokio::time::interval(Duration::from_millis(850));
+                loop {
+                    ticker.tick().await;
+                }
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("preview task must start before abort test");
+            (task, dropped)
+        }
+
+        // 1. handle_rest closes her_pc_preview and aborts its tracked Tokio preview task.
+        let (rest_task, rest_dropped) = spawn_tracked_preview_task(&rt);
+        actor.her_pc_preview_task = Some(rest_task);
         {
             let mut st = ui_state.lock();
             st.her_pc_preview.open = true;
             st.her_pc_preview.polling = true;
         }
         actor.handle_rest();
-        assert!(rest_cancel.load(Ordering::Acquire));
-        assert!(actor.her_pc_preview_cancel.is_none());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !rest_dropped.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rest_dropped.load(Ordering::Acquire));
+        assert!(actor.her_pc_preview_task.is_none());
         assert!(!ui_state.lock().her_pc_preview.open);
         assert!(!ui_state.lock().her_pc_preview.polling);
 
-        // 2. handle_switch_character closes her_pc_preview and sets its cancel token true.
-        let switch_cancel = Arc::new(AtomicBool::new(false));
-        actor.her_pc_preview_cancel = Some(Arc::clone(&switch_cancel));
+        // 2. handle_switch_character closes her_pc_preview and aborts its tracked Tokio task.
+        let (switch_task, switch_dropped) = spawn_tracked_preview_task(&rt);
+        actor.her_pc_preview_task = Some(switch_task);
         {
             let mut st = ui_state.lock();
             st.her_pc_preview.open = true;
@@ -1986,8 +2101,30 @@ mod tests {
         }
         actor.handle_switch_character(&alt_dir);
         assert_eq!(actor.character.id, "Mika");
-        assert!(switch_cancel.load(Ordering::Acquire));
-        assert!(actor.her_pc_preview_cancel.is_none());
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+        while !switch_dropped.load(Ordering::Acquire) && std::time::Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(switch_dropped.load(Ordering::Acquire));
+        assert!(actor.her_pc_preview_task.is_none());
+        assert!(!ui_state.lock().her_pc_preview.open);
+        assert!(!ui_state.lock().her_pc_preview.polling);
+
+        // 3. RuntimeCommand::CloseHerPc aborts the tracked Tokio task cleanly.
+        let (close_task, close_dropped) = spawn_tracked_preview_task(&rt);
+        actor.her_pc_preview_task = Some(close_task);
+        {
+            let mut st = ui_state.lock();
+            st.her_pc_preview.open = true;
+            st.her_pc_preview.polling = true;
+        }
+        actor.handle_command(RuntimeCommand::CloseHerPc);
+        let deadline3 = std::time::Instant::now() + Duration::from_secs(2);
+        while !close_dropped.load(Ordering::Acquire) && std::time::Instant::now() < deadline3 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(close_dropped.load(Ordering::Acquire));
+        assert!(actor.her_pc_preview_task.is_none());
         assert!(!ui_state.lock().her_pc_preview.open);
         assert!(!ui_state.lock().her_pc_preview.polling);
 

@@ -131,6 +131,10 @@ pub enum RuntimeCommand {
 
     // Voice studio, voiceprints & models
     OpenHerPc,
+    CloseHerPc,
+    OpenAddonSettings {
+        addon_id: String,
+    },
     OpenClip {
         path: PathBuf,
         media_type: String,
