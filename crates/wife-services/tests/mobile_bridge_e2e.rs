@@ -34,6 +34,7 @@ struct RecordedInbound {
 
 struct MockHostInbound {
     recorded: Mutex<RecordedInbound>,
+    avatar: Mutex<(String, String)>,
     expected_tts_wav: Vec<u8>,
 }
 
@@ -167,9 +168,10 @@ impl InboundSenseSink for MockHostInbound {
     }
 
     fn on_avatar(&self, _body: &Value) -> std::result::Result<Value, (u16, String)> {
+        let (avatar_id, jpeg) = self.avatar.lock().clone();
         Ok(json!({
-            "avatar_id": "av-42",
-            "jpeg": "AQID",
+            "avatar_id": avatar_id,
+            "jpeg": jpeg,
         }))
     }
 }
@@ -208,6 +210,7 @@ fn mobile_service_end_to_end_wire_parity_with_real_addon_server() {
     let expected_wav: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
     let inbound = Arc::new(MockHostInbound {
         recorded: Mutex::new(RecordedInbound::default()),
+        avatar: Mutex::new(("av-42".to_owned(), "AQID".to_owned())),
         expected_tts_wav: expected_wav.clone(),
     });
 
@@ -387,6 +390,51 @@ fn mobile_service_end_to_end_wire_parity_with_real_addon_server() {
             .await,
             "MobileService did not receive downlink binary.start->PCM->binary.end: {:?}",
             svc.downlink_audio_counts()
+        );
+
+        // 8b. Stale/unknown request_id WAV binary.start + binary.end must NOT corrupt downlink PCM stats
+        server.publish(
+            "binary.start",
+            json!({
+                "request_id": "stale-timed-out-req",
+                "stream_id": 88_888,
+                "kind": "tts",
+                "mime": "audio/wav",
+                "bytes": 128,
+            }),
+        );
+        server.publish("binary.end", json!({ "stream_id": 88_888 }));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            svc.downlink_audio_counts(),
+            (1, 3840, 1),
+            "stale WAV binary.start/end must never increment downlink PCM counters"
+        );
+
+        // 8c. character.changed updates character/name and re-fetches new avatar JPEG via `avatar` RPC
+        *inbound.avatar.lock() = ("av-99".to_owned(), "BAUG".to_owned());
+        server.publish(
+            "character.changed",
+            json!({
+                "character": "miku",
+                "name": "Miku",
+                "her_lang": "ja",
+                "ui_lang": "ja",
+                "awake": true,
+                "avatar_id": "av-99",
+            }),
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                let st = svc.host_state_snapshot();
+                st.character == "miku"
+                    && st.name == "Miku"
+                    && st.avatar_id == "av-99"
+                    && st.avatar_jpeg_b64.as_deref() == Some("BAUG")
+            })
+            .await,
+            "character.changed did not update character and re-fetch avatar: {:?}",
+            svc.host_state_snapshot()
         );
 
         // 9. set_enabled(false) immediately wakes serve_ws_connection and disconnects WS peer

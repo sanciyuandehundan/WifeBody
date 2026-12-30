@@ -11,13 +11,13 @@ use anyhow::{anyhow, bail, Result};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use wife_core::autostart::{is_enabled_with, set_enabled_with, Win32RunRegistry};
 use wife_core::config::update_listener_head_pose;
@@ -35,6 +35,13 @@ const ADDON_RPC_TIMEOUT_SECS: u64 = 30;
 const ADDON_UPLOAD_CHUNK_BYTES: usize = 16_384;
 const SHUTDOWN_WAIT_TIMEOUT_SECS: u64 = 2;
 const MOBILE_ADDON_ID: &str = "wife-mobile";
+const UPLOAD_STREAM_ID_START: u64 = (1u64 << 32) + 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WsControl {
+    enabled: bool,
+    stopped: bool,
+}
 
 /// Startup options for `MobileService::start_with_options`.
 pub struct MobileServiceOptions {
@@ -49,21 +56,15 @@ pub struct MobileServiceOptions {
 #[derive(Clone)]
 pub struct MobileClient {
     handle: MobileBridgeHandle,
-    ws_enabled: Option<Arc<AtomicBool>>,
-    state_notify: Option<Arc<Notify>>,
+    ctrl_tx: Option<Arc<watch::Sender<WsControl>>>,
 }
 
 impl MobileClient {
-    pub fn from_handle(
+    fn from_handle(
         handle: MobileBridgeHandle,
-        ws_enabled: Option<Arc<AtomicBool>>,
-        state_notify: Option<Arc<Notify>>,
+        ctrl_tx: Option<Arc<watch::Sender<WsControl>>>,
     ) -> Self {
-        Self {
-            handle,
-            ws_enabled,
-            state_notify,
-        }
+        Self { handle, ctrl_tx }
     }
 
     pub fn handle(&self) -> &MobileBridgeHandle {
@@ -71,11 +72,8 @@ impl MobileClient {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        if let Some(ref flag) = self.ws_enabled {
-            flag.store(enabled, Ordering::Release);
-        }
-        if let Some(ref notify) = self.state_notify {
-            notify.notify_waiters();
+        if let Some(ref tx) = self.ctrl_tx {
+            tx.send_modify(|c| c.enabled = enabled);
         }
         self.handle.set_enabled(enabled);
     }
@@ -123,8 +121,8 @@ pub struct MobileService {
     bridge: Arc<MobileBridgeService>,
     host_sink: Arc<dyn MobileHostSink>,
     downlink_stats: Option<Arc<DownlinkAudioStats>>,
-    stop_flag: Arc<AtomicBool>,
-    state_notify: Arc<Notify>,
+    stopped: AtomicBool,
+    ctrl_tx: Option<Arc<watch::Sender<WsControl>>>,
     ws_task: Option<tokio::task::JoinHandle<()>>,
     rt: tokio::runtime::Handle,
 }
@@ -153,15 +151,15 @@ impl MobileService {
         rt: tokio::runtime::Handle,
     ) -> Result<Self> {
         let data_dir = opts.root.join("data").join("mobile");
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let ws_enabled = Arc::new(AtomicBool::new(opts.enabled));
-        let state_notify = Arc::new(Notify::new());
+        let (ctrl_tx, _ctrl_rx) = watch::channel(WsControl {
+            enabled: opts.enabled,
+            stopped: false,
+        });
+        let ctrl_tx = Arc::new(ctrl_tx);
         let sink = Arc::new(AddonEndpointSink::new(
             opts.root,
             opts.addon_port,
-            Arc::clone(&stop_flag),
-            Arc::clone(&ws_enabled),
-            Arc::clone(&state_notify),
+            Arc::clone(&ctrl_tx),
         ));
         let capture: Arc<dyn RelayCaptureFactory> = Arc::new(WasapiRelayCaptureFactory);
         let cfg = MobileBridgeConfig {
@@ -186,16 +184,12 @@ impl MobileService {
             None
         };
         Ok(Self {
-            client: MobileClient::from_handle(
-                handle,
-                Some(ws_enabled),
-                Some(Arc::clone(&state_notify)),
-            ),
+            client: MobileClient::from_handle(handle, Some(Arc::clone(&ctrl_tx))),
             bridge,
             host_sink: sink_trait,
             downlink_stats: Some(downlink_stats),
-            stop_flag,
-            state_notify,
+            stopped: AtomicBool::new(false),
+            ctrl_tx: Some(ctrl_tx),
             ws_task,
             rt,
         })
@@ -220,12 +214,12 @@ impl MobileService {
             MobileBridgeService::start(cfg, sink_for_start, Some(capture)).await
         })?;
         Ok(Self {
-            client: MobileClient::from_handle(handle, None, None),
+            client: MobileClient::from_handle(handle, None),
             bridge,
             host_sink: sink,
             downlink_stats: None,
-            stop_flag: Arc::new(AtomicBool::new(false)),
-            state_notify: Arc::new(Notify::new()),
+            stopped: AtomicBool::new(false),
+            ctrl_tx: None,
             ws_task: None,
             rt,
         })
@@ -262,10 +256,12 @@ impl MobileService {
     }
 
     pub fn stop(&mut self) {
-        if self.stop_flag.swap(true, Ordering::SeqCst) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.state_notify.notify_waiters();
+        if let Some(ref tx) = self.ctrl_tx {
+            tx.send_modify(|c| c.stopped = true);
+        }
         let ws_task = self.ws_task.take();
         let handle = self.client.handle.clone();
         run_on_runtime(&self.rt, async move {
@@ -484,6 +480,7 @@ struct WsConnState {
     pending_rpc: HashMap<String, oneshot::Sender<Result<Value>>>,
     pending_tts: HashMap<String, oneshot::Sender<Result<Vec<u8>>>>,
     tts_streams: HashMap<u64, (String, Vec<u8>)>,
+    active_downlink_streams: HashSet<u64>,
     host_state: HostStateSnapshot,
     sync_health_req_id: Option<String>,
     sync_avatar_req_id: Option<String>,
@@ -495,10 +492,16 @@ impl WsConnState {
             pending_rpc: HashMap::new(),
             pending_tts: HashMap::new(),
             tts_streams: HashMap::new(),
+            active_downlink_streams: HashSet::new(),
             host_state: HostStateSnapshot::default(),
             sync_health_req_id: None,
             sync_avatar_req_id: None,
         }
+    }
+
+    fn prune_closed(&mut self) {
+        self.pending_rpc.retain(|_, tx| !tx.is_closed());
+        self.pending_tts.retain(|_, tx| !tx.is_closed());
     }
 
     fn fail_all_pending(&mut self, msg: &str) {
@@ -509,6 +512,7 @@ impl WsConnState {
             let _ = tx.send(Err(anyhow!("{msg}")));
         }
         self.tts_streams.clear();
+        self.active_downlink_streams.clear();
     }
 }
 
@@ -519,12 +523,16 @@ struct DownlinkAudioStats {
     ends: AtomicU64,
 }
 
+#[derive(Default)]
+struct TextFrameFollowup {
+    send_initial_sync: bool,
+    fetch_avatar: bool,
+}
+
 struct AddonEndpointSink {
     root: PathBuf,
     addon_port: u16,
-    stop_flag: Arc<AtomicBool>,
-    ws_enabled: Arc<AtomicBool>,
-    state_notify: Arc<Notify>,
+    ctrl_tx: Arc<watch::Sender<WsControl>>,
     ws_tx: Mutex<Option<mpsc::Sender<WsOutbound>>>,
     next_req_id: AtomicU64,
     next_upload_stream_id: AtomicU64,
@@ -535,19 +543,15 @@ impl AddonEndpointSink {
     fn new(
         root: PathBuf,
         addon_port: u16,
-        stop_flag: Arc<AtomicBool>,
-        ws_enabled: Arc<AtomicBool>,
-        state_notify: Arc<Notify>,
+        ctrl_tx: Arc<watch::Sender<WsControl>>,
     ) -> Self {
         Self {
             root,
             addon_port,
-            stop_flag,
-            ws_enabled,
-            state_notify,
+            ctrl_tx,
             ws_tx: Mutex::new(None),
             next_req_id: AtomicU64::new(1),
-            next_upload_stream_id: AtomicU64::new(1_000),
+            next_upload_stream_id: AtomicU64::new(UPLOAD_STREAM_ID_START),
             downlink_stats: Arc::new(DownlinkAudioStats::default()),
         }
     }
@@ -649,12 +653,16 @@ impl AddonEndpointSink {
     }
 
     async fn run_addon_ws_loop(self: Arc<Self>, handle: MobileBridgeHandle) {
+        let mut ctrl_rx = self.ctrl_tx.subscribe();
         let mut backoff = Duration::from_millis(250);
-        while !self.stop_flag.load(Ordering::Acquire) {
-            if !self.ws_enabled.load(Ordering::Acquire) {
-                tokio::select! {
-                    _ = self.state_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+        loop {
+            let ctrl = *ctrl_rx.borrow_and_update();
+            if ctrl.stopped {
+                break;
+            }
+            if !ctrl.enabled {
+                if ctrl_rx.changed().await.is_err() {
+                    break;
                 }
                 continue;
             }
@@ -662,18 +670,27 @@ impl AddonEndpointSink {
             match tokio_tungstenite::connect_async(&url).await {
                 Ok((ws, _)) => {
                     backoff = Duration::from_millis(250);
-                    let _ = self.serve_ws_connection(ws, &handle).await;
+                    let _ = self.serve_ws_connection(ws, &handle, &mut ctrl_rx).await;
                     *self.ws_tx.lock() = None;
                 }
                 Err(_) => {
                     *self.ws_tx.lock() = None;
                 }
             }
-            if self.stop_flag.load(Ordering::Acquire) {
+            let ctrl = *ctrl_rx.borrow_and_update();
+            if ctrl.stopped {
                 break;
             }
+            if !ctrl.enabled {
+                continue;
+            }
             tokio::select! {
-                _ = self.state_notify.notified() => {}
+                biased;
+                res = ctrl_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
                 _ = tokio::time::sleep(backoff) => {}
             }
             backoff = (backoff * 2).min(Duration::from_secs(5));
@@ -687,6 +704,7 @@ impl AddonEndpointSink {
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
         handle: &MobileBridgeHandle,
+        ctrl_rx: &mut watch::Receiver<WsControl>,
     ) -> Result<()> {
         let (mut sink, mut stream) = ws.split();
         let token = self.read_addon_token().unwrap_or_default();
@@ -708,14 +726,16 @@ impl AddonEndpointSink {
         let mut synced_on_ready = false;
 
         loop {
-            if self.stop_flag.load(Ordering::Acquire) || !self.ws_enabled.load(Ordering::Acquire) {
+            let ctrl = *ctrl_rx.borrow_and_update();
+            if ctrl.stopped || !ctrl.enabled {
                 let _ = sink.close().await;
                 break;
             }
             tokio::select! {
                 biased;
-                _ = self.state_notify.notified() => {
-                    if self.stop_flag.load(Ordering::Acquire) || !self.ws_enabled.load(Ordering::Acquire) {
+                res = ctrl_rx.changed() => {
+                    let ctrl = *ctrl_rx.borrow_and_update();
+                    if res.is_err() || ctrl.stopped || !ctrl.enabled {
                         let _ = sink.close().await;
                         break;
                     }
@@ -723,6 +743,7 @@ impl AddonEndpointSink {
                 outbound = out_rx.recv() => {
                     match outbound {
                         Some(WsOutbound::Rpc { id, frame, reply }) => {
+                            conn.prune_closed();
                             if sink.send(Message::Text(frame.into())).await.is_err() {
                                 let _ = reply.send(Err(anyhow!("addon ws write failed")));
                                 break;
@@ -730,6 +751,7 @@ impl AddonEndpointSink {
                             conn.pending_rpc.insert(id, reply);
                         }
                         Some(WsOutbound::Upload { id, stream_id, method, body, bytes, reply }) => {
+                            conn.prune_closed();
                             let spec = UploadFrameSpec {
                                 req_id: &id,
                                 stream_id,
@@ -744,6 +766,7 @@ impl AddonEndpointSink {
                             conn.pending_rpc.insert(id, reply);
                         }
                         Some(WsOutbound::Tts { id, frame, reply }) => {
+                            conn.prune_closed();
                             conn.pending_tts.insert(id.clone(), reply);
                             if sink.send(Message::Text(frame.into())).await.is_err() {
                                 if let Some(tx) = conn.pending_tts.remove(&id) {
@@ -764,31 +787,31 @@ impl AddonEndpointSink {
                     match inbound {
                         Some(Ok(Message::Text(txt))) => {
                             if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                                let is_ready = val.get("type").and_then(Value::as_str) == Some("ready");
-                                dispatch_addon_text_frame(&val, &mut conn, handle, &self.downlink_stats);
-                                if is_ready && !synced_on_ready {
+                                let followup = dispatch_addon_text_frame(
+                                    &val,
+                                    &mut conn,
+                                    handle,
+                                    &self.downlink_stats,
+                                );
+                                if followup.send_initial_sync && !synced_on_ready {
                                     synced_on_ready = true;
                                     if send_initial_sync_frames(&mut sink, &mut conn, self).await.is_err() {
                                         break;
                                     }
+                                } else if followup.fetch_avatar
+                                    && send_avatar_fetch_frame(&mut sink, &mut conn, self).await.is_err()
+                                {
+                                    break;
                                 }
                             }
                         }
                         Some(Ok(Message::Binary(bin))) => {
-                            if bin.len() >= 8 {
-                                let mut hdr = [0u8; 8];
-                                hdr.copy_from_slice(&bin[..8]);
-                                let stream_id = u64::from_be_bytes(hdr);
-                                let payload = &bin[8..];
-                                if let Some((_, buf)) = conn.tts_streams.get_mut(&stream_id) {
-                                    buf.extend_from_slice(payload);
-                                } else {
-                                    self.downlink_stats
-                                        .pcm_bytes
-                                        .fetch_add(payload.len() as u64, Ordering::Release);
-                                    handle.push_audio_chunk(stream_id, payload.to_vec());
-                                }
-                            }
+                            handle_addon_binary_frame(
+                                &bin,
+                                &mut conn,
+                                handle,
+                                &self.downlink_stats,
+                            );
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             let _ = sink.send(Message::Pong(payload)).await;
@@ -802,6 +825,21 @@ impl AddonEndpointSink {
         conn.fail_all_pending("desktop addon connection closed");
         Ok(())
     }
+}
+
+async fn send_avatar_fetch_frame<S>(
+    sink: &mut S,
+    conn: &mut WsConnState,
+    endpoint: &AddonEndpointSink,
+) -> Result<()>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let avatar_id = endpoint.next_id("a");
+    conn.sync_avatar_req_id = Some(avatar_id.clone());
+    let avatar = json!({ "type": "avatar", "id": avatar_id, "body": {} });
+    sink.send(Message::Text(avatar.to_string().into())).await?;
+    Ok(())
 }
 
 async fn send_initial_sync_frames<S>(
@@ -827,11 +865,7 @@ where
     let health = json!({ "type": "health", "id": health_id, "body": {} });
     sink.send(Message::Text(health.to_string().into())).await?;
 
-    let avatar_id = endpoint.next_id("a");
-    conn.sync_avatar_req_id = Some(avatar_id.clone());
-    let avatar = json!({ "type": "avatar", "id": avatar_id, "body": {} });
-    sink.send(Message::Text(avatar.to_string().into())).await?;
-    Ok(())
+    send_avatar_fetch_frame(sink, conn, endpoint).await
 }
 
 struct UploadFrameSpec<'a> {
@@ -869,18 +903,42 @@ where
     Ok(())
 }
 
+fn handle_addon_binary_frame(
+    bin: &[u8],
+    conn: &mut WsConnState,
+    handle: &MobileBridgeHandle,
+    stats: &DownlinkAudioStats,
+) {
+    if bin.len() < 8 {
+        return;
+    }
+    let mut hdr = [0u8; 8];
+    hdr.copy_from_slice(&bin[..8]);
+    let stream_id = u64::from_be_bytes(hdr);
+    let payload = &bin[8..];
+    if let Some((_, buf)) = conn.tts_streams.get_mut(&stream_id) {
+        buf.extend_from_slice(payload);
+    } else if conn.active_downlink_streams.contains(&stream_id) {
+        stats
+            .pcm_bytes
+            .fetch_add(payload.len() as u64, Ordering::Release);
+        handle.push_audio_chunk(stream_id, payload.to_vec());
+    }
+}
+
 fn dispatch_addon_text_frame(
     frame: &Value,
     conn: &mut WsConnState,
     handle: &MobileBridgeHandle,
     stats: &DownlinkAudioStats,
-) {
+) -> TextFrameFollowup {
     let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
     let body = frame.get("body").unwrap_or(&Value::Null);
+    let mut followup = TextFrameFollowup::default();
 
     if kind == "response" {
         handle_addon_response(frame, body, conn, handle);
-        return;
+        return followup;
     }
 
     match kind {
@@ -888,9 +946,23 @@ fn dispatch_addon_text_frame(
             // `AddonApiServer::ready_frame_payload()` places fields at top-level JSON (no `body`).
             apply_host_state_update(&mut conn.host_state, frame);
             handle.push_host_state(conn.host_state.clone());
+            followup.send_initial_sync = true;
         }
-        "character.state" => {
+        "character.changed" => {
+            let prev_avatar_id = conn.host_state.avatar_id.clone();
+            let prev_character = conn.host_state.character.clone();
+            let has_inline_jpeg = body
+                .get("jpeg")
+                .or_else(|| body.get("avatar_jpeg_b64"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
             apply_host_state_update(&mut conn.host_state, body);
+            let avatar_changed = conn.host_state.avatar_id != prev_avatar_id
+                || conn.host_state.character != prev_character;
+            if avatar_changed && !has_inline_jpeg {
+                conn.host_state.avatar_jpeg_b64 = None;
+                followup.fetch_avatar = true;
+            }
             handle.push_host_state(conn.host_state.clone());
         }
         "sensory.gates" | "sensory_gates" => {
@@ -943,6 +1015,7 @@ fn dispatch_addon_text_frame(
         "binary.cancel" => handle_binary_cancel(body, conn, handle, stats),
         _ => {}
     }
+    followup
 }
 
 fn handle_addon_response(
@@ -999,13 +1072,27 @@ fn handle_binary_start(
     if stream_id == 0 {
         return;
     }
-    if let Some(req_id) = body.get("request_id").and_then(Value::as_str) {
-        if conn.pending_tts.contains_key(req_id) {
-            let expected = body.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
-            conn.tts_streams
-                .insert(stream_id, (req_id.to_owned(), Vec::with_capacity(expected)));
-            return;
+    let req_id_opt = body
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let is_wav = body.get("mime").and_then(Value::as_str) == Some("audio/wav");
+    if req_id_opt.is_some() || is_wav {
+        // Request-scoped or WAV responses must NEVER fall through into live downlink PCM.
+        if let Some(req_id) = req_id_opt {
+            let live = conn
+                .pending_tts
+                .get(req_id)
+                .is_some_and(|tx| !tx.is_closed());
+            if live {
+                let expected = body.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+                conn.tts_streams
+                    .insert(stream_id, (req_id.to_owned(), Vec::with_capacity(expected)));
+            } else {
+                conn.pending_tts.remove(req_id);
+            }
         }
+        return;
     }
     let stream_kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
     if !matches!(stream_kind, "tts" | "sleep" | "relay-bed") {
@@ -1018,6 +1105,7 @@ fn handle_binary_start(
     let channels = body.get("channels").and_then(Value::as_u64).unwrap_or(2) as usize;
     let is_bed = matches!(stream_kind, "sleep" | "relay-bed");
     let bed_share = body.get("share").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    conn.active_downlink_streams.insert(stream_id);
     stats.starts.fetch_add(1, Ordering::Release);
     handle.push_audio_start(stream_id, sample_rate, channels, is_bed, bed_share);
 }
@@ -1038,8 +1126,10 @@ fn handle_binary_end(
         }
         return;
     }
-    stats.ends.fetch_add(1, Ordering::Release);
-    handle.push_audio_end(stream_id, true);
+    if conn.active_downlink_streams.remove(&stream_id) {
+        stats.ends.fetch_add(1, Ordering::Release);
+        handle.push_audio_end(stream_id, true);
+    }
 }
 
 fn handle_binary_cancel(
@@ -1067,7 +1157,7 @@ fn handle_binary_cancel(
             return;
         }
     }
-    if stream_id > 0 {
+    if stream_id > 0 && conn.active_downlink_streams.remove(&stream_id) {
         stats.ends.fetch_add(1, Ordering::Release);
         handle.push_audio_end(stream_id, false);
     }
@@ -1524,5 +1614,99 @@ mod tests {
             "capture stop/drop must run on the exact worker thread that opened it"
         );
         rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn stale_wav_request_id_and_unknown_binary_streams_are_isolated_from_downlink_pcm() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "wife_mob_stream_iso_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut svc = MobileService::start(&root, 0, false, rt.handle().clone()).unwrap();
+        let handle = svc.client().handle().clone();
+        let mut conn = WsConnState::new();
+        let stats = DownlinkAudioStats::default();
+
+        // Register a closed (timed-out) TTS receiver and verify stale stream never falls through.
+        let (closed_tx, closed_rx) = oneshot::channel::<Result<Vec<u8>>>();
+        drop(closed_rx);
+        conn.pending_tts.insert("stale-tts".to_owned(), closed_tx);
+
+        dispatch_addon_text_frame(
+            &json!({
+                "type": "binary.start",
+                "body": {
+                    "request_id": "stale-tts",
+                    "stream_id": 77_001,
+                    "kind": "tts",
+                    "mime": "audio/wav",
+                    "bytes": 64
+                }
+            }),
+            &mut conn,
+            &handle,
+            &stats,
+        );
+        assert!(
+            !conn.pending_tts.contains_key("stale-tts"),
+            "closed pending_tts sender must be pruned"
+        );
+        assert!(
+            !conn.active_downlink_streams.contains(&77_001),
+            "stale WAV stream must never enter active_downlink_streams"
+        );
+
+        let mut wav_chunk = Vec::with_capacity(8 + 64);
+        wav_chunk.extend_from_slice(&77_001u64.to_be_bytes());
+        wav_chunk.extend_from_slice(&[0x55u8; 64]);
+        handle_addon_binary_frame(&wav_chunk, &mut conn, &handle, &stats);
+        dispatch_addon_text_frame(
+            &json!({ "type": "binary.end", "body": { "stream_id": 77_001 } }),
+            &mut conn,
+            &handle,
+            &stats,
+        );
+
+        // Unknown request_id with WAV mime must also stay completely isolated.
+        dispatch_addon_text_frame(
+            &json!({
+                "type": "binary.start",
+                "body": {
+                    "request_id": "unknown-req",
+                    "stream_id": 77_002,
+                    "kind": "tts",
+                    "mime": "audio/wav"
+                }
+            }),
+            &mut conn,
+            &handle,
+            &stats,
+        );
+        let mut stray_chunk = Vec::with_capacity(8 + 32);
+        stray_chunk.extend_from_slice(&77_002u64.to_be_bytes());
+        stray_chunk.extend_from_slice(&[0xAAu8; 32]);
+        handle_addon_binary_frame(&stray_chunk, &mut conn, &handle, &stats);
+        dispatch_addon_text_frame(
+            &json!({ "type": "binary.end", "body": { "stream_id": 77_002 } }),
+            &mut conn,
+            &handle,
+            &stats,
+        );
+
+        assert_eq!(stats.starts.load(Ordering::Acquire), 0);
+        assert_eq!(stats.pcm_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(stats.ends.load(Ordering::Acquire), 0);
+
+        svc.stop();
+        rt.shutdown_timeout(Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
