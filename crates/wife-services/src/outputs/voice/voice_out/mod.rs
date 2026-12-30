@@ -360,12 +360,18 @@ pub struct VoiceOutPipeline {
     backchannel_duck_count: Arc<AtomicUsize>,
 }
 
-/// Typed configuration for constructing `VoiceOutPipeline` (<= 5 params).
+/// Typed configuration for constructing `VoiceOutPipeline` in ONE immutable pass
+/// (zero post-init `.set_*()` patches).
 pub struct VoiceOutConfig {
     pub output_bus: OutputBus,
     pub tts: Option<TTSClient>,
     pub sink: Arc<dyn AudioSink>,
     pub ref_audio_path: String,
+    pub voice_dir: String,
+    pub project_root: Option<std::path::PathBuf>,
+    pub head_pose: Option<Arc<wife_core::config::SharedListenerHeadPose>>,
+    pub emit_bus_replies: bool,
+    pub sleep_ambience: Option<Arc<SleepAmbience>>,
     pub speak_enabled: Arc<AtomicBool>,
     pub rt_handle: tokio::runtime::Handle,
 }
@@ -381,27 +387,36 @@ impl VoiceOutPipeline {
             tts,
             sink,
             ref_audio_path,
+            voice_dir,
+            project_root,
+            head_pose,
+            emit_bus_replies,
+            sleep_ambience,
             speak_enabled,
             rt_handle,
         } = cfg;
         let cue_sink = Arc::clone(&sink);
         let aec_ring = Arc::clone(global_aec_reference_ring());
         let _ = sink.attach_aec_ring(Arc::clone(&aec_ring));
+        let voice_sidechain = Arc::new(VoiceSidechainBus::new());
+        if let Some(ref ambience) = sleep_ambience {
+            ambience.set_sidechain(Arc::clone(&voice_sidechain));
+        }
         Self {
             service_gate: Arc::new(ServiceGate::default()),
             output_bus,
             tts,
             sink,
             ref_audio_path: Mutex::new(ref_audio_path),
-            voice_dir: Mutex::new(String::new()),
-            project_root: Mutex::new(None),
+            voice_dir: Mutex::new(voice_dir),
+            project_root: Mutex::new(project_root),
             speak_enabled,
             cue_sink: Mutex::new(cue_sink),
             cue_cache: Arc::new(CueAudioCache::new()),
             cue_cancel: Mutex::new(None),
             policy: Mutex::new(Arc::new(PolicyAuthority::default())),
-            sleep_ambience: Mutex::new(None),
-            voice_sidechain: Arc::new(VoiceSidechainBus::new()),
+            sleep_ambience: Mutex::new(sleep_ambience),
+            voice_sidechain,
             aec_ring: Mutex::new(aec_ring),
             on_held_back: Mutex::new(None),
             on_done: Mutex::new(None),
@@ -413,8 +428,8 @@ impl VoiceOutPipeline {
             dispatched_tts_clauses: Mutex::new(Vec::new()),
             last_tts_options: Mutex::new(TtsOptions::default()),
             turn_audio_cache: Arc::new(TurnAudioCache::default()),
-            head_pose: Mutex::new(None),
-            emit_bus_replies: Arc::new(AtomicBool::new(true)),
+            head_pose: Mutex::new(head_pose),
+            emit_bus_replies: Arc::new(AtomicBool::new(emit_bus_replies)),
             backchannel_duck_count: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -433,16 +448,8 @@ impl VoiceOutPipeline {
         self.backchannel_duck_count.load(Ordering::Acquire) > 0
     }
 
-    pub fn set_head_pose(&self, head_pose: Option<Arc<wife_core::config::SharedListenerHeadPose>>) {
-        *self.head_pose.lock() = head_pose;
-    }
-
     pub fn head_pose(&self) -> Option<Arc<wife_core::config::SharedListenerHeadPose>> {
         self.head_pose.lock().clone()
-    }
-
-    pub fn set_emit_bus_replies(&self, enabled: bool) {
-        self.emit_bus_replies.store(enabled, Ordering::Release);
     }
 
     pub fn set_aec_ring(&self, ring: Arc<AecReferenceRing>) {
@@ -499,37 +506,16 @@ impl VoiceOutPipeline {
             && turn.is_none_or(|id| self.turn_audio_cache.allows(id, &policy))
     }
 
-    pub fn with_sleep_ambience(self, ambience: Arc<SleepAmbience>) -> Self {
-        ambience.set_sidechain(Arc::clone(&self.voice_sidechain));
-        *self.sleep_ambience.lock() = Some(ambience);
-        self
-    }
-
-    pub fn set_sleep_ambience(&self, ambience: Arc<SleepAmbience>) {
-        ambience.set_sidechain(Arc::clone(&self.voice_sidechain));
-        *self.sleep_ambience.lock() = Some(ambience);
-    }
-
     pub fn voice_sidechain(&self) -> Arc<VoiceSidechainBus> {
         Arc::clone(&self.voice_sidechain)
     }
 
-    pub fn set_ref_audio(&self, path: impl Into<String>) {
-        if let Some(tts) = &self.tts { tts.invalidate_voice(); }
-        *self.ref_audio_path.lock() = path.into();
-    }
-
-    pub fn set_project_root(&self, root: impl Into<std::path::PathBuf>) {
-        *self.project_root.lock() = Some(root.into());
-    }
-
-    pub fn set_voice_dir(&self, dir: impl Into<String>) {
-        if let Some(tts) = &self.tts { tts.invalidate_voice(); }
-        *self.voice_dir.lock() = dir.into();
-    }
-
     pub fn voice_dir(&self) -> String {
         self.voice_dir.lock().clone()
+    }
+
+    pub fn project_root(&self) -> Option<std::path::PathBuf> {
+        self.project_root.lock().clone()
     }
 
     pub fn effective_ref_audio_path(&self) -> String {
@@ -541,20 +527,12 @@ impl VoiceOutPipeline {
         }
     }
 
-    pub fn set_cue_sink(&self, sink: Arc<dyn AudioSink>) {
-        *self.cue_sink.lock() = sink;
-    }
-
     pub fn cue_cache(&self) -> &Arc<CueAudioCache> {
         &self.cue_cache
     }
 
     pub fn set_on_held_back(&self, cb: HeldBackCallback) {
         *self.on_held_back.lock() = Some(cb);
-    }
-
-    pub fn set_on_done(&self, cb: UtteranceDoneCallback) {
-        *self.on_done.lock() = Some(cb);
     }
 
     pub fn dispatched_tts_clauses(&self) -> Vec<String> {

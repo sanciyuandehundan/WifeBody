@@ -413,6 +413,11 @@ fn continuous_living_mind_affective_kernel_and_camera_third_person_privacy() {
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     }));

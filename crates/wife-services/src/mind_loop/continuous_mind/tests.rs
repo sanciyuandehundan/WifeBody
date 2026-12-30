@@ -186,6 +186,11 @@ fn wave_d_p1_2_follow_beat_calls_begin_follow_beat_and_preserves_echo_suppressio
         tts: Some(mock_tts),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     }));
@@ -276,6 +281,11 @@ fn wave_d_p1_4_async_epoch_compaction_guarded_against_switch_character_race() {
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     }));
@@ -492,6 +502,11 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
             tts: Some(mock_tts),
             sink: Arc::new(NullAudioSink::new()),
             ref_audio_path: "ref.wav".into(),
+            voice_dir: String::new(),
+            project_root: None,
+            head_pose: None,
+            emit_bus_replies: false,
+            sleep_ambience: None,
             speak_enabled: Arc::new(AtomicBool::new(true)),
             rt_handle: rt.handle().clone(),
         }));
@@ -662,6 +677,11 @@ fn wave_e_p1_new_2_barge_in_during_follow_beat_pause_ms_and_beat1_drain() {
             tts: Some(mock_tts),
             sink: Arc::new(NullAudioSink::new()),
             ref_audio_path: "ref.wav".into(),
+            voice_dir: String::new(),
+            project_root: None,
+            head_pose: None,
+            emit_bus_replies: false,
+            sleep_ambience: None,
             speak_enabled: Arc::new(AtomicBool::new(true)),
             rt_handle: rt.handle().clone(),
         }));
@@ -851,6 +871,11 @@ fn pre_utterance_body_applies_before_first_tts_clause_and_ja_voice_kana_override
                 tts: Some(mock_tts),
                 sink: Arc::new(crate::drivers::waveout_sink::NullAudioSink::new()),
                 ref_audio_path: "ref.wav".into(),
+                voice_dir: String::new(),
+                project_root: None,
+                head_pose: None,
+                emit_bus_replies: false,
+                sleep_ambience: None,
                 speak_enabled: Arc::new(AtomicBool::new(true)),
                 rt_handle: rt.handle().clone(),
             },
@@ -990,6 +1015,11 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
                 tts: Some(mock_tts),
                 sink: Arc::new(crate::drivers::waveout_sink::NullAudioSink::new()),
                 ref_audio_path: "ref.wav".into(),
+                voice_dir: String::new(),
+                project_root: None,
+                head_pose: None,
+                emit_bus_replies: false,
+                sleep_ambience: None,
                 speak_enabled: Arc::new(AtomicBool::new(true)),
                 rt_handle: rt.handle().clone(),
             },
@@ -1001,21 +1031,27 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
         });
         // Construct ClingingBreathPlayer up front via single-pass immutable ContinuousMindExtras.
         let cb = Arc::new(ClingingBreathPlayer::new(
-            Arc::new(crate::drivers::waveout_sink::NullAudioSink::new()),
-            crate::outputs::voice::FoleyAssetPool::empty(),
-            Arc::new(crate::outputs::voice::companionship_beds::ClingingBreathContext::default),
+            crate::outputs::voice::companionship_beds::ClingingBreathConfig {
+                sink: Arc::new(crate::drivers::waveout_sink::NullAudioSink::new()),
+                assets: crate::outputs::voice::FoleyAssetPool::empty(),
+                state_provider: Arc::new(
+                    crate::outputs::voice::companionship_beds::ClingingBreathContext::default,
+                ),
+                sidechain: None,
+                room_tone_enabled: false,
+            },
         ));
-        let cm = ContinuousMind::with_client_and_extras(
-            Arc::clone(&mind),
-            Arc::clone(&brain_rec) as Arc<dyn BrainClient>,
-            Arc::clone(&voice_out),
-            bus.clone(),
-            rt.handle().clone(),
-            ContinuousMindExtras {
+        let cm = ContinuousMind::with_client_and_extras(ContinuousMindClientConfig {
+            mind: Arc::clone(&mind),
+            brain: Arc::clone(&brain_rec) as Arc<dyn BrainClient>,
+            voice_out: Arc::clone(&voice_out),
+            output_bus: bus.clone(),
+            rt_handle: rt.handle().clone(),
+            extras: ContinuousMindExtras {
                 clinging_breath: Some(Arc::clone(&cb)),
                 ..Default::default()
             },
-        );
+        });
         set_test_ui_lang(&cm, Lang::En);
         cm.post_turn.set_sync_mode(true);
 
@@ -1179,6 +1215,11 @@ fn card_compile_reload_preserves_expected_owner_in_handle_input_for() {
             tts: None,
             sink: Arc::new(crate::drivers::waveout_sink::NullAudioSink::new()),
             ref_audio_path: String::new(),
+            voice_dir: String::new(),
+            project_root: None,
+            head_pose: None,
+            emit_bus_replies: false,
+            sleep_ambience: None,
             speak_enabled: Arc::new(AtomicBool::new(false)),
             rt_handle: rt.handle().clone(),
         },
@@ -1267,6 +1308,11 @@ fn p0_3_rejected_playback_does_not_commit_shared_experience_or_care() {
         tts: Some(mock),
         sink: Arc::new(RejectSink),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     }));
@@ -1407,6 +1453,11 @@ fn p0_3_remote_receipt_promotes_once_and_never_regresses() {
         tts: Some(mock),
         sink: Arc::new(ForwardOnlySink),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     }));
@@ -1546,6 +1597,11 @@ fn p0_3_due_thread_marked_asked_only_after_confirmed_delivery() {
         tts: Some(mock),
         sink: sink.clone(),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     }));
@@ -1704,6 +1760,11 @@ fn p1_2_async_delivery_commit_during_turn2_prep_never_loses_turn1_epoch() {
         tts: Some(mock),
         sink: Arc::new(ForwardOnlySink),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     }));
@@ -1860,6 +1921,11 @@ fn p1_2_set_context_tier_during_offlock_prep_is_never_overwritten() {
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     }));
@@ -1968,6 +2034,11 @@ fn p1_2_final_voice_queue_delivers_reliably_and_drops_stale_epoch() {
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     }));
@@ -2096,6 +2167,11 @@ fn arch7_stage1_speculative_prefill_uses_hot_recall_without_db_mutation() {
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     }));
@@ -2184,6 +2260,11 @@ fn arch8_policy_suppressed_vocal_replan_never_sticks_mind_phase_in_replanning() 
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     }));
@@ -2292,6 +2373,11 @@ fn arch8_zero_heard_cancelled_async_tts_rolls_back_kv_once_without_committing_ep
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     }));

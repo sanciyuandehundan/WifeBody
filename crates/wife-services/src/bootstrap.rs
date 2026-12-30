@@ -27,8 +27,8 @@ use wife_core::character::{load_character, Character};
 use wife_core::config::{SharedListenerHeadPose, WifeConfig};
 use wife_core::home::AppHome;
 use wife_core::output_bus::{
-    CapabilityHealth as BusCapabilityHealth, OutputBus, OutputEvent, OutputEventKind, OutputSink,
-    OutputSubscriptionId,
+    CapabilityHealth as BusCapabilityHealth, OutputBus, OutputEvent, OutputEventKind, OutputId,
+    OutputSink, OutputSubscriptionId,
 };
 use wife_core::projection::{HostStateSnapshot as CoreHostSnapshot, UiProjection};
 use wife_mind::brain::{BrainClient, Mind};
@@ -36,7 +36,7 @@ use wife_mind::db::Database;
 use wife_mind::emotions::Emotions;
 use wife_mind::intuition::SensoryIntuition;
 use wife_mind::memory::Memory;
-use wife_mind::policy::{CharacterPolicyOverrides, PolicyAuthority};
+use wife_mind::policy::{CharacterPolicyOverrides, PolicyAuthority, SettingsState};
 use wife_mind::provenance::{
     AddonInteraction, DesktopOwnerChannel, MobileOwnerChannel, TrustLevel, VerifiedOwnerUtterance,
 };
@@ -100,14 +100,17 @@ use crate::outputs::tools::registry::ToolRegistry;
 use crate::outputs::tools::tool_dispatcher::{ToolContext, ToolDispatcher};
 use crate::outputs::voice::binaural_physics::resolve_foley_dir;
 use crate::outputs::voice::companionship_beds::{
-    ClingingBreathContext, ClingingBreathPlayer, SilenceKeeper, SleepAmbienceRunner,
+    ClingingBreathConfig, ClingingBreathContext, ClingingBreathPlayer, SilenceKeeper,
+    SleepAmbienceRunner,
 };
 use crate::outputs::voice::cue_manifest::{TtsManager, TtsManagerConfig};
 use crate::outputs::voice::foley::FoleyAssetPool;
 use crate::outputs::voice::sleep_ambience_dsp::SleepAmbience;
 use crate::outputs::voice::voice_out::{VoiceOutConfig, VoiceOutPipeline};
 use crate::outputs::{AddonToolDelegate, DownlinkAudioTransport};
-use crate::senses::ambient::{AmbientFrame, AmbientSense, AudioOrigin};
+use crate::senses::ambient::{
+    AmbientFrame, AmbientSense, AmbientSenseConfig, AudioOrigin, DiarizationConfig,
+};
 use crate::senses::camera::{CameraFrameInput, CameraSense, CameraSenseConfig};
 use crate::senses::desktop_os::{DesktopOsSense, PerceptionWatcher};
 use crate::senses::game_world::GameWorldSense;
@@ -1106,9 +1109,9 @@ struct SharedSpeechEngines {
 
 fn load_layer0_speech_engines(
     asr_paths: &NativeAsrPaths,
-    world: &LiveWorld,
-) -> SharedSpeechEngines {
+) -> (SharedSpeechEngines, HashMap<String, CapabilityHealth>) {
     let models = SpeechModels::default();
+    let mut health = HashMap::new();
     let mut bundle = SharedSpeechEngines {
         turn_sense: None,
         livekit_turn: None,
@@ -1120,82 +1123,109 @@ fn load_layer0_speech_engines(
     };
 
     match models.vad_instance(asr_paths) {
-        Ok(_) => world.set_health("engine.vad", CapabilityHealth::Active),
-        Err(e) => world.set_health("engine.vad", CapabilityHealth::unavailable(e.to_string())),
+        Ok(_) => {
+            health.insert("engine.vad".to_string(), CapabilityHealth::Active);
+        }
+        Err(e) => {
+            health.insert(
+                "engine.vad".to_string(),
+                CapabilityHealth::unavailable(e.to_string()),
+            );
+        }
     }
 
     match models.turnsense(asr_paths) {
         Ok(ts) => {
             bundle.turn_sense = Some(ts);
-            world.set_health("engine.turnsense", CapabilityHealth::Active);
+            health.insert("engine.turnsense".to_string(), CapabilityHealth::Active);
         }
-        Err(e) => world.set_health(
-            "engine.turnsense",
-            CapabilityHealth::unavailable(e.to_string()),
-        ),
+        Err(e) => {
+            health.insert(
+                "engine.turnsense".to_string(),
+                CapabilityHealth::unavailable(e.to_string()),
+            );
+        }
     }
 
     match models.livekit_turn(asr_paths) {
         Ok(lk) => {
             bundle.livekit_turn = Some(lk);
-            world.set_health("engine.livekit_turn", CapabilityHealth::Active);
+            health.insert("engine.livekit_turn".to_string(), CapabilityHealth::Active);
         }
-        Err(e) => world.set_health(
-            "engine.livekit_turn",
-            CapabilityHealth::unavailable(e.to_string()),
-        ),
+        Err(e) => {
+            health.insert(
+                "engine.livekit_turn".to_string(),
+                CapabilityHealth::unavailable(e.to_string()),
+            );
+        }
     }
 
     match models.sensevoice(asr_paths) {
         Ok(sv) => {
             bundle.sensevoice = Some(sv);
-            world.set_health("engine.asr", CapabilityHealth::Active);
+            health.insert("engine.asr".to_string(), CapabilityHealth::Active);
         }
-        Err(e) => world.set_health("engine.asr", CapabilityHealth::unavailable(e.to_string())),
+        Err(e) => {
+            health.insert(
+                "engine.asr".to_string(),
+                CapabilityHealth::unavailable(e.to_string()),
+            );
+        }
     }
 
     match models.qwen3_asr(asr_paths) {
         Ok(q3) => {
             bundle.qwen3_asr = Some(q3);
-            world.set_health("engine.qwen3_asr", CapabilityHealth::Active);
+            health.insert("engine.qwen3_asr".to_string(), CapabilityHealth::Active);
         }
-        Err(e) => world.set_health(
-            "engine.qwen3_asr",
-            CapabilityHealth::unavailable(e.to_string()),
-        ),
+        Err(e) => {
+            health.insert(
+                "engine.qwen3_asr".to_string(),
+                CapabilityHealth::unavailable(e.to_string()),
+            );
+        }
     }
 
     match models.speaker(asr_paths) {
         Ok(sp) => {
             bundle.campplus = Some(sp);
-            world.set_health("engine.speaker", CapabilityHealth::Active);
+            health.insert("engine.speaker".to_string(), CapabilityHealth::Active);
         }
-        Err(e) => world.set_health(
-            "engine.speaker",
-            CapabilityHealth::unavailable(e.to_string()),
-        ),
+        Err(e) => {
+            health.insert(
+                "engine.speaker".to_string(),
+                CapabilityHealth::unavailable(e.to_string()),
+            );
+        }
     }
 
     match models.ced(asr_paths) {
         Ok(ced) => {
             bundle.ced = Some(ced);
-            world.set_health("engine.ced_audio", CapabilityHealth::Active);
+            health.insert("engine.ced_audio".to_string(), CapabilityHealth::Active);
         }
-        Err(e) => world.set_health(
-            "engine.ced_audio",
-            CapabilityHealth::unavailable(e.to_string()),
-        ),
+        Err(e) => {
+            health.insert(
+                "engine.ced_audio".to_string(),
+                CapabilityHealth::unavailable(e.to_string()),
+            );
+        }
     }
 
     match models.emotion2vec(asr_paths) {
         Ok(ser) => {
             bundle.ser = Some(ser as Arc<dyn SpeechEmotionRecognizer>);
-            world.set_health("engine.ser", CapabilityHealth::Active);
+            health.insert("engine.ser".to_string(), CapabilityHealth::Active);
         }
-        Err(e) => world.set_health("engine.ser", CapabilityHealth::unavailable(e.to_string())),
+        Err(e) => {
+            health.insert(
+                "engine.ser".to_string(),
+                CapabilityHealth::unavailable(e.to_string()),
+            );
+        }
     }
 
-    bundle
+    (bundle, health)
 }
 
 fn to_bus_health(h: &CapabilityHealth) -> BusCapabilityHealth {
@@ -1224,6 +1254,7 @@ pub struct HostHardwareContext {
     pub tts_manager: Arc<TtsManager>,
     pub asr_paths: NativeAsrPaths,
     speech_engines: SharedSpeechEngines,
+    speech_engine_health: HashMap<String, CapabilityHealth>,
     pub ocr_engine: Arc<NativeOcrEngine>,
     pub siglip2: Option<Arc<Siglip2ImageEmbedder>>,
     pub shared_head_pose: Arc<SharedListenerHeadPose>,
@@ -1280,22 +1311,26 @@ pub struct CharacterSession {
     pub offline_memory: Arc<OfflineMemoryScheduler>,
     subconscious_pump: SubconsciousPump,
     policy_revocation_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    addon: Arc<AddonApiServer>,
     output_bus: OutputBus,
     ai_speaking_sub: OutputSubscriptionId,
     cancelled: Arc<AtomicBool>,
     stopped: AtomicBool,
 }
 
-impl CharacterSession {
-    fn build(
-        host: &Arc<HostHardwareContext>,
-        char_id: Option<&str>,
-        session_epoch: u64,
-        ui_projection_tx: &watch::Sender<Arc<UiProjection>>,
-    ) -> Result<Arc<Self>> {
+/// Validated fallible preflight bundle built BEFORE tearing down an existing `CharacterSession`
+/// so a failed `switch_character` never leaves the active character dead.
+struct PreparedCharacterTarget {
+    wife_cfg: WifeConfig,
+    initial_ui_lang: wife_i18n::Lang,
+    character: Character,
+    db: Arc<Database>,
+}
+
+impl PreparedCharacterTarget {
+    fn load(host: &Arc<HostHardwareContext>, char_id: Option<&str>) -> Result<Self> {
         let wife_cfg = WifeConfig::load(host.home.root(), None)?;
         let initial_ui_lang = wife_cfg.ui_language();
-        wife_i18n::global().set_his_lang(initial_ui_lang);
 
         let effective_char_id = char_id.map(str::trim).filter(|s| !s.is_empty());
         let mut character = match effective_char_id {
@@ -1377,6 +1412,44 @@ impl CharacterSession {
         }
 
         let db = Arc::new(Database::open(character.db_path())?);
+        Ok(Self {
+            wife_cfg,
+            initial_ui_lang,
+            character,
+            db,
+        })
+    }
+}
+
+impl CharacterSession {
+    fn build(
+        host: &Arc<HostHardwareContext>,
+        char_id: Option<&str>,
+        session_epoch: u64,
+        ui_projection_tx: &watch::Sender<Arc<UiProjection>>,
+    ) -> Result<Arc<Self>> {
+        let prepared = PreparedCharacterTarget::load(host, char_id)?;
+        Ok(Self::build_from_prepared(
+            host,
+            prepared,
+            session_epoch,
+            ui_projection_tx,
+        ))
+    }
+
+    fn build_from_prepared(
+        host: &Arc<HostHardwareContext>,
+        prepared: PreparedCharacterTarget,
+        session_epoch: u64,
+        ui_projection_tx: &watch::Sender<Arc<UiProjection>>,
+    ) -> Arc<Self> {
+        let PreparedCharacterTarget {
+            wife_cfg,
+            initial_ui_lang,
+            character,
+            db,
+        } = prepared;
+        wife_i18n::global().set_his_lang(initial_ui_lang);
 
         // Single-source PolicyAuthority updated atomically from config + character DB overrides,
         // and hooked directly to DB preference updates so EVERY requirement edit propagates live.
@@ -1393,6 +1466,9 @@ impl CharacterSession {
         let eff_policy = host.policy.snapshot();
 
         let world = Arc::new(LiveWorld::new());
+        for (key, status) in &host.speech_engine_health {
+            world.set_health(key, status.clone());
+        }
         world.set_health("engine.brain", CapabilityHealth::Active);
         world.set_health(
             "engine.embedding",
@@ -1464,19 +1540,23 @@ impl CharacterSession {
         let active_voice_dir = resolve_active_voice_dir(&character.voice_dir, &character.id);
         let ref_audio_path = resolve_ref_audio_in_dir(&active_voice_dir);
         let speak_enabled = Arc::new(AtomicBool::new(host.enable_tts));
+        let sleep_ambience = Arc::new(SleepAmbience::new(host.enable_tts));
         let voice_out = Arc::new(
             VoiceOutPipeline::from_config(VoiceOutConfig {
                 output_bus: host.output_bus.clone(),
                 tts: tts_client,
                 sink: Arc::clone(&host.configured_voice_sink) as Arc<dyn AudioSink>,
                 ref_audio_path,
+                voice_dir: active_voice_dir.to_string_lossy().to_string(),
+                project_root: Some(host.home.root().to_path_buf()),
+                head_pose: Some(Arc::clone(&host.shared_head_pose)),
+                emit_bus_replies: false,
+                sleep_ambience: Some(Arc::clone(&sleep_ambience)),
                 speak_enabled,
                 rt_handle: host.rt_handle.clone(),
             })
             .with_policy_authority(Arc::clone(&host.policy)),
         );
-
-        let sleep_ambience = Arc::new(SleepAmbience::new(host.enable_tts));
         let sleep_runner = Arc::new(SleepAmbienceRunner::new(
             Arc::clone(&sleep_ambience),
             Arc::clone(&host.configured_sleep_sink) as Arc<dyn AudioSink>,
@@ -1578,19 +1658,19 @@ impl CharacterSession {
         let foley_pool = resolve_foley_dir(Some(host.home.root()))
             .map(FoleyAssetPool::from_root)
             .unwrap_or_else(FoleyAssetPool::empty);
-        let clinging_breath = Arc::new(ClingingBreathPlayer::new(
-            Arc::clone(&host.breath_local_sink),
-            foley_pool,
-            Arc::new(move || {
+        let clinging_breath = Arc::new(ClingingBreathPlayer::new(ClingingBreathConfig {
+            sink: Arc::clone(&host.breath_local_sink),
+            assets: foley_pool,
+            state_provider: Arc::new(move || {
                 breath_ctx_read
                     .read()
                     .as_ref()
                     .map(|f| f())
                     .unwrap_or_default()
             }),
-        ));
-        clinging_breath.set_sidechain(voice_out.voice_sidechain());
-        clinging_breath.set_room_tone_enabled(host.enable_tts);
+            sidechain: Some(voice_out.voice_sidechain()),
+            room_tone_enabled: host.enable_tts,
+        }));
 
         // Domain 5: Immutable Single-Pass ContinuousMind construction (ZERO post-init patches!).
         let coordinator = Arc::new(ContinuousMind::new(ContinuousMindConfig {
@@ -1611,6 +1691,8 @@ impl CharacterSession {
                 sleep_runner: Some(Arc::clone(&sleep_runner)),
                 clinging_breath: Some(Arc::clone(&clinging_breath)),
                 livekit_turn: host.speech_engines.livekit_turn.clone(),
+                user_height_cm: Some(wife_cfg.user_height_cm()),
+                doll_height_cm: Some(wife_cfg.doll_height_cm(Some(&character.profile))),
                 his_lang: initial_ui_lang,
                 sync_post_turn: false,
             },
@@ -1668,18 +1750,18 @@ impl CharacterSession {
         ));
 
         // Pure CED-Mini ambient sense (gemma4-e4b-audio archived cleanly to WifeArchive).
-        let ambient_sense = Arc::new(AmbientSense::new(
+        let master_templates = SpeakerVerifier::load_dir(&host.asr_paths.speaker_dir)
+            .map(|verifier| verifier.prototypes.into_iter().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        let ambient_sense = Arc::new(AmbientSense::with_config(
             Arc::clone(&world),
             host.speech_engines.ced.clone(),
+            AmbientSenseConfig {
+                breathing_enabled: true,
+                master_templates,
+                diarization: DiarizationConfig::default(),
+            },
         ));
-        ambient_sense.set_breathing_enabled(true);
-        if let Ok(verifier) = SpeakerVerifier::load_dir(&host.asr_paths.speaker_dir) {
-            if !verifier.prototypes.is_empty() {
-                ambient_sense.set_master_templates(
-                    verifier.prototypes.into_iter().map(|(_, v)| v).collect(),
-                );
-            }
-        }
         let ambient_tx = ambient_sense.frame_sender();
 
         let enrollment_handle = Arc::new(VoiceprintEnrollmentHandle::new(
@@ -1916,6 +1998,7 @@ impl CharacterSession {
         let camera_rev = Arc::clone(&camera_sense);
         let voice_gate_rev = Arc::clone(&voice_in_gate);
         let voice_out_rev = Arc::clone(&voice_out);
+        let audio_input_rev = Arc::clone(&audio_input);
         let addon_rev = Arc::clone(&host.addon);
         let mobile_rev = Arc::clone(&host.mobile_direct_sink);
         let world_rev = Arc::clone(&world);
@@ -1960,40 +2043,48 @@ impl CharacterSession {
                 for (k, v) in world_rev.health_snapshot() {
                     cap_health.insert(k, to_bus_health(&v));
                 }
+                let active_rev = coord_rev.active_mind();
+                let now_rev = unix_now();
+                let (hide_desktop_captions, hide_desktop_transcripts) =
+                    addon_rev.desktop_presentation_flags();
+                let pending_review_preferences = active_rev
+                    .db
+                    .active_preferences()
+                    .iter()
+                    .filter(|row| row.settings_state == SettingsState::Review)
+                    .count();
                 let proj = Arc::new(UiProjection {
                     revision: eff.version,
                     host: CoreHostSnapshot {
                         session_epoch,
                         policy_version: eff.version,
                         her_lang: her_lang_rev,
-                        ui_lang: wife_i18n::global().his().lang(),
+                        ui_lang: eff.hardware.ui_language,
                         awake: true,
                         sensory_gates: gates,
                     },
                     character_id: char_id_rev.clone(),
                     character_name: char_name_rev.clone(),
                     avatar_id: avatar_id_rev.clone(),
-                    expression: ExpressionSnapshot::from_mind(Some(&coord_rev.active_mind())).mood,
+                    expression: ExpressionSnapshot::from_mind(Some(&active_rev)).mood,
                     tts_ready: voice_out_rev.tts.is_some(),
                     llm_ready: true,
                     listening: eff.preferences.mic_enabled,
                     speaking: voice_out_rev.is_speaking(),
-                    enrolling: false,
-                    hide_desktop_captions: false,
-                    hide_desktop_transcripts: false,
-                    active_turn_id: None,
-                    vram_mode: if coord_rev.context_tier() == wife_mind::context_epoch::ContextTier::Game32K {
+                    enrolling: audio_input_rev.enrollment().has_pending(),
+                    hide_desktop_captions,
+                    hide_desktop_transcripts,
+                    active_turn_id: coord_rev.active_turn_id(),
+                    vram_mode: if coord_rev.context_tier()
+                        == wife_mind::context_epoch::ContextTier::Game32K
+                    {
                         "game".into()
                     } else {
                         "daily".into()
                     },
-                    recent_memories_count: 0,
-                    open_threads_count: coord_rev.active_mind().threads.open_threads_at(32, None).len(),
-                    pending_review_preferences: coord_rev
-                        .active_mind()
-                        .db
-                        .active_preferences()
-                        .len(),
+                    recent_memories_count: active_rev.db.list_active_memories(now_rev, 100).len(),
+                    open_threads_count: active_rev.threads.open_threads_at(32, None).len(),
+                    pending_review_preferences,
                     capabilities_health: cap_health,
                 });
                 let _ = proj_tx.send(proj);
@@ -2033,13 +2124,17 @@ impl CharacterSession {
             offline_memory,
             subconscious_pump,
             policy_revocation_task: Mutex::new(Some(policy_revocation_task)),
+            addon: Arc::clone(&host.addon),
             output_bus: host.output_bus.clone(),
             ai_speaking_sub,
             cancelled,
             stopped: AtomicBool::new(false),
         });
+        session
+            .coordinator
+            .apply_context_tier(host.low_vram.load(Ordering::Acquire));
         session.coordinator.spawn_card_compile_if_needed();
-        Ok(session)
+        session
     }
 
     pub fn build_ui_projection(&self) -> Arc<UiProjection> {
@@ -2057,13 +2152,22 @@ impl CharacterSession {
             .map(|(id, _)| id)
             .unwrap_or_default();
         let active = self.coordinator.active_mind();
+        let now = unix_now();
+        let (hide_desktop_captions, hide_desktop_transcripts) =
+            self.addon.desktop_presentation_flags();
+        let pending_review_preferences = active
+            .db
+            .active_preferences()
+            .iter()
+            .filter(|row| row.settings_state == SettingsState::Review)
+            .count();
         Arc::new(UiProjection {
             revision: eff.version,
             host: CoreHostSnapshot {
                 session_epoch: self.session_epoch,
                 policy_version: eff.version,
                 her_lang: self.character.her_lang(),
-                ui_lang: wife_i18n::global().his().lang(),
+                ui_lang: eff.hardware.ui_language,
                 awake: !self.stopped.load(Ordering::Acquire),
                 sensory_gates: gates,
             },
@@ -2076,9 +2180,9 @@ impl CharacterSession {
             listening: eff.preferences.mic_enabled,
             speaking: self.voice_out.is_speaking(),
             enrolling: self.audio_input.enrollment().has_pending(),
-            hide_desktop_captions: false,
-            hide_desktop_transcripts: false,
-            active_turn_id: None,
+            hide_desktop_captions,
+            hide_desktop_transcripts,
+            active_turn_id: self.coordinator.active_turn_id(),
             vram_mode: if self.coordinator.context_tier()
                 == wife_mind::context_epoch::ContextTier::Game32K
             {
@@ -2086,9 +2190,9 @@ impl CharacterSession {
             } else {
                 "daily".into()
             },
-            recent_memories_count: 0,
+            recent_memories_count: active.db.list_active_memories(now, 100).len(),
             open_threads_count: active.threads.open_threads_at(32, None).len(),
-            pending_review_preferences: active.db.active_preferences().len(),
+            pending_review_preferences,
             capabilities_health: cap_health,
         })
     }
@@ -2122,6 +2226,8 @@ impl CharacterSession {
         }
         let _ = self.her_sandbox.stop();
         self.output_bus.unsubscribe(self.ai_speaking_sub);
+        self.output_bus.unregister_sink(OutputId::Voice, "session_stop");
+        self.output_bus.unregister_sink(OutputId::Tools, "session_stop");
     }
 }
 
@@ -2158,8 +2264,6 @@ impl WifeRuntime {
         let home = AppHome::from_root(&cfg.project_root);
         let wife_cfg = WifeConfig::load(home.root(), None)?;
         let output_bus = cfg.output_bus.clone().unwrap_or_else(OutputBus::new);
-
-        let init_world_probe = LiveWorld::new();
 
         // Layer 0 Engines (process lifetime).
         let embed_manifest = home
@@ -2321,7 +2425,7 @@ impl WifeRuntime {
         let _ = start_background_addons(&addon, &addon_roots, &[]);
 
         let asr_paths = NativeAsrPaths::from_env_or_base(home.root());
-        let speech_engines = load_layer0_speech_engines(&asr_paths, &init_world_probe);
+        let (speech_engines, speech_engine_health) = load_layer0_speech_engines(&asr_paths);
         let ocr_dir = NativeOcrEngine::default_model_dir_in(&home);
         let ocr_engine = Arc::new(NativeOcrEngine::new(&ocr_dir, 2));
         let siglip2 = Siglip2Config::default_discovered_in(&home)
@@ -2346,6 +2450,7 @@ impl WifeRuntime {
             tts_manager,
             asr_paths,
             speech_engines,
+            speech_engine_health,
             ocr_engine,
             siglip2,
             shared_head_pose,
@@ -2367,7 +2472,6 @@ impl WifeRuntime {
 
         let (ui_projection_tx, _rx) = watch::channel(Arc::new(UiProjection::default()));
         let session = CharacterSession::build(&host, cfg.character_id.as_deref(), 1, &ui_projection_tx)?;
-        session.coordinator.apply_context_tier(initial_low_vram);
         let _ = ui_projection_tx.send(session.build_ui_projection());
 
         let initial_bt_keepalive = wife_cfg.get_bool("bluetooth_always_listen", false);
@@ -2383,10 +2487,15 @@ impl WifeRuntime {
 
         if host.brain_kernel.is_some() {
             let rt_weak = Arc::downgrade(&runtime);
+            let rt_weak_busy = Arc::downgrade(&runtime);
             let watcher = VramModeWatcher::start_with_config(VramWatcherConfig {
                 brain: Arc::clone(&host.brain_client),
                 setting: vram_setting,
-                is_busy: Some(session.coordinator.busy_flag()),
+                is_busy: Some(Arc::new(move || {
+                    rt_weak_busy
+                        .upgrade()
+                        .is_some_and(|rt| rt.session().coordinator.is_busy())
+                })),
                 on_tier_changed: Some(Arc::new(move |low_vram| {
                     low_vram_flag.store(low_vram, Ordering::Release);
                     if let Some(rt) = rt_weak.upgrade() {
@@ -2491,6 +2600,11 @@ impl WifeRuntime {
                 .set_his_language(lang)
                 .map_err(|e| anyhow::anyhow!("brain set_his_language failed: {e}"))?;
         }
+        let mut hw = self.host.policy.snapshot().hardware.clone();
+        if hw.ui_language != lang {
+            hw.ui_language = lang;
+            self.host.policy.update_hardware(hw);
+        }
         self.host.addon.set_ui_lang(lang);
         self.host.mobile_direct_sink.notify_policy_changed();
         let _ = self.refresh_ui_projection();
@@ -2510,26 +2624,39 @@ impl WifeRuntime {
         Ok(())
     }
 
-    /// Domain 5: Cleanly switch character by constructing ONE brand-new immutable `CharacterSession`
-    /// in a single pass and dropping the previous `CharacterSession` (tearing down all old background
-    /// tasks, calibrators, `HerPc`, `HerSandbox`, `PcController`, and senses cleanly!).
+    /// Domain 5: Cleanly switch character by validating the target character BEFORE stopping the
+    /// old session, then constructing ONE brand-new immutable `CharacterSession` in a single pass
+    /// with active VRAM tier & 20Hz cerebellum ticker!
     pub fn switch_character(&self, char_id: &str) -> Result<Character> {
-        let next_epoch = self.session_epoch_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        // Stop old session cleanly before constructing the new one so senses & audio release cleanly.
-        {
-            let old = self.session();
-            old.stop();
-        }
-        let new_session =
-            CharacterSession::build(&self.host, Some(char_id), next_epoch, &self.ui_projection_tx)?;
-        let character = new_session.character.clone();
-        let active_after = new_session.coordinator.active_mind();
-        let his_lang = wife_i18n::global().his().lang();
+        let prepared = PreparedCharacterTarget::load(&self.host, Some(char_id))?;
+        let switch_cfg = prepared.wife_cfg.clone();
+        let his_lang = prepared.initial_ui_lang;
         if let Some(ref kernel) = self.host.brain_kernel {
             kernel
                 .set_his_language(his_lang)
                 .map_err(|e| anyhow::anyhow!("brain switch failed for character {char_id}: {e}"))?;
         }
+        let next_epoch = self.session_epoch_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        // Stop old session cleanly ONLY after preflight validation succeeded so failed switches
+        // never leave the active character dead.
+        {
+            let old = self.session();
+            old.stop();
+        }
+        let new_session = CharacterSession::build_from_prepared(
+            &self.host,
+            prepared,
+            next_epoch,
+            &self.ui_projection_tx,
+        );
+        if let Err(err) = new_session
+            .coordinator
+            .start_continuous_ticker_for_home(&self.host.home, &switch_cfg)
+        {
+            tracing::warn!("cerebellum 20Hz ticker failed to start after character switch: {err}");
+        }
+        let character = new_session.character.clone();
+        let active_after = new_session.coordinator.active_mind();
         {
             let mut guard = self.session.write();
             *guard = Arc::clone(&new_session);
@@ -2603,6 +2730,11 @@ impl WifeRuntime {
         }
         if let Some(watcher) = self.host.vram_watcher.lock().take() {
             watcher.stop();
+        }
+        for sink_id in self.host.output_bus.registered_sinks() {
+            self.host
+                .output_bus
+                .unregister_sink(sink_id, "runtime_stop");
         }
         self.host.addon.stop();
     }

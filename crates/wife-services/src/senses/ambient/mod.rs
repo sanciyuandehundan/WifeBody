@@ -301,6 +301,66 @@ impl OnlineSpeakerDiarizer {
 }
 
 
+/// Map a `VocalEventKind` to its localized prompt key.
+pub fn vocal_event_prompt_key(kind: VocalEventKind) -> wife_i18n::PromptKey {
+    match kind {
+        VocalEventKind::Laugh => wife_i18n::PromptKey::MicEventLaugh,
+        VocalEventKind::Chuckle => wife_i18n::PromptKey::MicEventChuckle,
+        VocalEventKind::Sigh => wife_i18n::PromptKey::MicEventSigh,
+        VocalEventKind::LongSigh => wife_i18n::PromptKey::MicEventLongSigh,
+        VocalEventKind::Cough => wife_i18n::PromptKey::MicEventCough,
+        VocalEventKind::Sneeze => wife_i18n::PromptKey::MicEventSneeze,
+        VocalEventKind::Sob => wife_i18n::PromptKey::MicEventSob,
+        VocalEventKind::Sniff => wife_i18n::PromptKey::MicEventSniff,
+        VocalEventKind::ThroatClear => wife_i18n::PromptKey::MicEventThroatClear,
+        VocalEventKind::Yawn => wife_i18n::PromptKey::MicEventYawn,
+        VocalEventKind::Gasp => wife_i18n::PromptKey::MicEventGasp,
+    }
+}
+
+/// Localized description of a paralinguistic vocal event for a given companion locale.
+pub fn vocal_event_description_for(kind: VocalEventKind, her: &wife_i18n::HerLocale<'_>) -> String {
+    her.text(vocal_event_prompt_key(kind)).into_string()
+}
+
+/// Localized description of a paralinguistic vocal event using the active companion locale.
+pub fn vocal_event_description(kind: VocalEventKind) -> String {
+    vocal_event_description_for(kind, &wife_i18n::global().her())
+}
+
+/// Parse a raw AudioSet/paralinguistic label (pure ASCII) into a canonical `VocalEventKind`.
+pub fn vocal_event_from_label(raw: &str) -> Option<VocalEventKind> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed
+        .to_ascii_lowercase()
+        .replace('_', " ")
+        .replace('-', " ");
+    let key = lowered.split_whitespace().collect::<Vec<_>>().join(" ");
+    match key.as_str() {
+        "laugh" | "laughter" | "belly laugh" | "cackle" | "snicker" | "giggle" => {
+            Some(VocalEventKind::Laugh)
+        }
+        "chuckle" | "chortle" | "chuckle chortle" => Some(VocalEventKind::Chuckle),
+        "long sigh" | "deep sigh" => Some(VocalEventKind::LongSigh),
+        "sigh" | "sighing" => Some(VocalEventKind::Sigh),
+        "cough" | "coughing" => Some(VocalEventKind::Cough),
+        "sneeze" | "sneezing" => Some(VocalEventKind::Sneeze),
+        "sob" | "sobbing" | "cry" | "crying" | "crying sobbing" | "whimper" | "wail" => {
+            Some(VocalEventKind::Sob)
+        }
+        "sniff" | "sniffle" | "snort" => Some(VocalEventKind::Sniff),
+        "throat clear" | "throat clearing" | "clear throat" | "clearing throat" => {
+            Some(VocalEventKind::ThroatClear)
+        }
+        "yawn" | "yawning" => Some(VocalEventKind::Yawn),
+        "gasp" | "gasping" | "pant" | "panting" | "wheeze" => Some(VocalEventKind::Gasp),
+        _ => None,
+    }
+}
+
 /// 3-minute sliding window aggregator for paralinguistic bursts with cooldown.
 #[derive(Debug, Clone)]
 pub struct VocalEventWindowAggregator {
@@ -365,7 +425,7 @@ impl VocalEventWindowAggregator {
 
     /// Record a raw label, returning a single event line, burst summary, or `None` during cooldown.
     pub fn record(&mut self, raw_kind: &str, now_secs: f64) -> Option<String> {
-        let kind = crate::models::audio_gemma4_e4b::vocal_event_from_label(raw_kind)?;
+        let kind = vocal_event_from_label(raw_kind)?;
         self.record_kind(kind, now_secs)
     }
 
@@ -420,14 +480,14 @@ impl VocalEventWindowAggregator {
                     "cough_burst" => wife_i18n::PromptKey::MicEventCoughBurst,
                     "throat_clear_burst" => wife_i18n::PromptKey::MicEventThroatClearBurst,
                     "yawn_burst" => wife_i18n::PromptKey::MicEventYawnBurst,
-                    _ => return Some(crate::models::audio_gemma4_e4b::vocal_event_description(kind)),
+                    _ => return Some(vocal_event_description(kind)),
                 };
                 return Some(wife_i18n::global().her().text(key).into_string());
             }
             return None;
         }
 
-        Some(crate::models::audio_gemma4_e4b::vocal_event_description(kind))
+        Some(vocal_event_description(kind))
     }
 }
 
@@ -601,7 +661,7 @@ impl AmbientCore {
                         continue;
                     }
                     let low = label.to_ascii_lowercase();
-                    if let Some(vk) = crate::models::audio_gemma4_e4b::vocal_event_from_label(&low) {
+                    if let Some(vk) = vocal_event_from_label(&low) {
                         let _ = self.observe_vocal_event(vk, at);
                     }
                     if low.contains("rain") {
@@ -736,6 +796,24 @@ impl AmbientCore {
     }
 }
 
+/// Construction-time configuration for `AmbientSense` (zero post-init setter patches).
+#[derive(Debug, Clone)]
+pub struct AmbientSenseConfig {
+    pub breathing_enabled: bool,
+    pub master_templates: Vec<Vec<f32>>,
+    pub diarization: DiarizationConfig,
+}
+
+impl Default for AmbientSenseConfig {
+    fn default() -> Self {
+        Self {
+            breathing_enabled: true,
+            master_templates: Vec::new(),
+            diarization: DiarizationConfig::default(),
+        }
+    }
+}
+
 /// Plug-and-play ambient & paralinguistic sense (`CED-Mini` 527-class + `BreathingEnvelopeTracker`
 /// + `VocalEventWindowAggregator` + `OnlineSpeakerDiarizer`) -> writes
 /// `SlotId::{VocalEvent, AmbientSound, SleepCompanion}` + third-person audio pulse.
@@ -747,15 +825,36 @@ pub struct AmbientSense {
 
 impl AmbientSense {
     pub fn new(world: Arc<LiveWorld>, tagger: Option<Arc<CedAudioTagger>>) -> Self {
-        Self::from_backend(world, tagger.map(AmbientTaggerBackend::Ced))
+        Self::with_config(world, tagger, AmbientSenseConfig::default())
+    }
+
+    pub fn with_config(
+        world: Arc<LiveWorld>,
+        tagger: Option<Arc<CedAudioTagger>>,
+        cfg: AmbientSenseConfig,
+    ) -> Self {
+        Self::from_backend(world, tagger.map(AmbientTaggerBackend::Ced), cfg)
     }
 
     /// Construct `AmbientSense` backed by any Layer-0 `AudioTagger` implementation.
     pub fn with_audio_tagger(world: Arc<LiveWorld>, tagger: Arc<dyn AudioTagger>) -> Self {
-        Self::from_backend(world, Some(AmbientTaggerBackend::Generic(tagger)))
+        Self::with_audio_tagger_config(world, tagger, AmbientSenseConfig::default())
     }
 
-    fn from_backend(world: Arc<LiveWorld>, tagger: Option<AmbientTaggerBackend>) -> Self {
+    /// Construct `AmbientSense` with an explicit `AmbientSenseConfig` and `AudioTagger`.
+    pub fn with_audio_tagger_config(
+        world: Arc<LiveWorld>,
+        tagger: Arc<dyn AudioTagger>,
+        cfg: AmbientSenseConfig,
+    ) -> Self {
+        Self::from_backend(world, Some(AmbientTaggerBackend::Generic(tagger)), cfg)
+    }
+
+    fn from_backend(
+        world: Arc<LiveWorld>,
+        tagger: Option<AmbientTaggerBackend>,
+        cfg: AmbientSenseConfig,
+    ) -> Self {
         let health = if tagger.is_some() {
             CapabilityHealth::Active
         } else {
@@ -766,10 +865,10 @@ impl AmbientSense {
             world,
             tagger,
             vocal_agg: Mutex::new(VocalEventWindowAggregator::new()),
-            breathing: Mutex::new(BreathingEnvelopeTracker::new(true)),
+            breathing: Mutex::new(BreathingEnvelopeTracker::new(cfg.breathing_enabled)),
             diarizer: Mutex::new(OnlineSpeakerDiarizer::new(
-                DiarizationConfig::default(),
-                Vec::new(),
+                cfg.diarization,
+                cfg.master_templates,
             )),
             running: AtomicBool::new(false),
             health: RwLock::new(health),
@@ -787,18 +886,6 @@ impl AmbientSense {
         AmbientFrameSender {
             queue: Arc::clone(&self.queue),
         }
-    }
-
-    pub fn set_master_templates(&self, templates: Vec<Vec<f32>>) {
-        self.core.diarizer.lock().set_master_templates(templates);
-    }
-
-    pub fn set_master_threshold(&self, threshold: f32) {
-        self.core.diarizer.lock().set_master_threshold(threshold);
-    }
-
-    pub fn set_breathing_enabled(&self, enabled: bool) {
-        self.core.breathing.lock().set_enabled(enabled);
     }
 
     pub fn observe_vocal_event(&self, kind: VocalEventKind, at: f64) -> Option<String> {
@@ -1005,8 +1092,14 @@ mod tests {
         }
 
         let world = Arc::new(LiveWorld::new());
-        let sense = AmbientSense::with_audio_tagger(Arc::clone(&world), Arc::new(MockRainTagger));
-        sense.set_master_templates(vec![vec![1.0, 0.0, 0.0, 0.0]]);
+        let sense = AmbientSense::with_audio_tagger_config(
+            Arc::clone(&world),
+            Arc::new(MockRainTagger),
+            AmbientSenseConfig {
+                master_templates: vec![vec![1.0, 0.0, 0.0, 0.0]],
+                ..AmbientSenseConfig::default()
+            },
+        );
         let tx = sense.frame_sender();
         sense.start().expect("ambient worker starts");
         assert!(sense.health().is_active());

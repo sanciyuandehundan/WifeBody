@@ -256,9 +256,37 @@ impl ContinuousMind {
         Some(outcome.summary)
     }
 
+    /// Unified non-overlapping offline memory cycle (`reflection` -> `profile` -> CLS `consolidation`)
+    /// serialized by `offline_pass_lock` so scheduler ticks and manual triggers never run redundantly.
+    pub fn run_offline_memory_cycle(&self, now: f64) -> Result<bool> {
+        let Some(_guard) = self.offline_pass_lock.try_lock() else {
+            return Ok(false);
+        };
+        if self.is_busy() {
+            return Ok(false);
+        }
+        let _ = self.run_reflection_pass_locked(now);
+        if self.is_busy() {
+            return Ok(true);
+        }
+        let _ = self.run_profile_pass_locked(now);
+        if self.is_busy() {
+            return Ok(true);
+        }
+        let _ = self.run_consolidation_pass_locked(now, false);
+        Ok(true)
+    }
+
     /// Execute one real `reflection` pass over unreflected dialogue (`reflection::talks` -> brain
     /// with `reflection::answer_schema()` -> `reflection::apply_output`).
     pub fn run_reflection_pass(&self, now: f64) -> Result<usize> {
+        let Some(_guard) = self.offline_pass_lock.try_lock() else {
+            return Ok(0);
+        };
+        self.run_reflection_pass_locked(now)
+    }
+
+    fn run_reflection_pass_locked(&self, now: f64) -> Result<usize> {
         let (owner, mind) = self.active_snapshot();
         let brain = self.brain();
         let tz = mind.tz;
@@ -279,7 +307,7 @@ impl ContinuousMind {
 
         for talk in talk_groups {
             if !owner.is_current() {
-                return Ok(total_kept);
+                break;
             }
             let talk_max = talk.iter().map(|e| e.id).max().unwrap_or(max_seen);
             if talk.len() < reflection::LEAST {
@@ -287,9 +315,11 @@ impl ContinuousMind {
                 continue;
             }
             let known = reflection::known_summary(&mind.db, now);
+            let mut talk_ok = true;
             for (lines, his_map) in reflection::parts(&talk, tz) {
                 if !owner.is_current() {
-                    return Ok(total_kept);
+                    talk_ok = false;
+                    break;
                 }
                 let prompt = reflection::build_reflection_prompt(
                     &mind.character.name,
@@ -313,24 +343,35 @@ impl ContinuousMind {
                     task_id: "reflect".into(),
                     images: Vec::new(),
                 };
-                if let Ok(raw) = brain.adapter_call(&req, &owner.cancelled) {
-                    let Ok(_commit) = owner.commit() else {
-                        return Ok(total_kept);
-                    };
-                    if let Some(parsed) = wife_mind::protocol::task_object(&raw) {
-                        if let Some(kept) = reflection::apply_output(&ApplyReflectionRequest {
-                            db: &mind.db,
-                            memory: &mind.memory,
-                            threads: &mind.threads,
-                            tz_offset_secs: tz.local_minus_utc(),
-                            parsed: &parsed,
-                            his: &his_map,
-                            fallback_emotion_name: mind.emotions.voice(Some(now)),
-                        }) {
-                            total_kept += kept;
-                        }
-                    }
-                }
+                let Ok(raw) = brain.adapter_call(&req, &owner.cancelled) else {
+                    talk_ok = false;
+                    break;
+                };
+                let Ok(_commit) = owner.commit() else {
+                    talk_ok = false;
+                    break;
+                };
+                let Some(parsed) = wife_mind::protocol::task_object(&raw) else {
+                    talk_ok = false;
+                    break;
+                };
+                let Some(kept) = reflection::apply_output(&ApplyReflectionRequest {
+                    db: &mind.db,
+                    memory: &mind.memory,
+                    threads: &mind.threads,
+                    tz_offset_secs: tz.local_minus_utc(),
+                    parsed: &parsed,
+                    his: &his_map,
+                    fallback_emotion_name: mind.emotions.voice(Some(now)),
+                }) else {
+                    talk_ok = false;
+                    break;
+                };
+                total_kept += kept;
+            }
+            if !talk_ok {
+                // Break early without advancing cursor past failed talk so it retries next cycle.
+                break;
             }
             max_seen = max_seen.max(talk_max);
         }
@@ -345,6 +386,13 @@ impl ContinuousMind {
     /// Execute one real `profile` understanding pass (`build_profile_pass1_prompt_with_limits` ->
     /// brain with `profile_ops_schema()` -> `ProfilePass1Batch::apply_with_locale`).
     pub fn run_profile_pass(&self, now: f64) -> Result<usize> {
+        let Some(_guard) = self.offline_pass_lock.try_lock() else {
+            return Ok(0);
+        };
+        self.run_profile_pass_locked(now)
+    }
+
+    fn run_profile_pass_locked(&self, now: f64) -> Result<usize> {
         let (owner, mind) = self.active_snapshot();
         let brain = self.brain();
         let tz = mind.tz;
@@ -413,16 +461,17 @@ impl ContinuousMind {
         let Some(parsed) = wife_mind::protocol::task_object(&raw) else {
             return Ok(0);
         };
-        let applied = batch
-            .apply_with_locale(&ProfileApplyRequest {
-                db: &mind.db,
-                memory: &mind.memory,
-                her: &her,
-                stage,
-                parsed: &parsed,
-                now,
-            })
-            .unwrap_or(0);
+        // Advance cursors STRICTLY when `apply_with_locale` succeeds (`Some(applied)`).
+        let Some(applied) = batch.apply_with_locale(&ProfileApplyRequest {
+            db: &mind.db,
+            memory: &mind.memory,
+            her: &her,
+            stage,
+            parsed: &parsed,
+            now,
+        }) else {
+            return Ok(0);
+        };
         mind.db
             .set_kv("profile_last_event_id", &json!(batch.max_event_id));
         mind.db
@@ -434,6 +483,17 @@ impl ContinuousMind {
 
     /// Execute one real offline CLS `consolidation` pass invoking the brain with `consolidation_schema()`.
     pub fn run_consolidation_pass(
+        &self,
+        now: f64,
+        force: bool,
+    ) -> Result<Option<ConsolidationReport>> {
+        let Some(_guard) = self.offline_pass_lock.try_lock() else {
+            return Ok(None);
+        };
+        self.run_consolidation_pass_locked(now, force)
+    }
+
+    fn run_consolidation_pass_locked(
         &self,
         now: f64,
         force: bool,
@@ -623,8 +683,23 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                         let _ = listening::record_turn_signals(&mind.db, eid, &obj);
                     }
                     let online = extract_online_turn_signals(&obj);
+                    let intimate_fb = obj
+                        .get("intimate_feedback")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let feeling_impact = obj
+                        .get("feeling_impact")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
                     if online.stop_requested {
                         affective.set_stop_lock(true, now);
+                    } else if affective.is_stop_locked()
+                        && (matches!(intimate_fb, "mutual" | "slower")
+                            || feeling_impact == "intimate"
+                            || online.turn_signals.resume_voice
+                            || online.turn_signals.intervention == Some(true))
+                    {
+                        affective.set_stop_lock(false, now);
                     }
                     let hands = eff.preferences.his_pc_control_allowed || eff.preferences.her_pc_enabled;
                     listening::apply(&ListenApplyRequest {

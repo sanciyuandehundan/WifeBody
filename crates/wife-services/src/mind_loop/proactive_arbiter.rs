@@ -7,10 +7,11 @@
 //!
 //! Enforces ONE unified policy & safety gate:
 //! 1. Deadline expiry check,
-//! 2. `EffectivePolicy` gate (proactive_enabled, DND hours — fixing the `due_thread` DND bypass!,
+//! 2. `EffectivePolicy` gate (proactive_enabled, DND hours -- fixing the `due_thread` DND bypass!,
 //!    quiet modes),
-//! 3. Third-person social privacy guard (NEVER speaks aloud proactively when third person present),
-//! 4. Global anti-nagging cooldown budget,
+//! 3. Third-person social privacy guard (NEVER speaks aloud proactively when third person present;
+//!    permits `BeatMode::Silent` unvoiced internal thoughts),
+//! 4. Global anti-nagging cooldown budget with atomic in-flight reservation,
 //! and writes `SenseSlotId::DueThread` / `SenseSlotId::ProactiveTrigger` cleanly before dispatch.
 
 use std::sync::Arc;
@@ -113,6 +114,33 @@ pub enum WakeVerdict {
 struct ArbiterState {
     last_wake_at: Option<f64>,
     last_source: Option<WakeSource>,
+    in_flight: bool,
+}
+
+/// RAII lease preventing concurrent TOCTOU cooldown races while a proactive turn is executing.
+struct WakeLease<'a> {
+    arbiter: &'a ProactiveArbiter,
+    source: WakeSource,
+    committed: bool,
+}
+
+impl WakeLease<'_> {
+    fn commit(mut self, at: f64) {
+        let mut st = self.arbiter.state.lock();
+        st.in_flight = false;
+        st.last_wake_at = Some(at);
+        st.last_source = Some(self.source);
+        self.committed = true;
+    }
+}
+
+impl Drop for WakeLease<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut st = self.arbiter.state.lock();
+            st.in_flight = false;
+        }
+    }
 }
 
 /// Single authoritative proactive turn arbiter.
@@ -133,21 +161,27 @@ impl ProactiveArbiter {
         }
     }
 
-    pub fn evaluate(&self, candidate: &WakeCandidate, local_hour: u8, now: f64) -> WakeVerdict {
+    fn evaluate_policy_gates(
+        &self,
+        candidate: &WakeCandidate,
+        local_hour: u8,
+        now: f64,
+    ) -> Result<bool, WakeVerdict> {
         if let Some(dl) = candidate.deadline {
             if now > dl {
-                return WakeVerdict::Rejected("deadline_expired");
+                return Err(WakeVerdict::Rejected("deadline_expired"));
             }
         }
         if let Some(ref owner) = candidate.expected_owner {
             if !owner.is_current() {
-                return WakeVerdict::Rejected("stale_activation_owner");
+                return Err(WakeVerdict::Rejected("stale_activation_owner"));
             }
         }
 
-        // 1. Third-person social privacy guard (applies unconditionally to all proactive wakes).
-        if self.world.third_person_present(now) {
-            return WakeVerdict::Rejected("third_person_privacy");
+        // 1. Third-person social privacy guard (blocks all voiced wakes; permits silent internal beats).
+        let is_silent_unvoiced = candidate.beat_mode == BeatMode::Silent && !candidate.voice;
+        if self.world.third_person_present(now) && !is_silent_unvoiced {
+            return Err(WakeVerdict::Rejected("third_person_privacy"));
         }
 
         // 2. Single-source EffectivePolicy gate (honors DND even for DueThread!).
@@ -156,35 +190,101 @@ impl ProactiveArbiter {
         let is_first_meet = candidate.source == WakeSource::FirstMeet;
 
         if !is_first_meet && prefs.is_dnd_at(local_hour) {
-            return WakeVerdict::Rejected("dnd_active");
+            return Err(WakeVerdict::Rejected("dnd_active"));
         }
         if !is_first_meet
             && candidate.source != WakeSource::AsyncErrand
             && !prefs.proactive_enabled
         {
-            return WakeVerdict::Rejected("proactive_disabled");
+            return Err(WakeVerdict::Rejected("proactive_disabled"));
         }
-        if !is_first_meet
-            && candidate.source != WakeSource::AsyncErrand
-            && (prefs.quiet_modes.is_quiet_for("meeting") || prefs.quiet_modes.is_quiet_for("sleep"))
-        {
-            return WakeVerdict::Rejected("quiet_mode_active");
+        if !is_first_meet && candidate.source != WakeSource::AsyncErrand {
+            let user_state = self.world.active_user_state();
+            let quiet_hit = prefs.quiet_modes.is_quiet_for(&user_state)
+                || (self.world.is_watching_video() && prefs.quiet_modes.is_quiet_for("video"));
+            if quiet_hit {
+                return Err(WakeVerdict::Rejected("quiet_mode_active"));
+            }
         }
 
-        // 3. Global anti-nagging cooldown budget (FirstMeet and high-priority AsyncErrand
-        //    completions bypass the passive proactive cooldown).
         let bypass_cooldown = is_first_meet
             || (candidate.source == WakeSource::AsyncErrand && candidate.priority >= 80);
+        Ok(bypass_cooldown)
+    }
+
+    pub fn evaluate(&self, candidate: &WakeCandidate, local_hour: u8, now: f64) -> WakeVerdict {
+        let bypass_cooldown = match self.evaluate_policy_gates(candidate, local_hour, now) {
+            Ok(b) => b,
+            Err(verdict) => return verdict,
+        };
+        // 3. Global anti-nagging cooldown budget (FirstMeet and high-priority AsyncErrand
+        //    completions bypass the passive proactive cooldown).
         if !bypass_cooldown {
             let st = self.state.lock();
+            if st.in_flight {
+                return WakeVerdict::Rejected("global_cooldown");
+            }
             if let Some(last) = st.last_wake_at {
                 if (now - last) < self.cooldown_secs {
                     return WakeVerdict::Rejected("global_cooldown");
                 }
             }
         }
-
         WakeVerdict::Approved
+    }
+
+    /// Atomically evaluates all gates AND reserves the in-flight lease under `self.state.lock()`
+    /// so two concurrent wakes can NEVER both pass cooldown simultaneously (zero TOCTOU race).
+    fn try_reserve<'a>(
+        &'a self,
+        candidate: &WakeCandidate,
+        local_hour: u8,
+        now: f64,
+    ) -> Result<WakeLease<'a>, WakeVerdict> {
+        let bypass_cooldown = self.evaluate_policy_gates(candidate, local_hour, now)?;
+        let mut st = self.state.lock();
+        if !bypass_cooldown {
+            if st.in_flight {
+                return Err(WakeVerdict::Rejected("global_cooldown"));
+            }
+            if let Some(last) = st.last_wake_at {
+                if (now - last) < self.cooldown_secs {
+                    return Err(WakeVerdict::Rejected("global_cooldown"));
+                }
+            }
+        }
+        st.in_flight = true;
+        Ok(WakeLease {
+            arbiter: self,
+            source: candidate.source,
+            committed: false,
+        })
+    }
+
+    fn record_trigger_slot(&self, source: WakeSource, trigger: &str, now: f64) {
+        if trigger.is_empty() {
+            return;
+        }
+        match source {
+            WakeSource::DueThread => {
+                self.world.set_sense_value(
+                    SenseSlotId::DueThread,
+                    SlotValue::DueThread {
+                        summary: trigger.to_string(),
+                    },
+                    now,
+                );
+            }
+            _ => {
+                self.world.set_sense_value(
+                    SenseSlotId::ProactiveTrigger,
+                    SlotValue::ProactiveTrigger {
+                        reason: trigger.to_string(),
+                    },
+                    now,
+                );
+            }
+        }
     }
 
     /// Record the candidate's owning sense slot (`DueThread` or `ProactiveTrigger`) and
@@ -196,34 +296,13 @@ impl ProactiveArbiter {
         local_hour: u8,
         now: f64,
     ) -> WakeVerdict {
-        let verdict = self.evaluate(&candidate, local_hour, now);
-        if verdict != WakeVerdict::Approved {
-            return verdict;
-        }
+        let lease = match self.try_reserve(&candidate, local_hour, now) {
+            Ok(lease) => lease,
+            Err(verdict) => return verdict,
+        };
 
         let trigger = candidate.trigger_text.trim().to_string();
-        if !trigger.is_empty() {
-            match candidate.source {
-                WakeSource::DueThread => {
-                    self.world.set_sense_value(
-                        SenseSlotId::DueThread,
-                        SlotValue::DueThread {
-                            summary: trigger.clone(),
-                        },
-                        now,
-                    );
-                }
-                _ => {
-                    self.world.set_sense_value(
-                        SenseSlotId::ProactiveTrigger,
-                        SlotValue::ProactiveTrigger {
-                            reason: trigger.clone(),
-                        },
-                        now,
-                    );
-                }
-            }
-        }
+        self.record_trigger_slot(candidate.source, &trigger, now);
 
         let req = crate::mind_loop::continuous_mind::ProactiveTurnRequest {
             beat_mode: candidate.beat_mode,
@@ -239,9 +318,7 @@ impl ProactiveArbiter {
         };
         match mind_loop.run_proactive_turn_internal(req) {
             Ok(_) => {
-                let mut st = self.state.lock();
-                st.last_wake_at = Some(now);
-                st.last_source = Some(candidate.source);
+                lease.commit(now);
                 WakeVerdict::Approved
             }
             Err(_) => WakeVerdict::Rejected("turn_execution_failed"),
@@ -256,33 +333,13 @@ impl ProactiveArbiter {
         local_hour: u8,
         now: f64,
     ) -> anyhow::Result<Option<crate::mind_loop::continuous_mind::TurnOutcome>> {
-        if self.evaluate(&candidate, local_hour, now) != WakeVerdict::Approved {
-            return Ok(None);
-        }
+        let lease = match self.try_reserve(&candidate, local_hour, now) {
+            Ok(lease) => lease,
+            Err(_) => return Ok(None),
+        };
         let trigger = candidate.trigger_text.trim().to_string();
-        if !trigger.is_empty() {
-            match candidate.source {
-                WakeSource::DueThread => {
-                    self.world.set_sense_value(
-                        SenseSlotId::DueThread,
-                        SlotValue::DueThread {
-                            summary: trigger.clone(),
-                        },
-                        now,
-                    );
-                }
-                _ => {
-                    self.world.set_sense_value(
-                        SenseSlotId::ProactiveTrigger,
-                        SlotValue::ProactiveTrigger {
-                            reason: trigger.clone(),
-                        },
-                        now,
-                    );
-                }
-            }
-        }
-        let source = candidate.source;
+        self.record_trigger_slot(candidate.source, &trigger, now);
+
         let req = crate::mind_loop::continuous_mind::ProactiveTurnRequest {
             beat_mode: candidate.beat_mode,
             trigger_note: trigger,
@@ -296,9 +353,7 @@ impl ProactiveArbiter {
             expected_owner: candidate.expected_owner,
         };
         let outcome = mind_loop.run_proactive_turn_internal(req)?;
-        let mut st = self.state.lock();
-        st.last_wake_at = Some(now);
-        st.last_source = Some(source);
+        lease.commit(now);
         Ok(Some(outcome))
     }
 
@@ -390,5 +445,119 @@ mod tests {
             WakeVerdict::Rejected("global_cooldown")
         );
         assert_eq!(arbiter.evaluate(&think, 15, 800.0), WakeVerdict::Approved);
+    }
+
+    #[test]
+    fn quiet_modes_enforce_gaming_video_and_busy_from_live_world() {
+        let overrides = CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+            "proactive_enabled": true,
+            "quiet_gaming": true,
+            "quiet_video": true,
+            "quiet_busy": true
+        }))]);
+        let policy = Arc::new(PolicyAuthority::new(
+            HardwareMasterPolicy::default(),
+            overrides,
+        ));
+        let world = Arc::new(LiveWorld::new());
+        let arbiter = ProactiveArbiter::new(policy, Arc::clone(&world), 60.0);
+        let cand = WakeCandidate::new(WakeSource::ThinkingScheduler, "idle ping", 0.7);
+
+        world.set_active_user_state("gaming");
+        assert_eq!(
+            arbiter.evaluate(&cand, 15, 1000.0),
+            WakeVerdict::Rejected("quiet_mode_active")
+        );
+
+        world.set_active_user_state("chat");
+        world.set_watching_video(true);
+        assert_eq!(
+            arbiter.evaluate(&cand, 15, 1000.0),
+            WakeVerdict::Rejected("quiet_mode_active")
+        );
+        world.set_watching_video(false);
+
+        world.set_active_user_state("busy");
+        assert_eq!(
+            arbiter.evaluate(&cand, 15, 1000.0),
+            WakeVerdict::Rejected("quiet_mode_active")
+        );
+
+        world.set_active_user_state("chat");
+        assert_eq!(arbiter.evaluate(&cand, 15, 1000.0), WakeVerdict::Approved);
+    }
+
+    #[test]
+    fn third_person_permits_silent_unvoiced_beats_while_blocking_voiced_wakes() {
+        let overrides = CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+            "proactive_enabled": true
+        }))]);
+        let policy = Arc::new(PolicyAuthority::new(
+            HardwareMasterPolicy::default(),
+            overrides,
+        ));
+        let world = Arc::new(LiveWorld::new());
+        let arbiter = ProactiveArbiter::new(policy, Arc::clone(&world), 60.0);
+        world.mark_third_person_present(120.0, 500.0);
+
+        let mut silent = WakeCandidate::new(WakeSource::ExternalAttention, "quiet note", 0.8);
+        silent.beat_mode = BeatMode::Silent;
+        silent.voice = false;
+        assert_eq!(arbiter.evaluate(&silent, 15, 510.0), WakeVerdict::Approved);
+
+        let mut voiced_silent = silent.clone();
+        voiced_silent.voice = true;
+        assert_eq!(
+            arbiter.evaluate(&voiced_silent, 15, 510.0),
+            WakeVerdict::Rejected("third_person_privacy")
+        );
+
+        let voiced = WakeCandidate::new(WakeSource::Subconscious, "voiced note", 0.9);
+        assert_eq!(
+            arbiter.evaluate(&voiced, 15, 510.0),
+            WakeVerdict::Rejected("third_person_privacy")
+        );
+    }
+
+    #[test]
+    fn in_flight_lease_prevents_concurrent_cooldown_toctou_race() {
+        let overrides = CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+            "proactive_enabled": true
+        }))]);
+        let policy = Arc::new(PolicyAuthority::new(
+            HardwareMasterPolicy::default(),
+            overrides,
+        ));
+        let world = Arc::new(LiveWorld::new());
+        let arbiter = ProactiveArbiter::new(policy, world, 60.0);
+
+        let cand_a = WakeCandidate::new(WakeSource::Subconscious, "first wake", 0.8);
+        let cand_b = WakeCandidate::new(WakeSource::ThinkingScheduler, "concurrent wake", 0.7);
+
+        let lease = arbiter
+            .try_reserve(&cand_a, 15, 1000.0)
+            .expect("first reservation succeeds");
+        assert_eq!(
+            arbiter.evaluate(&cand_b, 15, 1000.0),
+            WakeVerdict::Rejected("global_cooldown"),
+            "second wake must be rejected while first is in flight"
+        );
+        assert!(
+            arbiter.try_reserve(&cand_b, 15, 1000.0).is_err(),
+            "second concurrent reservation must fail atomically"
+        );
+
+        // Dropping without commit releases in_flight cleanly without setting last_wake_at.
+        drop(lease);
+        assert_eq!(arbiter.last_wake_at(), None);
+        let lease2 = arbiter
+            .try_reserve(&cand_b, 15, 1000.0)
+            .expect("retry succeeds after uncommitted lease drops");
+        lease2.commit(1000.0);
+        assert_eq!(arbiter.last_wake_at(), Some(1000.0));
+        assert_eq!(
+            arbiter.evaluate(&cand_a, 15, 1030.0),
+            WakeVerdict::Rejected("global_cooldown")
+        );
     }
 }

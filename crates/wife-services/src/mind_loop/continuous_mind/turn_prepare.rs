@@ -2,7 +2,7 @@
 //! memory/world snapshot, and conscious turn preparation (`user` and `proactive`).
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
@@ -25,8 +25,9 @@ use wife_mind::memory::{
 };
 use wife_mind::policy::PreferencePolicy;
 use wife_mind::protocol::Control;
+use wife_mind::provenance::AddonInteraction;
 use wife_mind::relationship::RelationshipState;
-use wife_mind::slots::{SenseSlotId, SlotValue};
+use wife_mind::slots::{PostureKind, SenseSlotId, SlotValue};
 use wife_mind::snapshot::{BeatMode, CharacterCardV6View, CurrentTurnInput};
 use wife_mind::steering;
 
@@ -90,6 +91,25 @@ pub(super) struct PreparedTurn {
 pub(super) enum PrepareUserResult {
     Replayed(TurnOutcome),
     Ready(PreparedTurn),
+}
+
+pub(super) struct PrepareUserTurnRequest<'a> {
+    pub(super) owner: &'a Arc<Activation>,
+    pub(super) text: &'a str,
+    pub(super) opts: UserInputOptions,
+    pub(super) content_id: Option<&'a str>,
+    pub(super) addon_interaction: Option<&'a AddonInteraction>,
+    pub(super) now: f64,
+}
+
+/// Typed request bundle for `ContinuousMind::run_sync_query_round` (<= 5 params).
+pub struct SyncQueryRequest<'a> {
+    pub mind: &'a Mind,
+    pub user_text: &'a str,
+    pub turn_id: i64,
+    pub allow_his_pc_control: bool,
+    pub cancel: &'a AtomicBool,
+    pub now: f64,
 }
 
 pub(super) struct TurnSnapshot {
@@ -182,8 +202,11 @@ impl SpeechBackground {
             .db
             .active_preferences()
             .into_iter()
+            .filter_map(|p| {
+                let her_text = p.her_text.trim();
+                (!her_text.is_empty()).then(|| her_text.to_string())
+            })
             .take(16)
-            .map(|p| p.content)
             .collect();
         let self_narrative = load_self_narrative(&mind.db, 8);
         let lived_attitudes = render_active_attitudes_for_locale(
@@ -262,6 +285,17 @@ impl ContinuousMind {
                 .get_sense_value(SenseSlotId::AddonEvents, now)
                 .is_some();
 
+        let is_seated = matches!(
+            self.world.get_sense_value(SenseSlotId::HeadPosture, now),
+            Some(SlotValue::HeadPosture {
+                posture: PostureKind::Sitting | PostureKind::HeadDown,
+                ..
+            })
+        );
+        let doll_height_restricted = policy.doll_carrier
+            && is_seated
+            && (self.user_height_cm - self.doll_height_cm) >= 8.0;
+
         let hw = RuntimeHardwareState {
             camera_connected,
             heart_rate_connected,
@@ -270,7 +304,7 @@ impl ContinuousMind {
             device_state_available,
             audio_intimate_active,
             doll_carrier_connected: policy.doll_carrier,
-            doll_height_restricted: false,
+            doll_height_restricted,
             game_addon_active,
             first_meeting,
         };
@@ -313,14 +347,18 @@ impl ContinuousMind {
     /// `pc_list_windows`) before assembling the live reply, writing results directly into
     /// `SenseSlotId::Calculation` or `SenseSlotId::HerActivity` so her live reply contains the
     /// actual answer (NEVER discarded!).
-    pub fn run_sync_query_round(
-        &self,
-        mind: &Mind,
-        user_text: &str,
-        turn_id: i64,
-        allow_his_pc_control: bool,
-        now: f64,
-    ) -> Option<(String, String)> {
+    pub fn run_sync_query_round(&self, req: &SyncQueryRequest<'_>) -> Option<(String, String)> {
+        let SyncQueryRequest {
+            mind,
+            user_text,
+            turn_id,
+            allow_his_pc_control,
+            cancel,
+            now,
+        } = *req;
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let eff = self.policy.snapshot();
         let mut descriptors = self
             .tool_registry
@@ -367,8 +405,10 @@ impl ContinuousMind {
             task_id: "act".into(),
             images: Vec::new(),
         };
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let raw = self.brain.adapter_call(&act_req, &cancel).ok()?;
+        let raw = self.brain.adapter_call(&act_req, cancel).ok()?;
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let plan = wife_mind::acting::parse_plan_for_descriptors(&raw, &descriptors)?;
         let action = plan.get("action").and_then(Value::as_str)?;
         if !allow_his_pc_control && action.starts_with("pc_") {
@@ -431,7 +471,10 @@ impl ContinuousMind {
         let her = locale_ctx.her();
 
         let inputs = TurnInputPresence {
-            photo_now: turn.kind == "user" && !images.is_empty(),
+            photo_now: turn.kind == "user"
+                && (!visual.photos.is_empty()
+                    || (visual.camera
+                        && self.world.live_frame(FrameSource::Camera, now).is_some())),
             screen_now: self.world.live_frame(FrameSource::Screen, now).is_some(),
         };
         let caps = self.derive_capability_set(&mind, policy, inputs, now, read_only_speculative);
@@ -694,13 +737,17 @@ impl ContinuousMind {
 
     pub(super) fn prepare_user_turn(
         &self,
-        owner: &Arc<Activation>,
-        text: &str,
-        opts: UserInputOptions,
-        content_id: Option<&str>,
-        is_addon_interaction: bool,
-        now: f64,
+        req: PrepareUserTurnRequest<'_>,
     ) -> Result<PrepareUserResult> {
+        let PrepareUserTurnRequest {
+            owner,
+            text,
+            opts,
+            content_id,
+            addon_interaction,
+            now,
+        } = req;
+        let is_addon_interaction = addon_interaction.is_some();
         // Take an initial snapshot to identify active mind and record the deduplicated user event once.
         let initial_snap = self.take_turn_snapshot(owner)?;
         let mind = Arc::clone(&initial_snap.mind);
@@ -722,8 +769,9 @@ impl ContinuousMind {
         }
         let control = default_control(&mind, &[]);
 
-        // Record lossless user event into SQLite event ledger (strict dedup by msg_id + content_id).
-        // Addon interactions are tagged `addon_interaction` and NEVER recorded as verified owner facts.
+        // Record lossless turn event into SQLite event ledger (strict dedup by msg_id + content_id).
+        // Addon interactions MUST strictly use `record_addon_interaction_once` (`kind = 'addon_turn'`,
+        // `speaker = addon_id`, NEVER `add_message_once` / `kind = 'user'`).
         let mut meta = serde_json::Map::new();
         meta.insert("channel".into(), json!(opts.route.channel));
         if !opts.route.session.is_empty() {
@@ -739,7 +787,12 @@ impl ContinuousMind {
         let msg_id = opts.msg_id.as_deref().unwrap_or("");
         let event_id = {
             let _commit = owner.commit()?;
-            let (eid, created) = mind.db.add_message_once(msg_id, text, now, meta)?;
+            let (eid, created) = if let Some(interaction) = addon_interaction {
+                mind.db
+                    .record_addon_interaction_once(msg_id, interaction, now, meta)?
+            } else {
+                mind.db.add_message_once(msg_id, text, now, meta)?
+            };
             if !created {
                 if let Some(stored) = mind.db.message_reply(eid)? {
                     if let Ok(replayed) = serde_json::from_str::<TurnOutcome>(&stored) {
@@ -754,6 +807,24 @@ impl ContinuousMind {
             Some(eid)
         };
         turn.event_id = event_id;
+
+        // Run grounded synchronous `SyncQuery` tool round BEFORE prompt assembly so `Calculation`
+        // / `HerActivity` slots populate before her live reply!
+        let sync_query_populated = if !text.trim().is_empty()
+            && !turn.cancel.load(Ordering::Acquire)
+        {
+            self.run_sync_query_round(&SyncQueryRequest {
+                mind: &mind,
+                user_text: text,
+                turn_id: turn.id,
+                allow_his_pc_control: !is_addon_interaction,
+                cancel: &turn.cancel,
+                now,
+            })
+            .is_some()
+        } else {
+            false
+        };
 
         let beat_mode = match opts.double_beat {
             Some(true) => BeatMode::Double,
@@ -795,7 +866,8 @@ impl ContinuousMind {
         let can_reuse_speculative = opts.input_kind == InputKind::Voice
             && images.is_empty()
             && visual.seen.is_empty()
-            && !visual.requested;
+            && !visual.requested
+            && !sync_query_populated;
         let speculative_hit = if can_reuse_speculative {
             self.try_consume_speculative_prefill(
                 SpeculativeConsumeInput {

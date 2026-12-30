@@ -154,6 +154,11 @@ mod tests {
             tts: None,
             sink,
             ref_audio_path: String::new(),
+            voice_dir: String::new(),
+            project_root: None,
+            head_pose: None,
+            emit_bus_replies: true,
+            sleep_ambience: None,
             speak_enabled: Arc::new(AtomicBool::new(false)),
             rt_handle: rt.handle().clone(),
         });

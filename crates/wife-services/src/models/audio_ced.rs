@@ -63,8 +63,8 @@ pub enum CedEventKind {
 }
 
 impl CedEventKind {
-    /// Maps a CED AudioSet event to a canonical E4B/SenseVoice hint token (pure ASCII) when applicable.
-    pub const fn as_e4b_hint(self) -> Option<&'static str> {
+    /// Maps a CED AudioSet event to a canonical vocal/ambient hint token (pure ASCII) when applicable.
+    pub const fn as_vocal_hint(self) -> Option<&'static str> {
         match self {
             Self::Laugh => Some("laugh"),
             Self::Chuckle => Some("chuckle"),
@@ -212,12 +212,12 @@ impl CedTaggingResult {
             .max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
-    /// Collects all unique E4B/SenseVoice hint strings above `min_prob`.
-    pub fn collect_e4b_hints(&self, min_prob: f32) -> Vec<&'static str> {
+    /// Collects all unique vocal/ambient hint strings above `min_prob`.
+    pub fn collect_vocal_hints(&self, min_prob: f32) -> Vec<&'static str> {
         let mut out = Vec::new();
         for &(ev, p) in &self.events {
             if p >= min_prob {
-                if let Some(h) = ev.as_e4b_hint() {
+                if let Some(h) = ev.as_vocal_hint() {
                     if !out.contains(&h) {
                         out.push(h);
                     }
@@ -592,7 +592,7 @@ impl CedAudioTagger {
         let mut vocal_hints = Vec::new();
         let mut ambient_hints = Vec::new();
         for &(ev, _) in &events {
-            if let Some(hint) = ev.as_e4b_hint() {
+            if let Some(hint) = ev.as_vocal_hint() {
                 if ev.as_vocal_event().is_some() {
                     if !vocal_hints.contains(&hint) {
                         vocal_hints.push(hint);

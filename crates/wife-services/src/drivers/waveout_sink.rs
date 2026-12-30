@@ -682,6 +682,23 @@ struct PcmScaleInput<'a> {
     volume_gain: f32,
 }
 
+struct WaveOutOpenRequest<'a> {
+    selector: Option<&'a str>,
+    cached_name: Option<&'a str>,
+    sr: u32,
+    ch: u16,
+    h_event: HANDLE,
+    stop_flag: &'a AtomicBool,
+}
+
+struct WaveOutRingState<'a> {
+    cached: &'a mut Option<CachedWaveOut>,
+    slots: &'a mut [WaveSlot],
+    in_flight: &'a mut usize,
+    head: &'a mut usize,
+    tail: &'a mut usize,
+}
+
 impl WaveOutPlayer {
     pub fn new() -> Self {
         Self::with_device_opt(None)
@@ -825,28 +842,29 @@ impl WaveOutPlayer {
         out
     }
 
-    fn open_device(
-        selector: Option<&str>,
-        cached_name: Option<&str>,
-        sr: u32,
-        ch: u16,
-        h_event: HANDLE,
-        stop_flag: &AtomicBool,
-    ) -> Result<(CachedWaveOut, Option<String>)> {
+    fn open_device(req: &WaveOutOpenRequest<'_>) -> Result<(CachedWaveOut, Option<String>)> {
         let (dev_id, resolved_name) =
-            resolve_wave_output_device_for_recovery_with_name(selector, cached_name)?;
+            resolve_wave_output_device_for_recovery_with_name(req.selector, req.cached_name)?;
         let fmt = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: ch,
-            nSamplesPerSec: sr,
-            nAvgBytesPerSec: sr * (ch as u32) * 2,
-            nBlockAlign: ch * 2,
+            nChannels: req.ch,
+            nSamplesPerSec: req.sr,
+            nAvgBytesPerSec: req.sr * (req.ch as u32) * 2,
+            nBlockAlign: req.ch * 2,
             wBitsPerSample: 16,
             cbSize: 0,
         };
         let mut hwo: HWAVEOUT = std::ptr::null_mut();
-        let rc =
-            unsafe { waveOutOpen(&mut hwo, dev_id, &fmt, h_event as usize, 0, CALLBACK_EVENT) };
+        let rc = unsafe {
+            waveOutOpen(
+                &mut hwo,
+                dev_id,
+                &fmt,
+                req.h_event as usize,
+                0,
+                CALLBACK_EVENT,
+            )
+        };
         if rc != 0 {
             return Err(AudioDeviceError::new(
                 classify_winmm_result(rc),
@@ -854,10 +872,14 @@ impl WaveOutPlayer {
             )
             .into());
         }
-        let warmup = cold_open_warmup_silence(sr, ch);
+        let warmup = cold_open_warmup_silence(req.sr, req.ch);
         let never = AtomicBool::new(false);
-        let device = CachedWaveOut { channels: ch, sample_rate: sr, hwo: hwo as isize };
-        if !Self::write_buffer_blocking(hwo, h_event, &warmup, &never, stop_flag) {
+        let device = CachedWaveOut {
+            channels: req.ch,
+            sample_rate: req.sr,
+            hwo: hwo as isize,
+        };
+        if !Self::write_buffer_blocking(hwo, req.h_event, &warmup, &never, req.stop_flag) {
             close_cached_wave_out(device);
             return Err(AudioDeviceError::new(
                 AudioErrorKind::DeviceInvalidated,
@@ -875,12 +897,7 @@ impl WaveOutPlayer {
     fn open_device_with_recovery(
         shared: &(Mutex<StreamShared>, parking_lot::Condvar),
         slice_gen: u64,
-        selector: Option<&str>,
-        cached_name: Option<&str>,
-        sr: u32,
-        ch: u16,
-        h_event: HANDLE,
-        stop_flag: &AtomicBool,
+        req: &WaveOutOpenRequest<'_>,
     ) -> Result<Option<CachedWaveOut>> {
         let mut backoff = HotSwapBackoff::new(HotSwapBackoffConfig {
             initial_ms: 40,
@@ -894,16 +911,16 @@ impl WaveOutPlayer {
                     || st.device_dirty
                     || st.reset_needed
                     || st.generation != slice_gen
-                    || stop_flag.load(Ordering::Acquire)
+                    || req.stop_flag.load(Ordering::Acquire)
                 {
                     return Ok(None);
                 }
             }
-            match Self::open_device(selector, cached_name, sr, ch, h_event, stop_flag) {
+            match Self::open_device(req) {
                 Ok((dev, resolved_name)) => {
                     if let Some(name) = resolved_name {
                         let mut st = shared.0.lock();
-                        if st.device_selector.as_deref() == selector {
+                        if st.device_selector.as_deref() == req.selector {
                             st.cached_device_name = Some(name);
                         }
                     }
@@ -912,7 +929,7 @@ impl WaveOutPlayer {
                 Err(err) => {
                     let kind = classify_audio_error(&err);
                     let retryable = kind.is_recoverable()
-                        || selector.map(str::trim).is_none_or(str::is_empty);
+                        || req.selector.map(str::trim).is_none_or(str::is_empty);
                     if !retryable {
                         return Err(err);
                     }
@@ -932,7 +949,7 @@ impl WaveOutPlayer {
                                 || st.device_dirty
                                 || st.reset_needed
                                 || st.generation != slice_gen
-                                || stop_flag.load(Ordering::Acquire)
+                                || req.stop_flag.load(Ordering::Acquire)
                             {
                                 return Ok(None);
                             }
@@ -940,7 +957,7 @@ impl WaveOutPlayer {
                         let step = (deadline.saturating_duration_since(Instant::now()))
                             .min(Duration::from_millis(15));
                         if !step.is_zero() {
-                            unsafe { WaitForSingleObject(h_event, step.as_millis() as u32) };
+                            unsafe { WaitForSingleObject(req.h_event, step.as_millis() as u32) };
                         }
                     }
                 }
@@ -948,33 +965,26 @@ impl WaveOutPlayer {
         }
     }
 
-    fn release_in_flight_and_close(
-        cached: &mut Option<CachedWaveOut>,
-        slots: &mut [WaveSlot],
-        h_event: HANDLE,
-        in_flight: &mut usize,
-        head: &mut usize,
-        tail: &mut usize,
-    ) {
-        if let Some(dev) = cached.take() {
+    fn release_in_flight_and_close(ring: &mut WaveOutRingState<'_>, h_event: HANDLE) {
+        if let Some(dev) = ring.cached.take() {
             let hwo = dev.hwo as HWAVEOUT;
-            if *in_flight > 0 {
+            if *ring.in_flight > 0 {
                 unsafe { waveOutReset(hwo) };
                 for _ in 0..12 {
-                    if slots.iter().all(|s| s.is_done()) {
+                    if ring.slots.iter().all(|s| s.is_done()) {
                         break;
                     }
                     unsafe { WaitForSingleObject(h_event, 10) };
                 }
-                for s in slots.iter_mut() {
+                for s in ring.slots.iter_mut() {
                     s.unprepare(hwo);
                 }
             }
             close_cached_wave_out(dev);
         }
-        *in_flight = 0;
-        *head = 0;
-        *tail = 0;
+        *ring.in_flight = 0;
+        *ring.head = 0;
+        *ring.tail = 0;
     }
 
     fn worker_loop(
@@ -1050,12 +1060,14 @@ impl WaveOutPlayer {
                     // Device disappeared or wedged without signaling WHDR_DONE: release dead handle and fail drain cleanly.
                     tracing::warn!("waveOut in-flight slot stalled > {} ms; releasing invalidated output handle", WAVEOUT_STALLED_SLOT_TIMEOUT.as_millis());
                     Self::release_in_flight_and_close(
-                        &mut cached,
-                        &mut slots,
+                        &mut WaveOutRingState {
+                            cached: &mut cached,
+                            slots: &mut slots,
+                            in_flight: &mut in_flight,
+                            head: &mut head,
+                            tail: &mut tail,
+                        },
                         h_event,
-                        &mut in_flight,
-                        &mut head,
-                        &mut tail,
                     );
                     last_frame.fill(0);
                     let mut st = lock.lock();
@@ -1148,16 +1160,15 @@ impl WaveOutPlayer {
                     if let Some(old) = cached.take() {
                         close_cached_wave_out(old);
                     }
-                    match Self::open_device_with_recovery(
-                        &shared,
-                        slice.gen,
-                        selector.as_deref(),
-                        cached_name.as_deref(),
-                        slice.sr,
-                        slice.ch,
+                    let open_req = WaveOutOpenRequest {
+                        selector: selector.as_deref(),
+                        cached_name: cached_name.as_deref(),
+                        sr: slice.sr,
+                        ch: slice.ch,
                         h_event,
-                        &stop_flag,
-                    ) {
+                        stop_flag: &stop_flag,
+                    };
+                    match Self::open_device_with_recovery(&shared, slice.gen, &open_req) {
                         Ok(Some(dev)) => {
                             active_sr = slice.sr;
                             active_ch = slice.ch;
@@ -1218,28 +1229,29 @@ impl WaveOutPlayer {
                             let err_kind = classify_winmm_result(rc);
                             tracing::warn!("waveOutWrite failed with code {rc} ({err_kind:?}); releasing output handle");
                             Self::release_in_flight_and_close(
-                                &mut cached,
-                                &mut slots,
+                                &mut WaveOutRingState {
+                                    cached: &mut cached,
+                                    slots: &mut slots,
+                                    in_flight: &mut in_flight,
+                                    head: &mut head,
+                                    tail: &mut tail,
+                                },
                                 h_event,
-                                &mut in_flight,
-                                &mut head,
-                                &mut tail,
                             );
                             if let Some(ref ring) = aec_ring {
                                 ring.clear_source(AecRefSource::VoicePlayback);
                             }
                             let mut recovered = false;
                             if err_kind.is_recoverable() {
-                                match Self::open_device_with_recovery(
-                                    &shared,
-                                    slice.gen,
-                                    selector.as_deref(),
-                                    cached_name.as_deref(),
-                                    slice.sr,
-                                    slice.ch,
+                                let open_req = WaveOutOpenRequest {
+                                    selector: selector.as_deref(),
+                                    cached_name: cached_name.as_deref(),
+                                    sr: slice.sr,
+                                    ch: slice.ch,
                                     h_event,
-                                    &stop_flag,
-                                ) {
+                                    stop_flag: &stop_flag,
+                                };
+                                match Self::open_device_with_recovery(&shared, slice.gen, &open_req) {
                                     Ok(Some(new_dev)) => {
                                         let new_hwo = new_dev.hwo as HWAVEOUT;
                                         active_sr = slice.sr;
@@ -1267,12 +1279,14 @@ impl WaveOutPlayer {
                                             cv.notify_all();
                                         } else {
                                             Self::release_in_flight_and_close(
-                                                &mut cached,
-                                                &mut slots,
+                                                &mut WaveOutRingState {
+                                                    cached: &mut cached,
+                                                    slots: &mut slots,
+                                                    in_flight: &mut in_flight,
+                                                    head: &mut head,
+                                                    tail: &mut tail,
+                                                },
                                                 h_event,
-                                                &mut in_flight,
-                                                &mut head,
-                                                &mut tail,
                                             );
                                             if let Some(ref ring) = aec_ring {
                                                 ring.clear_source(AecRefSource::VoicePlayback);

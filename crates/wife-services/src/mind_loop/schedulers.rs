@@ -938,9 +938,7 @@ impl OfflineMemoryScheduler {
                     if now - mind_loop.last_turn_at() < 45.0 {
                         continue;
                     }
-                    let _ = mind_loop.run_reflection_pass(now);
-                    let _ = mind_loop.run_profile_pass(now);
-                    let _ = mind_loop.run_consolidation_pass(now, false);
+                    let _ = mind_loop.run_offline_memory_cycle(now);
                 }
             })
             .ok();
@@ -1059,6 +1057,11 @@ mod tests {
             tts: None,
             sink: Arc::new(NullAudioSink::new()),
             ref_audio_path: String::new(),
+            voice_dir: String::new(),
+            project_root: None,
+            head_pose: None,
+            emit_bus_replies: false,
+            sleep_ambience: None,
             speak_enabled: Arc::new(AtomicBool::new(false)),
             rt_handle: rt.handle().clone(),
         }));
@@ -1207,6 +1210,11 @@ mod tests {
             tts: None,
             sink: Arc::new(NullAudioSink::new()),
             ref_audio_path: String::new(),
+            voice_dir: String::new(),
+            project_root: None,
+            head_pose: None,
+            emit_bus_replies: false,
+            sleep_ambience: None,
             speak_enabled: Arc::new(AtomicBool::new(false)),
             rt_handle: rt_handle.clone(),
         }));

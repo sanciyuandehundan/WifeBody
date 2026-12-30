@@ -150,6 +150,7 @@ async fn direct_mobile_host_sink_routes_in_process_and_publishes_versioned_polic
             motion_activity: true,
             device_state: true,
             location_enabled: false,
+            ui_language: wife_i18n::Lang::Zh,
             ..Default::default()
         },
         CharacterPolicyOverrides::default(),

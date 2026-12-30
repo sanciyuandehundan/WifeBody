@@ -513,20 +513,23 @@ impl AddonApiServer {
         peer.tx.try_send(Message::Text(frame)).is_ok()
     }
 
+    /// Returns aggregate `(hide_desktop_captions, hide_desktop_transcripts)` across all active peers.
+    pub fn desktop_presentation_flags(&self) -> (bool, bool) {
+        let peers = self.peers.read();
+        let mut captions = false;
+        let mut transcripts = false;
+        for p in peers.values() {
+            let s = p.subs.read();
+            captions |= s.hide_desktop_captions;
+            transcripts |= s.hide_desktop_transcripts;
+        }
+        (captions, transcripts)
+    }
+
     /// Aggregates `hide_desktop_captions` / `hide_desktop_transcripts` across all active peers
     /// and emits `OutputEvent::PresentationState` onto `OutputBus`.
     fn sync_desktop_presentation_flags(&self) {
-        let (hide_captions, hide_transcripts) = {
-            let peers = self.peers.read();
-            let mut captions = false;
-            let mut transcripts = false;
-            for p in peers.values() {
-                let s = p.subs.read();
-                captions |= s.hide_desktop_captions;
-                transcripts |= s.hide_desktop_transcripts;
-            }
-            (captions, transcripts)
-        };
+        let (hide_captions, hide_transcripts) = self.desktop_presentation_flags();
         if let Some(bus) = self.output_bus.read().clone() {
             bus.post(OutputEvent::PresentationState {
                 payload: json!({

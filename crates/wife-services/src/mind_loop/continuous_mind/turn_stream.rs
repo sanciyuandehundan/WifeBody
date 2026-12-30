@@ -563,7 +563,8 @@ impl ContinuousMind {
             adjusted: false,
             daily_no_body,
             doll_carrier: body_limits.doll_carrier,
-            user_height_cm: 170.0,
+            user_height_cm: self.user_height_cm,
+            doll_height_cm: self.doll_height_cm,
             ..BodyPlanInput::default()
         };
         let motion = {

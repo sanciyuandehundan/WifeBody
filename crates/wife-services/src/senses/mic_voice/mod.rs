@@ -437,15 +437,18 @@ impl MicVoiceCore {
         false
     }
 
-    fn mic_capture_allowed(&self) -> bool {
-        if self
-            .gates
+    fn host_turn_dispatch_blocked(&self) -> bool {
+        self.gates
             .host_mic_blocked
             .as_ref()
             .is_some_and(|blocked| blocked())
-        {
-            return false;
-        }
+    }
+
+    fn mic_capture_allowed(&self) -> bool {
+        // Keep mic capture + ASR active while an addon holds `ListenLease`
+        // (`host_mic_blocked() == true`) so `voice.final` streams to the lease holder;
+        // desktop host turn dispatch is suppressed in `publish_utterance` and
+        // `notify_partial_asr_inner` instead.
         if let Some(ref pol) = self.gates.policy {
             if !pol.snapshot().preferences.mic_enabled {
                 return false;
@@ -458,7 +461,7 @@ impl MicVoiceCore {
     }
 
     fn notify_partial_asr_inner(&self, utterance_id: u64, partial_text: &str, at: f64) {
-        if !self.running.load(Ordering::Acquire) {
+        if !self.running.load(Ordering::Acquire) || self.host_turn_dispatch_blocked() {
             return;
         }
         if let Some(clean) = clean_sensor_line(partial_text) {
@@ -497,6 +500,12 @@ impl MicVoiceCore {
             return self.utterance_gen.load(Ordering::Acquire);
         }
         let gen = self.utterance_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(ref on_final) = self.gates.on_voice_final {
+            on_final(&ev.transcript, &ev.route.session);
+        }
+        if self.host_turn_dispatch_blocked() && !ev.route.is_mobile() {
+            return gen;
+        }
         self.world.set_sense_value(
             SenseSlotId::InputMode,
             SlotValue::InputMode(InputKind::Voice),
@@ -525,10 +534,6 @@ impl MicVoiceCore {
         } else {
             String::new()
         };
-        if let Some(ref on_final) = self.gates.on_voice_final {
-            let lang = self.current_asr_language();
-            on_final(&ev.transcript, &lang);
-        }
         self.world.emit_pulse(SensoryPulse::UserVoice {
             timing: ev.timing.map(VoiceTiming::enqueue),
             text: ev.transcript,

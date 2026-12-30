@@ -536,7 +536,8 @@ pub struct VramWatcherConfig {
     pub brain: Arc<dyn BrainClient>,
     pub setting: VramModeSetting,
     /// Optional safe turn-boundary guard; when `true`, tier switches defer until the active turn completes.
-    pub is_busy: Option<Arc<AtomicBool>>,
+    /// Evaluated dynamically so character switches always query the active session's busy state.
+    pub is_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Callback invoked on initial tier probe and after every committed VRAM tier switch
     /// so `ContinuousMind` keeps `ContextEpochState::tier` strictly synchronized.
     pub on_tier_changed: Option<Arc<dyn Fn(bool) + Send + Sync>>,
@@ -551,7 +552,7 @@ pub struct VramModeWatcher {
     wake: Arc<WakePair>,
     worker: Mutex<Option<JoinHandle<()>>>,
     brain: Arc<dyn BrainClient>,
-    is_busy: Option<Arc<AtomicBool>>,
+    is_busy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     on_tier_changed: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     sampler: Arc<dyn Fn() -> VramSample + Send + Sync>,
 }
@@ -602,7 +603,7 @@ impl VramModeWatcher {
         let requested_low = VramAutoSwitcher::initial_low_vram(cfg.setting, initial_sample)
             || (cfg.setting == VramModeSetting::Auto && initial_low);
         if requested_low != initial_low
-            && !cfg.is_busy.as_ref().is_some_and(|busy| busy.load(Ordering::Acquire))
+            && !cfg.is_busy.as_ref().is_some_and(|busy| busy())
         {
             match cfg.brain.set_vram_mode(requested_low) {
                 Ok(()) => initial_low = requested_low,
@@ -638,9 +639,7 @@ impl VramModeWatcher {
                     let sample = sampler_c();
                     let decision = evaluate_live(&sw_c, brain_c.as_ref(), sample, now);
                     if let Some(dec) = decision {
-                        let busy = busy_c
-                            .as_ref()
-                            .is_some_and(|b| b.load(Ordering::Acquire));
+                        let busy = busy_c.as_ref().is_some_and(|b| b());
                         if !busy && !stop_c.load(Ordering::Acquire) {
                             match brain_c.set_vram_mode(dec.low_vram) {
                                 Ok(()) => {
@@ -676,10 +675,7 @@ impl VramModeWatcher {
     pub fn poll_once(&self, now: f64) -> Option<VramSwitchDecision> {
         let sample = (self.sampler)();
         let dec = evaluate_live(&self.switcher, self.brain.as_ref(), sample, now)?;
-        let busy = self
-            .is_busy
-            .as_ref()
-            .is_some_and(|b| b.load(Ordering::Acquire));
+        let busy = self.is_busy.as_ref().is_some_and(|b| b());
         if busy || self.stop.load(Ordering::Acquire) {
             return None;
         }
@@ -829,10 +825,11 @@ mod tests {
         let tier_events_c = Arc::clone(&tier_events);
         let in_game_c = Arc::clone(&in_game);
 
+        let is_busy_c = Arc::clone(&is_busy);
         let watcher = VramModeWatcher::start_with_config(VramWatcherConfig {
             brain: Arc::clone(&brain) as Arc<dyn BrainClient>,
             setting: VramModeSetting::Auto,
-            is_busy: Some(Arc::clone(&is_busy)),
+            is_busy: Some(Arc::new(move || is_busy_c.load(Ordering::Acquire))),
             on_tier_changed: Some(Arc::new(move |low| {
                 tier_events_c.lock().push(low);
             })),
@@ -857,10 +854,11 @@ mod tests {
         let tier_hits = Arc::new(AtomicUsize::new(0));
         let tier_hits_c = Arc::clone(&tier_hits);
 
+        let busy2_c = Arc::clone(&busy2);
         let watcher2 = VramModeWatcher::start_with_config(VramWatcherConfig {
             brain: Arc::clone(&brain2) as Arc<dyn BrainClient>,
             setting: VramModeSetting::Auto,
-            is_busy: Some(Arc::clone(&busy2)),
+            is_busy: Some(Arc::new(move || busy2_c.load(Ordering::Acquire))),
             on_tier_changed: Some(Arc::new(move |_low| {
                 tier_hits_c.fetch_add(1, Ordering::Relaxed);
             })),

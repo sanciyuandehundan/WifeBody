@@ -21,14 +21,18 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 use wife_core::autostart::{AutoStartBackend, Win32RunRegistry, GPU_PREFERENCES};
 use wife_core::character::{load_character, Character};
-use wife_core::config::{resolve_project_path, write_text_atomic, WifeConfig};
+use wife_core::config::{
+    detect_os_ui_language, resolve_project_path, write_text_atomic, WifeConfig,
+};
 use wife_core::home::AppHome;
 use wife_core::output_bus::{OutputBus, OutputEvent};
 use wife_core::projection::{HostStateSnapshot, UiProjection};
 use wife_i18n::{his, ErrKey, Lang, UiKey};
 use wife_mind::db::Database;
 use wife_mind::emotions::{leaning, Emotions, FEELINGS};
-use wife_mind::policy::{CharacterPolicyOverrides, PolicyAuthority, PreferencePolicy};
+use wife_mind::policy::{
+    CharacterPolicyOverrides, PolicyAuthority, PreferencePolicy, SettingsState,
+};
 use wife_mind::threads::Threads;
 use wife_services::bootstrap::{
     default_manifest_path, resolve_active_voice_dir, WifeRuntime, WifeRuntimeConfig,
@@ -161,18 +165,7 @@ pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
 
     // Start standby MobileService when sleeping so pairing/settings work even before Wake;
     // when Wake starts WifeRuntime, runtime owns its own DirectMobileHostSink cleanly.
-    let mobile_standby = if wife_cfg.get_bool("mobile_enabled", false) {
-        MobileService::start_direct(
-            cfg.home.data_dir().join("mobile"),
-            None,
-            false,
-            Arc::new(DirectMobileHostSink::new()),
-            cfg.rt_handle.clone(),
-        )
-        .ok()
-    } else {
-        None
-    };
+    let mobile_standby = start_mobile_standby(&cfg.home, &wife_cfg, &cfg.rt_handle);
     let mobile_client = mobile_standby.as_ref().map(MobileService::client);
 
     let init_policy = policy.snapshot().preferences.clone();
@@ -188,6 +181,7 @@ pub fn prepare_lifecycle(cfg: LifecycleConfig) -> Result<PreparedLifecycle> {
         status_message: None,
     }));
     let initial_ui = Arc::new(build_sleeping_ui_projection(
+        &wife_cfg,
         &character,
         &policy,
         offline_db.as_ref(),
@@ -491,10 +485,8 @@ impl LifecycleActor {
             Ok(rt) => {
                 wife_ui::voice::register_tts_client(rt.host.tts_manager.client.clone());
                 if let Some(ui) = self.ui_state.as_ref().and_then(Weak::upgrade) {
-                    if let Some(client) = rt.mobile_client() {
-                        ui.lock()
-                            .attach_mobile_client(Some(client), self.cfg.rt_handle.clone());
-                    }
+                    ui.lock()
+                        .attach_mobile_client(rt.mobile_client(), self.cfg.rt_handle.clone());
                 }
                 // Forward runtime UiProjection updates straight into UI watch channel.
                 let mut rx = rt.ui_projection_rx();
@@ -530,6 +522,7 @@ impl LifecycleActor {
                 let msg = his().fmt_error_wake_failed(&e.to_string()).into_string();
                 tracing::error!(%e, "LifecycleActor wake failed");
                 self.reopen_offline_db();
+                self.restore_mobile_standby();
                 self.publish_projection(Some(msg));
             }
         }
@@ -551,6 +544,7 @@ impl LifecycleActor {
         rt.stop();
         drop(rt);
         self.reopen_offline_db();
+        self.restore_mobile_standby();
         self.publish_projection(Some(his().text(UiKey::MainStatusRested).into_string()));
     }
 
@@ -639,7 +633,9 @@ impl LifecycleActor {
         let _ = self.wife_cfg.save();
         wife_i18n::global().set_his_lang(lang);
         if let Some(ref rt) = self.runtime {
-            let _ = rt.set_ui_language(lang);
+            if let Err(err) = rt.reload_policy() {
+                tracing::error!(%err, "failed to reload policy after UI language switch");
+            }
         } else {
             self.offline_policy.update_from_config(&self.wife_cfg);
         }
@@ -647,10 +643,14 @@ impl LifecycleActor {
     }
 
     fn handle_config_patch(&mut self, patch: serde_json::Map<String, Value>, reload_policy: bool) {
+        let mobile_changed = patch.contains_key("mobile_enabled");
         for (k, v) in patch {
             self.wife_cfg.values.insert(k, v);
         }
         let _ = self.wife_cfg.save();
+        if mobile_changed && self.runtime.is_none() {
+            self.restore_mobile_standby();
+        }
         if reload_policy {
             self.reload_policy_and_publish(None);
         } else {
@@ -758,7 +758,7 @@ impl LifecycleActor {
             .unwrap_or_else(|_| profile_path.to_string_lossy().to_string());
         self.wife_cfg
             .values
-            .insert("character_profile".into(), json!(rel));
+            .insert("active_character_profile".into(), json!(rel));
         let _ = self.wife_cfg.save();
 
         if let Some(ref rt) = self.runtime {
@@ -1128,6 +1128,19 @@ impl LifecycleActor {
         });
     }
 
+    fn restore_mobile_standby(&mut self) {
+        if let Some(mut prev) = self.mobile_standby.take() {
+            prev.stop();
+        }
+        self.mobile_standby =
+            start_mobile_standby(&self.cfg.home, &self.wife_cfg, &self.cfg.rt_handle);
+        let client = self.mobile_standby.as_ref().map(MobileService::client);
+        if let Some(ui) = self.ui_state.as_ref().and_then(Weak::upgrade) {
+            ui.lock()
+                .attach_mobile_client(client, self.cfg.rt_handle.clone());
+        }
+    }
+
     fn reopen_offline_db(&mut self) {
         if let Ok(db) = open_character_db(&self.character) {
             let db = Arc::new(db);
@@ -1168,6 +1181,7 @@ impl LifecycleActor {
             let prefs = self.offline_policy.snapshot().preferences.clone();
             if let Some(ref db) = self.offline_db {
                 let ui_proj = Arc::new(build_sleeping_ui_projection(
+                    &self.wife_cfg,
                     &self.character,
                     &self.offline_policy,
                     db.as_ref(),
@@ -1234,7 +1248,33 @@ fn count_pc_voiceprint_templates(home: &AppHome) -> usize {
     count
 }
 
+fn start_mobile_standby(
+    home: &AppHome,
+    wife_cfg: &WifeConfig,
+    rt_handle: &tokio::runtime::Handle,
+) -> Option<MobileService> {
+    if !wife_cfg.get_bool("mobile_enabled", false) {
+        return None;
+    }
+    MobileService::start_direct(
+        home.data_dir().join("mobile"),
+        None,
+        false,
+        Arc::new(DirectMobileHostSink::new()),
+        rt_handle.clone(),
+    )
+    .ok()
+}
+
+fn count_pending_review_preferences(db: &Database) -> usize {
+    db.active_preferences()
+        .iter()
+        .filter(|row| row.settings_state == SettingsState::Review)
+        .count()
+}
+
 fn build_sleeping_ui_projection(
+    cfg: &WifeConfig,
     character: &Character,
     policy: &PolicyAuthority,
     db: &Database,
@@ -1244,19 +1284,29 @@ fn build_sleeping_ui_projection(
     for (k, v) in eff.to_sensory_gates_map() {
         gates.insert(k, v);
     }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
     UiProjection {
         revision: eff.version,
         host: HostStateSnapshot {
             session_epoch: 0,
             policy_version: eff.version,
             her_lang: character.her_lang(),
-            ui_lang: wife_i18n::global().his().lang(),
+            ui_lang: eff.hardware.ui_language,
             awake: false,
             sensory_gates: gates,
         },
         character_id: character.id.clone(),
         character_name: character.name.clone(),
-        pending_review_preferences: db.active_preferences().len(),
+        hide_desktop_captions: false,
+        hide_desktop_transcripts: false,
+        active_turn_id: None,
+        vram_mode: cfg.vram_mode().unwrap_or("auto").to_string(),
+        recent_memories_count: db.list_active_memories(now, 100).len(),
+        open_threads_count: db.open_threads(now, 32).len(),
+        pending_review_preferences: count_pending_review_preferences(db),
         ..UiProjection::default()
     }
 }
@@ -1566,7 +1616,7 @@ pub fn ensure_portable_home(home: &AppHome) -> Result<()> {
     let cfg_file = home.config_file();
     if !cfg_file.exists() {
         let init = json!({
-            "ui_language": Lang::Zh.code(),
+            "ui_language": detect_os_ui_language().code(),
             "model_search_dirs": [],
         });
         write_text_atomic(&cfg_file, &serde_json::to_string_pretty(&init)?)?;
@@ -1597,8 +1647,12 @@ mod tests {
         })
         .unwrap();
         let channels = prepared.channels().unwrap();
+        let ui_rx = channels.ui_projection_rx.clone();
         let desk_rx = channels.desktop_projection_rx.clone();
         let handle = prepared.spawn(None).unwrap();
+
+        let init_cfg = WifeConfig::load(home.root(), None).unwrap();
+        assert_eq!(init_cfg.ui_language(), detect_os_ui_language());
 
         let rev0 = desk_rx.borrow().revision;
         assert!(handle.send(RuntimeCommand::AddRequirement {
@@ -1612,6 +1666,11 @@ mod tests {
         assert_eq!(
             desk_rx.borrow().requirements[0].content,
             "Quiet after midnight"
+        );
+        assert_eq!(
+            ui_rx.borrow().pending_review_preferences,
+            0,
+            "Pending requirements must not be counted as SettingsState::Review"
         );
 
         let rev1 = desk_rx.borrow().revision;
@@ -1629,8 +1688,62 @@ mod tests {
         let reloaded_cfg = WifeConfig::load(home.root(), None).unwrap();
         assert!(reloaded_cfg.get_bool("camera", false));
 
+        // Character switch persists canonical `active_character_profile` (not `character_profile`).
+        let alt_dir = home.characters_dir().join("Sora");
+        std::fs::create_dir_all(&alt_dir).unwrap();
+        let mut alt_profile: Value =
+            serde_json::from_str(wife_core::embedded_assets::DEFAULT_WIFE_PROFILE_JSON).unwrap();
+        alt_profile["runtime_persona"]["character_name"] = json!("Sora");
+        std::fs::write(
+            alt_dir.join("character_profile.json"),
+            serde_json::to_string_pretty(&alt_profile).unwrap(),
+        )
+        .unwrap();
+        let rev2 = desk_rx.borrow().revision;
+        assert!(handle.send(RuntimeCommand::SwitchCharacter {
+            char_dir: alt_dir.clone(),
+        }));
+        let deadline3 = Instant::now() + Duration::from_secs(3);
+        while desk_rx.borrow().revision == rev2 && Instant::now() < deadline3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(desk_rx.borrow().character.id, "Sora");
+        let switched_cfg = WifeConfig::load(home.root(), None).unwrap();
+        assert_eq!(
+            switched_cfg.get_str("active_character_profile"),
+            "data/characters/Sora/character_profile.json"
+        );
+        assert!(switched_cfg.values.get("character_profile").is_none());
+
         assert!(handle.shutdown(Duration::from_secs(3)));
         assert!(handle.drained_cleanly());
         rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn sleeping_ui_projection_filters_review_preferences_only() {
+        let ws = wife_core::TestWorkspace::new("sleeping_ui_proj_review");
+        let home = AppHome::from_root(&ws.path());
+        ensure_portable_home(&home).unwrap();
+        let cfg = WifeConfig::load(home.root(), None).unwrap();
+        let character = load_character(&cfg).unwrap();
+        let db = open_character_db(&character).unwrap();
+        let policy = PolicyAuthority::from_config(&cfg, CharacterPolicyOverrides::default());
+
+        assert!(db.add_preference("Keep camera off", None, None, None));
+        assert!(db.add_preference("Allow PC control", None, None, None));
+        let rows = db.active_preferences();
+        assert_eq!(rows.len(), 2);
+
+        let proj_pending = build_sleeping_ui_projection(&cfg, &character, &policy, &db);
+        assert_eq!(proj_pending.pending_review_preferences, 0);
+
+        let widen = wife_mind::policy::Settings::parse(json!({
+            "his_pc_control_allowed": true
+        }))
+        .unwrap();
+        assert!(db.finish_settings(&rows[1], Some(&widen)));
+        let proj_review = build_sleeping_ui_projection(&cfg, &character, &policy, &db);
+        assert_eq!(proj_review.pending_review_preferences, 1);
     }
 }

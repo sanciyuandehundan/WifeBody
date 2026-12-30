@@ -163,11 +163,20 @@ impl DirectMobileHostSink {
     }
 
     pub fn build_host_snapshot(&self, meta: &HostSnapshotMeta) -> HostStateSnapshot {
-        let (policy_version, sensory_gates) = if let Some(ref pol) = *self.policy.read() {
+        let (policy_version, sensory_gates, ui_lang) = if let Some(ref pol) = *self.policy.read() {
             let eff = pol.snapshot();
-            (eff.version, eff.to_sensory_gates_map().into_iter().collect())
+            (
+                eff.version,
+                eff.to_sensory_gates_map().into_iter().collect(),
+                eff.hardware.ui_language.code().to_owned(),
+            )
         } else {
-            (0, HostStateSnapshot::default().sensory_gates)
+            let fallback_lang = if meta.ui_lang.is_empty() {
+                wife_i18n::global().his().lang().code().to_owned()
+            } else {
+                meta.ui_lang.clone()
+            };
+            (0, HostStateSnapshot::default().sensory_gates, fallback_lang)
         };
         HostStateSnapshot {
             name: meta.name.clone(),
@@ -185,14 +194,16 @@ impl DirectMobileHostSink {
             } else {
                 meta.her_lang.clone()
             },
-            ui_lang: meta.ui_lang.clone(),
+            ui_lang,
         }
     }
 
     /// Push a fresh versioned `HostStateSnapshot` to all connected phones immediately.
     pub fn push_host_state(&self, meta: HostSnapshotMeta) -> HostStateSnapshot {
-        *self.last_meta.write() = meta.clone();
         let snap = self.build_host_snapshot(&meta);
+        let mut stored = meta;
+        stored.ui_lang = snap.ui_lang.clone();
+        *self.last_meta.write() = stored;
         if let Some(ref handle) = *self.bridge_handle.read() {
             handle.push_host_state(snap.clone());
         }
@@ -870,5 +881,39 @@ mod tests {
             "capture stop/drop must run on the exact worker thread that opened it"
         );
         rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn direct_mobile_host_sink_reads_live_ui_lang_from_policy_authority() {
+        let ws = wife_core::TestWorkspace::new("mobile_live_ui_lang");
+        let mut cfg = wife_core::config::WifeConfig::load(&ws.path(), None).unwrap();
+        cfg.set_ui_language(wife_i18n::Lang::En);
+        let policy = Arc::new(PolicyAuthority::from_config(
+            &cfg,
+            wife_mind::policy::CharacterPolicyOverrides::default(),
+        ));
+        let sink = DirectMobileHostSink::new();
+        sink.bind_session(None, None, Some(Arc::clone(&policy)));
+
+        let initial = sink.push_host_state(HostSnapshotMeta {
+            name: "Wife".into(),
+            character: "Wife".into(),
+            session_epoch: 1,
+            awake: true,
+            her_lang: "ja".into(),
+            ui_lang: "en".into(),
+            ..Default::default()
+        });
+        assert_eq!(initial.ui_lang, "en");
+
+        cfg.set_ui_language(wife_i18n::Lang::Ja);
+        policy.update_from_config(&cfg);
+        let snap_ja = sink.notify_policy_changed();
+        assert_eq!(snap_ja.ui_lang, "ja");
+
+        cfg.set_ui_language(wife_i18n::Lang::Zh);
+        policy.update_from_config(&cfg);
+        let snap_zh = sink.notify_policy_changed();
+        assert_eq!(snap_zh.ui_lang, "zh");
     }
 }

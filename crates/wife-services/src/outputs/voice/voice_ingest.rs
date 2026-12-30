@@ -1780,7 +1780,7 @@ mod tests {
     use super::*;
     use std::f32::consts::PI as FPI;
 
-    fn synth_voiced_clip(
+    struct SynthVoicedClipSpec {
         sr: u32,
         lead_ms: usize,
         speech_ms: usize,
@@ -1788,7 +1788,18 @@ mod tests {
         amp: f32,
         freq_hz: f32,
         noise_amp: f32,
-    ) -> Vec<f32> {
+    }
+
+    fn synth_voiced_clip(spec: SynthVoicedClipSpec) -> Vec<f32> {
+        let SynthVoicedClipSpec {
+            sr,
+            lead_ms,
+            speech_ms,
+            trail_ms,
+            amp,
+            freq_hz,
+            noise_amp,
+        } = spec;
         let lead = (sr as usize * lead_ms) / 1000;
         let speech = (sr as usize * speech_ms) / 1000;
         let trail = (sr as usize * trail_ms) / 1000;
@@ -1818,7 +1829,15 @@ mod tests {
     fn dsp_cleanup_removes_dc_rumble_trims_silence_and_normalizes_without_clipping() {
         let sr = 44_100u32;
         // 2.0s leading silence + 3.5s quiet speech with DC offset + 35 Hz rumble + 2.0s trailing silence
-        let mut raw = synth_voiced_clip(sr, 2_000, 3_500, 2_000, 0.03, 240.0, 0.0002);
+        let mut raw = synth_voiced_clip(SynthVoicedClipSpec {
+            sr,
+            lead_ms: 2_000,
+            speech_ms: 3_500,
+            trail_ms: 2_000,
+            amp: 0.03,
+            freq_hz: 240.0,
+            noise_amp: 0.0002,
+        });
         for (i, s) in raw.iter_mut().enumerate() {
             let t = i as f32 / sr as f32;
             *s += 0.12 + 0.04 * (2.0 * FPI * 30.0 * t).sin();
@@ -1897,7 +1916,15 @@ mod tests {
         // Build a 22-second raw recording with 4 utterances separated by 700 ms pauses
         let mut long_audio = Vec::new();
         for k in 0..4 {
-            let seg = synth_voiced_clip(sr, 0, 4_200, 700, 0.25, 220.0 + k as f32 * 25.0, 0.0002);
+            let seg = synth_voiced_clip(SynthVoicedClipSpec {
+                sr,
+                lead_ms: 0,
+                speech_ms: 4_200,
+                trail_ms: 700,
+                amp: 0.25,
+                freq_hz: 220.0 + k as f32 * 25.0,
+                noise_amp: 0.0002,
+            });
             long_audio.extend(seg);
         }
         let mut vad = MockEnergyVad;
@@ -2002,7 +2029,15 @@ mod tests {
         let mut inputs = Vec::new();
         for (name, hz) in specs {
             let p = tmp.join(name);
-            let audio = synth_voiced_clip(24_000, 150, 3_600, 150, 0.25, hz, 0.0002);
+            let audio = synth_voiced_clip(SynthVoicedClipSpec {
+                sr: 24_000,
+                lead_ms: 150,
+                speech_ms: 3_600,
+                trail_ms: 150,
+                amp: 0.25,
+                freq_hz: hz,
+                noise_amp: 0.0002,
+            });
             write_mono_f32_as_wav_pcm16(&p, &audio, 24_000).unwrap();
             inputs.push(p);
         }
@@ -2060,7 +2095,15 @@ mod tests {
         // 2. preprocess = false on a single WAV with heavy leading/trailing silence trimmed by VAD
         //    must materialize a trimmed PCM16 WAV inside `work_dir` (never return raw untrimmed path)
         let src_wav = tmp.join("padded_single.wav");
-        let padded = synth_voiced_clip(24_000, 2_000, 3_600, 2_000, 0.25, 230.0, 0.0001);
+        let padded = synth_voiced_clip(SynthVoicedClipSpec {
+            sr: 24_000,
+            lead_ms: 2_000,
+            speech_ms: 3_600,
+            trail_ms: 2_000,
+            amp: 0.25,
+            freq_hz: 230.0,
+            noise_amp: 0.0001,
+        });
         write_mono_f32_as_wav_pcm16(&src_wav, &padded, 24_000).unwrap();
 
         let cfg = VoiceIngestConfig {
@@ -2087,15 +2130,15 @@ mod tests {
         let long_wav = tmp.join("long_multi.wav");
         let mut long_audio = Vec::new();
         for k in 0..4 {
-            long_audio.extend(synth_voiced_clip(
-                16_000,
-                0,
-                4_000,
-                700,
-                0.25,
-                220.0 + k as f32 * 20.0,
-                0.0001,
-            ));
+            long_audio.extend(synth_voiced_clip(SynthVoicedClipSpec {
+                sr: 16_000,
+                lead_ms: 0,
+                speech_ms: 4_000,
+                trail_ms: 700,
+                amp: 0.25,
+                freq_hz: 220.0 + k as f32 * 20.0,
+                noise_amp: 0.0001,
+            }));
         }
         write_mono_f32_as_wav_pcm16(&long_wav, &long_audio, 16_000).unwrap();
         let mut progress_calls = 0usize;

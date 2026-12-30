@@ -266,12 +266,8 @@ impl MobilePanel {
         true
     }
 
-    pub(crate) fn set_enabled(&mut self, cfg: &mut WifeConfig, enabled: bool) {
-        cfg.values.insert("mobile_enabled".into(), json!(enabled));
-        if let Err(e) = cfg.save() {
-            cfg.values.insert("mobile_enabled".into(), json!(!enabled));
-            self.error = his().fmt_error_config_save(&e.to_string()).into_string();
-        } else if let Some(client) = self.client.clone() {
+    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+        if let Some(client) = self.client.clone() {
             let wake = self.wake_cb.clone();
             let rt_handle = self.rt_handle.clone();
             client.set_enabled(enabled);

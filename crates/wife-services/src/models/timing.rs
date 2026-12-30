@@ -105,6 +105,7 @@ pub fn with_model_turn<T>(turn: i64, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+#[cfg(not(cpu_only))]
 pub(crate) fn model_stage(event: &'static str) {
     if let Some(turn) = ACTIVE.get() { mark(turn, event, "local"); }
 }

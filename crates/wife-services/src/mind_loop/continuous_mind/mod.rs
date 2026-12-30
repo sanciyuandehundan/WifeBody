@@ -89,7 +89,8 @@ use crate::senses::cerebellum::{
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld, SleepCompanionState};
 
 use speculative::{SpeculativeMetricsCounters, SpeculativePrefillHandle};
-use turn_prepare::PrepareUserResult;
+pub use turn_prepare::SyncQueryRequest;
+use turn_prepare::{PrepareUserResult, PrepareUserTurnRequest};
 
 fn unix_now() -> f64 {
     SystemTime::now()
@@ -386,6 +387,8 @@ pub struct ContinuousMindExtras {
     pub sleep_runner: Option<Arc<SleepAmbienceRunner>>,
     pub clinging_breath: Option<Arc<ClingingBreathPlayer>>,
     pub livekit_turn: Option<Arc<LiveKitTurnOrt>>,
+    pub user_height_cm: Option<f64>,
+    pub doll_height_cm: Option<f64>,
     pub his_lang: Lang,
     pub sync_post_turn: bool,
 }
@@ -398,10 +401,22 @@ impl Default for ContinuousMindExtras {
             sleep_runner: None,
             clinging_breath: None,
             livekit_turn: None,
+            user_height_cm: None,
+            doll_height_cm: None,
             his_lang: wife_i18n::global().his().lang(),
             sync_post_turn: false,
         }
     }
+}
+
+/// Typed bundle for `ContinuousMind::with_client_and_extras` (<= 5 params).
+pub struct ContinuousMindClientConfig {
+    pub mind: Arc<Mind>,
+    pub brain: Arc<dyn BrainClient>,
+    pub voice_out: Arc<VoiceOutPipeline>,
+    pub output_bus: OutputBus,
+    pub rt_handle: tokio::runtime::Handle,
+    pub extras: ContinuousMindExtras,
 }
 
 /// Configuration bundle for immutable single-pass construction of `ContinuousMind` (Layer 4 `bootstrap.rs`).
@@ -428,6 +443,8 @@ pub struct ContinuousMind {
     inbox: Inbox,
     /// Serializes automatic Schema v6 card compilation against foreground turns & background compiles.
     card_compile_lock: Mutex<()>,
+    /// Non-reentrant gate preventing overlapping offline `reflection`/`profile`/`consolidation` cycles.
+    offline_pass_lock: Mutex<()>,
     state: Arc<Mutex<MindLoopState>>,
     brain: Arc<dyn BrainClient>,
     world: Arc<LiveWorld>,
@@ -452,6 +469,8 @@ pub struct ContinuousMind {
     sleep_runner: Option<Arc<SleepAmbienceRunner>>,
     clinging_breath: Option<Arc<ClingingBreathPlayer>>,
     livekit_turn: Option<Arc<LiveKitTurnOrt>>,
+    user_height_cm: f64,
+    doll_height_cm: f64,
 }
 
 /// Public alias preserving ergonomic external naming (`wife_services::conversation::ConversationCoordinator`).
@@ -460,6 +479,24 @@ pub type ConversationCoordinator = ContinuousMind;
 impl ContinuousMind {
     pub fn new(cfg: ContinuousMindConfig) -> Self {
         let n_ctx = cfg.brain.slot_context().unwrap_or(131_072);
+        let user_height_cm = cfg
+            .extras
+            .user_height_cm
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or(wife_core::config::DEFAULT_USER_HEIGHT_CM);
+        let doll_height_cm = cfg
+            .extras
+            .doll_height_cm
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .or_else(|| {
+                cfg.mind
+                    .character
+                    .profile
+                    .get("doll_height_cm")
+                    .and_then(Value::as_f64)
+                    .filter(|h| h.is_finite() && *h > 0.0)
+            })
+            .unwrap_or(wife_core::config::DEFAULT_DOLL_HEIGHT_CM);
         let owner = cfg.world.activate(&cfg.mind.character.id);
         let state = MindLoopState::new(cfg.mind, n_ctx, owner);
         let init_epoch = state.epoch.epoch_id.max(1);
@@ -468,7 +505,6 @@ impl ContinuousMind {
             cfg.subconscious.embedder(),
             cfg.subconscious.intuition(),
         ));
-        cfg.voice_out.set_emit_bus_replies(false);
         if !cfg.output_bus.registered_sinks().contains(&OutputId::Voice) {
             cfg.output_bus.register_sink(
                 Arc::clone(&cfg.voice_out) as Arc<dyn wife_core::output_bus::OutputSink>,
@@ -488,6 +524,7 @@ impl ContinuousMind {
             turn_lock: Mutex::new(()),
             inbox: Inbox::default(),
             card_compile_lock: Mutex::new(()),
+            offline_pass_lock: Mutex::new(()),
             state: Arc::new(Mutex::new(state)),
             brain: cfg.brain,
             world: cfg.world,
@@ -512,6 +549,8 @@ impl ContinuousMind {
             sleep_runner: cfg.extras.sleep_runner,
             clinging_breath: cfg.extras.clinging_breath,
             livekit_turn: cfg.extras.livekit_turn,
+            user_height_cm,
+            doll_height_cm,
         }
     }
 
@@ -543,25 +582,26 @@ impl ContinuousMind {
         output_bus: OutputBus,
         rt_handle: tokio::runtime::Handle,
     ) -> Self {
-        Self::with_client_and_extras(
+        Self::with_client_and_extras(ContinuousMindClientConfig {
             mind,
             brain,
             voice_out,
             output_bus,
             rt_handle,
-            ContinuousMindExtras::default(),
-        )
+            extras: ContinuousMindExtras::default(),
+        })
     }
 
     /// Single-pass constructor with explicit `ContinuousMindExtras` (for tests & CLI tools).
-    pub fn with_client_and_extras(
-        mind: Arc<Mind>,
-        brain: Arc<dyn BrainClient>,
-        voice_out: Arc<VoiceOutPipeline>,
-        output_bus: OutputBus,
-        rt_handle: tokio::runtime::Handle,
-        extras: ContinuousMindExtras,
-    ) -> Self {
+    pub fn with_client_and_extras(cfg: ContinuousMindClientConfig) -> Self {
+        let ContinuousMindClientConfig {
+            mind,
+            brain,
+            voice_out,
+            output_bus,
+            rt_handle,
+            extras,
+        } = cfg;
         let world = Arc::new(LiveWorld::new());
         let policy = Arc::new(PolicyAuthority::new(
             HardwareMasterPolicy::default(),
@@ -616,6 +656,11 @@ impl ContinuousMind {
         self.busy.load(Ordering::Acquire)
     }
 
+    /// Returns the currently executing conscious turn ID, if any.
+    pub fn active_turn_id(&self) -> Option<i64> {
+        self.state.lock().active_turn_id
+    }
+
     /// Lock-free explicit consciousness phase that closes the async TTS "false-idle" gap.
     pub fn mind_phase(&self) -> MindPhase {
         let phase = self.mind_phase.load();
@@ -631,7 +676,8 @@ impl ContinuousMind {
     }
 
     fn ticker_live_handles(&self) -> TickerLiveHandles {
-        let affective = Arc::clone(&self.affective);
+        let affective_emo = Arc::clone(&self.affective);
+        let affective_axes = Arc::clone(&self.affective);
         TickerLiveHandles {
             world: Arc::clone(self.world.spatiotemporal()),
             brain: self.brain(),
@@ -643,7 +689,10 @@ impl ContinuousMind {
                 on_overdue_silence: None,
                 on_expression_directive: None,
                 on_emotion_delta: Some(Arc::new(move |fast_16| {
-                    affective.apply_cerebellum_fast(fast_16, unix_now());
+                    affective_emo.apply_cerebellum_fast(fast_16, unix_now());
+                })),
+                on_cvec_v2_axes: Some(Arc::new(move |axes| {
+                    affective_axes.apply_cerebellum_cvec_v2_axes(axes);
                 })),
             },
         }
@@ -1169,7 +1218,7 @@ impl ContinuousMind {
         utterance: VerifiedOwnerUtterance,
         opts: UserInputOptions,
     ) -> Result<TurnOutcome> {
-        self.handle_input_inner(utterance.text(), opts, None, false)
+        self.handle_input_inner(utterance.text(), opts, None, None)
     }
 
     /// Handle an isolated third-party Addon v2 `turn.submit` (`AddonInteraction`):
@@ -1179,7 +1228,7 @@ impl ContinuousMind {
         interaction: AddonInteraction,
         opts: UserInputOptions,
     ) -> Result<TurnOutcome> {
-        self.handle_input_inner(interaction.text(), opts, None, true)
+        self.handle_input_inner(interaction.text(), opts, None, Some(&interaction))
     }
 
     pub fn handle_user_input(&self, text: &str, opts: UserInputOptions) -> Result<TurnOutcome> {
@@ -1209,7 +1258,7 @@ impl ContinuousMind {
         opts: UserInputOptions,
         expected_owner: Option<&Arc<Mind>>,
     ) -> Result<TurnOutcome> {
-        self.handle_input_inner(text, opts, expected_owner, false)
+        self.handle_input_inner(text, opts, expected_owner, None)
     }
 
     fn handle_input_inner(
@@ -1217,7 +1266,7 @@ impl ContinuousMind {
         text: &str,
         opts: UserInputOptions,
         expected_owner: Option<&Arc<Mind>>,
-        is_addon_interaction: bool,
+        addon_interaction: Option<&AddonInteraction>,
     ) -> Result<TurnOutcome> {
         let (owner, active_mind) = self.active_snapshot();
         if let Some(expected) = expected_owner {
@@ -1257,14 +1306,14 @@ impl ContinuousMind {
             let now = unix_now();
             self.cerebellum
                 .notify_user_event(self.world.spatiotemporal(), now);
-            match self.prepare_user_turn(
-                &owner,
+            match self.prepare_user_turn(PrepareUserTurnRequest {
+                owner: &owner,
                 text,
-                opts.clone(),
+                opts: opts.clone(),
                 content_id,
-                is_addon_interaction,
+                addon_interaction,
                 now,
-            )? {
+            })? {
                 PrepareUserResult::Replayed(outcome) => Ok(outcome),
                 PrepareUserResult::Ready(prepared) => self.execute_turn_stream(prepared),
             }

@@ -126,7 +126,6 @@ impl ModelSlotUiItem {
             "asr_speaker" => (UiKey::OnboardingSlotNameSpeaker, UiKey::OnboardingSlotDescSpeaker),
             "asr_audio_tagging" => (UiKey::OnboardingSlotNameAmbient, UiKey::OnboardingSlotDescAmbient),
             "asr_ser" => (UiKey::OnboardingSlotNameSer, UiKey::OnboardingSlotDescSer),
-            "asr_audio_frontend" => (UiKey::OnboardingSlotNameAudioMood, UiKey::OnboardingSlotDescAudioMood),
             "embedding" => (UiKey::OnboardingSlotNameMemory, UiKey::OnboardingSlotDescMemory),
             "embedding_projector" => (
                 UiKey::OnboardingSlotNameMemoryVisual,

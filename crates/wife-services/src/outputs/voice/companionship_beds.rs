@@ -619,6 +619,15 @@ fn apply_pending_sfx_speech_guard(
     false
 }
 
+/// Construction-time configuration for `ClingingBreathPlayer` (zero post-init setter patches).
+pub struct ClingingBreathConfig {
+    pub sink: Arc<dyn AudioSink>,
+    pub assets: FoleyAssetPool,
+    pub state_provider: Arc<dyn Fn() -> ClingingBreathContext + Send + Sync>,
+    pub sidechain: Option<Arc<VoiceSidechainBus>>,
+    pub room_tone_enabled: bool,
+}
+
 /// Background player for near-ear presence breathing and decoupled action/ASMR audio.
 pub struct ClingingBreathPlayer {
     sink: Arc<dyn AudioSink>,
@@ -637,19 +646,15 @@ pub struct ClingingBreathPlayer {
 }
 
 impl ClingingBreathPlayer {
-    pub fn new(
-        sink: Arc<dyn AudioSink>,
-        assets: FoleyAssetPool,
-        state_provider: Arc<dyn Fn() -> ClingingBreathContext + Send + Sync>,
-    ) -> Self {
+    pub fn new(cfg: ClingingBreathConfig) -> Self {
         Self {
-            sink,
-            assets,
-            state_provider,
+            sink: cfg.sink,
+            assets: cfg.assets,
+            state_provider: cfg.state_provider,
             pending_sfx: Mutex::new(VecDeque::new()),
             sfx_generation: AtomicU64::new(1),
-            sidechain: Mutex::new(None),
-            room_tone_enabled: AtomicBool::new(false),
+            sidechain: Mutex::new(cfg.sidechain),
+            room_tone_enabled: AtomicBool::new(cfg.room_tone_enabled),
             room_tone: Mutex::new(RoomToneGenerator::default_45dbfs(CLINGING_BREATH_SR)),
             spl_lock: HeadsetSplLock {
                 limit_spl_db: 52.0,
@@ -663,14 +668,6 @@ impl ClingingBreathPlayer {
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
         }
-    }
-
-    pub fn set_sidechain(&self, bus: Arc<VoiceSidechainBus>) {
-        *self.sidechain.lock() = Some(bus);
-    }
-
-    pub fn set_room_tone_enabled(&self, enabled: bool) {
-        self.room_tone_enabled.store(enabled, Ordering::Release);
     }
 
     /// Enqueue a standalone body/ASMR SFX motion plan, returning its generation token.
@@ -1079,13 +1076,13 @@ mod tests {
     fn sustained_action_bed_and_room_tone_duck_under_voice_sidechain() {
         let bus = Arc::new(VoiceSidechainBus::new());
         let sink = Arc::new(CountingSink::new());
-        let player = ClingingBreathPlayer::new(
+        let player = ClingingBreathPlayer::new(ClingingBreathConfig {
             sink,
-            FoleyAssetPool::empty(),
-            Arc::new(ClingingBreathContext::default),
-        );
-        player.set_sidechain(Arc::clone(&bus));
-        player.set_room_tone_enabled(true);
+            assets: FoleyAssetPool::empty(),
+            state_provider: Arc::new(ClingingBreathContext::default),
+            sidechain: Some(Arc::clone(&bus)),
+            room_tone_enabled: true,
+        });
 
         let mut bed = PresenceBed::new(CLINGING_BREATH_SR, 42, FoleyAssetPool::empty());
         let mut actions = SustainedActionBed::new(CLINGING_BREATH_SR, FoleyAssetPool::empty())

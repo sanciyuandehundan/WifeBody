@@ -743,6 +743,7 @@ pub fn build_modal_snapshot(st: &WifeUiState, dark: bool) -> Value {
             "location_enabled": st.config.get_bool("location_enabled", st.policy.location_enabled),
             "window_title_redacted": st.config.get_bool("window_title_redacted", st.policy.window_title_redacted),
             "masked_words": st.policy.screen_private_names,
+            "blocked_processes": st.policy.blocked_processes,
         },
         "mobile": st.mobile.to_json(&st.config),
         "space": {
@@ -1465,10 +1466,13 @@ pub fn handle_ui_command(
                 fx.sync_modal = true;
             }
             UiCommand::SetPrivacyList { kind, items } => {
-                if kind == "masked_words" {
-                    st.config
-                        .values
-                        .insert("screen_private_names".into(), json!(items));
+                let cfg_key = match kind.as_str() {
+                    "masked_words" => Some("screen_private_names"),
+                    "blocked_processes" => Some("blocked_processes"),
+                    _ => None,
+                };
+                if let Some(key) = cfg_key {
+                    st.config.values.insert(key.into(), json!(items));
                     crate::settings::save_policy(&mut st);
                 }
                 fx.sync_modal = true;
@@ -1478,9 +1482,14 @@ pub fn handle_ui_command(
                 match action.as_str() {
                     "set_enabled" => {
                         let en = p["enabled"].as_bool().unwrap_or(true);
-                        let mut cfg = st.config.clone();
-                        st.mobile.set_enabled(&mut cfg, en);
-                        st.config = cfg;
+                        st.config.values.insert("mobile_enabled".into(), json!(en));
+                        st.mobile.set_enabled(en);
+                        let mut patch = serde_json::Map::new();
+                        patch.insert("mobile_enabled".into(), json!(en));
+                        st.send_command(crate::RuntimeCommand::UpdateConfigPatch {
+                            patch,
+                            reload_policy: true,
+                        });
                     }
                     "status" => st.mobile.send(MobileAction::Status),
                     "pair_begin" => st.mobile.send(MobileAction::Begin),

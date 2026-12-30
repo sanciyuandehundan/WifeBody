@@ -547,3 +547,51 @@ fn ipc_brain_config_is_strictly_local_only() {
     assert_eq!(brain["active_brain"], folder);
     assert_eq!(brain["vram_mode"], "low");
 }
+
+#[test]
+fn ipc_mobile_set_enabled_and_blocked_processes_route_through_host_policy_patch() {
+    let ws = wife_core::TestWorkspace::new("ipc_mobile_and_blocked_procs");
+    let root = ws.path();
+    let mut h = open_ipc_harness(&root);
+    let _ = drain_cmds(&mut h.cmd_rx);
+
+    let cfg_path = root.join("wife_config.json");
+    assert!(
+        !cfg_path.exists(),
+        "UI must never write wife_config.json directly"
+    );
+
+    handle_ui_command(
+        &h.state,
+        UiCommand::MobileCmd {
+            action: "set_enabled".into(),
+            payload: Some(json!({ "enabled": false })),
+        },
+        false,
+    );
+    assert!(
+        !cfg_path.exists(),
+        "MobileCmd set_enabled must route via RuntimeCommand, never WifeConfig::save()"
+    );
+
+    handle_ui_command(
+        &h.state,
+        UiCommand::SetPrivacyList {
+            kind: "blocked_processes".into(),
+            items: vec!["keepass.exe".into()],
+        },
+        false,
+    );
+
+    let cmds = drain_cmds(&mut h.cmd_rx);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        RuntimeCommand::UpdateConfigPatch { patch, reload_policy: true }
+            if patch.get("mobile_enabled") == Some(&json!(false))
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        RuntimeCommand::UpdateConfigPatch { patch, reload_policy: true }
+            if patch.get("blocked_processes") == Some(&json!(["keepass.exe"]))
+    )));
+}

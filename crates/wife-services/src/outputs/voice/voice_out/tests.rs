@@ -55,6 +55,11 @@ fn tts_playback_interrupt_releases_the_full_queue_and_synthesis() {
         tts: Some(client),
         sink: Arc::new(WaitingSink(sink)),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -120,6 +125,11 @@ fn tts_follow_preparation_observes_the_live_turn_flag() {
         tts: Some(client),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -171,6 +181,11 @@ fn make_pipe(db: Option<Arc<Database>>, tts: Option<TTSClient>) -> (VoiceOutPipe
         tts,
         sink: Arc::clone(&sink) as Arc<dyn AudioSink>,
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -665,6 +680,11 @@ fn test_clean_tts_text_and_tts_options_passthrough() {
         }))),
         sink: Arc::clone(&sink) as Arc<dyn AudioSink>,
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -772,10 +792,14 @@ fn test_voice_out_ducks_sleep_ambience_during_backchannel() {
         tts: None,
         sink: Arc::clone(&probe) as Arc<dyn AudioSink>,
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: Some(Arc::clone(&ambience)),
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
-    })
-    .with_sleep_ambience(Arc::clone(&ambience));
+    });
 
     pipe.cue_cache().insert(
         "listen",
@@ -940,6 +964,11 @@ fn test_voice_out_stream_ended_vs_audio_done_held_back_and_beat_barrier() {
         }))),
         sink: Arc::clone(&sink) as Arc<dyn AudioSink>,
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -1018,6 +1047,11 @@ fn test_voice_out_stream_ended_vs_audio_done_held_back_and_beat_barrier() {
         }))),
         sink: Arc::clone(&sink2) as Arc<dyn AudioSink>,
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     }));
@@ -1173,10 +1207,14 @@ fn test_synthesize_oneshot_pcm_direct_bilingual_voice_and_missing_voice_error() 
         }))),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "kai_ref.wav".into(),
+        voice_dir: "voices/kai".into(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
-    pipe.set_voice_dir("voices/kai");
 
     // 1. Direct Japanese `voice` feeds Zonos3 cleanly and sanitizes laugh-trap sobs
     let (pcm, sr, ch) = rt
@@ -1402,6 +1440,11 @@ fn test_voice_out_sync_releases_reply_delta_on_play_chunk_and_instant_in_text_mo
         }))),
         sink: Arc::clone(&sink) as Arc<dyn AudioSink>,
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -1589,10 +1632,14 @@ fn test_synthesize_oneshot_pcm_carries_binaural_spatial_scene_and_stereo() {
         }))),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "kai_ref.wav".into(),
+        voice_dir: "voices/kai".into(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
-    pipe.set_voice_dir("voices/kai");
 
     // 1. Default everyday emotion -> 2-ch 44.1 kHz + everyday_beside_right.
     let (_pcm1, sr1, ch1) = rt
@@ -1771,6 +1818,11 @@ fn test_bilingual_voice_first_parallel_streaming_and_follow_beat_presynth() {
         tts,
         sink: Arc::clone(&sink) as Arc<dyn AudioSink>,
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -2041,6 +2093,11 @@ fn voice_kana_synthesizes_kana_with_text_normalization_false_while_preserving_ka
         tts: Some(mock_tts),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -2135,6 +2192,11 @@ fn partition_heard_labels_monotonic_non_empty_and_pure_kana_streaming() {
         tts: Some(mock_tts),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -2197,6 +2259,11 @@ fn voice_kana_text_normalization_false_does_not_poison_beat2_or_next_turn() {
         tts: Some(mock_tts),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -2297,6 +2364,11 @@ fn unvoiced_route_b_ja_streams_reply_deltas_and_records_heard() {
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     });
@@ -2373,6 +2445,11 @@ fn inter_clause_whitespace_between_pure_kana_clauses_never_duplicates() {
         tts: Some(mock_tts),
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: "ref.wav".into(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -2539,6 +2616,11 @@ fn voice_out_feeds_aec_reference_ring_and_recovers_on_hotswap_disconnect() {
         tts: Some(tts),
         sink: sink.clone(),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -2669,6 +2751,11 @@ fn voice_out_live_playback_soft_ducks_during_backchannel_without_interrupting() 
         tts: Some(tts),
         sink: sink.clone(),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     });
@@ -2753,6 +2840,11 @@ fn voice_out_interrupt_and_clear_turn_audio_always_reset_duck_flag_and_stitch_si
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     });
@@ -2824,10 +2916,14 @@ fn voice_out_inline_output_bus_subscriber_querying_state_never_deadlocks() {
         tts: None,
         sink: Arc::new(NullAudioSink::new()),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(false)),
         rt_handle: rt.handle().clone(),
     }));
-    pipe.set_emit_bus_replies(true);
 
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let pipe_sub = Arc::clone(&pipe);
@@ -2898,6 +2994,11 @@ fn non_voiced_turn_started_interrupts_prior_voiced_turn_and_resets_duck() {
         tts: Some(tts),
         sink: Arc::new(BlockingSink(playing_tx)),
         ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: true,
+        sleep_ambience: None,
         speak_enabled: Arc::new(AtomicBool::new(true)),
         rt_handle: rt.handle().clone(),
     }));

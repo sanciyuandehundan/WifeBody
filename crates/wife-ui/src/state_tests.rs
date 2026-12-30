@@ -422,12 +422,12 @@ fn clearing_desktop_voiceprints_dispatches_clear_command_and_counts_only_pc_temp
     let pc = native.speaker_dir.join("pc.npy");
     let meta = native.speaker_dir.join("settings.json");
     let phone = native.phone_speaker_dir.join("phone.npy");
-    let legacy = h.state.voiceprint_dir().join("old.npy");
+    let legacy = root.join("data").join("voiceprint").join("old.npy");
     for path in [&pc, &meta, &phone, &legacy] {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"fixture").unwrap();
     }
-    assert_eq!(h.state.real_voiceprint_template_count(), 2);
+    assert_eq!(h.state.real_voiceprint_template_count(), 1);
     h.state.clear_voiceprint().unwrap();
     let cmds = drain_cmds(&mut h.cmd_rx);
     assert!(cmds
@@ -595,7 +595,7 @@ fn auto_voiceprint_honest_reporting_and_no_redundant_fourth_enroll() {
     // Once a real .npy template exists, the 3rd utterance completes honestly without a 4th enroll.
     h.state.clear_voiceprint().unwrap();
     let _ = drain_cmds(&mut h.cmd_rx);
-    let vp_dir = h.state.voiceprint_dir();
+    let vp_dir = NativeAsrPaths::from_base_dir(&root).speaker_dir;
     std::fs::create_dir_all(&vp_dir).unwrap();
     std::fs::write(vp_dir.join("master_01.npy"), b"fake-npy").unwrap();
 

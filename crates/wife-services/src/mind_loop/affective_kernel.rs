@@ -1,7 +1,7 @@
 //! Layer 3 (`mind_loop/affective_kernel`): Single authoritative affective state kernel.
 //!
-//! `AffectiveKernel` is the **SOLE** writer to `BrainClient::set_live_emotion(dim, value)` and
-//! `SenseSlotId::HerMood` across the entire runtime.
+//! `AffectiveKernel` is the **SOLE** writer to `BrainClient::set_live_emotion(dim, value)`,
+//! `BrainClient::set_cvec_v2_axis_weights`, and `SenseSlotId::HerMood` across the entire runtime.
 //!
 //! Deterministically fuses:
 //! 1. Slow `Emotions` baseline + `lived_attitudes` habituation / subconscious impulses,
@@ -11,6 +11,7 @@
 //! safety clamps 50 ms later, while `SenseSlotId::HerMood` always carries the complete aggregated
 //! multi-emotion vector (never overwritten by a single-element write).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -142,6 +143,14 @@ impl AffectiveKernel {
         }
         st.cerebellum_active = true;
         self.recompute_and_publish(&mut st, at);
+    }
+
+    /// Apply 20Hz cerebellum cvec v2 axis weights (`ja_lock`, `anti_assistant`) strictly
+    /// through `AffectiveKernel` (SOLE writer to `BrainClient::set_cvec_v2_axis_weights`).
+    pub fn apply_cerebellum_cvec_v2_axes(&self, weights: &HashMap<String, f32>) {
+        if self.brain.has_cvec_v2_bundle() {
+            let _ = self.brain.set_cvec_v2_axis_weights(weights);
+        }
     }
 
     /// Engage hard acute third-person privacy clamp (`aroused = 0.0`, `shy >= 0.75`,

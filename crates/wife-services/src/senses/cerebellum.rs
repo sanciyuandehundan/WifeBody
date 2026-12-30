@@ -459,6 +459,9 @@ pub struct ContinuousTickerCallbacks {
     /// Fast smoothed 16-dim cerebellum emotion output routed strictly into `AffectiveKernel`
     /// (CerebellumRuntime NEVER writes `BrainClient::set_live_emotion` directly!).
     pub on_emotion_delta: Option<Arc<dyn Fn(&[f32; NUM_EMOTION_DIMS]) + Send + Sync>>,
+    /// Fast 20Hz cerebellum cvec v2 axis weights (`ja_lock`, `anti_assistant`) routed strictly
+    /// into `AffectiveKernel` (CerebellumRuntime NEVER writes `BrainClient::set_cvec_v2_axis_weights` directly!).
+    pub on_cvec_v2_axes: Option<Arc<dyn Fn(&HashMap<String, f32>) + Send + Sync>>,
 }
 
 /// External lock-free dependencies injected into the 20Hz cerebellum loop.
@@ -1522,14 +1525,14 @@ fn run_single_tick(
         if let Some(ref on_delta) = deps.callbacks.on_emotion_delta {
             on_delta(&core.smoothed_emotions);
         }
-        if deps.brain.has_cvec_v2_bundle() {
+        if let Some(ref on_axes) = deps.callbacks.on_cvec_v2_axes {
             if let Some(slot) = core.cvec_v2_axes.get_mut(JA_LOCK_AXIS) {
                 *slot = snap.cvec_weights_18[16];
             }
             if let Some(slot) = core.cvec_v2_axes.get_mut(ANTI_ASSISTANT_AXIS) {
                 *slot = snap.cvec_weights_18[17];
             }
-            let _ = deps.brain.set_cvec_v2_axis_weights(&core.cvec_v2_axes);
+            on_axes(&core.cvec_v2_axes);
         }
     }
 
@@ -2439,6 +2442,8 @@ mod tests {
 
         let emotion_delta_hits = Arc::new(AtomicUsize::new(0));
         let emotion_delta_hits_cb = Arc::clone(&emotion_delta_hits);
+        let cvec_v2_axes_hits = Arc::new(AtomicUsize::new(0));
+        let cvec_v2_axes_hits_cb = Arc::clone(&cvec_v2_axes_hits);
         assert!(cb
             .start_with_deps(
                 ContinuousTickerDeps {
@@ -2454,6 +2459,11 @@ mod tests {
                         on_emotion_delta: Some(Arc::new(move |vec| {
                             assert_eq!(vec.len(), NUM_EMOTION_DIMS);
                             emotion_delta_hits_cb.fetch_add(1, Ordering::AcqRel);
+                        })),
+                        on_cvec_v2_axes: Some(Arc::new(move |axes| {
+                            assert!(axes.contains_key(JA_LOCK_AXIS));
+                            assert!(axes.contains_key(ANTI_ASSISTANT_AXIS));
+                            cvec_v2_axes_hits_cb.fetch_add(1, Ordering::AcqRel);
                         })),
                     },
                 },
@@ -2472,8 +2482,13 @@ mod tests {
             0,
             "CerebellumRuntime must NEVER write BrainClient::set_live_emotion directly"
         );
+        assert_eq!(
+            brain.cvec_v2_updates.load(Ordering::Relaxed),
+            0,
+            "CerebellumRuntime must NEVER write BrainClient::set_cvec_v2_axis_weights directly"
+        );
         assert!(emotion_delta_hits.load(Ordering::Acquire) >= 5);
-        assert!(brain.cvec_v2_updates.load(Ordering::Relaxed) >= 5);
+        assert!(cvec_v2_axes_hits.load(Ordering::Acquire) >= 5);
         assert_eq!(overdue_hits.load(Ordering::Acquire), 1);
 
         // Stop moves the single engine BACK inline with its exact accumulated tick_count!

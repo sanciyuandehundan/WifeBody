@@ -670,6 +670,15 @@ pub struct WifeUiState {
     pub(crate) hide_desktop_transcripts: bool,
 }
 
+struct ProjectionInit {
+    project_root: PathBuf,
+    exe_path: PathBuf,
+    bus: OutputBus,
+    channels: UiRuntimeChannels,
+    initial_ui: Arc<UiProjection>,
+    initial_desk: Arc<DesktopProjection>,
+}
+
 impl WifeUiState {
     /// Production initializer driven exclusively by unidirectional `UiRuntimeChannels` from
     /// `LifecycleActor` (ZERO `Database` handle, ZERO direct config writes).
@@ -683,14 +692,14 @@ impl WifeUiState {
         let initial_ui = Arc::clone(&channels.ui_projection_rx.borrow());
         let initial_desk = Arc::clone(&channels.desktop_projection_rx.borrow());
         wife_i18n::global().set_his_lang(initial_desk.config.ui_language());
-        let mut state = Self::from_projection(
+        let mut state = Self::from_projection(ProjectionInit {
             project_root,
             exe_path,
             bus,
             channels,
             initial_ui,
             initial_desk,
-        );
+        });
         state.load_device_settings_from_config(autostart_backend);
         state.refresh_model_catalog_status();
         if state.model_catalog.has_missing_models() {
@@ -779,15 +788,18 @@ impl WifeUiState {
         state
     }
 
-    fn from_projection(
-        project_root: PathBuf,
-        exe_path: PathBuf,
-        bus: OutputBus,
-        channels: UiRuntimeChannels,
-        initial_ui: Arc<UiProjection>,
-        initial_desk: Arc<DesktopProjection>,
-    ) -> Self {
+    fn from_projection(init: ProjectionInit) -> Self {
+        let ProjectionInit {
+            project_root,
+            exe_path,
+            bus,
+            channels,
+            initial_ui,
+            initial_desk,
+        } = init;
         let policy_summary = PolicySummary::from_policy(&initial_desk.policy);
+        let hide_desktop_captions = initial_ui.hide_desktop_captions;
+        let hide_desktop_transcripts = initial_ui.hide_desktop_transcripts;
         let mut state = Self {
             project_root,
             exe_path,
@@ -848,8 +860,8 @@ impl WifeUiState {
             wizard_session_id: 0,
             modal_mode: ModalMode::Closed,
             avatar_revision: initial_desk.avatar_revision,
-            hide_desktop_captions: false,
-            hide_desktop_transcripts: false,
+            hide_desktop_captions,
+            hide_desktop_transcripts,
         };
         state.sync_editor_from_character();
         state.apply_cold_start_projection(&initial_desk);
@@ -873,6 +885,14 @@ impl WifeUiState {
         if self.ui_projection_rx.has_changed().unwrap_or(false) {
             let next_ui = Arc::clone(&self.ui_projection_rx.borrow_and_update());
             self.awake = next_ui.host.awake;
+            self.hide_desktop_captions = next_ui.hide_desktop_captions;
+            self.hide_desktop_transcripts = next_ui.hide_desktop_transcripts;
+            if self.hide_desktop_captions {
+                self.spotlight.her_reply.clear();
+            }
+            if self.hide_desktop_transcripts {
+                self.spotlight.voice_partial.clear();
+            }
             self.latest_ui_projection = next_ui;
             changed = true;
         }
@@ -1026,21 +1046,19 @@ impl WifeUiState {
     fn desktop_voiceprints(&self) -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
         let native = NativeAsrPaths::from_base_dir(&self.project_root);
-        for dir in [self.voiceprint_dir(), native.speaker_dir] {
-            if !dir.is_dir() {
-                continue;
-            }
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if entry.file_type()?.is_file()
-                    && path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.eq_ignore_ascii_case("npy"))
-                {
-                    paths.push(path);
-                }
+        if !native.speaker_dir.is_dir() {
+            return Ok(paths);
+        }
+        for entry in std::fs::read_dir(&native.speaker_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_file()
+                && path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("npy"))
+            {
+                paths.push(path);
             }
         }
         Ok(paths)
@@ -1052,10 +1070,6 @@ impl WifeUiState {
 
     pub fn refresh_voiceprint_status(&mut self) {
         self.voiceprint.sample_count = self.real_voiceprint_template_count();
-    }
-
-    pub fn voiceprint_dir(&self) -> PathBuf {
-        self.config.data_dir.join("voiceprint")
     }
 
     pub fn sync_editor_from_character(&mut self) {
