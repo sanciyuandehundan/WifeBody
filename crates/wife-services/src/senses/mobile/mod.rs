@@ -629,7 +629,7 @@ impl SenseSocket for MobileSense {
 }
 
 mod service;
-pub use service::{MobileClient, MobileService, WasapiRelayCaptureFactory};
+pub use service::{MobileClient, MobileService, MobileServiceOptions, WasapiRelayCaptureFactory};
 
 #[cfg(test)]
 mod tests {

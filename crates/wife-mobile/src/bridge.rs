@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub const BLE_RETURN_AWAY_SECS: f64 = 900.0;
 pub const BLE_RETURN_COOLDOWN_SECS: f64 = 300.0;
@@ -301,6 +301,8 @@ enum BridgeCmd {
 #[derive(Clone)]
 pub struct MobileBridgeHandle {
     tx: mpsc::Sender<BridgeCmd>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
+    done_rx: watch::Receiver<bool>,
 }
 
 impl MobileBridgeHandle {
@@ -414,7 +416,19 @@ impl MobileBridgeHandle {
     }
 
     pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
         let _ = self.tx.try_send(BridgeCmd::Shutdown);
+    }
+
+    pub async fn shutdown_and_wait(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.tx.try_send(BridgeCmd::Shutdown);
+        let mut done = self.done_rx.clone();
+        while !*done.borrow() {
+            if done.changed().await.is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -555,20 +569,33 @@ impl MobileBridgeService {
         }
 
         let (tx, rx) = mpsc::channel(256);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
         let svc_loop = Arc::clone(&service);
         tokio::spawn(async move {
-            svc_loop.cmd_loop(rx).await;
+            svc_loop.cmd_loop(rx, shutdown_rx, done_tx).await;
         });
 
         for dev in &initial_devices {
             service.drain_incoming_for_phone(dev.dev);
         }
 
-        Ok((service, MobileBridgeHandle { tx }))
+        Ok((
+            service,
+            MobileBridgeHandle {
+                tx,
+                shutdown_tx: Arc::new(shutdown_tx),
+                done_rx,
+            },
+        ))
     }
 
     pub fn link_port(&self) -> u16 {
         self.link.lock().as_ref().map(|l| l.port()).unwrap_or(0)
+    }
+
+    pub fn host_state_snapshot(&self) -> HostStateSnapshot {
+        self.state.lock().host.clone()
     }
 
     fn ensure_phone(&self, device: &Device) {
@@ -1799,10 +1826,56 @@ impl MobileBridgeService {
             .map(|p| p.device.dev_hex())
     }
 
+    async fn perform_shutdown(&self) {
+        let maybe_link = self.link.lock().take();
+        let maybe_relay = self.relay.lock().take();
+        if let Some(link) = maybe_link {
+            link.shutdown();
+        }
+        if let Some(relay) = maybe_relay {
+            relay.stop().await;
+        }
+        let ended_call = {
+            let mut st = self.state.lock();
+            st.audio_targets.clear();
+            Self::drop_bed_locked(&mut st);
+            let call = Self::take_call_locked(&mut st);
+            st.phones.clear();
+            call
+        };
+        if let Some(call) = ended_call {
+            self.finish_call_uplink(call);
+        }
+    }
+
     // --- Command Loop (9 MobilePanel Controls + Downlink Host Events) ---
 
-    async fn cmd_loop(self: Arc<Self>, mut rx: mpsc::Receiver<BridgeCmd>) {
-        while let Some(cmd) = rx.recv().await {
+    async fn cmd_loop(
+        self: Arc<Self>,
+        mut rx: mpsc::Receiver<BridgeCmd>,
+        mut shutdown_rx: watch::Receiver<bool>,
+        done_tx: watch::Sender<bool>,
+    ) {
+        loop {
+            let cmd = tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        self.perform_shutdown().await;
+                        break;
+                    }
+                    continue;
+                }
+                maybe_cmd = rx.recv() => {
+                    match maybe_cmd {
+                        Some(c) => c,
+                        None => {
+                            self.perform_shutdown().await;
+                            break;
+                        }
+                    }
+                }
+            };
             match cmd {
                 BridgeCmd::Status(tx) => {
                     let _ = tx.send(Ok(self.build_status_json()));
@@ -2007,29 +2080,12 @@ impl MobileBridgeService {
                     }
                 }
                 BridgeCmd::Shutdown => {
-                    let maybe_link = self.link.lock().take();
-                    let maybe_relay = self.relay.lock().take();
-                    if let Some(link) = maybe_link {
-                        link.shutdown();
-                    }
-                    if let Some(relay) = maybe_relay {
-                        relay.stop().await;
-                    }
-                    let ended_call = {
-                        let mut st = self.state.lock();
-                        st.audio_targets.clear();
-                        Self::drop_bed_locked(&mut st);
-                        let call = Self::take_call_locked(&mut st);
-                        st.phones.clear();
-                        call
-                    };
-                    if let Some(call) = ended_call {
-                        self.finish_call_uplink(call);
-                    }
+                    self.perform_shutdown().await;
                     break;
                 }
             }
         }
+        let _ = done_tx.send(true);
     }
 
     fn build_status_json(&self) -> Value {
