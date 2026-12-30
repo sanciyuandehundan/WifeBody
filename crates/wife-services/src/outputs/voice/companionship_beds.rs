@@ -179,6 +179,8 @@ pub struct ClingingBreathContext {
     pub hand_action: String,
     pub oral: String,
     pub contact: String,
+    pub emotion: String,
+    pub voice: String,
     pub voice_dir: Option<PathBuf>,
     pub closeness: f64,
     pub speaking: bool,
@@ -198,6 +200,8 @@ impl Default for ClingingBreathContext {
             hand_action: "none".into(),
             oral: "none".into(),
             contact: "none".into(),
+            emotion: "general".into(),
+            voice: "normal".into(),
             voice_dir: None,
             closeness: 0.85,
             speaking: false,
@@ -318,8 +322,7 @@ impl SustainedActionBed {
         self.seed.max(1)
     }
 
-    fn refill_tactile(&mut self, ctx: &ClingingBreathContext) {
-        let seed = self.next_seed();
+    fn build_tactile_plan(ctx: &ClingingBreathContext, seed: u32) -> (MotionPlan, bool) {
         let mut actions = Vec::new();
         let has_ha = matches!(ctx.hand_action.as_str(), "headpat" | "caress" | "hug_tight");
         if has_ha {
@@ -332,6 +335,24 @@ impl SustainedActionBed {
         if ctx.contact == "skin_rub" {
             actions.push("skin_rub".into());
         }
+        let live_emotion = {
+            let trimmed = ctx.emotion.trim();
+            if trimmed.is_empty() {
+                "general"
+            } else {
+                trimmed
+            }
+        };
+        let live_voice = {
+            let trimmed = ctx.voice.trim();
+            if !trimmed.is_empty() {
+                trimmed
+            } else if live_emotion.eq_ignore_ascii_case("aroused") {
+                "aroused"
+            } else {
+                "normal"
+            }
+        };
         let plan = MotionPlan {
             from: ctx.pose.clone(),
             from_side: ctx.side.clone(),
@@ -349,6 +370,7 @@ impl SustainedActionBed {
             },
             oral: "none".into(),
             contact: ctx.contact.clone(),
+            voice: live_voice.into(),
             mood: None,
             pace: None,
             whisper_tail: None,
@@ -359,12 +381,19 @@ impl SustainedActionBed {
             hold: true,
             adjusted: false,
             from_xyz: None,
+            emotion: Some(live_emotion.into()),
             heartbeat_intensity: None,
             heartbeat_bpm: None,
             heartbeat_seconds: has_hb.then_some(3.0),
             pursue: Some("stay".into()),
             doll_carrier: ctx.doll_carrier,
         };
+        (plan, has_hb)
+    }
+
+    fn refill_tactile(&mut self, ctx: &ClingingBreathContext) {
+        let seed = self.next_seed();
+        let (plan, has_hb) = Self::build_tactile_plan(ctx, seed);
         let (mut pcm, _) = render_scene(
             &SceneRenderRequest {
                 mono: &[],
@@ -392,10 +421,20 @@ impl SustainedActionBed {
 
     fn refill_oral(&mut self, ctx: &ClingingBreathContext) {
         let seed = self.next_seed();
-        let voice_style = if AROUSED_ORAL.contains(&ctx.oral.as_str()) {
+        let voice_style = if AROUSED_ORAL.contains(&ctx.oral.as_str())
+            || ctx.emotion.eq_ignore_ascii_case("aroused")
+            || ctx.voice.eq_ignore_ascii_case("aroused")
+        {
             "aroused"
         } else {
             "whisper"
+        };
+        let oral_emotion = if voice_style == "aroused" {
+            "aroused".to_string()
+        } else if !ctx.emotion.trim().is_empty() {
+            ctx.emotion.clone()
+        } else {
+            "languid".to_string()
         };
         let plan = MotionPlan {
             from: ctx.pose.clone(),
@@ -429,11 +468,7 @@ impl SustainedActionBed {
             hold: true,
             adjusted: false,
             from_xyz: None,
-            emotion: Some(if voice_style == "aroused" {
-                "aroused".into()
-            } else {
-                "gentle".into()
-            }),
+            emotion: Some(oral_emotion),
             heartbeat_intensity: None,
             heartbeat_bpm: None,
             heartbeat_seconds: None,
@@ -480,8 +515,8 @@ impl SustainedActionBed {
                 || matches!(ctx.contact.as_str(), "heartbeat" | "chest_press" | "skin_rub"));
         let next_tactile_key = if tactile_active {
             format!(
-                "{}|{}|{}|{}|{}",
-                ctx.pose, ctx.side, ctx.hand, ctx.hand_action, ctx.contact
+                "{}|{}|{}|{}|{}|{}|{}",
+                ctx.pose, ctx.side, ctx.hand, ctx.hand_action, ctx.contact, ctx.emotion, ctx.voice
             )
         } else {
             String::new()
@@ -1168,5 +1203,22 @@ mod tests {
         assert!(!stop_non, "non-oral SFX should duck rather than hard-stop");
         assert!((rustle_block[0][0] - 0.1).abs() < 1e-6);
         assert!((rustle_block[0][1] + 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn refill_tactile_passes_live_aroused_emotion_and_voice_never_gentle() {
+        let ctx = ClingingBreathContext {
+            pose: "chest_hug".into(),
+            contact: "heartbeat".into(),
+            emotion: "aroused".into(),
+            voice: "aroused".into(),
+            doll_carrier: true,
+            ..ClingingBreathContext::default()
+        };
+        let (plan, has_hb) = SustainedActionBed::build_tactile_plan(&ctx, 77);
+        assert!(has_hb);
+        assert_eq!(plan.emotion.as_deref(), Some("aroused"));
+        assert_eq!(plan.voice, "aroused");
+        assert_ne!(plan.emotion.as_deref(), Some("gentle"));
     }
 }

@@ -79,6 +79,17 @@ pub const AUDIO_INTIMATE_HEADS: &[&str] = &[
 pub const DOLL_SAFE_HEADS: &[&str] = &["beside", "leaning", "behind"];
 pub const AUDIO_HAND_ACTS: &[&str] = &["none", "cup_ear"];
 
+/// Single SSOT check for whether seated/standing height difference restricts doll chest-hug/above/heartbeat/chest_press.
+/// Lying unlocks full chest-press; unknown posture fails closed (`is_lying == false`); symmetric via `.abs()`.
+pub fn is_doll_height_restricted(
+    doll_carrier: bool,
+    user_height_cm: f32,
+    doll_height_cm: f32,
+    is_lying: bool,
+) -> bool {
+    doll_carrier && !is_lying && (user_height_cm - doll_height_cm).abs() >= 8.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityId {
@@ -889,7 +900,7 @@ mod tests {
         check("audio_hand_acts", AUDIO_HAND_ACTS);
         check("orals", ORALS);
         check("contacts", CONTACTS);
-        check("tones_all", TONES);
+        check("tones", TONES);
         check("moods", MOODS);
         check("paces", PACES);
         check("pursues", PURSUES);

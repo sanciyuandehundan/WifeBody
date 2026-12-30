@@ -405,11 +405,6 @@ mod tests {
         fn read_raw_dim(&self, dim: usize) -> f32 {
             f32::from_bits(self.emotions[dim].load(Ordering::Acquire))
         }
-
-        fn read_emotion(&self, name: &str) -> f32 {
-            let dim = affective_dim_index(name).expect("canonical emotion name");
-            self.read_raw_dim(dim)
-        }
     }
 
     impl BrainClient for SpyBrain {

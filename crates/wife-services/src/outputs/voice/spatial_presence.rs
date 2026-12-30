@@ -18,6 +18,7 @@ use serde_json::Value;
 use std::f64::consts::PI;
 use std::path::Path;
 use wife_infer::zonos3_tts::ZONOS3_SAMPLE_RATE;
+pub use wife_mind::capability::is_doll_height_restricted;
 pub use wife_mind::protocol::{
     BodyCapabilityGate, CONTACTS, HANDS, HAND_ACTS, HEADS, LRS, ORALS, PURSUES, SECTORS, TONES,
 };
@@ -318,9 +319,12 @@ pub struct BodySpace {
 
 impl BodySpace {
     pub fn height_restricted(&self) -> bool {
-        self.doll
-            && self.posture.as_deref() != Some("lying")
-            && (self.user_height - self.doll_height).abs() >= 8.0
+        is_doll_height_restricted(
+            self.doll,
+            self.user_height as f32,
+            self.doll_height as f32,
+            self.posture.as_deref() == Some("lying"),
+        )
     }
 
     pub fn carrier(&self, cur: &BodyState, input: &BodyPlanInput) -> Carrier {
@@ -906,12 +910,17 @@ pub fn resolve_body_plan(
     } else {
         default_doll_height_cm()
     };
-    let doll_height_restricted = plan.doll_carrier && !is_lying && (user_h - doll_h).abs() >= 8.0;
+    let doll_height_restricted = is_doll_height_restricted(
+        plan.doll_carrier,
+        user_h as f32,
+        doll_h as f32,
+        is_lying,
+    );
     let gate = BodyCapabilityGate::from_flags(wife_mind::capability::BodyGateFlags {
         doll_carrier: plan.doll_carrier,
         audio_intimate: !plan.doll_carrier && !plan.daily_no_body,
         doll_height_restricted,
-        first_meeting: plan.doll_carrier && plan.daily_no_body,
+        first_meeting: false,
     });
 
     let explicit_hand_none = plan.hand.as_deref() == Some("none");
@@ -1403,6 +1412,7 @@ pub struct Presence {
     pub spot: String,
     pub hand: String,
     pub hand_action: String,
+    pub oral: String,
     pub contact: String,
     pub utterance: Option<u32>,
     pub position: Option<[f64; 3]>,
@@ -1418,6 +1428,7 @@ impl Presence {
             spot: "back_diag".into(),
             hand: "none".into(),
             hand_action: "none".into(),
+            oral: "none".into(),
             contact: "none".into(),
             utterance: None,
             position: None,
@@ -1436,7 +1447,7 @@ impl Presence {
             sector: self.spot.clone(),
             hand: self.hand.clone(),
             hand_act: self.hand_action.clone(),
-            oral: "none".into(),
+            oral: self.oral.clone(),
             contact: self.contact.clone(),
         }
     }
@@ -1455,6 +1466,11 @@ impl Presence {
             motion.hand.clone()
         };
         self.hand_action = motion.hand_action.clone();
+        self.oral = if is_sustained_oral(&motion.oral) {
+            motion.oral.clone()
+        } else {
+            "none".into()
+        };
         self.contact = motion.contact.clone();
 
         if let Some(tr) = track {
@@ -2990,7 +3006,7 @@ mod tests {
         assert_eq!(daily.hand_act, "none");
         assert_eq!(daily.oral, "none");
         assert_eq!(daily.contact, "none");
-        assert_eq!(daily.tone, "normal");
+        assert_eq!(daily.tone, "aroused");
         assert!(daily.adjusted);
 
         // No silent ArmReachPullIn pose mutation: non-doll carrier strips physical hand and keeps head="far_seat".

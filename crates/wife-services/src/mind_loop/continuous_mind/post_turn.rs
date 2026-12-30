@@ -14,17 +14,23 @@ use wife_mind::acting::{
     self, ActRenderTypedRequest, ActingCall, ActingRoundHistory, ActingRoundResult, ToolMode,
 };
 use wife_mind::brain::{AuxRequest, BrainClient, Mind, SamplingParams};
+use wife_mind::clock::{ago, dt_of, instant_rank, TimelineItem};
 use wife_mind::consolidation::{
     apply_deterministic_maintenance, consolidation_aux_request, episodic_bridge_aux_request,
-    parse_consolidation_output, ConsolidationApplyRequest, ConsolidationReport, SleepConsolidator,
+    parse_consolidation_output, run_idle_sleep_compute_with_fast_weights,
+    ConsolidationApplyRequest, ConsolidationReport, SleepConsolidator,
 };
 use wife_mind::context_epoch::{ContextEpochState, StageArchiveInput};
 use wife_mind::core_types::spec::MindSpec;
 use wife_mind::emotion_constants::{canonical_emotion_name, FeelingId};
 use wife_mind::emotions::SomaticState;
-use wife_mind::listening::{self, ListenApplyRequest};
-use wife_mind::lived_attitudes::{record_exposure, ExposureInput};
+use wife_mind::listening::{self, ListenApplyRequest, ListenSceneInput};
+use wife_mind::lived_attitudes::{
+    consolidate_fast_weight_summaries, record_exposure, ExposureInput,
+};
+use wife_mind::memory::{MemoryQueryChannels, RecallRequest};
 use wife_mind::policy::{EffectivePolicy, PolicyAuthority};
+use wife_mind::provenance::{DesktopOwnerChannel, MobileOwnerChannel, VerifiedOwnerUtterance};
 use wife_mind::reflection::{
     self, ApplyReflectionRequest, ProfileApplyRequest, ProfilePromptRequest,
 };
@@ -43,6 +49,170 @@ use super::{
     experience_level_from_sex_count, format_time_anchor, shared_phase_to_slot,
     sync_somatic_and_warm_slots, CompanionSlotSync, ContinuousMind, MindLoopState,
 };
+
+/// Persisted `wife.db` kv timestamp of the most recent deterministic maintenance + hot-index pass.
+pub const LAST_DETERMINISTIC_MAINT_KV: &str = "consolidation_last_maint_at";
+/// Bounded cadence (6 hours) for quiet-day deterministic maintenance & hot-index rebuild.
+pub const DETERMINISTIC_MAINT_CADENCE_SECS: f64 = 6.0 * 3600.0;
+
+pub(crate) struct PostTurnListenSceneInput<'a> {
+    pub(crate) mind: &'a Mind,
+    pub(crate) world: &'a LiveWorld,
+    pub(crate) her: &'a wife_i18n::HerLocale<'a>,
+    pub(crate) user_event_id: Option<i64>,
+    pub(crate) user_text: &'a str,
+    pub(crate) now: f64,
+}
+
+/// Builds the full canonical `listening::build_scene` payload for post-turn listening analysis:
+/// live `YYYY-MM-DDTHH:MM` clock, `E<id>` event id, recent verified timeline, recalled `[M<id>]`
+/// memories, active preferences, open threads (+ scheduled wakes), live `SenseSlotStore`, and
+/// verified owner utterance.
+pub(crate) fn build_post_turn_listen_scene(input: &PostTurnListenSceneInput<'_>) -> Option<Value> {
+    let PostTurnListenSceneInput {
+        mind,
+        world,
+        her,
+        user_event_id,
+        user_text,
+        now,
+    } = *input;
+    let tz_offset = mind.tz.local_minus_utc();
+    let owner_ev = user_event_id.and_then(|eid| mind.db.verified_owner_event(eid));
+    let session = owner_ev
+        .as_ref()
+        .and_then(|ev| ev.meta.get("session").and_then(Value::as_str))
+        .unwrap_or("");
+    let channel_raw = owner_ev
+        .as_ref()
+        .and_then(|ev| ev.meta.get("channel").and_then(Value::as_str))
+        .unwrap_or("");
+    let input_raw = owner_ev
+        .as_ref()
+        .and_then(|ev| ev.meta.get("input_type").and_then(Value::as_str))
+        .unwrap_or("");
+    let utterance = if matches!(channel_raw, "wife-mobile" | "mobile") {
+        let mch = match input_raw {
+            "voice" => MobileOwnerChannel::VoiceprintVerified,
+            "photo" => MobileOwnerChannel::PairedPhoto,
+            _ => MobileOwnerChannel::PairedText,
+        };
+        VerifiedOwnerUtterance::from_verified_mobile(mch, session, user_text, now).ok()?
+    } else {
+        let dch = match input_raw {
+            "voice" => DesktopOwnerChannel::Voice,
+            "photo" => DesktopOwnerChannel::Photo,
+            _ => DesktopOwnerChannel::Text,
+        };
+        VerifiedOwnerUtterance::from_desktop(dch, session, user_text, now).ok()?
+    };
+
+    let now_label = dt_of(now, tz_offset).format("%Y-%m-%dT%H:%M").to_string();
+    let timeline: Vec<TimelineItem> = mind
+        .db
+        .events(Some(&["user", "self"]), 0, 0.0, listening::TIMELINE_LINES, None)
+        .into_iter()
+        .filter(|ev| ev.at <= now && (ev.kind != "user" || ev.speaker == "master"))
+        .map(|ev| TimelineItem {
+            sources: 1,
+            ts: ev.at,
+            rank: instant_rank(&ev.kind),
+            event_id: ev.id,
+            source_id: format!("E{}", ev.id),
+            at: dt_of(ev.at, tz_offset).format("%Y-%m-%dT%H:%M").to_string(),
+            kind: ev.kind,
+            content: ev.text,
+            disputed: ev.meta["disputed"] == true,
+            misheard: ev.meta["misheard"].as_i64().is_some_and(|v| v > 0)
+                || ev.meta["misheard"] == true,
+            unsure: ev.meta["unsure"] == true,
+            channel: ev
+                .meta
+                .get("channel")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            named: String::new(),
+            perception_kind: String::new(),
+            modality: ev
+                .meta
+                .get("input_type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            source: ev.speaker,
+            interpretation: String::new(),
+            inner_thought: String::new(),
+            next_thought_seed: String::new(),
+            fresh: false,
+            since: (now - ev.at).max(0.0),
+            then: String::new(),
+            gap: 0,
+        })
+        .collect();
+
+    let recalled_raw = mind.memory.recall_structured(&RecallRequest {
+        channels: MemoryQueryChannels {
+            primary: user_text,
+            recent_context: &[],
+            ambient_cues: &[],
+        },
+        now: Some(now),
+        ..Default::default()
+    });
+    let memories: Vec<Value> = recalled_raw
+        .into_iter()
+        .filter_map(|mut item| {
+            let obj = item.as_object_mut()?;
+            let id = obj.get("id").and_then(Value::as_i64)?;
+            let created_at = obj.get("created_at").and_then(Value::as_f64).unwrap_or(now);
+            obj.insert("source_id".into(), json!(format!("M{id}")));
+            obj.insert("at".into(), json!(ago(created_at, now, tz_offset)));
+            if let Some(ch) = obj
+                .get("source_channel")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("where".into(), json!(ch));
+            }
+            if let Some(mt) = obj
+                .get("media_type")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("media".into(), json!(mt));
+            }
+            Some(item)
+        })
+        .collect();
+
+    let preferences: Vec<String> = mind
+        .db
+        .active_preferences()
+        .into_iter()
+        .map(|p| format!("[P{}] {}", p.id, p.content))
+        .collect();
+    let open_threads = mind.threads.view(Some(now));
+    let slots = world.snapshot_sense_slots();
+    let unsure = world.get_sense_value(SenseSlotId::AsrUnsure, now).is_some()
+        || owner_ev.as_ref().is_some_and(|ev| ev.meta["unsure"] == true);
+
+    Some(listening::build_scene(&ListenSceneInput {
+        utterance: &utterance,
+        event_id: user_event_id,
+        slots: &slots,
+        her,
+        now_label: &now_label,
+        now,
+        timeline: &timeline,
+        memories: &memories,
+        preferences: &preferences,
+        open_threads: &open_threads,
+        unsure,
+    }))
+}
 
 /// Aligned blocking helper executing a mind-scoped auxiliary brain call without stale-character leakage.
 pub fn aligned_mind_call(
@@ -510,20 +680,84 @@ impl ContinuousMind {
         let Ok(_commit) = owner.commit() else {
             return Ok(None);
         };
-        let report = execute_consolidation_with_brain(&ConsolidationRunInput {
+        let scope = format!("hour_{:02}", self.local_hour_at(now));
+        let dom_emo = {
+            let v = mind.emotions.voice(Some(now));
+            if v.trim().is_empty() {
+                "relaxed".to_string()
+            } else {
+                v.to_string()
+            }
+        };
+        let fast_summary = self.cerebellum.build_sleep_consolidation_summary(
+            &scope,
+            "cerebellum_fast_weights",
+            "waking cerebellar sensory-affective fast-weight adaptation",
+            &dom_emo,
+            now,
+        );
+        let fast_summaries = if fast_summary.peak_surprise > 0.0 || fast_summary.frobenius_norm > 0.0
+        {
+            vec![fast_summary]
+        } else {
+            Vec::new()
+        };
+
+        if let Some(mut report) = execute_consolidation_with_brain(&ConsolidationRunInput {
             mind: &mind,
             brain: &brain,
             tz: mind.tz,
             now,
             force,
             cancel: &owner.cancelled,
-        })?;
-        if report.is_some() && owner.is_current() {
-            let _ = mind
-                .memory
-                .rebuild_hot_index(owner.character_activation_epoch, Some(now));
+        })? {
+            if !fast_summaries.is_empty() && owner.is_current() {
+                if let Ok(fw) =
+                    consolidate_fast_weight_summaries(&mind.db, &fast_summaries, now)
+                {
+                    report.attitudes_evolved += fw.attitudes_updated;
+                }
+            }
+            if owner.is_current() {
+                mind.db.set_kv(LAST_DETERMINISTIC_MAINT_KV, &json!(now));
+                let _ = mind
+                    .memory
+                    .rebuild_hot_index(owner.character_activation_epoch, Some(now));
+            }
+            return Ok(Some(report));
         }
-        Ok(report)
+
+        // Quiet day (LLM theme consolidation skipped): still run deterministic maintenance,
+        // fast-weight summary consolidation, and hot-index rebuild on a bounded 6h cadence!
+        let last_maint_at = mind
+            .db
+            .get_kv(LAST_DETERMINISTIC_MAINT_KV)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(f64::NEG_INFINITY);
+        let maint_due = force || (now - last_maint_at) >= DETERMINISTIC_MAINT_CADENCE_SECS;
+        if maint_due && owner.is_current() {
+            let idle = run_idle_sleep_compute_with_fast_weights(
+                &mind.memory,
+                owner.character_activation_epoch,
+                &fast_summaries,
+                now,
+            )?;
+            mind.db.set_kv(LAST_DETERMINISTIC_MAINT_KV, &json!(now));
+            return Ok(Some(idle.maintenance));
+        }
+        if !fast_summaries.is_empty() && owner.is_current() {
+            let fw = consolidate_fast_weight_summaries(&mind.db, &fast_summaries, now)?;
+            if fw.attitudes_updated > 0 {
+                let _ = mind
+                    .memory
+                    .rebuild_hot_index(owner.character_activation_epoch, Some(now));
+                return Ok(Some(ConsolidationReport {
+                    attitudes_evolved: fw.attitudes_updated,
+                    ..Default::default()
+                }));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -647,6 +881,16 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
         // Provenance isolation seal: third-party AddonInteraction NEVER runs owner listening
         // mutations (`user_profile`, `preferences`, owner-fact `memories`, or `lived_attitudes`)!
         if !is_addon_interaction && !user_text.trim().is_empty() {
+            let Some(src) = build_post_turn_listen_scene(&PostTurnListenSceneInput {
+                mind: &mind,
+                world: &world,
+                her: &her,
+                user_event_id,
+                user_text: &user_text,
+                now,
+            }) else {
+                return;
+            };
             let rendered = listening::render(&src, &her_reply);
             let intimate_active = world
                 .get_sense_value(SenseSlotId::IntimatePhase, now)
@@ -726,7 +970,9 @@ pub(super) fn submit_post_turn_job(job: PostTurnJob<'_>) {
                 }
                 let rel = RelationshipState::load(&mind.db);
                 if let Some(moment) = SharedMoment::recent(&mind.db, now) {
-                    let exp = experience_level_from_sex_count(rel.effective_sex_count(None));
+                    let exp = experience_level_from_sex_count(
+                        rel.effective_sex_count(synced_eff.preferences.sex_experience_override),
+                    );
                     world.record_intimate_phase(shared_phase_to_slot(moment.phase), exp, now);
                 } else if observed_intimate {
                     world.clear_sense_slot(SenseSlotId::IntimatePhase);

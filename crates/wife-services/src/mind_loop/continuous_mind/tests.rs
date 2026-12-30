@@ -1026,7 +1026,7 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
         ));
         let brain_rec = Arc::new(RawJsonBrain {
             raw: Mutex::new(
-                r#"{"inner_thought":"daily check","body":{"mood":"aroused"},"voice":"hi"}"#.into(),
+                r#"{"inner_thought":"daily check","body":{"hand":"waist"},"voice":"hi"}"#.into(),
             ),
         });
         // Construct ClingingBreathPlayer up front via single-pass immutable ContinuousMindExtras.
@@ -1055,13 +1055,13 @@ fn contract_redlines_single_foley_owner_and_error_sfx_cancel() {
         set_test_ui_lang(&cm, Lang::En);
         cm.post_turn.set_sync_mode(true);
 
-        // 1. P1-4 + P1-2: Live SpeechContract rejects daily mood="aroused" AND legacy post-utterance body!
+        // 1. P1-4 + P1-2: Live SpeechContract rejects physical hand="waist" on daily SpatialCompanion AND legacy post-utterance body!
         let mut opts = UserInputOptions::default();
         opts.voice = true;
         opts.double_beat = Some(false);
         assert!(
             cm.handle_user_input("hello", opts.clone()).is_err(),
-            "daily SpatialCompanion must reject body.mood=aroused at live decode"
+            "daily SpatialCompanion must reject physical body.hand=waist at live decode"
         );
         *brain_rec.raw.lock() =
             r#"{"inner_thought":"legacy","voice":"hi","body":{"head":"leaning"}}"#.into();
@@ -2940,6 +2940,462 @@ fn r6_6_post_turn_lived_attitudes_uses_canonical_feeling_id_and_bounded_target()
     );
     assert!(att.target.chars().count() <= 64);
     assert_ne!(att.target, long_user_text.trim());
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn w4m1_whisper_preserves_aroused_sleep_uses_languid_and_presence_oral_persists_into_breath_ctx() {
+    use super::turn_stream::BodyDirectiveInput;
+    use crate::outputs::voice::spatial_presence::Presence;
+    use wife_core::output_bus::{OutputRoute, OutputSink, TurnOutputControl};
+    use wife_mind::brain::Turn;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_w4m1_audio_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mind = make_test_mind(&tmp, "w4m1_a", "Yuki");
+    let bus = OutputBus::new();
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(true)),
+        rt_handle: rt.handle().clone(),
+    }));
+    struct NoopBrain;
+    impl BrainClient for NoopBrain {
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+            _on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn adapter_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+    let cm = ContinuousMind::with_client(
+        Arc::clone(&mind),
+        Arc::new(NoopBrain) as Arc<dyn BrainClient>,
+        Arc::clone(&voice_out),
+        bus.clone(),
+        rt.handle().clone(),
+    );
+
+    // 1. P0-2: body.tone="whisper" MUST preserve opts.emotion="aroused".
+    let turn_aroused = Turn::new("user", "whisper to me");
+    voice_out
+        .on_event(&OutputEvent::TurnStarted {
+            turn_id: turn_aroused.id,
+            control: TurnOutputControl {
+                emotion: "aroused".into(),
+                route: OutputRoute::new("desktop", ""),
+                voiced: true,
+                proactive: false,
+                input_is_text: false,
+            },
+        })
+        .unwrap();
+    let audio_limits = wife_mind::protocol::BodyLimits {
+        audio_intimate: true,
+        ..wife_mind::protocol::BodyLimits::default()
+    };
+    let whisper_body = json!({"head": "ear", "tone": "whisper", "oral": "pant"})
+        .as_object()
+        .unwrap()
+        .clone();
+    cm.apply_body_directive(BodyDirectiveInput {
+        mind: &mind,
+        turn: &turn_aroused,
+        body: &whisper_body,
+        body_limits: audio_limits,
+        first_body: true,
+    });
+    let mut got_emo = String::new();
+    voice_out.update_tts_options(turn_aroused.id, |opts| {
+        got_emo = opts.emotion.clone();
+    });
+    assert_eq!(
+        got_emo, "aroused",
+        "body.tone=whisper must never clobber opts.emotion=aroused"
+    );
+
+    // 2. P0-5 + P1-1: sustained oral ("pant") persists in Presence and flows into clinging_breath_context with live emotion/voice="aroused".
+    let ctx_pant = cm.clinging_breath_context();
+    assert_eq!(ctx_pant.oral, "pant");
+    assert_eq!(ctx_pant.emotion, "aroused");
+    assert_eq!(ctx_pant.voice, "aroused");
+
+    // One-shot oral ("kiss_cheek") clears sustained oral back to "none".
+    let mut presence = Presence::new(1);
+    let pant_plan = crate::outputs::voice::spatial_presence::BodyPlanInput {
+        head: Some("ear".into()),
+        oral: Some("ear_lick".into()),
+        daily_no_body: false,
+        ..Default::default()
+    };
+    let _ = presence.apply_plan(&pant_plan, true).unwrap();
+    assert_eq!(presence.oral, "ear_lick");
+    assert_eq!(presence.body_position().oral, "ear_lick");
+    let oneshot_plan = crate::outputs::voice::spatial_presence::BodyPlanInput {
+        head: Some("ear".into()),
+        oral: Some("kiss_cheek".into()),
+        daily_no_body: false,
+        ..Default::default()
+    };
+    let _ = presence.apply_plan(&oneshot_plan, false).unwrap();
+    assert_eq!(presence.oral, "none");
+    assert_eq!(presence.body_position().oral, "none");
+
+    // 3. P0-2: sleep_mode sets canonical "languid" (never "gentle") when opts.emotion != "aroused",
+    //    and preserves "aroused" when opts.emotion == "aroused".
+    let sleep_body = json!({"head": "lie_beside", "tone": "whisper", "sleep_mode": true})
+        .as_object()
+        .unwrap()
+        .clone();
+    cm.apply_body_directive(BodyDirectiveInput {
+        mind: &mind,
+        turn: &turn_aroused,
+        body: &sleep_body,
+        body_limits: audio_limits,
+        first_body: false,
+    });
+    voice_out.update_tts_options(turn_aroused.id, |opts| {
+        got_emo = opts.emotion.clone();
+    });
+    assert_eq!(got_emo, "aroused", "sleep_mode must not clobber aroused");
+
+    let turn_calm = Turn::new("user", "goodnight");
+    voice_out
+        .on_event(&OutputEvent::TurnStarted {
+            turn_id: turn_calm.id,
+            control: TurnOutputControl {
+                emotion: "general".into(),
+                route: OutputRoute::new("desktop", ""),
+                voiced: true,
+                proactive: false,
+                input_is_text: false,
+            },
+        })
+        .unwrap();
+    cm.apply_body_directive(BodyDirectiveInput {
+        mind: &mind,
+        turn: &turn_calm,
+        body: &sleep_body,
+        body_limits: audio_limits,
+        first_body: true,
+    });
+    voice_out.update_tts_options(turn_calm.id, |opts| {
+        got_emo = opts.emotion.clone();
+    });
+    assert_eq!(got_emo, "languid", "sleep_mode must use canonical languid (not gentle)");
+
+    bus.stop();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn w4m1_r10_sex_override_height_ssot_listen_scene_and_quiet_day_consolidation() {
+    use crate::mind_loop::continuous_mind::post_turn::{
+        build_post_turn_listen_scene, PostTurnListenSceneInput, DETERMINISTIC_MAINT_CADENCE_SECS,
+        LAST_DETERMINISTIC_MAINT_KV,
+    };
+    use crate::outputs::voice::spatial_presence::BodySpace;
+    use wife_i18n::LocaleContext;
+    use wife_mind::capability::is_doll_height_restricted;
+    use wife_mind::policy::Settings;
+    use wife_mind::slots::{ExperienceLevel, PostureKind, SlotValue};
+
+    struct MutualListenBrain;
+    impl BrainClient for MutualListenBrain {
+        fn stream_turn(
+            &self,
+            _req: &TurnRequest,
+            _cancel: &AtomicBool,
+            on_chunk: &mut dyn FnMut(&str),
+        ) -> std::result::Result<(), String> {
+            on_chunk(r#"{"inner_thought":"close","voice":"stay close"}"#);
+            Ok(())
+        }
+        fn adapter_call(
+            &self,
+            req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            if req.task_id == "listen" {
+                return Ok(json!({
+                    "intent": "other",
+                    "note_kind": "none",
+                    "action_need": "none",
+                    "feeling_impact": "intimate",
+                    "intimate_feedback": "mutual"
+                })
+                .to_string());
+            }
+            Ok("{}".into())
+        }
+        fn base_call(
+            &self,
+            _req: &AuxRequest,
+            _cancel: &AtomicBool,
+        ) -> std::result::Result<String, String> {
+            Ok("{}".into())
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tmp = std::env::temp_dir().join(format!(
+        "wife_w4m1_r10_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mind = make_test_mind(&tmp, "w4m1_r10", "Yuki");
+    let bus = OutputBus::new();
+    let voice_out = Arc::new(VoiceOutPipeline::from_config(VoiceOutConfig {
+        output_bus: bus.clone(),
+        tts: None,
+        sink: Arc::new(NullAudioSink::new()),
+        ref_audio_path: String::new(),
+        voice_dir: String::new(),
+        project_root: None,
+        head_pose: None,
+        emit_bus_replies: false,
+        sleep_ambience: None,
+        speak_enabled: Arc::new(AtomicBool::new(false)),
+        rt_handle: rt.handle().clone(),
+    }));
+    let cm = ContinuousMind::with_client(
+        Arc::clone(&mind),
+        Arc::new(MutualListenBrain) as Arc<dyn BrainClient>,
+        voice_out,
+        bus.clone(),
+        rt.handle().clone(),
+    );
+    set_test_ui_lang(&cm, Lang::En);
+    cm.post_turn.set_sync_mode(true);
+
+    // 1. P0-3 / R10 #5: sex_experience_override persisted in DB flows into IntimatePhase ExperienceLevel!
+    assert!(mind.db.add_preference("exp3_doll", None, Some(1.0), None));
+    let pref_row = mind
+        .db
+        .active_preferences()
+        .into_iter()
+        .find(|r| r.content == "exp3_doll")
+        .expect("preference row loaded");
+    let parsed_settings = Settings::parse(json!({
+        "sex_experience_override": 15,
+        "doll_carrier": true
+    }))
+    .unwrap();
+    assert!(mind.db.finish_settings(&pref_row, Some(&parsed_settings)));
+    cm.policy_authority()
+        .reload_overrides_from_store(mind.db.as_ref());
+    let mut opts = UserInputOptions::default();
+    opts.voice = false;
+    cm.handle_user_input("hold me tighter", opts).unwrap();
+    match cm
+        .world()
+        .get_sense_value(SenseSlotId::IntimatePhase, unix_now())
+    {
+        Some(SlotValue::IntimatePhase { experience, .. }) => {
+            assert_eq!(
+                experience,
+                ExperienceLevel::L3,
+                "sex_experience_override=15 must produce ExperienceLevel::L3 even on sex_count=0 DB"
+            );
+        }
+        other => panic!("expected IntimatePhase with L3, got {other:?}"),
+    }
+
+    // 2. R10 #6: shared is_doll_height_restricted SSOT (HeadPosture==None fails closed, Lying unlocks, .abs() symmetric).
+    assert!(is_doll_height_restricted(true, 175.0, 158.0, false));
+    assert!(is_doll_height_restricted(true, 148.0, 158.0, false));
+    assert!(!is_doll_height_restricted(true, 175.0, 158.0, true));
+    assert!(!is_doll_height_restricted(true, 162.0, 158.0, false));
+    assert!(!is_doll_height_restricted(false, 180.0, 150.0, false));
+
+    let space_unknown = BodySpace {
+        phase: None,
+        stage: 2,
+        doll: true,
+        user_height: 148.0,
+        doll_height: 158.0,
+        posture: None,
+    };
+    assert!(space_unknown.height_restricted());
+    let mut hw_doll = cm.policy_authority().snapshot().hardware.clone();
+    hw_doll.doll_carrier = true;
+    cm.policy_authority().update_hardware(hw_doll);
+    let policy_doll = cm.policy_authority().snapshot().preferences.clone();
+    assert!(policy_doll.doll_carrier);
+    // HeadPosture == None with user_height=148 / doll_height=158 (abs diff = 10 >= 8) -> restricted!
+    cm.set_heights_cm(148.0, 158.0);
+    cm.world().clear_sense_slot(SenseSlotId::HeadPosture);
+    assert!(
+        cm.derive_live_capabilities(&policy_doll, unix_now())
+            .body_gate()
+            .doll_height_restricted
+    );
+    // HeadPosture == Lying -> unrestricted!
+    cm.world().set_sense_power(
+        SenseSlotId::HeadPosture,
+        wife_mind::slots::SlotPowerState::On,
+    );
+    cm.world().set_sense_value(
+        SenseSlotId::HeadPosture,
+        SlotValue::HeadPosture {
+            posture: PostureKind::Lying,
+            secs: 300,
+        },
+        unix_now(),
+    );
+    assert!(
+        !cm.derive_live_capabilities(&policy_doll, unix_now())
+            .body_gate()
+            .doll_height_restricted
+    );
+
+    // 3. R10 #3: build_post_turn_listen_scene wires full listening::build_scene fields.
+    let now = 1_770_000_000.0;
+    let eid = mind
+        .db
+        .add_event(
+            "user",
+            "remind me to drink water at 9pm",
+            "master",
+            Some(now),
+            json!({"channel": "desktop", "input_type": "text"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+    let _ = mind.memory.remember(
+        "He prefers warm matcha water in the evening",
+        "user_statement",
+        Some(eid),
+        Some(now - 60.0),
+        None,
+    );
+    mind.db
+        .add_preference("keep evenings calm", Some(eid), Some(now - 30.0), None);
+    let _ = mind.threads.apply(
+        &[json!({
+            "operation": "open",
+            "subject_key": format!("E{eid}"),
+            "summary": "drink water",
+            "wake": "daily",
+            "follow_up_at": now + 3600.0,
+            "due_at": now + 3600.0
+        })],
+        Some(eid),
+        Some(now),
+    );
+    let locale_ctx = LocaleContext::new(Lang::En);
+    let her = locale_ctx.her();
+    let scene = build_post_turn_listen_scene(&PostTurnListenSceneInput {
+        mind: &mind,
+        world: cm.world(),
+        her: &her,
+        user_event_id: Some(eid),
+        user_text: "remind me to drink water at 9pm",
+        now,
+    })
+    .expect("listen scene built");
+    assert_eq!(scene["event_id"], json!(format!("E{eid}")));
+    assert!(
+        scene["now"].as_str().is_some_and(|s| s.len() == 16 && s.contains('T')),
+        "scene.now must be YYYY-MM-DDTHH:MM, got {:?}",
+        scene["now"]
+    );
+    assert!(
+        scene["timeline"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|it| it["id"] == json!(format!("E{eid}")))),
+        "timeline must contain [E<id>]"
+    );
+    assert!(
+        scene["preferences"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "preferences must be populated"
+    );
+    assert!(
+        scene["open_threads"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "open_threads must be populated"
+    );
+    assert!(
+        scene["wakes"].as_array().is_some_and(|arr| !arr.is_empty()),
+        "wakes must be populated from scheduled threads"
+    );
+    assert!(scene["senses"].is_array(), "senses must be populated");
+    assert_eq!(
+        scene["his_utterance"],
+        json!("remind me to drink water at 9pm")
+    );
+
+    // 4. R10 #7: quiet-day consolidation runs deterministic maintenance + fast-weight consolidation + hot index on 6h cadence!
+    let web_days = wife_mind::core_types::spec::MindSpec::global()
+        .memory_decay
+        .web_search_days;
+    let web_id = mind
+        .memory
+        .remember("old weather lookup", "web_search", Some(eid), Some(now), None)
+        .expect("stale web_search memory inserted");
+    assert!(web_id > 0);
+    let consol_now = (unix_now() + (web_days + 5.0) * 86400.0).floor();
+    let rep1 = cm
+        .run_consolidation_pass(consol_now, false)
+        .expect("quiet-day pass ok")
+        .expect("quiet-day deterministic maintenance must run when cadence due");
+    assert!(
+        rep1.web_search_pruned >= 1,
+        "expired web_search row must be pruned on quiet day"
+    );
+    assert_eq!(
+        mind.db
+            .get_kv(LAST_DETERMINISTIC_MAINT_KV)
+            .and_then(|v| v.as_f64()),
+        Some(consol_now)
+    );
+    // Inside 6h cadence window -> skipped (returns None when no LLM theme work is due).
+    let rep2 = cm
+        .run_consolidation_pass(consol_now + 60.0, false)
+        .expect("bounded skip ok");
+    assert!(rep2.is_none(), "quiet-day maintenance must respect 6h cadence");
+    // After 6h cadence window -> runs again!
+    let rep3 = cm
+        .run_consolidation_pass(consol_now + DETERMINISTIC_MAINT_CADENCE_SECS + 10.0, false)
+        .expect("post-cadence pass ok");
+    assert!(rep3.is_some(), "quiet-day maintenance must run again after 6h");
 
     bus.stop();
     let _ = std::fs::remove_dir_all(&tmp);

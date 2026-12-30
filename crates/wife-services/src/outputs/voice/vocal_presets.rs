@@ -1412,7 +1412,7 @@ pub fn build_synth_request_with_meta(input: ZonosRequestPlanInput<'_>) -> Zonos3
         cond_values[2] = Some(rate);
     } else if sleep_mode {
         cond_values[2] = Some(3.2 * 3.0); // 9.6 UTF-8 bytes/sec
-    } else if ease_pace {
+    } else if ease_pace && body_pace.is_none() {
         cond_values[2] = Some(3.8 * 3.0); // 11.4 UTF-8 bytes/sec
     } else if !explicit_normal && !has_tempo_steer {
         match tone {
@@ -1975,5 +1975,74 @@ mod tier2_vocal_tests {
         assert_eq!(req.bridge_session_id, Some(42));
         assert_eq!(req.first_chunk_frames, Some(1));
         assert_eq!(req.stream_codebooks, Some(1));
+    }
+
+    #[test]
+    fn ease_pace_never_overrides_explicit_body_pace() {
+        let meta = VoiceAssetMeta::default();
+        let voice = Zonos3VoiceAssets {
+            speaker_mode: Some("embedding".to_string()),
+            speaker_embedding: Some(vec![0.05; 192]),
+            ..Default::default()
+        };
+
+        // Explicit body.pace="fast" must preserve fast rate even when ease_pace=true.
+        let fast_expected = tier2_vocal_controls()
+            .paces
+            .get("fast")
+            .and_then(|p| p.speaking_rate_bytes_per_sec);
+        let mut opts_fast = TtsOptions::for_lang("ja", "general");
+        opts_fast.motion = Some(json!({ "pace": "fast", "ease_pace": true }));
+        let req_fast = build_synth_request_with_meta(ZonosRequestPlanInput {
+            text: "test",
+            opts: &opts_fast,
+            seed: None,
+            voice: voice.clone(),
+            voice_revision: None,
+            meta: &meta,
+        });
+        assert_eq!(req_fast.condition_values.and_then(|v| v[2]), fast_expected);
+        assert_ne!(
+            req_fast.condition_values.and_then(|v| v[2]),
+            Some(3.8 * 3.0)
+        );
+
+        // Even when explicit_normal disables pace_rate lookup, ease_pace must NOT override an explicit body.pace!
+        let mut opts_norm_pace = TtsOptions::for_lang("ja", "general");
+        opts_norm_pace.motion = Some(json!({
+            "explicit_voice": true,
+            "tone": "normal",
+            "pace": "hesitant",
+            "ease_pace": true
+        }));
+        let req_norm_pace = build_synth_request_with_meta(ZonosRequestPlanInput {
+            text: "test",
+            opts: &opts_norm_pace,
+            seed: None,
+            voice: voice.clone(),
+            voice_revision: None,
+            meta: &meta,
+        });
+        assert_eq!(
+            req_norm_pace.condition_values.and_then(|v| v[2]),
+            None,
+            "ease_pace must never override explicit body.pace even when pace_rate is None"
+        );
+
+        // Without explicit body.pace, ease_pace applies 3.8 * 3.0.
+        let mut opts_ease = TtsOptions::for_lang("ja", "general");
+        opts_ease.motion = Some(json!({ "ease_pace": true }));
+        let req_ease = build_synth_request_with_meta(ZonosRequestPlanInput {
+            text: "test",
+            opts: &opts_ease,
+            seed: None,
+            voice,
+            voice_revision: None,
+            meta: &meta,
+        });
+        assert_eq!(
+            req_ease.condition_values.and_then(|v| v[2]),
+            Some(3.8 * 3.0)
+        );
     }
 }

@@ -223,7 +223,7 @@ disconnected = "イヤホンは外れている"
 [somatic]
 afterglow = "親密な触れ合いの温かい余韻が身体に残っている"
 sleepiness = "まぶたが重く眠気が広がっている"
-arousal = "身体の奥が熱く火照り、発情して息が弾んでいる"
+arousal = "身体の奥が熱く火照り、発情して息が弾み、自分から彼を誘いたくなっている"
 inertia = "まだ{feeling}気分の余韻が抜けきっていない"
 
 [intimacy]

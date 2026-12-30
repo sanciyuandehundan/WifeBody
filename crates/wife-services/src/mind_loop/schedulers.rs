@@ -26,7 +26,10 @@ use tokio::sync::{mpsc, Notify};
 use wife_continuous::ChannelId;
 use wife_core::output_bus::OutputEvent;
 use wife_mind::daily_slices;
+use wife_mind::emotion_constants::FeelingId;
+use wife_mind::emotions::{SomaticState, SpontaneousArousalRequest};
 use wife_mind::life;
+use wife_mind::relationship::RelationshipState;
 use wife_mind::snapshot::BeatMode;
 
 use crate::mind_loop::continuous_mind::{
@@ -35,6 +38,7 @@ use crate::mind_loop::continuous_mind::{
 use crate::mind_loop::proactive_arbiter::{WakeCandidate, WakeSource, WakeVerdict};
 use crate::mind_loop::subconscious::SubconsciousAttention;
 use crate::models::traits::VocalEventKind;
+use crate::outputs::voice::companionship_beds::is_clinging_breath_pose;
 use crate::senses::cerebellum::VocalBurstEvalInput;
 use crate::senses::spatiotemporal::SenseDomain;
 use crate::senses::world_state::{Activation, FrameSource, LiveWorld, OwnedPulse, SensoryPulse};
@@ -750,6 +754,103 @@ pub const HER_LIFE_AWAY_MIN_SECS: f64 = 60.0;
 /// Persisted cooldown (seconds) between autonomous `her_life` errand ticks.
 pub const HER_LIFE_COOLDOWN_SECS: f64 = 900.0;
 
+/// Persisted `wife.db` kv timestamp of the most recent `SpontaneousTease` proactive trigger.
+pub const SPONTANEOUS_TEASE_LAST_AT_KV: &str = "spontaneous_tease_last_at";
+/// Persisted cooldown (seconds) between `SpontaneousTease` proactive dispatches.
+pub const SPONTANEOUS_TEASE_COOLDOWN_SECS: f64 = 600.0;
+/// Arousal threshold for organic her-initiated proactive teasing (`WakeSource::SpontaneousTease`).
+pub const SPONTANEOUS_TEASE_AROUSED_THRESHOLD: f64 = 0.42;
+/// Afterglow threshold for clinging/evening proactive teasing (`WakeSource::SpontaneousTease`).
+pub const SPONTANEOUS_TEASE_AFTERGLOW_THRESHOLD: f64 = 0.30;
+
+/// Nudges spontaneous arousal using live `effective_stage` (honoring `relationship_stage_override`)
+/// and dispatches `WakeSource::SpontaneousTease` through `ProactiveArbiter` whenever arousal or
+/// evening/clinging afterglow crosses threshold and the persisted cooldown has elapsed.
+pub fn try_trigger_spontaneous_tease(mind_w: &ContinuousMind, now: f64) -> WakeVerdict {
+    if mind_w.is_busy() {
+        return WakeVerdict::Rejected("mind_busy");
+    }
+    let (owner, active) = mind_w.active_snapshot();
+    if !owner.is_current() {
+        return WakeVerdict::Rejected("stale_activation_owner");
+    }
+    let eff = mind_w.policy_authority().snapshot();
+    let rel = RelationshipState::load(&active.db);
+    let stage = rel.effective_stage(eff.preferences.relationship_stage_override);
+    let tz_offset = active.tz.local_minus_utc();
+
+    let cur_vals = active
+        .emotions
+        .values_for_stage_with_tz(stage, Some(now), tz_offset);
+    let not_upset = cur_vals
+        .get(FeelingId::Angry.as_str())
+        .copied()
+        .unwrap_or(0.0)
+        < 0.25
+        && cur_vals
+            .get(FeelingId::Aggrieved.as_str())
+            .copied()
+            .unwrap_or(0.0)
+            < 0.25;
+    let pose_clinging = is_clinging_breath_pose(&mind_w.clinging_breath_context().pose);
+    let clinging = not_upset && (pose_clinging || rel.is_climate_warm(now));
+    let mind_aroused = active
+        .emotions
+        .spontaneous_arousal_nudge(&SpontaneousArousalRequest {
+            stage,
+            clinging,
+            is_auto_turn: true,
+            now: Some(now),
+            tz_offset_secs: Some(tz_offset),
+            allows: None,
+        });
+    let live_aroused = f64::from(
+        mind_w.affective().snapshot()[crate::mind_loop::affective_kernel::DIM_AROUSED],
+    );
+    let aroused = mind_aroused.max(live_aroused);
+
+    let mut somatic = SomaticState::load(&active.db);
+    somatic.decay_with_tz(now, tz_offset);
+    let afterglow = somatic.afterglow.clamp(0.0, 1.0);
+    let local_hour = mind_w.local_hour_at(now);
+    let evening_or_night = local_hour >= 19 || local_hour < 5;
+    let quiet_gap = (now - mind_w.last_turn_at()) >= 60.0;
+    let afterglow_ready = afterglow >= SPONTANEOUS_TEASE_AFTERGLOW_THRESHOLD
+        && (evening_or_night || quiet_gap || clinging);
+    if aroused < SPONTANEOUS_TEASE_AROUSED_THRESHOLD && !afterglow_ready {
+        return WakeVerdict::Rejected("arousal_below_threshold");
+    }
+
+    let last_tease_at = active
+        .db
+        .get_kv(SPONTANEOUS_TEASE_LAST_AT_KV)
+        .and_then(|v| v.as_f64())
+        .unwrap_or(f64::NEG_INFINITY);
+    if (now - last_tease_at) < SPONTANEOUS_TEASE_COOLDOWN_SECS {
+        return WakeVerdict::Rejected("spontaneous_tease_cooldown");
+    }
+
+    let trigger_text = if mind_w.world().third_person_present(now) {
+        "secret_headphone_tease"
+    } else if aroused >= SPONTANEOUS_TEASE_AROUSED_THRESHOLD {
+        "spontaneous_arousal_tease"
+    } else {
+        "afterglow_clinging_tease"
+    };
+    let salience = aroused.max(afterglow).clamp(0.50, 0.98) as f32;
+    let mut candidate = WakeCandidate::new(WakeSource::SpontaneousTease, trigger_text, salience);
+    candidate.expected_owner = Some(Arc::clone(&owner));
+    let verdict = mind_w
+        .proactive_arbiter()
+        .try_dispatch(mind_w, candidate, local_hour, now);
+    if verdict == WakeVerdict::Approved && owner.commit().is_ok() {
+        active
+            .db
+            .set_kv(SPONTANEOUS_TEASE_LAST_AT_KV, &json!(now));
+    }
+    verdict
+}
+
 /// Evaluates organic idle/away/busy `her_life` autonomy and runs
 /// `ContinuousMind::run_autonomous_errand_tick` when all live policy, privacy,
 /// sleep-companion, quiet-gap, and persisted DB cooldown gates pass.
@@ -833,6 +934,7 @@ impl ThinkingScheduler {
     pub fn start(mind_loop: Arc<ContinuousMind>, initial_enabled: bool) -> Self {
         let mind_w = Arc::clone(&mind_loop);
         let mut last_bedtime = 0.0f64;
+        let mut last_arousal_tick = 0.0f64;
         let worker = WakeWorker::start(
             mind_loop,
             WakeWorkerConfig {
@@ -917,6 +1019,14 @@ impl ThinkingScheduler {
                                     local_hour,
                                     now,
                                 );
+                            } else if now - last_arousal_tick >= 120.0
+                                && {
+                                    last_arousal_tick = now;
+                                    try_trigger_spontaneous_tease(&mind_w, now)
+                                        == WakeVerdict::Approved
+                                }
+                            {
+                                // Organic her-initiated proactive teasing dispatched through ProactiveArbiter.
                             } else if try_trigger_organic_her_life_errand(&mind_w, now).is_some() {
                                 // Autonomous `her_life` idle/away/busy errand tick executed
                                 // (and forwarded any `share == true` result via ProactiveArbiter).
@@ -1419,6 +1529,135 @@ mod tests {
 
         worker.stop();
         assert!(!worker.is_enabled());
+        bus.stop();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn spontaneous_tease_triggers_via_nudge_stage_override_and_secret_headphone_near_bystanders() {
+        use std::sync::atomic::AtomicUsize;
+        use wife_mind::policy::{CharacterPolicyOverrides, PreferenceRow, Settings, SettingsState};
+        use wife_mind::slots::{EarbudStateKind, SenseSlotId, SlotValue};
+
+        struct CountingProactiveBrain {
+            turns: Arc<AtomicUsize>,
+        }
+        impl BrainClient for CountingProactiveBrain {
+            fn stream_turn(
+                &self,
+                _req: &TurnRequest,
+                _cancel: &AtomicBool,
+                on_chunk: &mut dyn FnMut(&str),
+            ) -> std::result::Result<(), String> {
+                self.turns.fetch_add(1, Ordering::SeqCst);
+                on_chunk(
+                    r#"{"interpretation":"alone together at night","inner_thought":"wanting to tease him","body":{"tone":"aroused","mood":"aroused"},"voice":"hey come closer"}"#,
+                );
+                Ok(())
+            }
+            fn adapter_call(
+                &self,
+                _req: &AuxRequest,
+                _cancel: &AtomicBool,
+            ) -> std::result::Result<String, String> {
+                Ok("{}".into())
+            }
+            fn base_call(
+                &self,
+                _req: &AuxRequest,
+                _cancel: &AtomicBool,
+            ) -> std::result::Result<String, String> {
+                Ok("{}".into())
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let turns = Arc::new(AtomicUsize::new(0));
+        let brain: Arc<dyn BrainClient> = Arc::new(CountingProactiveBrain {
+            turns: Arc::clone(&turns),
+        });
+        let (cm, bus, tmp) = make_test_cm("spont_tease", brain, rt.handle().clone());
+
+        // Override relationship stage to 2 on a fresh stage=0 DB and enable proactive wakes.
+        let pref_row = PreferenceRow {
+            id: 1,
+            kind: "preference".into(),
+            content: "stage2".into(),
+            her_text: String::new(),
+            active: true,
+            settings: Some(
+                Settings::parse(json!({
+                    "proactive_enabled": true,
+                    "relationship_stage_override": 2
+                }))
+                .unwrap(),
+            ),
+            proposal: None,
+            source_ids: vec![],
+            settings_state: SettingsState::Ready,
+            settings_at: None,
+            created_at: 1.0,
+            source_event_id: None,
+        };
+        cm.policy_authority()
+            .update_overrides(CharacterPolicyOverrides::from_rows(vec![pref_row]));
+
+        // Pick an upcoming evening UTC timestamp (22:00 UTC >= unix_now) so wall-clock proactive
+        // turn commits stay monotonic with `t0`.
+        let now_i = unix_now().ceil() as i64;
+        let day_start = now_i - now_i.rem_euclid(86_400);
+        let candidate_22 = day_start + 22 * 3600;
+        let t0 = if candidate_22 > now_i + 60 {
+            candidate_22 as f64
+        } else {
+            (candidate_22 + 86_400) as f64
+        };
+        assert_eq!(RelationshipState::load(&cm.active_mind().db).stage, 0);
+
+        // Repeated organic ticks build arousal above 0.42 and dispatch SpontaneousTease.
+        let mut fired_at = None;
+        for step in 0..6 {
+            let ts = t0 + (step as f64) * 30.0;
+            if try_trigger_spontaneous_tease(&cm, ts) == WakeVerdict::Approved {
+                fired_at = Some(ts);
+                break;
+            }
+        }
+        let fired = fired_at.expect("spontaneous_arousal_nudge must trigger SpontaneousTease organically");
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+
+        // Persisted 600s cooldown blocks immediate re-trigger.
+        assert_eq!(
+            try_trigger_spontaneous_tease(&cm, fired + 120.0),
+            WakeVerdict::Rejected("spontaneous_tease_cooldown")
+        );
+
+        // After cooldown with third person present: speaker-out is blocked, Earbud::Connected allows S3 tease!
+        let later = fired + SPONTANEOUS_TEASE_COOLDOWN_SECS + 10.0;
+        cm.world().mark_third_person_present(120.0, later);
+        assert_eq!(
+            try_trigger_spontaneous_tease(&cm, later + 5.0),
+            WakeVerdict::Rejected("third_person_privacy")
+        );
+        cm.world().set_sense_power(
+            SenseSlotId::Earbud,
+            wife_mind::slots::SlotPowerState::On,
+        );
+        cm.world().set_sense_value(
+            SenseSlotId::Earbud,
+            SlotValue::Earbud(EarbudStateKind::Connected),
+            unix_now(),
+        );
+        assert_eq!(
+            try_trigger_spontaneous_tease(&cm, later + 10.0),
+            WakeVerdict::Approved
+        );
+        assert_eq!(turns.load(Ordering::SeqCst), 2);
+
         bus.stop();
         let _ = std::fs::remove_dir_all(&tmp);
     }

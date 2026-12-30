@@ -193,17 +193,22 @@ fn sync_somatic_and_warm_slots(ctx: &CompanionSlotSync<'_>) {
 
 fn record_proactive_turn_companion_state(ctx: &ProactiveCompanionCommit<'_>) {
     use wife_mind::emotion_constants::FeelingId;
-    ctx.mind
-        .emotions
-        .on_event("proactive_output", "", ctx.event_id, Some(ctx.now), None);
+    use wife_mind::emotions::EmotionEvent;
+    let stage_override = ctx
+        .policy
+        .snapshot()
+        .preferences
+        .relationship_stage_override;
+    ctx.mind.emotions.on_event(&EmotionEvent {
+        kind: "proactive_output",
+        event_id: ctx.event_id,
+        now: Some(ctx.now),
+        stage_override,
+        allows: None,
+    });
     let tz = ctx.mind.tz.local_minus_utc();
     let rel = wife_mind::relationship::RelationshipState::load(&ctx.mind.db);
-    let stage = rel.effective_stage(
-        ctx.policy
-            .snapshot()
-            .preferences
-            .relationship_stage_override,
-    );
+    let stage = rel.effective_stage(stage_override);
     let emo_vals = ctx
         .mind
         .emotions
@@ -670,16 +675,22 @@ impl ContinuousMind {
     pub(super) fn record_user_turn_companion_state(
         &self,
         mind: &Mind,
-        user_text: &str,
+        _user_text: &str,
         user_event_id: Option<i64>,
         now: f64,
     ) {
         use wife_mind::emotion_constants::FeelingId;
-        mind.emotions
-            .on_event("user", user_text, user_event_id, Some(now), None);
+        use wife_mind::emotions::EmotionEvent;
+        let stage_override = self.policy.snapshot().preferences.relationship_stage_override;
+        mind.emotions.on_event(&EmotionEvent {
+            kind: "user",
+            event_id: user_event_id,
+            now: Some(now),
+            stage_override,
+            allows: None,
+        });
         let tz = mind.tz.local_minus_utc();
         let rel_before = wife_mind::relationship::RelationshipState::load(&mind.db);
-        let stage_override = self.policy.snapshot().preferences.relationship_stage_override;
         let stage = rel_before.effective_stage(stage_override);
         let emo_vals = mind.emotions.values_for_stage_with_tz(stage, Some(now), tz);
         let aroused = emo_vals
@@ -1084,8 +1095,37 @@ impl ContinuousMind {
     /// Snapshot live posture/proximity state for `ClingingBreathPlayer`.
     pub fn clinging_breath_context(&self) -> ClingingBreathContext {
         let st = self.state.lock();
+        let now = unix_now();
         let policy = &self.policy.snapshot().preferences;
-        let (closeness, _) = st.mind.emotions.spatial_proximity(Some(unix_now()));
+        let (closeness, _) = st.mind.emotions.spatial_proximity(Some(now));
+        let rel = wife_mind::relationship::RelationshipState::load(&st.mind.db);
+        let stage = rel.effective_stage(policy.relationship_stage_override);
+        let tz_offset = st.mind.tz.local_minus_utc();
+        let mind_aroused = st
+            .mind
+            .emotions
+            .values_for_stage_with_tz(stage, Some(now), tz_offset)
+            .get(wife_mind::emotion_constants::FeelingId::Aroused.as_str())
+            .copied()
+            .unwrap_or(0.0);
+        let live_aroused = f64::from(
+            self.affective.snapshot()[crate::mind_loop::affective_kernel::DIM_AROUSED],
+        );
+        let aroused_level = mind_aroused.max(live_aroused);
+        let (emotion, voice) = if aroused_level >= 0.35
+            || crate::outputs::voice::spatial_presence::AROUSED_ORAL
+                .contains(&st.presence.oral.as_str())
+        {
+            ("aroused".to_string(), "aroused".to_string())
+        } else {
+            let dom = st.mind.emotions.voice(Some(now));
+            let e = if dom.trim().is_empty() {
+                "general".to_string()
+            } else {
+                dom.to_string()
+            };
+            (e, "normal".to_string())
+        };
         let voice_dir = {
             let v = self.voice_out.voice_dir();
             if v.trim().is_empty() {
@@ -1100,8 +1140,10 @@ impl ContinuousMind {
             spot: st.presence.spot.clone(),
             hand: st.presence.hand.clone(),
             hand_action: st.presence.hand_action.clone(),
-            oral: "none".into(),
+            oral: st.presence.oral.clone(),
             contact: st.presence.contact.clone(),
+            emotion,
+            voice,
             voice_dir,
             closeness,
             speaking: self.voice_out.is_speaking(),
@@ -1562,8 +1604,18 @@ impl ContinuousMind {
                 act_result: None,
             });
         }
-        let privacy_guarded =
-            self.world.third_person_present(now) || self.subconscious.snapshot().privacy_guarded;
+        let private_headphone_active = matches!(
+            self.world.get_sense_value(SenseSlotId::Earbud, now),
+            Some(SlotValue::Earbud(
+                wife_mind::slots::EarbudStateKind::Connected
+                    | wife_mind::slots::EarbudStateKind::JustConnected
+            ))
+        );
+        let allow_secret_headphone_tease =
+            req.reason == "spontaneous_tease" && private_headphone_active;
+        let privacy_guarded = (self.world.third_person_present(now)
+            || self.subconscious.snapshot().privacy_guarded)
+            && !allow_secret_headphone_tease;
         if privacy_guarded {
             req.beat_mode = BeatMode::Silent;
             req.voice = false;

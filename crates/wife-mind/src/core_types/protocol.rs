@@ -2308,7 +2308,7 @@ mod tests {
             r#"{"inner_thought":"a","body":{"oral":"whisper"},"voice":"b"}"#,
             r#"{"inner_thought":"a","body":{"pursue":"chay"},"voice":"b"}"#,
             r#"{"inner_thought":"a","body":{"sector":"front_close"},"voice":"b"}"#,
-            r#"{"inner_thought":"a","body":{"tone":"aroused"},"voice":"b"}"#,
+            r#"{"inner_thought":"a","body":{"tone":"screaming"},"voice":"b"}"#,
             r#"{"inner_thought":"a","body":{"mood":"nonexistent"},"voice":"b"}"#,
             r#"{"inner_thought":"a","body":{"pace":"turbo"},"voice":"b"}"#,
             r#"{"inner_thought":"a","body":{"whisper_tail":"yes"},"voice":"b"}"#,
@@ -2326,6 +2326,10 @@ mod tests {
         ] {
             assert!(!fsm_accepts(&daily, bad), "{bad}");
         }
+        assert!(fsm_accepts(
+            &daily,
+            r#"{"inner_thought":"a","body":{"tone":"aroused","mood":"aroused"},"voice":"b"}"#
+        ));
 
         let doll = BodyLimits { doll_carrier: true, ..BodyLimits::default() };
         let doll_schema = contract(
@@ -2818,12 +2822,19 @@ mod tests {
                 intimate.validate_raw_request(&valid).expect("intimate allows all 12 moods");
             }
         }
-        // P2-2: Decoder::feed records `self.late` consistently on BodyLimits violation.
+        let daily = BodyLimits::default();
+        let daily_aroused = validate_body(&json!({"tone": "aroused", "mood": "aroused"}), false)
+            .expect("valid aroused body");
+        daily
+            .validate_raw_request(&daily_aroused)
+            .expect("SpatialCompanion allows vocal tone=aroused and mood=aroused");
+
+        // P2-2: Decoder::feed records `self.late` consistently on real physical BodyLimits violation.
         let mut bad_dec = contract(BeatMode::Single, SpeechContractOptions::default())
             .decoder(Control::default());
         assert!(
             bad_dec
-                .feed(r#"{"inner_thought":"a","body":{"mood":"aroused"},"voice":"b"}"#)
+                .feed(r#"{"inner_thought":"a","body":{"hand":"waist"},"voice":"b"}"#)
                 .is_err()
         );
         assert!(

@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use wife_mind::brain::TurnRoute;
 use wife_mind::daily_slices;
 use wife_mind::policy::PolicyAuthority;
-use wife_mind::slots::{PhoneStateKind, SenseSlotId, SlotValue};
+use wife_mind::slots::{EarbudStateKind, PhoneStateKind, SenseSlotId, SlotValue};
 use wife_mind::snapshot::BeatMode;
 
 use crate::senses::world_state::{Activation, LiveWorld};
@@ -35,6 +35,7 @@ pub enum WakeSource {
     Subconscious,
     ExternalAttention,
     CerebellumOverdue,
+    SpontaneousTease,
     ThinkingScheduler,
     AutonomousLife,
     GoingOn,
@@ -49,6 +50,7 @@ impl WakeSource {
             Self::Subconscious => 65,
             Self::ExternalAttention => 60,
             Self::CerebellumOverdue => 55,
+            Self::SpontaneousTease => 50,
             Self::ThinkingScheduler => 45,
             Self::AutonomousLife => 40,
             Self::GoingOn => 35,
@@ -84,6 +86,7 @@ impl WakeCandidate {
             WakeSource::Subconscious => "subconscious",
             WakeSource::ExternalAttention => "attention",
             WakeSource::CerebellumOverdue => "cerebellum_overdue",
+            WakeSource::SpontaneousTease => "spontaneous_tease",
             WakeSource::ThinkingScheduler => "thinking",
             WakeSource::AutonomousLife => "autonomous_life",
             WakeSource::GoingOn => "going_on",
@@ -185,9 +188,24 @@ impl ProactiveArbiter {
             }
         }
 
-        // 1. Third-person social privacy guard (blocks all voiced wakes; permits silent internal beats).
+        // 1. Third-person social privacy guard:
+        //    - Permits `BeatMode::Silent` unvoiced internal beats;
+        //    - Permits `WakeSource::SpontaneousTease` when private headphone audio is active
+        //      (`Earbud::Connected` / `JustConnected`) so S3 secret-headphone-tease works near bystanders;
+        //    - Suppresses all loud speaker-out wakes when a third person is present.
         let is_silent_unvoiced = candidate.beat_mode == BeatMode::Silent && !candidate.voice;
-        if self.world.third_person_present(now) && !is_silent_unvoiced {
+        let private_headphone_active = matches!(
+            self.world.get_sense_value(SenseSlotId::Earbud, now),
+            Some(SlotValue::Earbud(
+                EarbudStateKind::Connected | EarbudStateKind::JustConnected
+            ))
+        );
+        let allow_secret_headphone_tease =
+            candidate.source == WakeSource::SpontaneousTease && private_headphone_active;
+        if self.world.third_person_present(now)
+            && !is_silent_unvoiced
+            && !allow_secret_headphone_tease
+        {
             return Err(WakeVerdict::Rejected("third_person_privacy"));
         }
 
@@ -866,6 +884,106 @@ mod tests {
                 .get_sense_value(SenseSlotId::ProactiveTrigger, after_privacy + 200.0)
                 .is_none(),
             "evaluate must never write ProactiveTrigger"
+        );
+    }
+
+    #[test]
+    fn spontaneous_tease_allows_secret_headphone_near_bystanders_and_gates_speaker_and_policies() {
+        let now = 5000.0;
+        let world = Arc::new(LiveWorld::new());
+        let policy = Arc::new(PolicyAuthority::new(
+            HardwareMasterPolicy::default(),
+            CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+                "proactive_enabled": false,
+                "dnd_range": [23, 7],
+                "quiet_gaming": true,
+                "quiet_busy": true
+            }))]),
+        ));
+        let arbiter = ProactiveArbiter::new(Arc::clone(&policy), Arc::clone(&world), 90.0);
+        let tease = WakeCandidate::new(WakeSource::SpontaneousTease, "aroused tease", 0.80);
+        let loud_sub = WakeCandidate::new(WakeSource::Subconscious, "loud ping", 0.80);
+
+        // 1. proactive_enabled=false blocks SpontaneousTease.
+        assert_eq!(
+            arbiter.evaluate(&tease, 20, now),
+            WakeVerdict::Rejected("proactive_disabled")
+        );
+
+        // 2. Enable proactive_enabled; verify DND, quiet_modes, sleep_companion, phone_focus, cooldown.
+        policy.update_overrides(CharacterPolicyOverrides::from_rows(vec![pref_row(json!({
+            "proactive_enabled": true,
+            "dnd_range": [23, 7],
+            "quiet_gaming": true,
+            "quiet_busy": true
+        }))]));
+        assert_eq!(
+            arbiter.evaluate(&tease, 1, now),
+            WakeVerdict::Rejected("dnd_active")
+        );
+        world.set_active_user_state("gaming");
+        assert_eq!(
+            arbiter.evaluate(&tease, 20, now),
+            WakeVerdict::Rejected("quiet_mode_active")
+        );
+        world.set_active_user_state("chat");
+
+        world.record_sleep_companion(crate::senses::world_state::SleepCompanionState {
+            mins: 10,
+            sound: wife_mind::slots::SleepVoiceMode::Whisper,
+            phase: wife_mind::slots::SleepPhaseKind::P1,
+            at: now,
+        });
+        assert_eq!(
+            arbiter.evaluate(&tease, 20, now + 1.0),
+            WakeVerdict::Rejected("sleep_companion_active")
+        );
+        world.clear_sense_slot(SenseSlotId::SleepCompanion);
+
+        world.set_sense_value(
+            SenseSlotId::PhonePowerFocus,
+            SlotValue::PhonePowerFocus(PhoneStateKind::Focused),
+            now + 2.0,
+        );
+        assert_eq!(
+            arbiter.evaluate(&tease, 20, now + 3.0),
+            WakeVerdict::Rejected("phone_focus_active")
+        );
+        world.clear_sense_slot(SenseSlotId::PhonePowerFocus);
+
+        // 3. Third-person present: speaker-out SpontaneousTease is rejected, while private
+        //    headphone (Earbud::Connected) allows S3 secret-headphone-tease and still blocks loud_sub!
+        world.mark_third_person_present(120.0, now + 5.0);
+        assert_eq!(
+            arbiter.evaluate(&tease, 20, now + 10.0),
+            WakeVerdict::Rejected("third_person_privacy"),
+            "speaker-out SpontaneousTease must stay discreet near bystanders"
+        );
+        world.set_sense_value(
+            SenseSlotId::Earbud,
+            SlotValue::Earbud(EarbudStateKind::Connected),
+            now + 11.0,
+        );
+        assert_eq!(
+            arbiter.evaluate(&tease, 20, now + 12.0),
+            WakeVerdict::Approved,
+            "S3 secret-headphone SpontaneousTease must be allowed when Earbud is Connected"
+        );
+        assert_eq!(
+            arbiter.evaluate(&loud_sub, 20, now + 12.0),
+            WakeVerdict::Rejected("third_person_privacy"),
+            "non-tease speaker wakes must remain suppressed near bystanders"
+        );
+
+        // 4. Removing earbuds immediately restores bystander privacy suppression.
+        world.set_sense_value(
+            SenseSlotId::Earbud,
+            SlotValue::Earbud(EarbudStateKind::Removed),
+            now + 13.0,
+        );
+        assert_eq!(
+            arbiter.evaluate(&tease, 20, now + 14.0),
+            WakeVerdict::Rejected("third_person_privacy")
         );
     }
 }

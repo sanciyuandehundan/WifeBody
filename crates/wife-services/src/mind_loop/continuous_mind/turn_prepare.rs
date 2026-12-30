@@ -323,6 +323,20 @@ impl ContinuousMind {
                 .get_sense_value(SenseSlotId::AddonEvents, now)
                 .is_some();
 
+        let is_lying = matches!(
+            self.world.get_sense_value(SenseSlotId::HeadPosture, now),
+            Some(SlotValue::HeadPosture {
+                posture: PostureKind::Lying,
+                ..
+            })
+        );
+        let doll_height_restricted = wife_mind::capability::is_doll_height_restricted(
+            doll_carrier_connected,
+            self.user_height_cm() as f32,
+            self.doll_height_cm() as f32,
+            is_lying,
+        );
+
         let hw = RuntimeHardwareState {
             camera_connected,
             heart_rate_connected,

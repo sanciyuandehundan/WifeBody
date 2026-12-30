@@ -763,10 +763,6 @@ impl Emotions {
         if cur < ceiling {
             let next = (cur + push).min(ceiling);
             v.insert(aroused_k.into(), next);
-            let shy = get(v, FeelingId::Shy);
-            if shy < 0.45 {
-                v.insert(FeelingId::Shy.as_str().into(), (shy + 0.06).min(0.45));
-            }
             return next;
         }
         cur
@@ -784,19 +780,12 @@ impl Emotions {
         next
     }
 
-    pub fn on_event(
-        &self,
-        kind: &str,
-        _text: &str,
-        event_id: Option<i64>,
-        now: Option<f64>,
-        allows: Option<&dyn Fn(&str) -> bool>,
-    ) {
+    pub fn on_event(&self, ev: &EmotionEvent<'_>) {
         let _guard = self.lock.lock();
-        let now = now.unwrap_or_else(now_secs);
+        let now = ev.now.unwrap_or_else(now_secs);
         let mut v = self.decayed(now);
         let before = v.clone();
-        if kind == "user" || kind == "seen" {
+        if ev.kind == "user" || ev.kind == "seen" {
             let away = self.absence(now);
             *v.entry(FeelingId::Happy.as_str().into()).or_insert(0.0) +=
                 0.6 * *away.get(FeelingId::Longing.as_str()).unwrap_or(&0.0);
@@ -809,7 +798,8 @@ impl Emotions {
             let mut leaned = self.leaned(&before, &v);
             {
                 let tz = self.effective_tz_offset_secs();
-                let rel_stage = RelationshipState::load(&self.db).stage;
+                let rel_stage =
+                    RelationshipState::load(&self.db).effective_stage(ev.stage_override);
                 let clinging = leaned.get(FeelingId::Angry.as_str()).copied().unwrap_or(0.0) < 0.25
                     && leaned
                         .get(FeelingId::Aggrieved.as_str())
@@ -822,7 +812,7 @@ impl Emotions {
                     is_auto_turn: false,
                     now: Some(now),
                     tz_offset_secs: Some(tz),
-                    allows,
+                    allows: ev.allows,
                 };
                 self.apply_spontaneous_arousal_locked(&mut leaned, &req, now, tz);
             }
@@ -831,17 +821,18 @@ impl Emotions {
                 s.seen_at = Some(now);
             }
             self.save(leaned, now);
-            if kind == "user" {
-                if let Some(eid) = event_id {
+            if ev.kind == "user" {
+                if let Some(eid) = ev.event_id {
                     self.mark_peak(eid, Some(now));
                 }
             }
             return;
         }
-        match kind {
+        match ev.kind {
             "auto" => {
                 let tz = self.effective_tz_offset_secs();
-                let rel_stage = RelationshipState::load(&self.db).stage;
+                let rel_stage =
+                    RelationshipState::load(&self.db).effective_stage(ev.stage_override);
                 let mut next = v;
                 let req = SpontaneousArousalRequest {
                     stage: rel_stage,
@@ -849,7 +840,7 @@ impl Emotions {
                     is_auto_turn: true,
                     now: Some(now),
                     tz_offset_secs: Some(tz),
-                    allows,
+                    allows: ev.allows,
                 };
                 self.apply_spontaneous_arousal_locked(&mut next, &req, now, tz);
                 self.save(next, now);
@@ -865,7 +856,8 @@ impl Emotions {
                     *v.entry(FeelingId::Aggrieved.as_str().into()).or_insert(0.0) += 0.08;
                 }
                 let tz = self.effective_tz_offset_secs();
-                let rel_stage = RelationshipState::load(&self.db).stage;
+                let rel_stage =
+                    RelationshipState::load(&self.db).effective_stage(ev.stage_override);
                 let mut leaned = self.leaned(&before, &v);
                 let req = SpontaneousArousalRequest {
                     stage: rel_stage,
@@ -873,7 +865,7 @@ impl Emotions {
                     is_auto_turn: true,
                     now: Some(now),
                     tz_offset_secs: Some(tz),
-                    allows,
+                    allows: ev.allows,
                 };
                 self.apply_spontaneous_arousal_locked(&mut leaned, &req, now, tz);
                 self.save(leaned, now);
@@ -901,6 +893,15 @@ pub fn json_mood(mood: &[(String, String)]) -> Value {
 }
 
 // -- Sense 6: her somatic continuity (SomaticState, persisted to SQLite kv("somatic")) --
+
+#[derive(Clone, Copy)]
+pub struct EmotionEvent<'a> {
+    pub kind: &'a str,
+    pub event_id: Option<i64>,
+    pub now: Option<f64>,
+    pub stage_override: Option<u8>,
+    pub allows: Option<&'a dyn Fn(&str) -> bool>,
+}
 
 #[derive(Clone, Copy)]
 pub struct SpontaneousArousalRequest<'a> {
@@ -1161,7 +1162,13 @@ mod somatic_tests {
             .emotion_name;
         assert_eq!(mem_emo, quite_aggrieved);
 
-        emotions.on_event("user", fx["busy_first"].as_str().unwrap(), None, Some(t0), None);
+        emotions.on_event(&EmotionEvent {
+            kind: "user",
+            event_id: None,
+            now: Some(t0),
+            stage_override: None,
+            allows: None,
+        });
         let away_s0 = emotions.absence_for_stage(0, t0 + 12.0 * 3600.0);
         let away_s2 = emotions.absence_for_stage(2, t0 + 12.0 * 3600.0);
         assert!(away_s0["longing"] < away_s2["longing"] * 0.7);
@@ -1210,5 +1217,47 @@ mod somatic_tests {
         assert_eq!(lean.times["aggrieved"], 1.5);
         assert_eq!(lean.times["shy"], 1.4);
         assert_eq!(lean.times["happy"], 0.5);
+    }
+
+    #[test]
+    fn test_spontaneous_arousal_respects_stage_override_and_skips_forced_shy_bump() {
+        let evening_ts = DateTime::parse_from_rfc3339("2026-12-10T22:00:00+08:00")
+            .unwrap()
+            .timestamp() as f64;
+        let db = Arc::new(Database::open(":memory:").unwrap());
+        let emo = Emotions::new(Arc::clone(&db), Arc::new(|| true), Arc::new(Leanings::default))
+            .with_tz_offset(28800);
+
+        // Fresh DB has raw stage == 0; passing stage_override = Some(2) must allow spontaneous arousal.
+        emo.on_event(&EmotionEvent {
+            kind: "user",
+            event_id: None,
+            now: Some(evening_ts),
+            stage_override: Some(2),
+            allows: None,
+        });
+        let vals = emo.values_for_stage_with_tz(2, Some(evening_ts), 28800);
+        assert!(
+            vals["aroused"] > 0.0,
+            "on_event with stage_override=Some(2) must grow aroused even on raw stage=0 DB"
+        );
+        assert_eq!(
+            vals["shy"], 0.0,
+            "spontaneous arousal must not inject an unconditional +0.06 shy bump"
+        );
+
+        let after_nudge = emo.spontaneous_arousal_nudge(&SpontaneousArousalRequest {
+            stage: 2,
+            clinging: true,
+            is_auto_turn: true,
+            now: Some(evening_ts + 60.0),
+            tz_offset_secs: Some(28800),
+            allows: None,
+        });
+        assert!(after_nudge > vals["aroused"]);
+        assert_eq!(
+            emo.values_for_stage_with_tz(2, Some(evening_ts + 60.0), 28800)["shy"],
+            0.0
+        );
     }
 }

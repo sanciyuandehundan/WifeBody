@@ -544,8 +544,7 @@ impl ContinuousMind {
         let mood = str_field("mood").unwrap_or_default();
         let pace = str_field("pace");
         let whisper_tail = body.get("whisper_tail").and_then(Value::as_bool);
-        let daily_no_body = body_limits.first_meeting
-            || (!body_limits.doll_carrier && !body_limits.audio_intimate);
+        let daily_no_body = !body_limits.doll_carrier && !body_limits.audio_intimate;
         let plan_in = BodyPlanInput {
             head: str_field("head"),
             lr: str_field("lr"),
@@ -640,8 +639,11 @@ impl ContinuousMind {
             opts.asmr_mode = opts.asmr_mode || is_asmr;
             // Keep `opts.emotion` as the sustained turn emotion (`control.tts_emotion`) so
             // `motion["mood"]` + `motion["sustained_emotions"]` drive the 0.75/0.25 blend cleanly.
+            // Never clobber `opts.emotion = "aroused"` on whisper; sleep_mode falls back to canonical `"languid"`.
             if motion.voice == "aroused" {
                 opts.emotion = "aroused".into();
+            } else if sleep_mode && opts.emotion != "aroused" {
+                opts.emotion = "languid".into();
             }
             if is_asmr {
                 opts.closeness = Some(opts.closeness.unwrap_or(0.92).max(0.88));

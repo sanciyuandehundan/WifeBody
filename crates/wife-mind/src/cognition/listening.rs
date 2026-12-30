@@ -12,7 +12,7 @@ use crate::core_types::sanitize::{input_label, sanitize_untrusted_external_text}
 use crate::core_types::slots::SenseSlotStore;
 use crate::core_types::spec::MindSpec;
 use crate::domain::daily_slices;
-use crate::domain::emotions::Emotions;
+use crate::domain::emotions::{EmotionEvent, Emotions};
 use crate::domain::memory::{HippocampalHints, Memory, SupersedeRequest};
 use crate::domain::threads::{planned_time, Threads};
 use crate::storage::db::Database;
@@ -700,7 +700,13 @@ pub fn apply(req: &ListenApplyRequest<'_>) {
                 }
             };
             if saved {
-                emotions.on_event("plan", "", event_id, Some(now), None);
+                emotions.on_event(&EmotionEvent {
+                    kind: "plan",
+                    event_id,
+                    now: Some(now),
+                    stage_override: None,
+                    allows: None,
+                });
             }
         }
         _ => {}
@@ -775,7 +781,13 @@ pub fn apply(req: &ListenApplyRequest<'_>) {
         };
         if let (Some(eid), Some(target)) = (event_id, target) {
             if note_correction(db, eid, target) {
-                emotions.on_event("corrected", "", Some(eid), Some(now), None);
+                emotions.on_event(&EmotionEvent {
+                    kind: "corrected",
+                    event_id: Some(eid),
+                    now: Some(now),
+                    stage_override: None,
+                    allows: None,
+                });
             }
         }
     }
