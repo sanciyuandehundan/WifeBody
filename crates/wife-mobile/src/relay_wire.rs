@@ -128,9 +128,9 @@ impl MessageParts {
             self.index += 1;
             return Ok(None);
         }
-        let parsed: Value = serde_json::from_slice(&self.data)?;
-        self.data.clear();
+        let raw = std::mem::take(&mut self.data);
         self.index = 0;
+        let parsed: Value = serde_json::from_slice(&raw)?;
         if !parsed.is_object() {
             bail!("relay message is not a JSON object");
         }
@@ -223,6 +223,7 @@ pub struct UsbWire {
     in_key: [u8; 32],
     queues: Mutex<UsbQueues>,
     wake: Notify,
+    closed_notify: Notify,
     reader_state: tokio::sync::Mutex<(Box<dyn AsyncRead + Unpin + Send>, u64)>,
     parts: Mutex<MessageParts>,
     writer_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -289,6 +290,7 @@ impl UsbWire {
                 message_id: 0,
             }),
             wake: Notify::new(),
+            closed_notify: Notify::new(),
             reader_state: tokio::sync::Mutex::new((Box::new(reader), 0)),
             parts: Mutex::new(MessageParts::new()),
             writer_handle: Mutex::new(None),
@@ -364,8 +366,16 @@ impl UsbWire {
     }
 
     pub async fn receive(&self) -> Result<Vec<u8>> {
+        let notified = self.closed_notify.notified();
+        if self.is_closed() {
+            bail!("usb wire closed");
+        }
         let mut state = self.reader_state.lock().await;
-        let encrypted = read_framed_record(&mut state.0).await?;
+        let encrypted = tokio::select! {
+            biased;
+            _ = notified => bail!("usb wire closed"),
+            res = read_framed_record(&mut state.0) => res?,
+        };
         state.1 += 1;
         let nonce = counter_nonce_u96(state.1);
         chacha_decrypt(&self.in_key, &nonce, &encrypted, USB_HELLO)
@@ -381,6 +391,7 @@ impl UsbWire {
         q.message_offset = 0;
         drop(q);
         self.wake.notify_one();
+        self.closed_notify.notify_waiters();
         if let Some(h) = self.writer_handle.lock().take() {
             h.abort();
         }
@@ -590,7 +601,7 @@ impl BleWire {
     }
 
     pub fn send_message_json<T: Serialize>(&self, msg: &T) -> bool {
-        if self.is_closed() {
+        if !self.session_messages || self.is_closed() {
             return false;
         }
         let Ok(data) = encode_metadata(msg) else {
@@ -891,5 +902,79 @@ mod tests {
         wire.close();
         drop(wire);
         phone_task.await.unwrap();
+    }
+
+    #[test]
+    fn message_parts_resets_after_corrupt_final_json() {
+        let mut parts = MessageParts::new();
+        let bad = RelayRecord {
+            track: TRACK_MESSAGE,
+            route: 0,
+            stream: 1,
+            sample: 1, // index 0, is_last = true
+            payload: b"{not-valid-json".to_vec(),
+        };
+        assert!(parts.feed(&bad).is_err());
+
+        // Subsequent valid stream must reassemble cleanly without leftover corrupt bytes.
+        let good = RelayRecord {
+            track: TRACK_MESSAGE,
+            route: 0,
+            stream: 2,
+            sample: 1,
+            payload: br#"{"type":"hello"}"#.to_vec(),
+        };
+        let parsed = parts.feed(&good).unwrap().unwrap();
+        assert_eq!(parsed["type"], "hello");
+    }
+
+    #[tokio::test]
+    async fn usb_wire_close_cancels_pending_receive_immediately() {
+        use crate::crypto::{b64, seal_json};
+        use tokio::io::AsyncWriteExt;
+
+        let (pc_side, mut phone_side) = tokio::io::duplex(4096);
+        let dev = Device {
+            dev: [9; 8],
+            name: "iPhone".to_owned(),
+            key: [0x33u8; 32],
+            paired: 1.0,
+        };
+        let mut devices = HashMap::new();
+        devices.insert(dev.dev, dev.clone());
+
+        let phone_dev = dev.clone();
+        let _phone_hold = tokio::spawn(async move {
+            let hello = read_framed_record(&mut phone_side).await.unwrap();
+            let phone_key = X25519Key::generate().unwrap();
+            let mut aad = [0u8; 44];
+            aad[..36].copy_from_slice(&hello);
+            aad[36..44].copy_from_slice(&phone_dev.dev);
+            let sealed = seal_json(
+                &phone_dev.key,
+                &json!({"e": b64(&phone_key.public_bytes()), "messages": true}),
+                &aad,
+            )
+            .unwrap();
+            let mut answer = Vec::with_capacity(8 + sealed.len());
+            answer.extend_from_slice(&phone_dev.dev);
+            answer.extend_from_slice(&sealed);
+            phone_side.write_all(&frame_be32(&answer)).await.unwrap();
+            phone_side.flush().await.unwrap();
+            // Keep socket open without sending anything to prove close() wakes receive().
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+
+        let (r, w) = tokio::io::split(pc_side);
+        let wire = UsbWire::authenticate(r, w, &devices).await.unwrap();
+        let w_close = Arc::clone(&wire);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            w_close.close();
+        });
+        let res = tokio::time::timeout(std::time::Duration::from_millis(500), wire.receive())
+            .await
+            .expect("receive must not block after close()");
+        assert!(res.is_err());
     }
 }

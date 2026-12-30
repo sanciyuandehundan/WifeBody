@@ -34,7 +34,7 @@ pub use relay::{
     PathKind, Relay, RelayAudioSource, RelayCaptureFactory, RelayHostCallbacks, RelayLeaseRequest,
 };
 pub use relay_wire::{BleWire, MessageParts, RelayRecord, ReplayWindow, UsbWire};
-pub use session::{Session, SessionCallbacks, SessionConfig};
+pub use session::{Session, SessionCallbacks, SessionConfig, SessionDataCallbacks};
 pub use store::{Device, MailConfig, Outbox, Store};
 pub use voice::{MicIn, RelayOpusEncoder, SincResampler, VoiceOut};
 

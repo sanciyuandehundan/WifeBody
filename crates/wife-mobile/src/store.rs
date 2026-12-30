@@ -94,7 +94,17 @@ pub fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>> {
     if ok == 0 {
         bail!("CryptProtectData failed: {}", std::io::Error::last_os_error());
     }
-    let res = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    if output.pbData.is_null() {
+        if output.cbData == 0 {
+            return Ok(Vec::new());
+        }
+        bail!("CryptProtectData returned null buffer");
+    }
+    let res = if output.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
+    };
     unsafe {
         LocalFree(output.pbData as _);
     }
@@ -133,7 +143,17 @@ pub fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>> {
             std::io::Error::last_os_error()
         );
     }
-    let res = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    if output.pbData.is_null() {
+        if output.cbData == 0 {
+            return Ok(Vec::new());
+        }
+        bail!("CryptUnprotectData returned null buffer");
+    }
+    let res = if output.cbData == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() }
+    };
     unsafe {
         LocalFree(output.pbData as _);
     }
@@ -535,6 +555,9 @@ impl Outbox {
     }
 
     pub fn remember(&mut self, id: &str) -> Result<()> {
+        if !is_valid_msg_id(id) {
+            bail!("invalid remembered message id");
+        }
         if self.seen_ids.len() >= SEEN_KEEP {
             let drop_n = self.seen_ids.len() - (SEEN_KEEP - 1);
             self.seen_ids.drain(0..drop_n);
@@ -631,6 +654,8 @@ mod tests {
         outbox.remember("in1").unwrap();
         assert!(outbox.seen("in1"));
         assert!(outbox.incoming().is_empty());
+        assert!(outbox.remember("../escape").is_err());
+        assert!(outbox.remember("").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -38,6 +38,14 @@ pub struct SessionConfig {
 }
 
 #[derive(Default)]
+pub struct SessionDataCallbacks {
+    pub on_message: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+    pub on_audio: Option<Arc<dyn Fn(u16, Vec<u8>) + Send + Sync>>,
+    pub on_relay: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>,
+    pub on_rtt: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+}
+
+#[derive(Default)]
 pub struct SessionCallbacks {
     pub on_message: Option<Arc<dyn Fn(Value) + Send + Sync>>,
     pub on_audio: Option<Arc<dyn Fn(u16, Vec<u8>) + Send + Sync>>,
@@ -123,8 +131,17 @@ impl Session {
         })
     }
 
-    pub fn set_callbacks(&self, callbacks: SessionCallbacks) {
-        self.inner.lock().callbacks = callbacks;
+    /// Installs data callbacks without touching the lifecycle `on_closed` callback owned by `Link`.
+    pub fn set_data_callbacks(&self, data: SessionDataCallbacks) {
+        let mut inner = self.inner.lock();
+        inner.callbacks.on_message = data.on_message;
+        inner.callbacks.on_audio = data.on_audio;
+        inner.callbacks.on_relay = data.on_relay;
+        inner.callbacks.on_rtt = data.on_rtt;
+    }
+
+    pub fn set_on_closed(&self, on_closed: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.lock().callbacks.on_closed = Some(on_closed);
     }
 
     pub fn set_answer_cache(&self, offer_id: String, packet: Vec<u8>) {

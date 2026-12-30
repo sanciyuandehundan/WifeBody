@@ -286,10 +286,11 @@ impl Link {
                 let Some(sock) = self.v6_sock.lock().clone() else {
                     return;
                 };
-                let payload = data.to_vec();
-                tokio::spawn(async move {
-                    let _ = sock.send_to(&payload, addr).await;
-                });
+                if let Err(e) = sock.try_send_to(data, addr) {
+                    if data.starts_with(b"WM1") || data.starts_with(b"WP1") {
+                        warn!("wife-mobile: UDP v6 send to {addr} failed: {e}");
+                    }
+                }
             }
         }
     }
@@ -627,8 +628,7 @@ impl Link {
             .map(|ip| format_addr(&ip, port))
             .collect::<Vec<_>>()
             .join(",");
-        let encoded_name = url::form_urlencoded::byte_serialize(self.host_name().as_bytes())
-            .collect::<String>();
+        let encoded_name = percent_encode_rfc3986(&self.host_name());
         let uri = format!(
             "wife://pair?v=1&pc={}&s={}&n={}&l={}",
             b64(&key.public_bytes()),
@@ -903,15 +903,12 @@ impl Link {
         let link_end = Arc::clone(self);
         let sess_end = Arc::clone(&session);
         let dev_end = device.clone();
-        session.set_callbacks(SessionCallbacks {
-            on_closed: Some(Arc::new(move || {
-                link_end.inner.lock().sessions.remove(&sid);
-                if let Some(ref cb) = link_end.callbacks.on_ended {
-                    cb(Arc::clone(&sess_end), dev_end.clone());
-                }
-            })),
-            ..Default::default()
-        });
+        session.set_on_closed(Arc::new(move || {
+            link_end.inner.lock().sessions.remove(&sid);
+            if let Some(ref cb) = link_end.callbacks.on_ended {
+                cb(Arc::clone(&sess_end), dev_end.clone());
+            }
+        }));
 
         self.inner
             .lock()
@@ -929,6 +926,47 @@ impl Link {
         inner.tasks.retain(|t| !t.is_finished());
         inner.tasks.push(handle);
     }
+
+    /// Hangs up and removes all active UDP sessions belonging to a forgotten device.
+    pub fn forget_device(&self, dev: &[u8; 8]) {
+        let matching: Vec<Arc<Session>> = {
+            let mut inner = self.inner.lock();
+            let sids: Vec<[u8; 4]> = inner
+                .sessions
+                .iter()
+                .filter(|(_, (_, owner))| owner.dev == *dev)
+                .map(|(sid, _)| *sid)
+                .collect();
+            let mut out = Vec::with_capacity(sids.len());
+            for sid in sids {
+                if let Some((sess, _)) = inner.sessions.remove(&sid) {
+                    out.push(sess);
+                }
+            }
+            out
+        };
+        for sess in matching {
+            sess.hang_up();
+        }
+    }
+
+    pub fn active_session_count(&self) -> usize {
+        self.inner.lock().sessions.len()
+    }
+}
+
+/// RFC 3986 percent-encoding (encodes spaces as `%20`, never `+`, matching iOS `URLComponents`).
+pub fn percent_encode_rfc3986(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 /// Generates a 2D boolean QR code matrix (`true` = dark module) for `wife://pair` or `wife://here`.
@@ -1052,5 +1090,11 @@ mod tests {
 
         link.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qr_pairing_encodes_spaces_as_percent20() {
+        assert_eq!(percent_encode_rfc3986("My Home PC"), "My%20Home%20PC");
+        assert!(!percent_encode_rfc3986("A B").contains('+'));
     }
 }

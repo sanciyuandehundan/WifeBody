@@ -198,10 +198,11 @@ impl Seen {
     pub fn fresh_at(&mut self, message: &Value, now: i64) -> bool {
         let t = message.get("t").and_then(Value::as_i64).unwrap_or(0);
         let mid = message.get("id").and_then(Value::as_str).unwrap_or("");
-        if (now - t).abs() > FRESH_MS || mid.is_empty() || self.ids.contains_key(mid) {
+        if now.abs_diff(t) > FRESH_MS as u64 || mid.is_empty() || self.ids.contains_key(mid) {
             return false;
         }
-        self.ids.retain(|_, v| now - *v < 2 * FRESH_MS);
+        self.ids
+            .retain(|_, v| now.saturating_sub(*v) < 2 * FRESH_MS);
         self.ids.insert(mid.to_owned(), t);
         true
     }

@@ -143,9 +143,9 @@ fn enumerate_adapters() -> Result<Vec<AdapterInfo>> {
 
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_INCLUDE_PREFIX;
     let mut size: u32 = 32 * 1024;
-    let mut buf: Vec<u8>;
+    let mut buf: Vec<u64>;
     loop {
-        buf = vec![0u8; size as usize];
+        buf = vec![0u64; (size as usize).div_ceil(std::mem::size_of::<u64>())];
         let err = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC as u32,

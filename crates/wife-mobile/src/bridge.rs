@@ -8,7 +8,7 @@ use crate::relay::{
     PathKind, Relay, RelayBoxFuture, RelayCaptureFactory, RelayHostCallbacks, RelayLeaseRequest,
 };
 use crate::relay_wire::{BleWire, UsbWire};
-use crate::session::{Session, SessionCallbacks};
+use crate::session::{Session, SessionDataCallbacks};
 use crate::store::{item_id, make_device_summary, Device, MailConfig, Outbox, Store};
 use crate::voice::{decode_his_recording, encode_her_wav, encode_wav_mono_s16, MicIn, VoiceOut, MIC_RATE};
 use anyhow::{anyhow, bail, Result};
@@ -234,6 +234,13 @@ struct UplinkItemCtx {
     msg: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioTarget {
+    Relay,
+    Call,
+    Bed,
+}
+
 struct BridgeState {
     host: HostStateSnapshot,
     phones: HashMap<[u8; 8], PhoneState>,
@@ -241,6 +248,7 @@ struct BridgeState {
     mail_note: String,
     call: Option<ActiveCall>,
     bed: Option<ActiveBed>,
+    audio_targets: HashMap<u64, AudioTarget>,
     enabled: bool,
 }
 
@@ -488,6 +496,7 @@ impl MobileBridgeService {
                 mail_note: String::new(),
                 call: None,
                 bed: None,
+                audio_targets: HashMap::new(),
                 enabled: cfg.enabled,
             }),
         });
@@ -495,7 +504,7 @@ impl MobileBridgeService {
         for dev in &initial_devices {
             service.ensure_phone(dev);
         }
-        sink.on_paired_devices_changed(initial_devices);
+        sink.on_paired_devices_changed(initial_devices.clone());
 
         let relay = Relay::new(
             Arc::clone(&store),
@@ -550,6 +559,10 @@ impl MobileBridgeService {
         tokio::spawn(async move {
             svc_loop.cmd_loop(rx).await;
         });
+
+        for dev in &initial_devices {
+            service.drain_incoming_for_phone(dev.dev);
+        }
 
         Ok((service, MobileBridgeHandle { tx }))
     }
@@ -702,7 +715,7 @@ impl MobileBridgeService {
         let svc_aud = Arc::clone(self);
         let svc_rel = Arc::clone(self);
         let sid = session.sid;
-        session.set_callbacks(SessionCallbacks {
+        session.set_data_callbacks(SessionDataCallbacks {
             on_message: Some(Arc::new(move |msg| {
                 svc_msg.handle_phone_message(dev, msg, PathKind::Wireless);
             })),
@@ -715,7 +728,6 @@ impl MobileBridgeService {
                 }
             })),
             on_rtt: None,
-            on_closed: None,
         });
         let mut st = self.state.lock();
         if let Some(phone) = st.phones.get_mut(&dev) {
@@ -728,17 +740,24 @@ impl MobileBridgeService {
         if let Some(ref relay) = *self.relay.lock() {
             relay.session_ended(session.sid);
         }
-        let mut st = self.state.lock();
-        if let Some(phone) = st.phones.get_mut(&device.dev) {
-            if phone.session.as_ref().is_some_and(|s| s.sid == session.sid) {
-                phone.session = None;
+        let ended_call = {
+            let mut st = self.state.lock();
+            if let Some(phone) = st.phones.get_mut(&device.dev) {
+                if phone.session.as_ref().is_some_and(|s| s.sid == session.sid) {
+                    phone.session = None;
+                }
             }
-        }
-        if st.call.as_ref().is_some_and(|c| c.dev == device.dev) {
-            Self::end_call_locked(&mut st);
-        }
-        if st.bed.as_ref().is_some_and(|b| b.dev == device.dev) {
-            Self::drop_bed_locked(&mut st);
+            if st.bed.as_ref().is_some_and(|b| b.dev == device.dev) {
+                Self::drop_bed_locked(&mut st);
+            }
+            if st.call.as_ref().is_some_and(|c| c.dev == device.dev) {
+                Self::take_call_locked(&mut st)
+            } else {
+                None
+            }
+        };
+        if let Some(call) = ended_call {
+            self.finish_call_uplink(call);
         }
     }
 
@@ -975,6 +994,8 @@ impl MobileBridgeService {
                     Self::send_waiting_locked(phone);
                 }
                 Self::send_state_and_avatar_locked(&mut st, &dev);
+                drop(st);
+                self.drain_incoming_for_phone(dev);
             }
             "state" => {
                 let mut st = self.state.lock();
@@ -1040,41 +1061,49 @@ impl MobileBridgeService {
             "call" => {
                 let on = msg.get("on").and_then(Value::as_bool).unwrap_or(false);
                 let near = msg.get("near").and_then(Value::as_bool).unwrap_or(true);
-                let mut st = self.state.lock();
-                if on {
-                    if let Some(ref mut c) = st.call {
-                        if c.dev == dev {
-                            c.near = near;
-                            return;
+                let ended_call = {
+                    let mut st = self.state.lock();
+                    if on {
+                        if let Some(ref mut c) = st.call {
+                            if c.dev == dev {
+                                c.near = near;
+                                return;
+                            }
                         }
-                    }
-                    Self::end_call_locked(&mut st);
-                    Self::drop_bed_locked(&mut st);
-                    if let Some(sess) = st.phones.get(&dev).and_then(|p| p.session.clone()) {
-                        let send_s = Arc::clone(&sess);
-                        if let (Ok(voice), Ok(mic)) = (
-                            VoiceOut::new(
-                                Arc::new(move |pkt| send_s.send_audio(&pkt)),
-                                Arc::new(|_| {}),
-                                2,
-                            ),
-                            MicIn::new(),
-                        ) {
-                            let run_v = Arc::clone(&voice);
-                            let voice_task = tokio::spawn(async move { run_v.run().await });
-                            let stream_id = ((now_ms() as u32) & 0x7fff_ffff).max(1);
-                            st.call = Some(ActiveCall {
-                                dev,
-                                near,
-                                voice,
-                                mic: Mutex::new(mic),
-                                stream_id,
-                                voice_task,
-                            });
+                        let prev = Self::take_call_locked(&mut st);
+                        Self::drop_bed_locked(&mut st);
+                        if let Some(sess) = st.phones.get(&dev).and_then(|p| p.session.clone()) {
+                            let send_s = Arc::clone(&sess);
+                            if let (Ok(voice), Ok(mic)) = (
+                                VoiceOut::new(
+                                    Arc::new(move |pkt| send_s.send_audio(&pkt)),
+                                    Arc::new(|_| {}),
+                                    2,
+                                ),
+                                MicIn::new(),
+                            ) {
+                                let run_v = Arc::clone(&voice);
+                                let voice_task = tokio::spawn(async move { run_v.run().await });
+                                let stream_id = ((now_ms() as u32) & 0x7fff_ffff).max(1);
+                                st.call = Some(ActiveCall {
+                                    dev,
+                                    near,
+                                    voice,
+                                    mic: Mutex::new(mic),
+                                    stream_id,
+                                    voice_task,
+                                });
+                            }
                         }
+                        prev
+                    } else if st.call.as_ref().is_some_and(|c| c.dev == dev) {
+                        Self::take_call_locked(&mut st)
+                    } else {
+                        None
                     }
-                } else if st.call.as_ref().is_some_and(|c| c.dev == dev) {
-                    Self::end_call_locked(&mut st);
+                };
+                if let Some(call) = ended_call {
+                    self.finish_call_uplink(call);
                 }
             }
             "sleep" => {
@@ -1397,11 +1426,70 @@ impl MobileBridgeService {
         }
     }
 
-    fn end_call_locked(st: &mut BridgeState) {
-        if let Some(call) = st.call.take() {
-            call.voice.stop();
-            call.voice_task.abort();
+    fn drain_incoming_for_phone(self: &Arc<Self>, dev: [u8; 8]) {
+        let to_process: Vec<UplinkItemCtx> = {
+            let mut st = self.state.lock();
+            if !st.host.awake || st.host.character.is_empty() {
+                return;
+            }
+            let host_name = st.host.name.clone();
+            let host_char = st.host.character.clone();
+            let Some(phone) = st.phones.get_mut(&dev) else {
+                return;
+            };
+            let dev_hex = phone.device.dev_hex();
+            let pending = phone.outbox.incoming();
+            let mut out = Vec::new();
+            for item in pending {
+                let Some(msg_id) = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let target_char = item.get("character").and_then(Value::as_str).unwrap_or("");
+                if target_char != host_char
+                    || phone.outbox.seen(msg_id)
+                    || phone.active_ids.contains(msg_id)
+                {
+                    continue;
+                }
+                phone.active_ids.insert(msg_id.to_owned());
+                out.push(UplinkItemCtx {
+                    dev,
+                    dev_hex: dev_hex.clone(),
+                    host_name: host_name.clone(),
+                    host_char: host_char.clone(),
+                    msg_id: msg_id.to_owned(),
+                    msg: item,
+                });
+            }
+            out
+        };
+        for ctx in to_process {
+            let svc = Arc::clone(self);
+            tokio::spawn(async move {
+                svc.process_uplink_item(ctx).await;
+            });
         }
+    }
+
+    fn take_call_locked(st: &mut BridgeState) -> Option<ActiveCall> {
+        let call = st.call.take()?;
+        call.voice.stop();
+        call.voice_task.abort();
+        Some(call)
+    }
+
+    fn finish_call_uplink(&self, call: ActiveCall) {
+        let tail = call.mic.lock().finish();
+        if !tail.is_empty() {
+            self.sink.on_call_audio_uplink(call.stream_id, tail);
+        }
+        // Always emit 0-byte EOF chunk so the host closes the call uplink ASR stream.
+        self.sink.on_call_audio_uplink(call.stream_id, Vec::new());
     }
 
     fn drop_bed_locked(st: &mut BridgeState) {
@@ -1773,11 +1861,17 @@ impl MobileBridgeService {
                     }
                 }
                 BridgeCmd::PushHostState(snapshot) => {
-                    let mut st = self.state.lock();
-                    st.host = snapshot;
-                    let devs: Vec<[u8; 8]> = st.phones.keys().copied().collect();
+                    let devs: Vec<[u8; 8]> = {
+                        let mut st = self.state.lock();
+                        st.host = snapshot;
+                        let devs: Vec<[u8; 8]> = st.phones.keys().copied().collect();
+                        for d in &devs {
+                            Self::send_state_and_avatar_locked(&mut st, d);
+                        }
+                        devs
+                    };
                     for d in devs {
-                        Self::send_state_and_avatar_locked(&mut st, &d);
+                        self.drain_incoming_for_phone(d);
                     }
                 }
                 BridgeCmd::PushReplyDelta {
@@ -1829,62 +1923,79 @@ impl MobileBridgeService {
                     is_bed,
                     bed_share,
                 } => {
-                    let routed_relay = self
-                        .relay
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|r| r.active_device().is_some() && r.audio_start(stream_id, sample_rate, channels, is_bed));
-                    if !routed_relay {
-                        let mut st = self.state.lock();
-                        if is_bed {
-                            if let Some(ref mut bed) = st.bed {
-                                bed.voice.start_bed(stream_id, sample_rate, channels, bed_share);
-                                bed.bed_stream = Some(stream_id);
-                            }
-                        } else if let Some(ref call) = st.call {
-                            call.voice.start_stream(stream_id, sample_rate, channels);
-                        } else if let Some(ref bed) = st.bed {
-                            bed.voice.start_stream(stream_id, sample_rate, channels);
+                    let routed_relay = self.relay.lock().as_ref().is_some_and(|r| {
+                        r.active_device().is_some()
+                            && r.audio_start(stream_id, sample_rate, channels, is_bed)
+                    });
+                    let mut st = self.state.lock();
+                    if routed_relay {
+                        st.audio_targets.insert(stream_id, AudioTarget::Relay);
+                    } else if is_bed {
+                        if let Some(ref mut bed) = st.bed {
+                            bed.voice
+                                .start_bed(stream_id, sample_rate, channels, bed_share);
+                            bed.bed_stream = Some(stream_id);
+                            st.audio_targets.insert(stream_id, AudioTarget::Bed);
                         }
+                    } else if let Some(ref call) = st.call {
+                        call.voice.start_stream(stream_id, sample_rate, channels);
+                        st.audio_targets.insert(stream_id, AudioTarget::Call);
+                    } else if let Some(ref bed) = st.bed {
+                        bed.voice.start_stream(stream_id, sample_rate, channels);
+                        st.audio_targets.insert(stream_id, AudioTarget::Bed);
                     }
                 }
                 BridgeCmd::PushAudioChunk { stream_id, pcm } => {
-                    if let Some(ref relay) = *self.relay.lock() {
-                        if relay.active_device().is_some() {
-                            relay.audio_chunk(stream_id, &pcm);
-                            continue;
+                    let target = self.state.lock().audio_targets.get(&stream_id).copied();
+                    match target {
+                        Some(AudioTarget::Relay) => {
+                            if let Some(ref relay) = *self.relay.lock() {
+                                relay.audio_chunk(stream_id, &pcm);
+                            }
                         }
-                    }
-                    let st = self.state.lock();
-                    if let Some(ref call) = st.call {
-                        call.voice.push_chunk(stream_id, &pcm);
-                    } else if let Some(ref bed) = st.bed {
-                        bed.voice.push_chunk(stream_id, &pcm);
+                        Some(AudioTarget::Call) => {
+                            if let Some(ref call) = self.state.lock().call {
+                                call.voice.push_chunk(stream_id, &pcm);
+                            }
+                        }
+                        Some(AudioTarget::Bed) => {
+                            if let Some(ref bed) = self.state.lock().bed {
+                                bed.voice.push_chunk(stream_id, &pcm);
+                            }
+                        }
+                        None => {}
                     }
                 }
                 BridgeCmd::PushAudioEnd { stream_id, whole } => {
-                    if let Some(ref relay) = *self.relay.lock() {
-                        if relay.active_device().is_some() {
-                            relay.audio_end(stream_id, whole);
-                            continue;
+                    let target = self.state.lock().audio_targets.remove(&stream_id);
+                    match target {
+                        Some(AudioTarget::Relay) => {
+                            if let Some(ref relay) = *self.relay.lock() {
+                                relay.audio_end(stream_id, whole);
+                            }
                         }
-                    }
-                    let mut st = self.state.lock();
-                    if let Some(ref call) = st.call {
-                        if whole {
-                            call.voice.end_stream(stream_id);
-                        } else {
-                            call.voice.cancel_stream(stream_id);
+                        Some(AudioTarget::Call) => {
+                            if let Some(ref call) = self.state.lock().call {
+                                if whole {
+                                    call.voice.end_stream(stream_id);
+                                } else {
+                                    call.voice.cancel_stream(stream_id);
+                                }
+                            }
                         }
-                    } else if let Some(ref mut bed) = st.bed {
-                        if bed.bed_stream == Some(stream_id) {
-                            bed.voice.end_bed(stream_id);
-                            bed.bed_stream = None;
-                        } else if whole {
-                            bed.voice.end_stream(stream_id);
-                        } else {
-                            bed.voice.cancel_stream(stream_id);
+                        Some(AudioTarget::Bed) => {
+                            if let Some(ref mut bed) = self.state.lock().bed {
+                                if bed.bed_stream == Some(stream_id) {
+                                    bed.voice.end_bed(stream_id);
+                                    bed.bed_stream = None;
+                                } else if whole {
+                                    bed.voice.end_stream(stream_id);
+                                } else {
+                                    bed.voice.cancel_stream(stream_id);
+                                }
+                            }
                         }
+                        None => {}
                     }
                 }
                 BridgeCmd::Shutdown => {
@@ -1896,9 +2007,15 @@ impl MobileBridgeService {
                     if let Some(relay) = maybe_relay {
                         relay.stop().await;
                     }
-                    let mut st = self.state.lock();
-                    Self::end_call_locked(&mut st);
-                    Self::drop_bed_locked(&mut st);
+                    let ended_call = {
+                        let mut st = self.state.lock();
+                        st.audio_targets.clear();
+                        Self::drop_bed_locked(&mut st);
+                        Self::take_call_locked(&mut st)
+                    };
+                    if let Some(call) = ended_call {
+                        self.finish_call_uplink(call);
+                    }
                     break;
                 }
             }
@@ -2032,10 +2149,28 @@ impl MobileBridgeService {
         let mut dev = [0u8; 8];
         dev.copy_from_slice(&raw);
         let _ = self.store.lock().forget(&dev)?;
+        if let Some(ref link) = *self.link.lock() {
+            link.forget_device(&dev);
+        }
         if let Some(ref relay) = *self.relay.lock() {
             relay.forget_device(&dev);
         }
-        self.state.lock().phones.remove(&dev);
+        let ended_call = {
+            let mut st = self.state.lock();
+            if st.bed.as_ref().is_some_and(|b| b.dev == dev) {
+                Self::drop_bed_locked(&mut st);
+            }
+            let call = if st.call.as_ref().is_some_and(|c| c.dev == dev) {
+                Self::take_call_locked(&mut st)
+            } else {
+                None
+            };
+            st.phones.remove(&dev);
+            call
+        };
+        if let Some(call) = ended_call {
+            self.finish_call_uplink(call);
+        }
         let remaining: Vec<Device> = self.store.lock().devices.values().cloned().collect();
         self.sink.on_paired_devices_changed(remaining);
         Ok(json!({"ok": true}))
@@ -2134,13 +2269,24 @@ impl MobileBridgeService {
             .unwrap_or("")
             .trim()
             .to_owned();
-        let host = cfg_val
+        let mut host = cfg_val
             .get("host")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
             .to_owned();
-        let port = cfg_val.get("port").and_then(Value::as_u64).unwrap_or(993) as u16;
+        let mut port = cfg_val.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+        if host.is_empty() && !user.is_empty() {
+            if let Some((inferred_host, inferred_port)) = infer_imap_host(&user, true) {
+                host = inferred_host;
+                if port == 0 {
+                    port = inferred_port;
+                }
+            }
+        }
+        if port == 0 {
+            port = 993;
+        }
         let given_pw = cfg_val
             .get("password")
             .and_then(Value::as_str)
@@ -2173,10 +2319,15 @@ impl MobileBridgeService {
             .clone()
             .ok_or_else(|| anyhow!("mobile link not initialized"))?;
         if test {
-            let ok = link.publish_mail(Some(cfg.clone())).await;
+            if cfg.host.is_empty() {
+                return Ok(json!({"ok": false, "message": "mail_host_required"}));
+            }
+            let ok = link.publish_mail(Some(cfg)).await;
             if !ok {
                 return Ok(json!({"ok": false, "message": "mail_test_failed"}));
             }
+            // publish_mail already persisted mail_dpapi, mail_published, and mail_due.
+            return Ok(json!({"ok": true, "message": "mail_saved"}));
         }
         link.save_mail(Some(cfg)).await?;
         Ok(json!({"ok": true, "message": "mail_saved"}))
@@ -2352,6 +2503,7 @@ mod tests {
         telemetry: Mutex<Vec<(String, &'static str, Value)>>,
         head_poses: Mutex<Vec<(String, f32, f32, f32, u64)>>,
         messages: Mutex<Vec<UserMessageInput>>,
+        call_uplink: Mutex<Vec<(u32, Vec<u8>)>>,
     }
 
     impl MobileHostSink for MockHostSink {
@@ -2384,7 +2536,9 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
 
-        fn on_call_audio_uplink(&self, _: u32, _: Vec<u8>) {}
+        fn on_call_audio_uplink(&self, stream_id: u32, pcm: Vec<u8>) {
+            self.call_uplink.lock().push((stream_id, pcm));
+        }
 
         fn on_telemetry(&self, session_hex: String, kind: &'static str, payload: Value) -> RelayBoxFuture<'_, Result<Value>> {
             self.telemetry.lock().push((session_hex, kind, payload));
@@ -2504,6 +2658,252 @@ mod tests {
                 && v["device"]["above_face"] == true
                 && v["device"]["phone_above_face"] == true
         }));
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn connect_test_udp_phone(
+        svc: &Arc<MobileBridgeService>,
+        dev: &Device,
+        sid: [u8; 4],
+    ) -> (tokio::net::UdpSocket, Arc<Session>) {
+        use crate::crypto::{b64, open_sealed, seal_json, stamp_value, X25519Key};
+        use crate::session::{SessionCallbacks, SessionConfig};
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+        let port = svc.link_port();
+        let phone_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pc_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let e_phone = X25519Key::generate().unwrap();
+
+        let mut head = Vec::with_capacity(11);
+        head.extend_from_slice(b"WM1");
+        head.extend_from_slice(&dev.dev);
+        let offer = stamp_value(json!({
+            "type": "offer",
+            "sid": b64(&sid),
+            "e": b64(&e_phone.public_bytes()),
+            "ping": 5
+        }))
+        .unwrap();
+        let sealed = seal_json(&dev.key, &offer, &head).unwrap();
+        let mut pkt = head.clone();
+        pkt.extend_from_slice(&sealed);
+        phone_sock.send_to(&pkt, pc_addr).await.unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), phone_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let ans = open_sealed(&dev.key, &buf[11..n], &head).unwrap();
+        let e_pc_vec = unb64(ans["e"].as_str().unwrap()).unwrap();
+        let mut e_pc = [0u8; 32];
+        e_pc.copy_from_slice(&e_pc_vec);
+        let (to_pc, to_phone) = e_phone
+            .session_keys(&e_pc, &dev.key, &sid, &e_phone.public_bytes(), &e_pc)
+            .unwrap();
+
+        let std_sock = phone_sock.local_addr().unwrap();
+        let tx_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = std_sock;
+        let phone_sess = Session::new(
+            Arc::new(move |data, dst| {
+                let _ = tx_sock.send_to(&data, dst);
+            }),
+            SessionConfig {
+                sid,
+                send_key: to_pc,
+                recv_key: to_phone,
+                ping_every: 5.0,
+            },
+            pc_addr,
+            SessionCallbacks::default(),
+        );
+        (phone_sock, phone_sess)
+    }
+
+    #[tokio::test]
+    async fn p0_1_and_p0_3_bye_preserves_link_on_closed_and_flushes_call_eof() {
+        let dir = std::env::temp_dir().join(format!("wife_mobile_p0_1_{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = Arc::new(MockHostSink::default());
+        let (svc, handle) = MobileBridgeService::start(
+            MobileBridgeConfig {
+                data_dir: dir.clone(),
+                link_port: Some(0),
+                local_dht: true,
+                enabled: true,
+            },
+            Arc::clone(&sink) as Arc<dyn MobileHostSink>,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let dev = svc
+            .store
+            .lock()
+            .add([11; 8], "PhoneOne".to_owned(), [22; 32])
+            .unwrap();
+        svc.ensure_phone(&dev);
+
+        let (_sock, phone_sess) = connect_test_udp_phone(&svc, &dev, [1, 2, 3, 4]).await;
+        assert_eq!(svc.link.lock().as_ref().unwrap().active_session_count(), 1);
+
+        // Start call over UDP so call state is active, then send KIND_BYE from phone.
+        phone_sess
+            .send_json(&json!({"type": "call", "on": true, "near": true}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(svc.state.lock().call.is_some());
+
+        phone_sess.hang_up();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert_eq!(svc.link.lock().as_ref().unwrap().active_session_count(), 0);
+        assert!(svc.state.lock().phones[&dev.dev].session.is_none());
+        assert!(svc.state.lock().call.is_none());
+        assert!(
+            sink.call_uplink.lock().iter().any(|(_, pcm)| pcm.is_empty()),
+            "expected 0-byte call uplink EOF on KIND_BYE disconnect"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_2_device_forget_hangs_up_udp_and_flushes_call_eof() {
+        let dir = std::env::temp_dir().join(format!("wife_mobile_p0_2_{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = Arc::new(MockHostSink::default());
+        let (svc, handle) = MobileBridgeService::start(
+            MobileBridgeConfig {
+                data_dir: dir.clone(),
+                link_port: Some(0),
+                local_dht: true,
+                enabled: true,
+            },
+            Arc::clone(&sink) as Arc<dyn MobileHostSink>,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let dev = svc
+            .store
+            .lock()
+            .add([12; 8], "PhoneTwo".to_owned(), [23; 32])
+            .unwrap();
+        svc.ensure_phone(&dev);
+        let (_sock, phone_sess) = connect_test_udp_phone(&svc, &dev, [4, 3, 2, 1]).await;
+        phone_sess
+            .send_json(&json!({"type": "call", "on": true}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(svc.state.lock().call.is_some());
+
+        handle.device_forget(&dev.dev_b64()).await.unwrap();
+        assert_eq!(svc.link.lock().as_ref().unwrap().active_session_count(), 0);
+        assert!(svc.state.lock().call.is_none());
+        assert!(!svc.state.lock().phones.contains_key(&dev.dev));
+        assert!(
+            sink.call_uplink.lock().iter().any(|(_, pcm)| pcm.is_empty()),
+            "expected 0-byte call uplink EOF on device_forget"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_3_incoming_drains_on_host_awake_and_p0_4_audio_target_and_p0_6_mail() {
+        let dir = std::env::temp_dir().join(format!("wife_mobile_p0_346_{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = Arc::new(MockHostSink::default());
+        let (svc, handle) = MobileBridgeService::start(
+            MobileBridgeConfig {
+                data_dir: dir.clone(),
+                link_port: Some(0),
+                local_dht: true,
+                enabled: true,
+            },
+            Arc::clone(&sink) as Arc<dyn MobileHostSink>,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let dev = svc
+            .store
+            .lock()
+            .add([13; 8], "PhoneThree".to_owned(), [24; 32])
+            .unwrap();
+        svc.ensure_phone(&dev);
+
+        // Stage an unconsumed incoming message while host is asleep.
+        svc.state
+            .lock()
+            .phones
+            .get(&dev.dev)
+            .unwrap()
+            .outbox
+            .enqueue(&json!({
+                "type": "say",
+                "id": "staged-1",
+                "t": 1700000000000i64,
+                "character": "char_a",
+                "text": "queued while sleeping"
+            }))
+            .unwrap();
+
+        // Host wakes up -> PushHostState must drain incoming/ automatically!
+        handle.push_host_state(HostStateSnapshot {
+            name: "Her".to_owned(),
+            character: "char_a".to_owned(),
+            awake: true,
+            ..Default::default()
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(sink.messages.lock().len(), 1);
+        assert_eq!(sink.messages.lock()[0].msg_id, "staged-1");
+        assert!(svc.state.lock().phones[&dev.dev].outbox.seen("staged-1"));
+        assert!(svc.state.lock().phones[&dev.dev].outbox.incoming().is_empty());
+
+        // P0-4: Audio stream stays pinned to the start target across chunks and clears on end.
+        let (_sock, phone_sess) = connect_test_udp_phone(&svc, &dev, [7, 7, 7, 7]).await;
+        phone_sess
+            .send_json(&json!({"type": "call", "on": true}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        handle.push_audio_start(77, 48_000, 2, false, 0.0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            svc.state.lock().audio_targets.get(&77).copied(),
+            Some(AudioTarget::Call)
+        );
+        handle.push_audio_chunk(77, vec![0u8; 960 * 4]);
+        handle.push_audio_end(77, true);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!svc.state.lock().audio_targets.contains_key(&77));
+
+        // P0-6: save_mail infers host from email when host is blank and defaults port to 993.
+        let res = handle
+            .save_mail(json!({
+                "user": "alice@gmail.com",
+                "host": "",
+                "port": 0,
+                "password": "app-password",
+                "test": false
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        let saved = svc.store.lock().mail_config().unwrap().unwrap();
+        assert_eq!(saved.host, "imap.gmail.com");
+        assert_eq!(saved.port, 993);
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

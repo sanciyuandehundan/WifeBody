@@ -73,7 +73,7 @@ mod winrt_impl {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, Notify};
     use windows::core::{GUID, Ref};
     use windows::Devices::Bluetooth::Advertisement::{
         BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
@@ -148,12 +148,13 @@ mod winrt_impl {
 
     struct WinRtBleConnection {
         device: BluetoothLEDevice,
-        _service: GattDeviceService,
+        service: GattDeviceService,
         ctrl_rx: GattCharacteristic,
         ctrl_tx: GattCharacteristic,
         audio_rx: GattCharacteristic,
         max_audio: usize,
         closed: Arc<AtomicBool>,
+        closed_notify: Arc<Notify>,
         notify_token: Mutex<Option<i64>>,
         services_token: Mutex<Option<i64>>,
         rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
@@ -211,9 +212,11 @@ mod winrt_impl {
 
             let (tx, rx) = mpsc::channel::<Vec<u8>>(512);
             let closed = Arc::new(AtomicBool::new(false));
+            let closed_notify = Arc::new(Notify::new());
             let frame_buf = Arc::new(Mutex::new(FrameBuffer::default()));
 
             let closed_n = Arc::clone(&closed);
+            let notify_n = Arc::clone(&closed_notify);
             let tx_n = tx.clone();
             let fb_n = Arc::clone(&frame_buf);
             let value_handler = TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(
@@ -228,13 +231,15 @@ mod winrt_impl {
                                     Ok(frames) => {
                                         for f in frames {
                                             if tx_n.try_send(f).is_err() {
-                                                closed_n.store(true, Ordering::Relaxed);
+                                                closed_n.store(true, Ordering::SeqCst);
+                                                notify_n.notify_waiters();
                                                 break;
                                             }
                                         }
                                     }
                                     Err(_) => {
-                                        closed_n.store(true, Ordering::Relaxed);
+                                        closed_n.store(true, Ordering::SeqCst);
+                                        notify_n.notify_waiters();
                                     }
                                 }
                             }
@@ -257,9 +262,11 @@ mod winrt_impl {
 
             // Watch GattServicesChanged so stale cached handles trigger immediate clean reconnect.
             let closed_s = Arc::clone(&closed);
+            let notify_s = Arc::clone(&closed_notify);
             let svc_handler = TypedEventHandler::<BluetoothLEDevice, windows::core::IInspectable>::new(
                 move |_sender, _args| {
-                    closed_s.store(true, Ordering::Relaxed);
+                    closed_s.store(true, Ordering::SeqCst);
+                    notify_s.notify_waiters();
                     Ok(())
                 },
             );
@@ -267,12 +274,13 @@ mod winrt_impl {
 
             Ok(Arc::new(Self {
                 device,
-                _service: service,
+                service,
                 ctrl_rx,
                 ctrl_tx,
                 audio_rx,
                 max_audio,
                 closed,
+                closed_notify,
                 notify_token: Mutex::new(Some(notify_token)),
                 services_token: Mutex::new(services_token),
                 rx: tokio::sync::Mutex::new(rx),
@@ -309,6 +317,7 @@ mod winrt_impl {
             let step = self.max_audio.min(MAX_CTRL_CHUNK).max(DEFAULT_CHUNK);
             let ch = self.ctrl_rx.clone();
             let closed = Arc::clone(&self.closed);
+            let notify = Arc::clone(&self.closed_notify);
             Box::pin(async move {
                 if closed.load(Ordering::Relaxed) {
                     bail!("BLE connection closed");
@@ -326,7 +335,8 @@ mod winrt_impl {
                 match res {
                     Ok(Ok(Ok(()))) => Ok(()),
                     _ => {
-                        closed.store(true, Ordering::Relaxed);
+                        closed.store(true, Ordering::SeqCst);
+                        notify.notify_waiters();
                         bail!("BLE control write failed or timed out");
                     }
                 }
@@ -337,6 +347,7 @@ mod winrt_impl {
             let payload = data.to_vec();
             let ch = self.audio_rx.clone();
             let closed = Arc::clone(&self.closed);
+            let notify = Arc::clone(&self.closed_notify);
             Box::pin(async move {
                 if closed.load(Ordering::Relaxed) {
                     bail!("BLE connection closed");
@@ -351,7 +362,8 @@ mod winrt_impl {
                 match res {
                     Ok(Ok(Ok(()))) => Ok(()),
                     _ => {
-                        closed.store(true, Ordering::Relaxed);
+                        closed.store(true, Ordering::SeqCst);
+                        notify.notify_waiters();
                         bail!("BLE audio write failed or timed out");
                     }
                 }
@@ -360,13 +372,16 @@ mod winrt_impl {
 
         fn read_frame<'a>(&'a self) -> BoxFuture<'a, Result<Vec<u8>>> {
             Box::pin(async move {
+                let notified = self.closed_notify.notified();
                 if self.is_closed() {
                     bail!("BLE connection closed");
                 }
                 let mut rx = self.rx.lock().await;
-                rx.recv()
-                    .await
-                    .ok_or_else(|| anyhow!("BLE notification stream ended"))
+                tokio::select! {
+                    biased;
+                    _ = notified => bail!("BLE connection closed"),
+                    item = rx.recv() => item.ok_or_else(|| anyhow!("BLE notification stream ended")),
+                }
             })
         }
 
@@ -374,6 +389,7 @@ mod winrt_impl {
             if self.closed.swap(true, Ordering::SeqCst) {
                 return;
             }
+            self.closed_notify.notify_waiters();
             *self.tx_drop.lock() = None;
             if let Some(tok) = self.notify_token.lock().take() {
                 let _ = self.ctrl_tx.RemoveValueChanged(tok);
@@ -381,6 +397,7 @@ mod winrt_impl {
             if let Some(tok) = self.services_token.lock().take() {
                 let _ = self.device.RemoveGattServicesChanged(tok);
             }
+            let _ = self.service.Close();
             let _ = self.device.Close();
         }
     }

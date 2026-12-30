@@ -240,6 +240,7 @@ struct RelayStream {
     channels: usize,
     resampler: Option<SincResampler>,
     opus: Option<RelayOpusEncoder>,
+    rest: Vec<u8>,
     pending: Vec<u8>,
     sample: u64,
     total: u64,
@@ -513,20 +514,27 @@ impl Relay {
             return;
         };
         if rec.track == TRACK_MESSAGE {
-            let (dev, kind, maybe_msg) = {
+            let outcome = {
                 let p = path_arc.lock();
                 if !p.chat {
                     return;
                 }
-                let parsed = match &p.wire {
-                    PathWire::Usb(w) => w.feed_message_part(&rec).ok().flatten(),
-                    PathWire::Bluetooth(w) => w.feed_message_part(&rec).ok().flatten(),
-                    PathWire::Wireless { .. } => None,
+                let fed = match &p.wire {
+                    PathWire::Usb(w) => w.feed_message_part(&rec),
+                    PathWire::Bluetooth(w) => w.feed_message_part(&rec),
+                    PathWire::Wireless { .. } => Ok(None),
                 };
-                (p.wire.device().dev, p.kind, parsed)
+                (p.id, p.wire.device().dev, p.kind, fed)
             };
-            if let Some(msg) = maybe_msg {
-                self.callbacks.on_wire_message(dev, kind, msg);
+            match outcome.3 {
+                Ok(Some(msg)) => {
+                    self.callbacks.on_wire_message(outcome.1, outcome.2, msg);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    path_arc.lock().wire.close_dedicated();
+                    self.remove_path(outcome.0);
+                }
             }
             return;
         }
@@ -767,7 +775,7 @@ impl Relay {
                         self.callbacks.on_usb_chat(Arc::clone(&wire), true);
                     }
                     let recv_timeout = Duration::from_secs(if chat { 8 } else { 3 });
-                    loop {
+                    while !wire.is_closed() {
                         match tokio::time::timeout(recv_timeout, wire.receive()).await {
                             Ok(Ok(data)) => self.receive_record(&path, &data),
                             _ => break,
@@ -1147,6 +1155,7 @@ impl Relay {
                 channels: ch,
                 resampler,
                 opus,
+                rest: Vec::new(),
                 pending: Vec::new(),
                 sample: 0,
                 total: 0,
@@ -1197,12 +1206,26 @@ impl Relay {
             let Some(st) = inner.streams.get_mut(&stream_id) else {
                 return false;
             };
+            let mut combined = Vec::with_capacity(st.rest.len() + data.len());
+            combined.extend_from_slice(&st.rest);
+            st.rest.clear();
+            combined.extend_from_slice(data);
+            let frame_align = 2 * st.channels;
+            let rem = combined.len() % frame_align;
+            if rem > 0 {
+                if last {
+                    combined.resize(combined.len() + (frame_align - rem), 0);
+                } else {
+                    st.rest.extend_from_slice(&combined[combined.len() - rem..]);
+                    combined.truncate(combined.len() - rem);
+                }
+            }
             let pcm_bytes = if let Some(ref mut r) = st.resampler {
-                let samples = bytes_le_to_i16(data);
+                let samples = bytes_le_to_i16(&combined);
                 let out = r.resample_chunk(&samples, last);
                 i16_to_bytes_le(&out)
             } else {
-                data.to_vec()
+                combined
             };
             st.total += (pcm_bytes.len() / (st.channels * 2)) as u64;
             st.pending.extend_from_slice(&pcm_bytes);
@@ -1346,6 +1369,81 @@ mod tests {
 
         assert!(PathKind::Usb.priority() > PathKind::Wireless.priority());
         assert!(PathKind::Wireless.priority() > PathKind::Bluetooth.priority());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_stream_odd_byte_chunks_preserve_stereo_alignment() {
+        let dir = std::env::temp_dir().join(format!(
+            "wife_mobile_relay_align_{}",
+            crate::crypto::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::open(dir.clone()).unwrap();
+        let dev = store.add([2; 8], "iPhone".to_owned(), [3; 32]).unwrap();
+        let store = Arc::new(Mutex::new(store));
+
+        let cbs = Arc::new(TestRelayCallbacks {
+            head_poses: Mutex::new(Vec::new()),
+        });
+        let relay = Relay::new(
+            Arc::clone(&store),
+            None,
+            Arc::clone(&cbs) as Arc<dyn RelayHostCallbacks>,
+        );
+        let sent_pkts: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let pkt_sink = Arc::clone(&sent_pkts);
+        let sess = Session::new(
+            Arc::new(move |pkt, _| pkt_sink.lock().push(pkt)),
+            SessionConfig {
+                sid: [5, 6, 7, 8],
+                send_key: [4; 32],
+                recv_key: [5; 32],
+                ping_every: 5.0,
+            },
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18766)),
+            SessionCallbacks::default(),
+        );
+        let path = relay.add_path(
+            PathWire::Wireless {
+                device: dev,
+                session: sess,
+            },
+            PathKind::Wireless,
+            false,
+        );
+        let path_id = path.lock().id;
+
+        // Build 480 frames of 48kHz stereo where L = +1000, R = -1000, and feed in odd byte slices.
+        let mut full_pcm = Vec::with_capacity(CAPTURE_FRAME_BYTES);
+        for _ in 0..CAPTURE_FRAME_SAMPLES {
+            full_pcm.extend_from_slice(&1000i16.to_le_bytes());
+            full_pcm.extend_from_slice(&(-1000i16).to_le_bytes());
+        }
+        relay.inner.lock().streams.insert(
+            99,
+            RelayStream {
+                path_id,
+                track: TRACK_WIFE_STEREO,
+                channels: 2,
+                resampler: Some(SincResampler::new(48_000, 48_000, 2)),
+                opus: Some(RelayOpusEncoder::new(2, false, 10).unwrap()),
+                rest: Vec::new(),
+                pending: Vec::new(),
+                sample: 0,
+                total: 0,
+            },
+        );
+        // Split on odd byte offsets (3 bytes, then 5 bytes, then rest).
+        assert!(relay.feed_stream(99, &full_pcm[..3], false));
+        assert_eq!(relay.inner.lock().streams[&99].rest.len(), 3);
+        assert!(relay.feed_stream(99, &full_pcm[3..8], false));
+        assert!(relay.inner.lock().streams[&99].rest.is_empty());
+        assert_eq!(relay.inner.lock().streams[&99].pending[..4], full_pcm[..4]);
+        assert!(relay.feed_stream(99, &full_pcm[8..], true));
+        assert_eq!(relay.inner.lock().streams[&99].total, CAPTURE_FRAME_SAMPLES as u64);
+        assert!(relay.inner.lock().streams[&99].rest.is_empty());
+        assert_eq!(sent_pkts.lock().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

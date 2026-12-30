@@ -263,14 +263,23 @@ where
             return (false, status_with(&runner));
         }
     } else {
-        let tmp = std::env::temp_dir().join(format!(
-            "wife-bt-pan-{}.ps1",
-            crate::crypto::now_ms()
-        ));
+        use std::io::Write;
+        let rand_bytes = crate::crypto::random_bytes::<8>().unwrap_or([0x5a; 8]);
+        let mut suffix = String::with_capacity(16);
+        for b in rand_bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut suffix, "{b:02x}");
+        }
+        let tmp = std::env::temp_dir().join(format!("wife-bt-pan-{suffix}.ps1"));
         let mut bom_script = Vec::with_capacity(3 + script.len());
         bom_script.extend_from_slice(&[0xef, 0xbb, 0xbf]);
         bom_script.extend_from_slice(script.as_bytes());
-        let write_ok = std::fs::write(&tmp, bom_script).is_ok();
+        let write_ok = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(&bom_script))
+            .is_ok();
         let ran = write_ok && elevated_runner(&tmp);
         let _ = std::fs::remove_file(&tmp);
         if !ran {
