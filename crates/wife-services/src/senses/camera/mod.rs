@@ -490,11 +490,7 @@ impl CameraSense {
             min_confidence: spec.micro_expr_min_confidence as f32,
             ..Default::default()
         };
-        let health = if vlm.is_some() {
-            CapabilityHealth::Active
-        } else {
-            CapabilityHealth::unavailable("camera ImageSemantic VLM unavailable")
-        };
+        let health = CapabilityHealth::unavailable("camera ImageSemantic VLM unavailable");
         world.set_health("sense.camera", health.clone());
         let core = Arc::new(CameraCore {
             world,

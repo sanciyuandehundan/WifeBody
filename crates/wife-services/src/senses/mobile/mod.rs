@@ -56,8 +56,6 @@ pub struct MobileSense {
 
 impl MobileSense {
     pub fn new(world: Arc<LiveWorld>, head_pose: Option<Arc<SharedListenerHeadPose>>) -> Self {
-        let health = CapabilityHealth::Active;
-        world.set_health("sense.mobile", health.clone());
         Self {
             world,
             head_pose: RwLock::new(head_pose),

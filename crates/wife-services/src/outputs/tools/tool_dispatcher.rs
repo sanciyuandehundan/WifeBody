@@ -23,7 +23,7 @@ use crate::outputs::tools::bilibili::BilibiliClient;
 use crate::outputs::tools::browser_common::block_on_async_with_handle;
 use crate::outputs::tools::chrome_search::ChromeGoogleSearch;
 use crate::outputs::tools::her_pc::HerPc;
-use crate::outputs::tools::her_sandbox::{validate_second_batch_tool_args, HerSandbox};
+use crate::outputs::tools::her_sandbox::HerSandbox;
 use crate::outputs::tools::her_world::HerWorld;
 use crate::outputs::tools::lookup::{self, UserLocationStore};
 use crate::outputs::{
@@ -499,21 +499,6 @@ impl ToolDispatcher {
                 };
                 let arg_map = req.args.as_object().cloned().unwrap_or_default();
                 let v = sb.ask(sub, arg_map, wait)?;
-                Ok(ToolOutcome {
-                    tool_name: req.tool_name.clone(),
-                    ok: true,
-                    summary: v.to_string(),
-                    payload: v,
-                })
-            }
-            "roguelike_move" | "roguelike_turn" | "roguelike_inspect" | "sandbox_show_window" => {
-                let arg_map = req.args.as_object().cloned().unwrap_or_default();
-                let validated = validate_second_batch_tool_args(sub, &arg_map)?;
-                let v = sb.ask(
-                    sub,
-                    validated.as_object().cloned().unwrap_or_default(),
-                    15.0,
-                )?;
                 Ok(ToolOutcome {
                     tool_name: req.tool_name.clone(),
                     ok: true,

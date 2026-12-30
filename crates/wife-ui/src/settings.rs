@@ -249,7 +249,6 @@ pub fn toggle_igpu_app(st: &mut WifeUiState, path: &str, enable: bool) {
 
 pub fn toggle_sandbox(st: &mut WifeUiState, enabled: bool) {
     st.send_command(RuntimeCommand::ToggleSandbox { enabled });
-    st.emit_config_key("her_sandbox_enabled", json!(enabled), true);
 }
 
 pub fn launch_enable_sandbox(st: &mut WifeUiState) {

@@ -494,15 +494,13 @@ impl VocalEventWindowAggregator {
 
 
 use parking_lot::{Mutex, RwLock};
-use wife_mind::slots::{
-    AmbientSoundKind, SenseSlotId, SleepPhaseKind, SleepVoiceMode, SlotValue, VocalKind,
-};
+use wife_mind::slots::{AmbientSoundKind, SenseSlotId, SlotValue, VocalKind};
 
 use crate::drivers::wasapi_in::{BreathingEnvelopeTracker, BreathingState};
 use crate::models::audio_ced::{CedAudioTagger, CedEventKind};
 use crate::models::traits::{AudioTagger, CapabilityHealth, ServicesSpec, VocalEventKind};
 use crate::senses::spatiotemporal::SenseDomain;
-use crate::senses::world_state::{LiveWorld, SensoryPulse, SleepCompanionState};
+use crate::senses::world_state::{LiveWorld, SensoryPulse};
 use crate::senses::{SenseId, SenseSocket};
 
 const AMBIENT_QUEUE_CAP: usize = 64;
@@ -713,14 +711,6 @@ impl AmbientCore {
             .breathing
             .lock()
             .push_pcm_chunk(pcm_i16, sample_rate_hz, speech_active);
-        if matches!(reading.state, BreathingState::SlowSteady) {
-            self.world.record_sleep_companion(SleepCompanionState {
-                mins: 25,
-                sound: SleepVoiceMode::Breath,
-                phase: SleepPhaseKind::P2,
-                at,
-            });
-        }
         reading.state
     }
 
@@ -816,7 +806,7 @@ impl Default for AmbientSenseConfig {
 
 /// Plug-and-play ambient & paralinguistic sense (`CED-Mini` 527-class + `BreathingEnvelopeTracker`
 /// + `VocalEventWindowAggregator` + `OnlineSpeakerDiarizer`) -> writes
-/// `SlotId::{VocalEvent, AmbientSound, SleepCompanion}` + third-person audio pulse.
+/// `SlotId::{VocalEvent, AmbientSound}` + third-person audio pulse.
 pub struct AmbientSense {
     core: Arc<AmbientCore>,
     queue: Arc<AmbientQueue>,

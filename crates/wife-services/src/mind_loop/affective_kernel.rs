@@ -268,8 +268,6 @@ impl AffectiveKernel {
         }
         st.baseline[DIM_AROUSED] = 0.0;
         st.subconscious[DIM_AROUSED] = 0.0;
-        st.baseline[DIM_SHY] = st.baseline[DIM_SHY].max(0.75);
-        st.baseline[DIM_ANXIOUS] = st.baseline[DIM_ANXIOUS].max(0.55);
         self.recompute_and_publish(&mut st, at);
     }
 

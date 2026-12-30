@@ -23,7 +23,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tracing.workspace = true
 url.workspace = true
 webpki-roots = "1.0"
-wife-core = { path = "../wife-core" }
 wife-i18n = { path = "../wife-i18n" }
 
 [target.'cfg(windows)'.dependencies]
