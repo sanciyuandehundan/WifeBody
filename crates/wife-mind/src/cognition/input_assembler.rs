@@ -19,10 +19,7 @@ use crate::cognition::snapshot::{
 use crate::core_types::capability::{CapabilityId, CapabilitySet};
 use crate::core_types::protocol::BeatMode;
 use crate::core_types::sanitize::approx_token_count;
-use crate::core_types::slots::{
-    IntimacyPhaseKind, RenderMode, SensePayload, SenseSlotId, SenseSlotStore, SlotValue,
-    SENSE_LIST,
-};
+use crate::core_types::slots::{RenderMode, SenseSlotId, SenseSlotStore, SENSE_LIST};
 use crate::domain::context_epoch::ContextEpochState;
 use std::collections::{HashMap, HashSet};
 use wife_i18n::{HerLocale, Lang, PromptKey, PromptText};
@@ -408,28 +405,12 @@ impl InputAssembler {
             .render_state_anchor(req.her, req.caps.body_gate())
             .into_string();
 
-        let mut slot_lines = sense_block.lines.clone();
-        let slot_has_mutual = {
-            let slot = req.slots.slot(SenseSlotId::IntimatePhase);
-            slot.is_payload_valid(req.turn.now)
-                && matches!(
-                    slot.payload,
-                    Some(SensePayload::Value(SlotValue::IntimatePhase {
-                        phase: IntimacyPhaseKind::Mutual,
-                        ..
-                    }))
-                )
-        };
-        if req.turn.intimacy_mutual && !slot_has_mutual {
-            slot_lines.push(req.her.text(PromptKey::IntimacyMutualSignal).into_string());
-        }
-
         let l5 = Self::assemble_l5_user_message(&L5UserMessageInput {
             her: req.her,
             epoch: req.epoch,
             turn: req.turn,
             is_epoch_head,
-            slot_lines: &slot_lines,
+            slot_lines: &sense_block.lines,
             state_anchor: &state_anchor,
         });
         messages.push(("user".to_string(), l5.content.clone()));
@@ -470,8 +451,8 @@ mod tests {
         BodyCapabilityGate, BodyGateFlags, CapabilityId, TurnInputPresence,
     };
     use crate::core_types::slots::{
-        ExternalSourceKind, HrLevel, InputKind, OffReason, PostureKind, ProsodyKind,
-        SensorySlotStore, SlotId, SlotPowerState, SlotValue, SpatiotemporalCue,
+        ExternalSourceKind, HrLevel, InputKind, OffReason, PostureKind, ProsodyKind, SensePayload,
+        SensorySlotStore, SlotId, SlotPowerState, SlotValue, SomaticKind, SpatiotemporalCue,
     };
     use crate::domain::context_epoch::{ContextTier, HistoryTurn, HistoryTurnInput};
     use wife_i18n::{Lang, LocaleContext};
@@ -979,5 +960,205 @@ mod tests {
         assert_eq!(a2.emitted_memory_ids, vec![12]);
         assert!(a2.current_user_content.contains("bought matcha biscuits"));
         assert!(!a2.current_user_content.contains("talked about ramen yesterday"));
+    }
+
+    #[test]
+    fn intimate_phase_slot_owns_mutual_signal_in_canonical_order_with_delta_dedup() {
+        let ctx = LocaleContext::new(Lang::Zh);
+        let her = ctx.her();
+        let caps = CapabilitySet::new([true; 19], empty_gate());
+        let mut store = SenseSlotStore::from_capabilities(&caps);
+        store
+            .set_payload(
+                SenseSlotId::HerSomatic,
+                SensePayload::Value(SlotValue::HerSomatic(SomaticKind::Afterglow)),
+                100.0,
+            )
+            .unwrap();
+        store
+            .set_payload(
+                SenseSlotId::IntimatePhase,
+                SensePayload::IntimacyMutualSignal,
+                100.0,
+            )
+            .unwrap();
+        store
+            .set_payload(
+                SenseSlotId::BackAfter,
+                SensePayload::Value(SlotValue::BackAfter { secs: 120 }),
+                100.0,
+            )
+            .unwrap();
+
+        let mut epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-30".into());
+        let card = sample_card();
+        let mut last_revs = HashMap::new();
+        let turn1 = CurrentTurnInput {
+            user_text: "hi",
+            beat_mode: BeatMode::Single,
+            now: 105.0,
+            ..Default::default()
+        };
+        let a1 = InputAssembler::assemble(&InputAssembleRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &caps,
+            slots: &store,
+            epoch: &epoch,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 3,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &turn1,
+            last_sense_revisions: &last_revs,
+            foreground_allowlist: None,
+        });
+        let ids: Vec<SenseSlotId> = a1.emitted_revisions.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                SenseSlotId::HerSomatic,
+                SenseSlotId::IntimatePhase,
+                SenseSlotId::BackAfter,
+            ]
+        );
+        let mutual_line = her.text(PromptKey::IntimacyMutualSignal).into_string();
+        assert!(a1.current_user_content.contains(&mutual_line));
+
+        // Turn 2 (Delta): unchanged IntimatePhase slot is NOT re-emitted.
+        for &(id, rev) in &a1.emitted_revisions {
+            last_revs.insert(id, rev);
+        }
+        epoch.append_turn(HistoryTurn::new(HistoryTurnInput {
+            event_id: Some(1),
+            ts: 105.0,
+            user_msg_content: a1.current_user_content.clone(),
+            assistant_raw_json: r#"{"inner_thought":"ok","voice":"ok"}"#.into(),
+            memory_ids: Vec::new(),
+            approx_tokens: 60,
+            is_topic_boundary: false,
+            is_epoch_head: true,
+        }));
+        let turn2 = CurrentTurnInput {
+            user_text: "still here",
+            beat_mode: BeatMode::Single,
+            intimacy_mutual: true,
+            now: 110.0,
+            ..Default::default()
+        };
+        let a2 = InputAssembler::assemble(&InputAssembleRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &caps,
+            slots: &store,
+            epoch: &epoch,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 3,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &turn2,
+            last_sense_revisions: &last_revs,
+            foreground_allowlist: None,
+        });
+        assert!(a2.emitted_revisions.is_empty());
+        assert!(!a2.current_user_content.contains(&mutual_line));
+    }
+
+    #[test]
+    fn capability_turn_scoped_photo_and_screen_revert_cleanly_across_l2_l5_and_anchor() {
+        let ctx = LocaleContext::new(Lang::Zh);
+        let her = ctx.her();
+        let base_caps = CapabilitySet::new([false; 19], empty_gate());
+        let photo_caps = base_caps.with_turn_inputs(TurnInputPresence {
+            photo_now: true,
+            screen_now: false,
+        });
+        let mut store = SenseSlotStore::from_capabilities(&photo_caps);
+        store
+            .set_payload(
+                SenseSlotId::CameraScene,
+                SensePayload::Value(SlotValue::CameraScene {
+                    description: "tea cup".into(),
+                }),
+                100.0,
+            )
+            .unwrap();
+
+        let epoch = ContextEpochState::new(ContextTier::Daily131K, "2026-12-30".into());
+        let card = sample_card();
+        let mut revs = HashMap::new();
+        let turn1 = CurrentTurnInput {
+            user_text: "look",
+            beat_mode: BeatMode::Single,
+            now: 100.0,
+            ..Default::default()
+        };
+        let closed_sight = her.text(PromptKey::ClosedSight).into_string();
+
+        let out1 = InputAssembler::assemble(&InputAssembleRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &photo_caps,
+            slots: &store,
+            epoch: &epoch,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 2,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &turn1,
+            last_sense_revisions: &revs,
+            foreground_allowlist: None,
+        });
+        assert!(!out1.system_l2.contains(&closed_sight));
+        assert!(out1.current_user_content.contains("tea cup"));
+        assert_eq!(out1.state_anchor, photo_caps.render_state_anchor(&her).into_string());
+        for &(id, rev) in &out1.emitted_revisions {
+            revs.insert(id, rev);
+        }
+
+        // Next turn drops photo_now -> apply_capabilities(&base_caps) reverts cleanly to Off!
+        store.apply_capabilities(&base_caps);
+        let mut epoch2 = epoch.clone();
+        epoch2.append_turn(HistoryTurn::new(HistoryTurnInput {
+            event_id: Some(1),
+            ts: 100.0,
+            user_msg_content: out1.current_user_content.clone(),
+            assistant_raw_json: r#"{"inner_thought":"ok","voice":"ok"}"#.into(),
+            memory_ids: Vec::new(),
+            approx_tokens: 60,
+            is_topic_boundary: false,
+            is_epoch_head: true,
+        }));
+        let out2 = InputAssembler::assemble(&InputAssembleRequest {
+            her: &her,
+            his_lang: Lang::Zh,
+            caps: &base_caps,
+            slots: &store,
+            epoch: &epoch2,
+            card: &card,
+            user_understanding: &[],
+            requirements_her_text: &[],
+            relationship_stage: 2,
+            lived_attitudes: &[],
+            self_narrative: &[],
+            turn: &CurrentTurnInput {
+                user_text: "next",
+                beat_mode: BeatMode::Single,
+                now: 110.0,
+                ..Default::default()
+            },
+            last_sense_revisions: &revs,
+            foreground_allowlist: None,
+        });
+        assert!(out2.system_l2.contains(&closed_sight));
+        assert!(out2.current_user_content.contains(&closed_sight));
+        assert!(!out2.current_user_content.contains("tea cup"));
+        assert_eq!(out2.state_anchor, base_caps.render_state_anchor(&her).into_string());
     }
 }

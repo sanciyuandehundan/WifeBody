@@ -1406,6 +1406,9 @@ pub enum OffReason {
 pub enum SlotPowerState {
     On,
     TurnScopedOn { turn_id: u64 },
+    /// Temporarily enabled via `CapabilitySet` turn input (`photo_now` / `screen_now`);
+    /// cleanly reverts to `Off(TurnInputEnded)` on the next `apply_capabilities` call once closed.
+    CapabilityTurnScoped,
     Off { reason: OffReason },
 }
 
@@ -1415,7 +1418,10 @@ impl SlotPowerState {
     }
 
     pub const fn is_on(self) -> bool {
-        matches!(self, Self::On | Self::TurnScopedOn { .. })
+        matches!(
+            self,
+            Self::On | Self::TurnScopedOn { .. } | Self::CapabilityTurnScoped
+        )
     }
 
     pub const fn is_off(self) -> bool {
@@ -1425,11 +1431,13 @@ impl SlotPowerState {
 
 /// Declarative per-slot OFF behavior:
 /// - `AntiHallucination`: the 5 physically falsifiable channels return their own localized
-///   anti-hallucination line and `StateAnchor` glyph when OFF.
+///   anti-hallucination line and `StateAnchor` glyph when OFF, and map declaratively to their
+///   corresponding `ClosedChannel` for `CapabilitySet` synchronization.
 /// - `Empty`: the 42 low-hallucination channels emit nothing when OFF (zero pink-elephant effect).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OffPolicy {
     AntiHallucination {
+        channel: ClosedChannel,
         off_key: PromptKey,
         anchor_glyph: PromptKey,
         anchor_rank: u8,
@@ -1471,11 +1479,13 @@ const fn slot_spec(
 
 const fn anti_hallucination_spec(
     mut spec: SenseSlotSpec,
+    channel: ClosedChannel,
     off_key: PromptKey,
     anchor_glyph: PromptKey,
     anchor_rank: u8,
 ) -> SenseSlotSpec {
     spec.off_policy = OffPolicy::AntiHallucination {
+        channel,
         off_key,
         anchor_glyph,
         anchor_rank,
@@ -1511,6 +1521,7 @@ pub const SENSE_LIST: [SenseSlotSpec; SenseSlotId::COUNT] = [
             RefreshMode::Timer,
             SlotTtl::Seconds(600.0),
         ),
+        ClosedChannel::Screen,
         PromptKey::ClosedScreen,
         PromptKey::StateAnchorGlyphScreen,
         0,
@@ -1582,6 +1593,7 @@ pub const SENSE_LIST: [SenseSlotSpec; SenseSlotId::COUNT] = [
             RefreshMode::Hybrid,
             SlotTtl::Seconds(180.0),
         ),
+        ClosedChannel::Ambient,
         PromptKey::ClosedAmbient,
         PromptKey::StateAnchorGlyphAmbient,
         3,
@@ -1636,6 +1648,7 @@ pub const SENSE_LIST: [SenseSlotSpec; SenseSlotId::COUNT] = [
             RefreshMode::Timer,
             SlotTtl::Seconds(300.0),
         ),
+        ClosedChannel::Sight,
         PromptKey::ClosedSight,
         PromptKey::StateAnchorGlyphSight,
         1,
@@ -1662,6 +1675,7 @@ pub const SENSE_LIST: [SenseSlotSpec; SenseSlotId::COUNT] = [
             RefreshMode::Timer,
             SlotTtl::Seconds(300.0),
         ),
+        ClosedChannel::Heartbeat,
         PromptKey::ClosedHeartbeat,
         PromptKey::StateAnchorGlyphHr,
         2,
@@ -1782,6 +1796,7 @@ pub const SENSE_LIST: [SenseSlotSpec; SenseSlotId::COUNT] = [
             RefreshMode::Hybrid,
             SlotTtl::Persistent,
         ),
+        ClosedChannel::Pc,
         PromptKey::ClosedPc,
         PromptKey::StateAnchorGlyphPc,
         4,
@@ -1864,6 +1879,9 @@ pub const SENSE_LIST: [SenseSlotSpec; SenseSlotId::COUNT] = [
 pub enum SensePayload {
     Value(SlotValue),
     Trend(SpatiotemporalCue),
+    /// Concise mutual-intimacy signal owned directly by `SenseSlotId::IntimatePhase` when no
+    /// explicit `ExperienceLevel` is attached.
+    IntimacyMutualSignal,
     /// Positive capability gate marker (`PcControlGate` renders empty in L5 when ON; L2 declares it).
     GateOpen,
 }
@@ -1876,6 +1894,10 @@ pub fn render_sense_payload(her: &HerLocale<'_>, payload: &SensePayload) -> Opti
         }
         SensePayload::Trend(cue) => {
             let text = render_spatiotemporal_cue(her, cue);
+            (!text.is_empty()).then_some(text)
+        }
+        SensePayload::IntimacyMutualSignal => {
+            let text = her.text(PromptKey::IntimacyMutualSignal).into_string();
             (!text.is_empty()).then_some(text)
         }
         SensePayload::GateOpen => None,
@@ -2167,24 +2189,40 @@ impl SenseSlotStore {
         reverted
     }
 
-    /// Synchronizes all capability-gated slots with `CapabilitySet`.
-    /// Preserves active `TurnScopedOn` slots when the persistent capability is disabled, and
-    /// maps turn-scoped photo/screen inputs (`!caps.is_closed(Sight|Screen)`) cleanly onto
-    /// `TurnScopedOn { turn_id: 0 }` so L2 & `StateAnchor` stay 1:1 with `CapabilitySet`.
+    /// Synchronizes all capability-gated slots with `CapabilitySet` using declarative
+    /// `OffPolicy::AntiHallucination { channel, .. }` metadata (ZERO per-sense `if/else`!).
+    /// - Persistent capability enabled -> `On`.
+    /// - Caller-managed `TurnScopedOn { turn_id }` -> preserved untouched until `end_turn(turn_id)`.
+    /// - Persistent capability disabled & `!caps.is_closed(channel)` -> `CapabilityTurnScoped`.
+    /// - Persistent capability disabled & `caps.is_closed(channel)` -> reverts `CapabilityTurnScoped`
+    ///   (to `Off(TurnInputEnded)`) or `On` (to `Off(DisabledByUser)`), purging any stale payload.
     pub fn apply_capabilities(&mut self, caps: &CapabilitySet) {
         for idx in 0..self.slots.len() {
             let Some(gate) = self.slots[idx].spec.gate else {
                 continue;
             };
             let id = self.slots[idx].spec.id;
+            let off_policy = self.slots[idx].spec.off_policy;
             if caps.is_enabled(gate) {
                 self.set_power(id, SlotPowerState::On);
-            } else if id == SenseSlotId::CameraScene && !caps.is_closed(ClosedChannel::Sight) {
-                self.set_turn_scoped_on(id, 0);
-            } else if id == SenseSlotId::ScreenVision && !caps.is_closed(ClosedChannel::Screen) {
-                self.set_turn_scoped_on(id, 0);
-            } else if !matches!(self.slots[idx].power, SlotPowerState::TurnScopedOn { .. }) {
-                self.set_power(id, SlotPowerState::off(OffReason::DisabledByUser));
+                continue;
+            }
+            if matches!(self.slots[idx].power, SlotPowerState::TurnScopedOn { .. }) {
+                continue;
+            }
+            let turn_open = matches!(
+                off_policy,
+                OffPolicy::AntiHallucination { channel, .. } if !caps.is_closed(channel)
+            );
+            if turn_open {
+                self.set_power(id, SlotPowerState::CapabilityTurnScoped);
+            } else {
+                let reason = if self.slots[idx].power == SlotPowerState::CapabilityTurnScoped {
+                    OffReason::TurnInputEnded
+                } else {
+                    OffReason::DisabledByUser
+                };
+                self.set_power(id, SlotPowerState::off(reason));
             }
         }
     }
@@ -2536,5 +2574,119 @@ mod tests {
             last_emitted_rev: rev1,
         };
         assert!(store.render_slot(SenseSlotId::CameraScene, &her, &q).is_none());
+    }
+
+    #[test]
+    fn apply_capabilities_reverts_capability_turn_scoped_without_disturbing_caller_turn_scoped() {
+        use crate::core_types::capability::{BodyCapabilityGate, TurnInputPresence};
+
+        let ctx = LocaleContext::new(Lang::Zh);
+        let her = ctx.her();
+        let base_caps = CapabilitySet::new([false; 19], BodyCapabilityGate::default());
+        let photo_caps = base_caps.with_turn_inputs(TurnInputPresence {
+            photo_now: true,
+            screen_now: false,
+        });
+        let screen_caps = base_caps.with_turn_inputs(TurnInputPresence {
+            photo_now: false,
+            screen_now: true,
+        });
+
+        let mut store = SenseSlotStore::from_capabilities(&base_caps);
+        assert!(store.slot(SenseSlotId::CameraScene).is_off());
+        assert!(store.slot(SenseSlotId::ScreenVision).is_off());
+
+        // 1. Photo turn input opens CameraScene as CapabilityTurnScoped, then reverts cleanly.
+        store.apply_capabilities(&photo_caps);
+        assert_eq!(
+            store.slot(SenseSlotId::CameraScene).power,
+            SlotPowerState::CapabilityTurnScoped
+        );
+        assert!(store.slot(SenseSlotId::CameraScene).render_l2_off(&her).is_none());
+        let rev_photo = store
+            .set_payload(
+                SenseSlotId::CameraScene,
+                SensePayload::Value(SlotValue::CameraScene {
+                    description: "one-shot photo".into(),
+                }),
+                100.0,
+            )
+            .expect("CapabilityTurnScoped accepts payload");
+        assert!(rev_photo > 0);
+
+        store.apply_capabilities(&base_caps);
+        assert_eq!(
+            store.slot(SenseSlotId::CameraScene).power,
+            SlotPowerState::off(OffReason::TurnInputEnded)
+        );
+        assert!(store.slot(SenseSlotId::CameraScene).payload.is_none());
+        assert_eq!(
+            store
+                .slot(SenseSlotId::CameraScene)
+                .render_l2_off(&her)
+                .as_ref()
+                .map(|t| t.as_str()),
+            Some(her.text(PromptKey::ClosedSight).as_str())
+        );
+
+        // 2. Screen turn input opens ScreenVision as CapabilityTurnScoped, then reverts cleanly.
+        store.apply_capabilities(&screen_caps);
+        assert_eq!(
+            store.slot(SenseSlotId::ScreenVision).power,
+            SlotPowerState::CapabilityTurnScoped
+        );
+        store
+            .set_payload(
+                SenseSlotId::ScreenVision,
+                SensePayload::Value(SlotValue::ScreenVision {
+                    description: "one-shot screen".into(),
+                }),
+                110.0,
+            )
+            .expect("CapabilityTurnScoped accepts screen payload");
+        store.apply_capabilities(&base_caps);
+        assert_eq!(
+            store.slot(SenseSlotId::ScreenVision).power,
+            SlotPowerState::off(OffReason::TurnInputEnded)
+        );
+        assert!(store.slot(SenseSlotId::ScreenVision).payload.is_none());
+        assert_eq!(
+            store
+                .slot(SenseSlotId::ScreenVision)
+                .render_l2_off(&her)
+                .as_ref()
+                .map(|t| t.as_str()),
+            Some(her.text(PromptKey::ClosedScreen).as_str())
+        );
+
+        // 3. Explicit caller TurnScopedOn { turn_id: 77 } is NEVER disturbed by apply_capabilities.
+        store.set_turn_scoped_on(SenseSlotId::CameraScene, 77);
+        store
+            .set_payload(
+                SenseSlotId::CameraScene,
+                SensePayload::Value(SlotValue::CameraScene {
+                    description: "caller photo".into(),
+                }),
+                120.0,
+            )
+            .unwrap();
+        store.apply_capabilities(&photo_caps);
+        assert_eq!(
+            store.slot(SenseSlotId::CameraScene).power,
+            SlotPowerState::TurnScopedOn { turn_id: 77 }
+        );
+        store.apply_capabilities(&base_caps);
+        assert_eq!(
+            store.slot(SenseSlotId::CameraScene).power,
+            SlotPowerState::TurnScopedOn { turn_id: 77 }
+        );
+        assert!(store.slot(SenseSlotId::CameraScene).payload.is_some());
+
+        assert_eq!(store.end_turn(77), vec![SenseSlotId::CameraScene]);
+        assert_eq!(
+            store.slot(SenseSlotId::CameraScene).power,
+            SlotPowerState::off(OffReason::TurnInputEnded)
+        );
+        assert!(store.slot(SenseSlotId::CameraScene).payload.is_none());
     }
 }
