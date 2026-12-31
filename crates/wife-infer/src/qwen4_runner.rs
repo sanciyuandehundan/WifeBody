@@ -4023,8 +4023,14 @@ impl Qwen4GpuRunner {
                 break;
             }
             // If ProMoE is not yet active, trimming any expert may activate ProMoE staging on resync.
+            // Add a 64 MiB WDDM/KV cushion strictly when trimming expert_pool so decode KV chunks
+            // and Windows DWM jitter do not immediately dip free VRAM back below DAILY_FREE_BYTES.
+            const DAILY_TRIM_WDDM_CUSHION_BYTES: usize = 64 << 20;
             let extra_promoe = if self.promoe_offload.is_none() { promoe_bytes } else { 0 };
-            let deficit = (crate::vram_guard::DAILY_FREE_BYTES - free_chk)
+            let target_free = crate::vram_guard::DAILY_FREE_BYTES
+                .saturating_add(DAILY_TRIM_WDDM_CUSHION_BYTES);
+            let deficit = target_free
+                .saturating_sub(free_chk)
                 .saturating_add(extra_promoe);
             let trim = crate::vmm::align_up_chunk(deficit, exp_gran);
             let next_hot = self.active_hot_bytes.saturating_sub(trim);
@@ -7852,11 +7858,29 @@ impl Qwen4GpuRunner {
         Ok(())
     }
 
+    fn ensure_daily_headroom_before_prefill(&mut self, uses_workspace: bool) -> Result<()> {
+        // Check Daily headroom BEFORE taking `self.prefill_workspace` or allocating transient
+        // `d_ws_qsa`, so `enforce_daily_vram_headroom()` sees and releases any retained workspace
+        // before touching `prefill_weights` or trimming `expert_pool`.
+        if !self.game
+            && uses_workspace
+            && VmmPool::query_vram_info()?.0 < crate::vram_guard::DAILY_FREE_BYTES
+        {
+            self.enforce_daily_vram_headroom()?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prefill_tokens_inner(
         &mut self, tokens: &[u32], task: &str, steer: bool, cv: &[f32; 16],
         lora: &[f32; 4], read: bool, cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<f32>> {
+        let seka_needs_prefill = self
+            .arch7
+            .seka
+            .as_ref()
+            .is_some_and(|s| self.seq_pos < s.prefix_tokens);
         if self.whitebox_tracer.is_some()
             && tokens.len() > 1
             && !self
@@ -7873,6 +7897,8 @@ impl Qwen4GpuRunner {
                 bail!("token outside embedding vocabulary");
             }
             let split = tokens.len() - 1;
+            let uses_workspace = split > 3 || seka_needs_prefill;
+            self.ensure_daily_headroom_before_prefill(uses_workspace)?;
             let mut workspace = std::mem::take(&mut self.prefill_workspace);
             let previous = self.active_hot_bytes;
             let prefix_res = self.prefill_with_workspace(
@@ -7890,7 +7916,7 @@ impl Qwen4GpuRunner {
                 workspace,
                 PrefillSettle {
                     previous_hot: previous,
-                    used_workspace: split > 3,
+                    used_workspace: uses_workspace,
                     succeeded: prefix_res.is_ok(),
                 },
             )?;
@@ -7914,6 +7940,8 @@ impl Qwen4GpuRunner {
                 Ok(Vec::new())
             };
         }
+        let uses_workspace = tokens.len() > 3 || seka_needs_prefill;
+        self.ensure_daily_headroom_before_prefill(uses_workspace)?;
         let mut workspace = std::mem::take(&mut self.prefill_workspace);
         let previous = self.active_hot_bytes;
         let result = self.prefill_with_workspace(
@@ -7923,7 +7951,7 @@ impl Qwen4GpuRunner {
             workspace,
             PrefillSettle {
                 previous_hot: previous,
-                used_workspace: tokens.len() > 3,
+                used_workspace: uses_workspace,
                 succeeded: result.is_ok(),
             },
         )?;
@@ -8055,11 +8083,6 @@ impl Qwen4GpuRunner {
         let host_base = self.host_expert_mirror.device_ptr() as u64;
         let host_end = host_base.saturating_add(self.host_expert_mirror.len() as u64);
 
-        // Ensure Daily mode starts prefill with at least DAILY_FREE_BYTES (1 GiB) free before
-        // allocating transient prefill scratch so WDDM never starts paging mid-prefill.
-        if !self.game && VmmPool::query_vram_info()?.0 < crate::vram_guard::DAILY_FREE_BYTES {
-            self.enforce_daily_vram_headroom()?;
-        }
         // Step 4 Tensor Core transient workspace (16 MiB shared FP16 weight scratch + Grouped MoE!)
         let max_k = hc_dim.max(qd).max(gdn_v_dim).max(d).max(inter);
         // Size cold scratch strictly against live hot residency (`active_hot_bytes` in Daily, `0`
@@ -9390,6 +9413,7 @@ impl Qwen4GpuRunner {
         let (pt, ph, pw) = span.mrope_3d_coords(base as i32);
         let pad_tokens = vec![self.image_ids[1]; count];
         let start_pos = self.seq_pos;
+        self.ensure_daily_headroom_before_prefill(true)?;
         let mut workspace = std::mem::take(&mut self.prefill_workspace);
         let previous = self.active_hot_bytes;
         let res = self.prefill_with_workspace(
