@@ -1616,9 +1616,18 @@ struct TaskPrefix {
 #[derive(Default)]
 struct PrefillWorkspace {
     storage: Option<std::sync::Arc<DeviceBuffer<u8>>>,
+    d_tc_cold_scratch: Option<DeviceBuffer<u8>>,
     d_prev_res_hc: Option<DeviceBuffer<f32>>,
     d_ws_qsa: Option<DeviceBuffer<f32>>,
     embedding_upload: Option<(usize, UploadSlot<Qwen4StepParams>)>,
+}
+
+#[cfg(not(cpu_only))]
+#[derive(Clone, Copy)]
+struct PrefillSettle {
+    previous_hot: usize,
+    used_workspace: bool,
+    succeeded: bool,
 }
 
 #[cfg(not(cpu_only))]
@@ -1631,6 +1640,24 @@ impl PrefillWorkspace {
             *slot = Some(DeviceBuffer::alloc(count)?);
         }
         Ok(slot.as_mut().unwrap())
+    }
+
+    pub(super) fn has_device_buffers(&self) -> bool {
+        self.storage.is_some()
+            || self.d_tc_cold_scratch.is_some()
+            || self.d_ws_qsa.is_some()
+            || self.d_prev_res_hc.is_some()
+    }
+
+    pub(super) fn release_cold_scratch(&mut self) -> bool {
+        self.d_tc_cold_scratch.take().is_some()
+    }
+
+    pub(super) fn release_device_buffers(&mut self) {
+        self.d_tc_cold_scratch = None;
+        self.storage = None;
+        self.d_ws_qsa = None;
+        self.d_prev_res_hc = None;
     }
 }
 
@@ -3421,7 +3448,7 @@ impl Qwen4GpuRunner {
         Ok(())
     }
 
-    fn reconcile_residency(&mut self) -> Result<()> {
+    fn reconcile_residency(&mut self) -> Result<bool> {
         if !self.isolated && !self.branching && self.trim_paged_experts()? {
             self.publish_tables().inspect_err(|e| {
                 self.poisoned = Some(format!("expert addresses unavailable: {e:#}"));
@@ -3429,8 +3456,9 @@ impl Qwen4GpuRunner {
             self.sync_runtime_three_tier_and_promoe().inspect_err(|e| {
                 self.poisoned = Some(format!("ProMoE runtime plan resync failed: {e:#}"));
             })?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn publish_tables(&mut self) -> Result<()> {
@@ -3949,9 +3977,16 @@ impl Qwen4GpuRunner {
         Ok(())
     }
 
+    /// Public entry point guaranteeing Daily mode enters decode with `cuda_free >= DAILY_FREE_BYTES`
+    /// (`1 GiB`) even after transient prefill allocations or newly allocated prompt/history checkpoints.
+    /// Zero-cost no-op when `cuda_free >= DAILY_FREE_BYTES` or in Game mode.
+    pub fn ensure_daily_vram_headroom(&mut self) -> Result<()> {
+        self.enforce_daily_vram_headroom()
+    }
+
     /// Closed-loop Daily VRAM headroom guard guaranteeing `cudaMemGetInfo` free VRAM stays
     /// `>= DAILY_FREE_BYTES` (1024 MiB) after `ProMoECleanOffloadEngine` staging and driver
-    /// overhead settle. Trims only the lowest-priority 2 MiB tail chunks when a deficit exists.
+    /// overhead settle. Releases transient prefill scratch before trimming lowest-priority tail chunks.
     fn enforce_daily_vram_headroom(&mut self) -> Result<()> {
         if self.game {
             return Ok(());
@@ -3964,10 +3999,20 @@ impl Qwen4GpuRunner {
             &self.strides[..total_layers],
             true,
         );
-        for _ in 0..3 {
+        for _ in 0..5 {
             let (free_chk, _total_chk) = VmmPool::query_vram_info()?;
             if free_chk >= crate::vram_guard::DAILY_FREE_BYTES {
                 break;
+            }
+            if self.prefill_workspace.d_tc_cold_scratch.is_some() {
+                self.stream.sync()?;
+                self.prefill_workspace.release_cold_scratch();
+                continue;
+            }
+            if self.prefill_workspace.has_device_buffers() {
+                self.stream.sync()?;
+                self.prefill_workspace.release_device_buffers();
+                continue;
             }
             if self.prefill_weights.is_resident() {
                 self.stream.sync()?;
@@ -7726,6 +7771,87 @@ impl Qwen4GpuRunner {
         )
     }
 
+    fn max_cold_slots_for(&self, fixed_limit: usize, max_chunk: usize, tc_moe_ok: bool) -> usize {
+        if !tc_moe_ok {
+            return 0;
+        }
+        let n_experts = self.cfg.num_experts;
+        self.blocks
+            .iter()
+            .enumerate()
+            .map(|(l, blk)| {
+                (0..n_experts)
+                    .filter(|&e| {
+                        let mirror_has = self
+                            .mirror_offsets
+                            .get(l)
+                            .and_then(|r| r.get(e))
+                            .copied()
+                            .flatten()
+                            .is_some();
+                        let in_vram = blk.moe.offsets.get(e).copied().flatten().is_some_and(|off| {
+                            let len = self
+                                .aligned_lens
+                                .get(l)
+                                .and_then(|r| r.get(e))
+                                .copied()
+                                .unwrap_or(0);
+                            off + len <= fixed_limit
+                        });
+                        mirror_has && !in_vram
+                    })
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+            .min(max_chunk * self.cfg.top_k)
+    }
+
+    fn settle_prefill_workspace(
+        &mut self,
+        mut workspace: PrefillWorkspace,
+        settle: PrefillSettle,
+    ) -> Result<()> {
+        if self.has_game_offload() && settle.used_workspace {
+            // The graph retains static addresses. Restore even on cancellation
+            // and refuse further launches after any failed mapping or upload.
+            self.stream.sync()?;
+            drop(workspace);
+            self.return_game_pages(settle.previous_hot).inspect_err(|e| {
+                self.poisoned = Some(format!("game expert restore failed: {e:#}"));
+            })?;
+            return Ok(());
+        }
+        if !settle.succeeded {
+            let _ = self.stream.sync();
+            drop(workspace);
+            return Ok(());
+        }
+        if !settle.used_workspace || self.game {
+            self.prefill_workspace = workspace;
+            return Ok(());
+        }
+        // Daily mode: retain workspace on warm 100%-resident fast paths when free VRAM stays
+        // >= DAILY_FREE_BYTES (1 GiB); otherwise release transient cold scratch / prefill buffers
+        // immediately after prefill so decode never crosses the Windows WDDM paging cliff.
+        let (mut free_now, _) = VmmPool::query_vram_info()?;
+        if free_now < crate::vram_guard::DAILY_FREE_BYTES && workspace.has_device_buffers() {
+            self.stream.sync()?;
+            if workspace.release_cold_scratch() {
+                free_now = VmmPool::query_vram_info()?.0;
+            }
+            if free_now < crate::vram_guard::DAILY_FREE_BYTES {
+                workspace.release_device_buffers();
+                free_now = VmmPool::query_vram_info()?.0;
+            }
+        }
+        self.prefill_workspace = workspace;
+        if free_now < crate::vram_guard::DAILY_FREE_BYTES {
+            self.enforce_daily_vram_headroom()?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prefill_tokens_inner(
         &mut self, tokens: &[u32], task: &str, steer: bool, cv: &[f32; 16],
@@ -7760,14 +7886,14 @@ impl Qwen4GpuRunner {
                 None,
                 cancel,
             );
-            if self.has_game_offload() && split > 3 {
-                drop(workspace);
-                self.return_game_pages(previous).inspect_err(|e| {
-                    self.poisoned = Some(format!("game expert restore failed: {e:#}"));
-                })?;
-            } else if prefix_res.is_ok() {
-                self.prefill_workspace = workspace;
-            }
+            self.settle_prefill_workspace(
+                workspace,
+                PrefillSettle {
+                    previous_hot: previous,
+                    used_workspace: split > 3,
+                    succeeded: prefix_res.is_ok(),
+                },
+            )?;
             prefix_res?;
             if cancel() {
                 return Ok(Vec::new());
@@ -7793,16 +7919,14 @@ impl Qwen4GpuRunner {
         let result = self.prefill_with_workspace(
             &mut workspace, tokens, task, steer, cv, lora, read, None, cancel,
         );
-        if self.has_game_offload() && tokens.len() > 3 {
-            // The graph retains static addresses. Restore even on cancellation
-            // and refuse further launches after any failed mapping or upload.
-            drop(workspace);
-            self.return_game_pages(previous).inspect_err(|e| {
-                self.poisoned = Some(format!("game expert restore failed: {e:#}"));
-            })?;
-        } else if result.is_ok() {
-            self.prefill_workspace = workspace;
-        }
+        self.settle_prefill_workspace(
+            workspace,
+            PrefillSettle {
+                previous_hot: previous,
+                used_workspace: tokens.len() > 3,
+                succeeded: result.is_ok(),
+            },
+        )?;
         result
     }
 
@@ -7931,42 +8055,36 @@ impl Qwen4GpuRunner {
         let host_base = self.host_expert_mirror.device_ptr() as u64;
         let host_end = host_base.saturating_add(self.host_expert_mirror.len() as u64);
 
+        // Ensure Daily mode starts prefill with at least DAILY_FREE_BYTES (1 GiB) free before
+        // allocating transient prefill scratch so WDDM never starts paging mid-prefill.
+        if !self.game && VmmPool::query_vram_info()?.0 < crate::vram_guard::DAILY_FREE_BYTES {
+            self.enforce_daily_vram_headroom()?;
+        }
         // Step 4 Tensor Core transient workspace (16 MiB shared FP16 weight scratch + Grouped MoE!)
         let max_k = hc_dim.max(qd).max(gdn_v_dim).max(d).max(inter);
-        // A flexible Daily tier can shrink after the workspace is charged.
-        // Size the decode scratch for every reachable non-core expert.
+        // Size cold scratch strictly against live hot residency (`active_hot_bytes` in Daily, `0`
+        // when Game lend_game_pages may unmap hot pages). If `reconcile_residency()` trims hot
+        // pages after workspace allocation, `d_tc_cold_scratch` is grown to match below.
         let fixed_limit = if self.has_game_offload() {
             0
-        } else if !self.game && self.memory.expert_pool.independently_trimmable() {
-            self.active_hot_bytes.min(self.game_hot_bytes)
         } else {
             self.active_hot_bytes
         };
-        let max_cold_slots = if tc_moe_ok {
-            self.blocks.iter().enumerate().map(|(l, blk)| {
-                (0..c.num_experts).filter(|&e| {
-                    let mirror_has = self.mirror_offsets.get(l).and_then(|r| r.get(e)).copied().flatten().is_some();
-                    let in_vram = blk.moe.offsets.get(e).copied().flatten().is_some_and(|off| {
-                        let len = self.aligned_lens.get(l).and_then(|r| r.get(e)).copied().unwrap_or(0);
-                        off + len <= fixed_limit
-                    });
-                    mirror_has && !in_vram
-                }).count()
-            }).max().unwrap_or(0).min(max_chunk * c.top_k)
-        } else {
-            0
-        };
+        let mut max_cold_slots = self.max_cold_slots_for(fixed_limit, max_chunk, tc_moe_ok);
+        let cold_bytes = max_cold_slots.saturating_mul(self.moe_unpack_stride);
 
-        // Keep the length-dependent QSA range independent. The other 49
-        // temporaries have one shared device allocation and disjoint views.
+        // Keep the length-dependent QSA range and cold-expert unpack scratch independent.
+        // The other 48 temporaries share one device allocation with disjoint views.
         let n_emb_cap = (max_chunk + 3) / 4;
         macro_rules! scratch {
             ($($name:ident : $ty:ty = $count:expr),+ $(,)?) => {
                 let mut layout = crate::cuda_ffi::DeviceLayout::default();
                 $(let $name = layout.reserve::<$ty>($count)?;)+
-                self.lend_game_pages(layout.bytes())?;
-                let retained = workspace.storage.as_ref().map_or(0, |s| s.len());
-                self.make_room(layout.bytes().saturating_sub(retained))?;
+                let needed_total = layout.bytes().saturating_add(cold_bytes);
+                self.lend_game_pages(needed_total)?;
+                let retained = workspace.storage.as_ref().map_or(0, |s| s.len())
+                    .saturating_add(workspace.d_tc_cold_scratch.as_ref().map_or(0, |s| s.len()));
+                self.make_room(needed_total.saturating_sub(retained))?;
                 let storage = layout.allocate(&mut workspace.storage)?;
                 $(let $name = &mut $name.bind(storage)?;)+
             }
@@ -8019,13 +8137,38 @@ impl Qwen4GpuRunner {
             d_tc_eff_ptrs: u64 = if use_tc { c.num_experts } else { 1 },
             d_tc_cold_ids: i32 = if use_tc { c.num_experts } else { 1 },
             d_tc_cold_cnt: i32 = 1,
-            d_tc_cold_scratch: u8 = (max_cold_slots * self.moe_unpack_stride).max(1),
             d_emb_params_buf: Qwen4StepParams = n_emb_cap,
             d_vis_chunk_f32: f32 = if vision_override.is_some() { max_chunk * d } else { 1 },
             d_qsa_mrope_params: Qwen4StepParams = if vision_override.is_some() { (max_chunk + 2) / 3 } else { 1 },
         }
+        if cold_bytes > 0 {
+            let _ = PrefillWorkspace::buffer(&mut workspace.d_tc_cold_scratch, cold_bytes)?;
+        } else {
+            workspace.d_tc_cold_scratch = None;
+        }
         self.lend_game_pages(0)?;
-        self.reconcile_residency()?;
+        if self.reconcile_residency()? {
+            let updated_limit = if self.has_game_offload() {
+                0
+            } else {
+                self.active_hot_bytes
+            };
+            max_cold_slots = self.max_cold_slots_for(updated_limit, max_chunk, tc_moe_ok);
+            let updated_cold_bytes = max_cold_slots.saturating_mul(self.moe_unpack_stride);
+            if updated_cold_bytes > 0 {
+                let _ = PrefillWorkspace::buffer(&mut workspace.d_tc_cold_scratch, updated_cold_bytes)?;
+            } else {
+                workspace.d_tc_cold_scratch = None;
+            }
+        }
+        let moe_cold_scratch_ptr = if max_cold_slots > 0 {
+            workspace
+                .d_tc_cold_scratch
+                .as_mut()
+                .map_or(std::ptr::null_mut(), DeviceBuffer::as_mut_ptr)
+        } else {
+            std::ptr::null_mut()
+        };
         d_router_done.zero_async(&self.stream)?;
         // Scratch belongs to the runner. It grows only with live tensor shapes.
         let d_prev_res_hc = PrefillWorkspace::buffer(&mut workspace.d_prev_res_hc, hc_dim)?;
@@ -8076,7 +8219,7 @@ impl Qwen4GpuRunner {
             moe_sorted_wt: d_tc_sorted_wt.as_mut_ptr(),
             moe_h_f16: d_tc_moe_h_f16.as_mut_ptr(),
             moe_eff_ptrs: d_tc_eff_ptrs.as_mut_ptr() as *mut *const u8,
-            moe_cold_scratch: if max_cold_slots > 0 { d_tc_cold_scratch.as_mut_ptr() } else { std::ptr::null_mut() },
+            moe_cold_scratch: moe_cold_scratch_ptr,
             moe_cold_stride: self.moe_unpack_stride,
             max_cold_slots: max_cold_slots as i32,
             moe_cold_ids: d_tc_cold_ids.as_mut_ptr(),
@@ -9260,14 +9403,14 @@ impl Qwen4GpuRunner {
             Some((span, &pt, &ph, &pw)),
             cancel,
         );
-        if self.has_game_offload() {
-            drop(workspace);
-            self.return_game_pages(previous).inspect_err(|e| {
-                self.poisoned = Some(format!("game expert restore failed after vision prefill: {e:#}"));
-            })?;
-        } else if res.is_ok() {
-            self.prefill_workspace = workspace;
-        }
+        self.settle_prefill_workspace(
+            workspace,
+            PrefillSettle {
+                previous_hot: previous,
+                used_workspace: true,
+                succeeded: res.is_ok(),
+            },
+        )?;
         res?;
         if cancel() || self.seq_pos != start_pos + count {
             return Ok(false);
@@ -9338,7 +9481,7 @@ impl Qwen4GpuRunner {
         if tokens.iter().any(|&t| t as usize>=self.cfg.vocab_size) {bail!("token outside embedding vocabulary");}
         if !self.task_index_map.contains_key(task_name){bail!("unknown task mask {task_name}");}
         self.ensure_kv_mapped(self.seq_pos + m)?;
-        self.reconcile_residency()?;
+        let _ = self.reconcile_residency()?;
         self.stage_ple_q8_for_graph(tokens)?;
 
         let mut sp = Qwen4StepParams::default();

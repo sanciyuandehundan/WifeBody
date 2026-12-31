@@ -220,6 +220,10 @@ impl BrainClient for WifeBrainKernel {
         *self.last_logit_telemetry.read()
     }
 
+    fn last_turn_decode_tokens(&self) -> Option<usize> {
+        Some(self.last_turn_decode_tokens.load(Ordering::Acquire))
+    }
+
     fn commit_delivered_text(&self, full: &str, heard: &str) {
         if !full.starts_with(heard) { return; }
         let mut living = self.brain.lock();
@@ -389,6 +393,7 @@ impl BrainClient for WifeBrainKernel {
         cancel: &AtomicBool,
         on_piece: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
+        self.last_turn_decode_tokens.store(0, Ordering::Release);
         let _fg = self.begin_foreground();
         let logical_task = self.resolve_task_name(&req.task_id, "speech");
         if !is_foreground_dialogue_task(&logical_task) {
@@ -496,8 +501,16 @@ impl BrainClient for WifeBrainKernel {
         let checkpoint = compatible.then(|| {
             anchors.best(common, prompt.system, prompt.history, prompt_len, boundary)
         }).flatten();
-        let reuse_live = anchors.live_uniform && checkpoint.is_some_and(|p| p.position() == old_len);
-        let can_reuse = checkpoint.is_some() || prepared.is_some();
+        // Reuse the live KV/GDN prefix directly when every live token matches the new prompt
+        // verbatim under the same execution identity and uniform steering (eliminating full-turn
+        // history replays on Turn 2+ when no explicit commit_delivered_text ran between turns).
+        let reuse_live = compatible
+            && anchors.live_uniform
+            && old_len > 0
+            && common == old_len
+            && old_len >= prompt.system
+            && (old_len < prompt_len || checkpoint.is_some_and(|p| p.position() == old_len));
+        let can_reuse = reuse_live || checkpoint.is_some() || prepared.is_some();
         let budget = runner.prepare_prompt(total_prefill_len, req.max_tokens, can_reuse)
             .map_err(|e| e.to_string())?;
         let system_end_planned = if prompt.system > image_position {
@@ -577,6 +590,7 @@ impl BrainClient for WifeBrainKernel {
             }
             history.extend_from_slice(&prefill_ids);
         }
+        runner.ensure_daily_vram_headroom().map_err(|e| e.to_string())?;
         crate::models::timing::model_stage("native_ready");
         anchors.epoch = req.epoch_checkpoint_id;
         anchors.live_uniform = false;
@@ -933,6 +947,8 @@ impl BrainClient for WifeBrainKernel {
                 if self.brain.lock().gpu_runner.as_ref().is_some_and(|r| r.seq_pos >= r.context_limit()) { break; }
             }
         }
+        let decoded_tokens = history.len().saturating_sub(total_prefill_len);
+        self.last_turn_decode_tokens.store(decoded_tokens, Ordering::Release);
         let mut logit_telemetry_acc = LogitTelemetryAccumulator::default();
         if let Some(observation) = prompt_observation {
             observation.observe(&mut logit_telemetry_acc).map_err(|e| e.to_string())?;

@@ -13,6 +13,9 @@ pub trait NativeKernel: BrainClient + TextCondenser + ImageSemantic {
     fn set_his_language(&self, his: Lang) -> Result<(), String>;
     fn reset_character_session(&self) -> Result<(), String>;
     fn count_messages_tokens(&self, messages: &[(String, String)]) -> usize;
+    fn count_text_tokens(&self, _text: &str) -> Option<usize> {
+        None
+    }
     fn vram_telemetry(&self) -> Result<Option<RunnerVramTelemetry>, String>;
     fn set_router_stats_enabled(&self, _enabled: bool) {}
     fn reset_router_stats(&self) {}
@@ -47,6 +50,10 @@ impl NativeKernel for super::brain_qwen4::WifeBrainKernel {
 
     fn count_messages_tokens(&self, messages: &[(String, String)]) -> usize {
         self.count_messages_tokens(messages)
+    }
+
+    fn count_text_tokens(&self, text: &str) -> Option<usize> {
+        Some(self.count_text_tokens(text))
     }
 
     fn vram_telemetry(&self) -> Result<Option<RunnerVramTelemetry>, String> {

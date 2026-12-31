@@ -17,20 +17,90 @@ pub(super) fn history_boundary(system: usize, end: usize, tile: usize) -> usize 
     system + eligible
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnchorKind {
+    System,
+    Tiles,
+    History,
+    Prompt,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AnchorPositions {
+    system: Option<usize>,
+    tiles: Option<usize>,
+    history: Option<usize>,
+    prompt: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AnchorQuery {
+    common: usize,
+    system: usize,
+    history: usize,
+    prompt: usize,
+    boundary: usize,
+}
+
+fn select_best_anchor(pos: AnchorPositions, q: AnchorQuery) -> Option<AnchorKind> {
+    if pos.system != Some(q.system) || q.system > q.common {
+        return None;
+    }
+    let exact_history = pos.history == Some(q.history) && q.history <= q.common;
+    if ((q.history == q.system && pos.history.is_none()) || exact_history) && q.prompt <= q.common {
+        if pos.prompt == Some(q.prompt) {
+            return Some(AnchorKind::Prompt);
+        }
+    }
+    if exact_history {
+        return Some(AnchorKind::History);
+    }
+    let cap = q.common.min(q.prompt);
+    let tile_cand = pos
+        .tiles
+        .filter(|&p| p > q.system && p <= q.boundary.min(cap))
+        .map(|p| (p, AnchorKind::Tiles));
+    let prompt_cand = pos
+        .prompt
+        .filter(|&p| p > q.system && p <= cap)
+        .map(|p| (p, AnchorKind::Prompt));
+    let history_cand = pos
+        .history
+        .filter(|&p| p > q.system && p <= cap)
+        .map(|p| (p, AnchorKind::History));
+    [prompt_cand, history_cand, tile_cand]
+        .into_iter()
+        .flatten()
+        .max_by_key(|&(p, _)| p)
+        .map(|(_, kind)| kind)
+        .or(Some(AnchorKind::System))
+}
+
 impl Anchors {
     pub(super) fn best(
         &self, common: usize, system: usize, history: usize, prompt: usize, boundary: usize,
     ) -> Option<&GpuStateSnapshot> {
-        let root = self.system.as_ref().filter(|s| s.position() == system && system <= common)?;
-        let prior = self.history.as_ref().filter(|h| h.position() == history && history <= common);
-        if ((history == system && self.history.is_none()) || prior.is_some()) && prompt <= common {
-            if let Some(hit) = self.prompt.as_ref().filter(|p| p.position() == prompt) {
-                return Some(hit);
-            }
+        let kind = select_best_anchor(
+            AnchorPositions {
+                system: self.system.as_ref().map(GpuStateSnapshot::position),
+                tiles: self.tiles.as_ref().map(GpuStateSnapshot::position),
+                history: self.history.as_ref().map(GpuStateSnapshot::position),
+                prompt: self.prompt.as_ref().map(GpuStateSnapshot::position),
+            },
+            AnchorQuery {
+                common,
+                system,
+                history,
+                prompt,
+                boundary,
+            },
+        )?;
+        match kind {
+            AnchorKind::System => self.system.as_ref(),
+            AnchorKind::Tiles => self.tiles.as_ref(),
+            AnchorKind::History => self.history.as_ref(),
+            AnchorKind::Prompt => self.prompt.as_ref(),
         }
-        prior.or_else(|| self.tiles.as_ref().filter(|tile| {
-            tile.position() <= boundary.min(common) && tile.position() > system
-        })).or(Some(root))
     }
 
     pub(super) fn commit_history(
@@ -100,5 +170,85 @@ mod tests {
         ] {
             assert_eq!(history_boundary(start, start + tokens, 512), start + reusable);
         }
+    }
+
+    #[test]
+    fn best_anchor_reuses_deepest_history_or_prompt_checkpoint_across_turns() {
+        // Turn 2 without commit_delivered_text: prompt checkpoint at 1840 beats system root 1555.
+        assert_eq!(
+            select_best_anchor(
+                AnchorPositions {
+                    system: Some(1555),
+                    tiles: None,
+                    history: None,
+                    prompt: Some(1840),
+                },
+                AnchorQuery {
+                    common: 1940,
+                    system: 1555,
+                    history: 1946,
+                    prompt: 2200,
+                    boundary: 1555,
+                },
+            ),
+            Some(AnchorKind::Prompt)
+        );
+        // Turn 3 with history at 1946 and prompt at 2200: chooses 2200 instead of rewinding to 1555.
+        assert_eq!(
+            select_best_anchor(
+                AnchorPositions {
+                    system: Some(1555),
+                    tiles: None,
+                    history: Some(1946),
+                    prompt: Some(2200),
+                },
+                AnchorQuery {
+                    common: 2280,
+                    system: 1555,
+                    history: 2285,
+                    prompt: 2536,
+                    boundary: 2067,
+                },
+            ),
+            Some(AnchorKind::Prompt)
+        );
+        // Exact history checkpoint hit remains preferred when commit_history ran.
+        assert_eq!(
+            select_best_anchor(
+                AnchorPositions {
+                    system: Some(1555),
+                    tiles: Some(2067),
+                    history: Some(2285),
+                    prompt: None,
+                },
+                AnchorQuery {
+                    common: 2285,
+                    system: 1555,
+                    history: 2285,
+                    prompt: 2536,
+                    boundary: 2067,
+                },
+            ),
+            Some(AnchorKind::History)
+        );
+        // Diverged system prefix returns None so caller replays cleanly from 0.
+        assert_eq!(
+            select_best_anchor(
+                AnchorPositions {
+                    system: Some(1555),
+                    tiles: None,
+                    history: Some(1946),
+                    prompt: Some(2200),
+                },
+                AnchorQuery {
+                    common: 1000,
+                    system: 1555,
+                    history: 2285,
+                    prompt: 2536,
+                    boundary: 2067,
+                },
+            ),
+            None
+        );
     }
 }

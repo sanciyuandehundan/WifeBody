@@ -41,6 +41,11 @@ pub(super) fn available() -> Result<usize> {
     Ok(daily_residency(free, 0, crate::vram_guard::query_dxgi_video_memory_info()))
 }
 
+/// Reserve enough free VRAM above `DAILY_FREE_BYTES` when caching optional FP16 prefill weights
+/// so warm 100%-resident turns keep both `prefill_weights` and `prefill_workspace` resident
+/// without crossing `DAILY_FREE_BYTES` or triggering repeated evict/re-unpack thrashing.
+const PREFILL_WEIGHTS_HEADROOM_BYTES: usize = 128 << 20;
+
 impl Qwen4GpuRunner {
     pub(super) fn supports_tc_prefill(&self) -> bool {
         std::env::var("WIFE_NO_TC_PREFILL").as_deref() != Ok("1")
@@ -53,6 +58,10 @@ impl Qwen4GpuRunner {
     }
 
     pub(super) fn make_room(&mut self, growth: usize) -> Result<()> {
+        if growth > 0 && self.prefill_workspace.has_device_buffers() && available()? < growth {
+            self.stream.sync()?;
+            self.prefill_workspace.release_device_buffers();
+        }
         if growth > 0 && !self.aux_prefix_cache.is_empty() && available()? < growth {
             self.stream.sync()?;
             self.aux_prefix_cache.clear();
@@ -71,7 +80,7 @@ impl Qwen4GpuRunner {
             return Ok(());
         }
         let gran = self.memory.kv_pool.granularity();
-        let capacity = available()? / gran * gran;
+        let capacity = available()?.saturating_sub(PREFILL_WEIGHTS_HEADROOM_BYTES) / gran * gran;
         let panel_bytes = unsafe { qwen4_projection_panel_bytes() };
         let mut bytes = 0usize;
         let mut matrices = Vec::new();

@@ -251,6 +251,11 @@ pub trait BrainClient: Send + Sync {
     fn last_turn_logit_telemetry(&self) -> Option<wife_infer::sampler::LogitTelemetry> {
         None
     }
+    /// Exact number of real decode tokens emitted by the most recent `stream_turn` call
+    /// (`None` for mock/non-native clients).
+    fn last_turn_decode_tokens(&self) -> Option<usize> {
+        None
+    }
     /// Exact interruption rollback: retains only the prefix tokens actually played out to eliminate KV pollution from unspoken tails.
     fn commit_delivered_text(&self, _full_generated: &str, _delivered_prefix: &str) {}
     /// Candidate mappings are estimates. Free memory comes from a live driver sample.

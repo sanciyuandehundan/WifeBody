@@ -1589,7 +1589,14 @@ impl SenseSimDriver {
 
         self.record_router_stats(&task_id, exec.router_stats_group.as_ref());
 
-        let out_tokens = approx_token_count(&raw_output);
+        let out_tokens = brain
+            .last_turn_decode_tokens()
+            .or_else(|| {
+                self.brain_kernel
+                    .as_ref()
+                    .and_then(|k| k.count_text_tokens(&raw_output))
+            })
+            .unwrap_or_else(|| approx_token_count(&raw_output));
         let decode_ms = (total_ms - ttft_ms.unwrap_or(0.0)).max(0.001);
         let tok_s = if out_tokens > 0 {
             (out_tokens as f64) / (decode_ms / 1000.0)
@@ -2087,7 +2094,11 @@ impl SenseSimDriver {
 
         self.record_router_stats(&req.task_id, router_stats_group);
 
-        let toks = approx_token_count(&raw_output);
+        let toks = self
+            .brain_kernel
+            .as_ref()
+            .and_then(|k| k.count_text_tokens(&raw_output))
+            .unwrap_or_else(|| approx_token_count(&raw_output));
         let tok_s = if toks > 0 && elapsed_ms > 0.0 {
             (toks as f64) / (elapsed_ms / 1000.0)
         } else {
@@ -3394,6 +3405,10 @@ mod tests {
         }
 
         fn commit_delivered_text(&self, _full_generated: &str, _delivered_prefix: &str) {}
+
+        fn last_turn_decode_tokens(&self) -> Option<usize> {
+            Some(17)
+        }
     }
 
     impl NativeKernel for RecordingNativeKernel {
@@ -3554,5 +3569,10 @@ mod tests {
         assert_eq!(rec.step_id, "on_t1");
         assert_eq!(rec.l1_token_end, ctxs[0].l1_token_end);
         assert_eq!(rec.prompt_token_end, ctxs[0].prompt_token_end);
+        // Exact real decode token count from BrainClient::last_turn_decode_tokens() is used
+        // instead of approx_token_count(&raw_output).
+        let brain_out = t_on.brain.expect("brain outcome");
+        assert_eq!(brain_out.timing_ms.tokens, 17);
+        assert!(brain_out.timing_ms.tok_s > 0.0);
     }
 }
