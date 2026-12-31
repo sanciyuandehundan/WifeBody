@@ -165,6 +165,7 @@ impl Drop for SenseSimDriver {
 impl SenseSimDriver {
     /// Construct a new simulator driver, loading the native brain when `render_only == false`.
     pub fn new(options: SimDriverOptions) -> Result<Self> {
+        wife_i18n::global().set_his_lang(options.his_lang);
         let brain_kernel = if options.render_only {
             None
         } else {
@@ -183,14 +184,14 @@ impl SenseSimDriver {
                 native::open_unmasked(
                     &manifest_path,
                     manifest,
-                    options.his_lang,
+                    Lang::Ja,
                     options.mode.is_game(),
                 )?
             } else {
                 native::open(
                     &manifest_path,
                     manifest,
-                    options.his_lang,
+                    Lang::Ja,
                     options.mode.is_game(),
                 )?
             };
